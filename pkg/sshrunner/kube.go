@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -130,8 +129,7 @@ func loadKube(r *connections.Rook) (*kubeAPI, error) {
 	}
 	config, err := clientcmd.NewNonInteractiveClientConfig(*file, r.Context, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
 	if err != nil {
-		// The validation names the context, the cluster and the user of the file, and what is missing; no value.
-		return fail(ClassKubeconfig, "Context not usable", "The "+where(r)+" is not complete: "+boundText(withoutAddresses(err.Error()))+".", err)
+		return fail(ClassKubeconfig, "Context not usable", "The "+where(r)+" "+contextProblem(err)+". "+loginCommand(r)+" in a terminal says what it is.", err)
 	}
 	config.UserAgent = "omniview-ceph"
 	config.WarningHandler = rest.NoWarnings{}
@@ -142,7 +140,7 @@ func loadKube(r *connections.Rook) (*kubeAPI, error) {
 	client, err := rest.RESTClientFor(core)
 	if err != nil {
 		// A certificate or key file that the kubeconfig names and that cannot be read.
-		return fail(ClassKubeconfig, "Context not usable", "The credentials or certificates that the "+where(r)+" names cannot be used.", err)
+		return fail(ClassKubeconfig, "Context not usable", "The credentials or certificates that the "+where(r)+" names cannot be used: a certificate or a key is not one, or they do not belong together. "+loginCommand(r)+" in a terminal says what it is.", err)
 	}
 	return &kubeAPI{config: config, client: client, server: serverName(config.Host), insecure: config.Insecure}, nil
 }
@@ -235,12 +233,16 @@ func serverName(address string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-// anAddress is an address with a scheme in a text of client-go.
-var anAddress = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"']+`)
-
-// withoutAddresses replaces every address in a text of client-go by its scheme, host and port.
-func withoutAddresses(text string) string {
-	return anAddress.ReplaceAllStringFunc(text, serverName)
+// contextProblem says in fixed words what is wrong with a context that client-go refused. No text of client-go is
+// quoted: its validation repeats values of the file, such as a proxy-url with a password.
+func contextProblem(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission):
+		return "names a certificate, key or token file that cannot be read"
+	case errors.Is(err, clientcmd.ErrEmptyCluster):
+		return "names no server"
+	}
+	return "is not valid: a field of its cluster or its user is missing, repeated or malformed (such as the server, the proxy-url, or more than one way to log in)"
 }
 
 // shellWord quotes s for a POSIX shell, so that a suggested command can be pasted as it is. A leading `~/` stays
@@ -283,7 +285,7 @@ func kubeFailure(r *connections.Rook, host, doing string, err error) *ToolboxErr
 		e.Message = "The user of the " + where(r) + " may not " + doing + ". The plugin needs get and list on pods and create on pods/exec in namespace " + r.Namespace + ", and nothing else (README: Rook, least rights)."
 	case code != 0:
 		e.Class, e.Title = ClassAPI, "Kubernetes API error"
-		e.Message = "The API server " + host + " answered " + strconv.Itoa(int(code)) + " when the plugin tried to " + doing + "."
+		e.Message = "The API server " + host + " answered HTTP " + strconv.Itoa(int(code)) + " when the plugin tried to " + doing + ". " + loginCommand(r) + " in a terminal shows what it says."
 	case strings.Contains(text, "getting credentials:"):
 		// The login program (an exec plugin) of the kubeconfig failed; its output is not shown, it can hold anything.
 		e.Class, e.Title = ClassLogin, "No login"
@@ -293,16 +295,20 @@ func kubeFailure(r *connections.Rook, host, doing string, err error) *ToolboxErr
 		e.Message = "The API server " + host + " presented a certificate that the " + where(r) + " does not trust (unknown authority, wrong name or expired). The plugin does not connect."
 	default:
 		e.Class, e.Title = ClassUnreachable, "Kubernetes API not reachable"
-		e.Message = "The API server " + host + " of the " + where(r) + " did not answer" + netReason(err) + "."
+		e.Message = "The API server " + host + " of the " + where(r) + " did not answer" + netReason(err) + ". " + loginCommand(r) + " in a terminal says why."
 	}
 	return e
 }
 
-// netReason is the short why of a network failure, or nothing.
+// netReason is the short why of a network failure in fixed words, or nothing.
 func netReason(err error) string {
 	var dns *net.DNSError
 	var u *url.Error
+	var record tls.RecordHeaderError
+	var alert tls.AlertError
 	switch {
+	case errors.As(err, &record), errors.As(err, &alert):
+		return ": the TLS handshake failed"
 	case errors.As(err, &dns):
 		return ": its name does not resolve"
 	case errors.Is(err, syscall.ECONNREFUSED):
@@ -313,13 +319,4 @@ func netReason(err error) string {
 		return ": the connection was reset"
 	}
 	return ""
-}
-
-// boundText cuts a text of client-go to one short line.
-func boundText(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 200 {
-		s = strings.ToValidUTF8(s[:200], "") + "…"
-	}
-	return s
 }

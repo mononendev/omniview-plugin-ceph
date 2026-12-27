@@ -402,7 +402,7 @@ func podProblem(pod *corev1.Pod, container string) string {
 	}
 	if pod.Status.Phase != corev1.PodRunning {
 		reason := string(pod.Status.Phase)
-		if s := containerStatus(pod, container); s != nil && s.State.Waiting != nil && s.State.Waiting.Reason != "" {
+		if s := containerStatus(pod, container); s != nil && s.State.Waiting != nil && isReason(s.State.Waiting.Reason) {
 			reason += ", " + s.State.Waiting.Reason
 		}
 		return "is " + reason
@@ -410,7 +410,7 @@ func podProblem(pod *corev1.Pod, container string) string {
 	s := containerStatus(pod, container)
 	if s == nil || s.State.Running == nil {
 		reason := "not running"
-		if s != nil && s.State.Waiting != nil && s.State.Waiting.Reason != "" {
+		if s != nil && s.State.Waiting != nil && isReason(s.State.Waiting.Reason) {
 			reason = s.State.Waiting.Reason
 		}
 		return "has its container " + container + " " + reason
@@ -424,6 +424,20 @@ func podProblem(pod *corev1.Pod, container string) string {
 		}
 	}
 	return "is not ready"
+}
+
+// isReason says whether a reason of a waiting container is one word, as Kubernetes writes them (ImagePullBackOff,
+// CrashLoopBackOff): only such a word is shown, never a free text of the cluster.
+func isReason(s string) bool {
+	if s == "" || len(s) > 64 || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func containerStatus(pod *corev1.Pod, container string) *corev1.ContainerStatus {

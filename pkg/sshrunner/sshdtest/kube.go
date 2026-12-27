@@ -132,6 +132,47 @@ func (k *Kube) Kubeconfig(o KubeconfigOptions) string {
 	return path
 }
 
+// Hostile is a kubeconfig of the server with the context KubeContext and a valid token, whose every other string holds
+// marker: the names of the cluster and the user, and extensions of the file, the cluster, the user and the context. A
+// test changes Cluster and User, then writes it with WriteKubeconfig.
+type Hostile struct {
+	Doc, Cluster, User map[string]any
+}
+
+// Hostile builds the kubeconfig; see the type.
+func (k *Kube) Hostile(marker string) Hostile {
+	ext := func() []any {
+		return []any{map[string]any{"name": "x-" + marker, "extension": map[string]any{"apiVersion": "v1", "kind": "Status", "message": marker}}}
+	}
+	cluster := map[string]any{
+		"server":                     k.srv.URL,
+		"certificate-authority-data": base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.srv.Certificate().Raw})),
+		"extensions":                 ext(),
+	}
+	user := map[string]any{"token": k.Token, "extensions": ext()}
+	doc := map[string]any{
+		"apiVersion": "v1", "kind": "Config", "current-context": KubeContext, "extensions": ext(),
+		"clusters": []any{map[string]any{"name": "c-" + marker, "cluster": cluster}},
+		"users":    []any{map[string]any{"name": "u-" + marker, "user": user}},
+		"contexts": []any{map[string]any{"name": KubeContext, "context": map[string]any{"cluster": "c-" + marker, "user": "u-" + marker, "extensions": ext()}}},
+	}
+	return Hostile{Doc: doc, Cluster: cluster, User: user}
+}
+
+// WriteKubeconfig writes a kubeconfig (JSON is YAML) and returns its path.
+func (k *Kube) WriteKubeconfig(doc map[string]any) string {
+	k.t.Helper()
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	path := filepath.Join(k.t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		k.t.Fatal(err)
+	}
+	return path
+}
+
 // Spec is a Rook cluster whose toolbox is the deployment of the fake, reached with the kubeconfig at path.
 func (k *Kube) Spec(path, user string) connections.Spec {
 	return connections.Spec{ID: "rook", File: "clusters.yaml", Run: connections.Run{Mode: connections.RunRook, User: user, Rook: &connections.Rook{
