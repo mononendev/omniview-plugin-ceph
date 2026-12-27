@@ -8,13 +8,15 @@ import type { CephConnection } from '../data/connection';
 import { ACTIONS, POOL_PAGE, POOL_TYPE, RULE_TYPE } from '../ids';
 import { crushLink, poolLink } from '../links';
 import { domainsOf } from '../model/crush';
-import { levelName, poolWarnings, protectionSummary, redundancyWords, type PoolWarning } from '../model/protection';
+import { levelName, poolUnknown, poolWarnings, protectionNow, protectionSummary, redundancyWords, type PoolWarning } from '../model/protection';
+import { unknownWords } from '../model/freshness';
+import { stoppedOf, type Stopped } from '../model/stopped';
 import { PoolProtection } from '../parts/PoolProtection';
 import { absent, bytes, known, pairs, ratio, status, text } from './cells';
 import type { KindColumn, KindDefinition, KindDetail, Row } from './definition';
 
 /** What the page joins to a pool: what it survives, its rule and the warnings that follow. */
-export type PoolMore = { readonly survival: PoolSurvival | undefined; readonly rule: RuleBody | undefined; readonly warnings: readonly PoolWarning[]; readonly answer: Answer<Survival>; readonly cluster: ClusterBody | undefined; readonly ratios: Ratios | undefined };
+export type PoolMore = { readonly survival: PoolSurvival | undefined; readonly rule: RuleBody | undefined; readonly warnings: readonly PoolWarning[]; readonly answer: Answer<Survival>; readonly cluster: ClusterBody | undefined; readonly ratios: Ratios | undefined; readonly stopped: Stopped | undefined };
 type PoolRow = Row<PoolBody, PoolMore>;
 
 function usePoolMore(connection: CephConnection): (body: PoolBody) => PoolMore {
@@ -27,10 +29,11 @@ function usePoolMore(connection: CephConnection): (body: PoolBody) => PoolMore {
     const byPool = new Map((data?.pools ?? []).map((pool) => [pool.pool, pool]));
     const byRule = new Map(rules.map((rule) => [rule.id, rule]));
     const held = { data, state, code, message, retry };
+    const stopped = stoppedOf(cluster?.flags, data?.io_stopped);
     return (body) => {
       const survival = byPool.get(body.id);
       const rule = byRule.get(body.crush_rule);
-      return { survival, rule, ratios, cluster, answer: held, warnings: poolWarnings(body, survival, rule, ratios) };
+      return { survival, rule, ratios, cluster, stopped, answer: held, warnings: poolWarnings(body, survival, rule, ratios, stopped) };
     };
   }, [data, state, code, message, retry, rules, ratios, cluster]);
 }
@@ -42,7 +45,7 @@ const columns: ReadonlyArray<KindColumn<PoolRow>> = [
   {
     id: 'protection', header: 'Protection now', fit: 'fixed', width: 236,
     cell: (row) => {
-      const summary = protectionSummary(row.more.survival);
+      const summary = protectionNow(row.more.survival, row.more.stopped);
       return status(summary.label, summary.role, summary.tip);
     },
     sort: (row) => ({ error: 0, attention: 1, info: 2 })[protectionSummary(row.more.survival).role as 'error'] ?? 3, numeric: true,
@@ -63,6 +66,8 @@ const columns: ReadonlyArray<KindColumn<PoolRow>> = [
     id: 'warnings', header: 'Warnings', fit: 'fixed', width: 116,
     cell: (row) => {
       const worst = row.more.warnings.filter((warning) => warning.severity === 'warning').length;
+      const unknown = poolUnknown(row.body, row.more.survival, row.more.rule, row.more.ratios);
+      if (row.more.warnings.length === 0 && unknown.length > 0) return { kind: 'text', text: 'Not known', tip: unknownWords(unknown) };
       return row.more.warnings.length === 0 ? { kind: 'none', reason: 'No warning' } : { kind: 'finding', worst: worst > 0 ? 'warning' : 'info', count: worst > 0 ? worst : row.more.warnings.length };
     },
     sort: (row) => 100 * row.more.warnings.filter((warning) => warning.severity === 'warning').length + row.more.warnings.length, numeric: true,
@@ -76,7 +81,7 @@ const ioWords = (size: number | undefined, ops: number | undefined): string | un
   size === undefined && ops === undefined ? undefined : [...(size === undefined ? [] : [rateWords(size, 'bytes')]), ...(ops === undefined ? [] : [rateWords(ops, 'ops')])].join(', ');
 
 export function poolDetail(pool: PoolBody, more: PoolMore): KindDetail {
-  const summary = protectionSummary(more.survival);
+  const summary = protectionNow(more.survival, more.stopped);
   const { autoscale } = pool;
   return {
     ...(summary.role === 'progress' ? {} : { state: { label: summary.label, role: summary.role } }),

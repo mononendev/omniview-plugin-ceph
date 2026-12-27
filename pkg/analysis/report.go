@@ -18,7 +18,7 @@ var (
 	reportParts      = []cluster.Part{cluster.PartStatus, cluster.PartHealth, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage, cluster.PartBalancer, cluster.PartCrashes}
 	placementParts   = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs}
 	capacityParts    = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage}
-	explanationParts = []cluster.Part{cluster.PartStatus, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartMetadata, cluster.PartConfig, cluster.PartDevices}
+	explanationParts = []cluster.Part{cluster.PartStatus, cluster.PartHealth, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartMetadata, cluster.PartConfig, cluster.PartDevices, cluster.PartCrashes}
 )
 
 // Report is every analysis of one snapshot.

@@ -39,7 +39,8 @@ func TestStoppedCycleMarksOldDataStale(t *testing.T) {
 		cause  string
 	}{
 		"lost":      {err: fmt.Errorf("ssh: %w", cephcmd.ErrTransport), conn: ConnLost, cause: CauseConnectionLost},
-		"no quorum": {err: fmt.Errorf("runner: %w", context.DeadlineExceeded), conn: ConnNoQuorum, cause: CauseNoQuorum},
+		"no quorum": {answer: cephcmd.Output{ExitCode: 1, Stderr: []byte("[errno 110] RADOS timed out (error connecting to the cluster)")}, conn: ConnNoQuorum, cause: CauseNoQuorum},
+		"no answer": {err: fmt.Errorf("runner: %w", context.DeadlineExceeded), conn: ConnNoAnswer, cause: CauseNoAnswer},
 		"another":   {edit: true, conn: ConnMismatch, cause: CauseWrongCluster},
 	} {
 		t.Run(name, func(t *testing.T) {

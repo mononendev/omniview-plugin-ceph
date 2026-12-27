@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"slices"
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
@@ -66,15 +67,17 @@ const (
 	CauseConnectionLost = "connection_lost"
 	CauseWrongCluster   = "wrong_cluster"
 	CauseNoQuorum       = "no_quorum"
-	CauseNoManager      = "no_active_manager"
-	CauseDenied         = "denied"
-	CauseUnsupported    = "unsupported"
-	CauseNotFound       = "not_found"
-	CauseTimeout        = "timeout"
-	CauseTooLarge       = "too_large"
-	CauseMalformed      = "malformed"
-	CauseInconsistent   = "inconsistent"
-	CauseFailed         = "failed"
+	// CauseNoAnswer: status did not finish in time (see ConnNoAnswer).
+	CauseNoAnswer     = "no_answer"
+	CauseNoManager    = "no_active_manager"
+	CauseDenied       = "denied"
+	CauseUnsupported  = "unsupported"
+	CauseNotFound     = "not_found"
+	CauseTimeout      = "timeout"
+	CauseTooLarge     = "too_large"
+	CauseMalformed    = "malformed"
+	CauseInconsistent = "inconsistent"
+	CauseFailed       = "failed"
 	// CauseChanged: status reports a newer version of the part (an OSD map
 	// epoch, a health or PG state fingerprint, ...) than the one read.
 	CauseChanged = "changed"
@@ -111,9 +114,13 @@ const (
 	ConnOK ConnState = "ok"
 	// ConnLost: the runner cannot reach the hosts.
 	ConnLost ConnState = "lost"
-	// ConnNoQuorum: the hosts answer, the monitors do not (no quorum, or
-	// not within the time limit of `status`).
+	// ConnNoQuorum: Ceph answered that the monitors do not answer (no
+	// quorum, or the monitors are not reachable from the host).
 	ConnNoQuorum ConnState = "no_quorum"
+	// ConnNoAnswer: `status` did not finish within its time limit. Nothing
+	// proves why: the monitors may have no quorum, or the link to the host
+	// may be too slow.
+	ConnNoAnswer ConnState = "no_answer"
 	// ConnMismatch: the runner now reaches a cluster with another fsid; no
 	// data from it is used, and the cluster reads nothing again.
 	ConnMismatch ConnState = "mismatch"
@@ -126,6 +133,8 @@ func causeOfConn(s ConnState) string {
 		return CauseConnectionLost
 	case ConnNoQuorum:
 		return CauseNoQuorum
+	case ConnNoAnswer:
+		return CauseNoAnswer
 	case ConnMismatch:
 		return CauseWrongCluster
 	}
@@ -171,12 +180,15 @@ type Freshness struct {
 	Connection Connection `json:"connection"`
 	// Stale: a part used is not ok, or the connection is not ok.
 	Stale bool `json:"stale"`
+	// Parts are the parts used, so that a reader can tell which one makes the
+	// answer stale.
+	Parts []Part `json:"parts"`
 }
 
 // Freshness says how current the given parts of the snapshot are. It is
 // the one rule for records, actions and metrics.
 func (s *Snapshot) Freshness(parts ...Part) Freshness {
-	f := Freshness{At: s.Time, Connection: s.Conn, Stale: s.Conn.State != ConnOK}
+	f := Freshness{At: s.Time, Connection: s.Conn, Stale: s.Conn.State != ConnOK, Parts: slices.Clone(parts)}
 	for _, p := range parts {
 		st := s.Parts[p]
 		if st.State != StateOK {
@@ -593,6 +605,8 @@ func CauseWords(cause string) string {
 	switch cause {
 	case CauseConnectionLost:
 		return "the connection to the hosts of the cluster is lost"
+	case CauseNoAnswer:
+		return "the cluster's status did not come within its time limit: the monitors may have no quorum, or the link to the hosts is too slow"
 	case CauseNoQuorum:
 		return "the monitors do not answer (no quorum, or not reachable)"
 	case CauseWrongCluster:

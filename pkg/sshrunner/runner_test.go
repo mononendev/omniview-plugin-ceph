@@ -587,3 +587,26 @@ func TestTimeoutIsATransportFailureOnlyWhenTheNodeIsSilent(t *testing.T) {
 		t.Fatalf("a command on a silent node is a transport failure: %v", err)
 	}
 }
+
+// On a shell without job control (no terminal) the command is not the leader of a group of its own: the limit on the
+// node must still end it, by its number.
+func TestLimitOnTheNodeEndsACommandOnAShellWithoutJobControl(t *testing.T) {
+	old := nodeSlack
+	nodeSlack = time.Second
+	t.Cleanup(func() { nodeSlack = old })
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "60")
+	n.NoTerminal()
+	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Second})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("%v", err)
+	}
+	waitFor(t, "the command to have started", func() bool { return n.PID() != 0 && n.ChildPID() != 0 })
+	pid, child := n.PID(), n.ChildPID()
+	waitFor(t, "the limit on the node to end the command", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
+}

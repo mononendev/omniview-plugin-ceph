@@ -4,7 +4,7 @@ import { absentWord, freshnessCue, isStale, partLabel, partRole, PART_LABEL, PAR
 import { listSummary } from '../kinds/pages';
 import { osdState } from './crush';
 import { countItems, healthLine, healthState, noActions, partsLine } from '../pages/overview';
-import { ageOf, isSettled, oldestOf, PLACEMENT_PARTS, readKey, troubleOf, withHeld, withHeldDoubt, withLate } from './freshness';
+import { ageOf, isSettled, oldestOf, readKey, troubleOf, withHeld, withHeldDoubt, withLate } from './freshness';
 
 const THEN = '2026-12-27T08:59:00Z';
 const BEFORE = '2026-12-27T08:45:00Z';
@@ -23,8 +23,8 @@ const noQuorum = cluster({ connection: { state: 'no_quorum', since: SINCE }, par
 const noManager = cluster({ manager: { state: 'none', since: SINCE }, parts: [part('status'), part('osdmap'), part('pgs', 'stale', { cause: 'no_active_manager' }), part('usage', 'stale', { data_at: BEFORE })] });
 const starting = cluster({ counts: {}, parts: [part('status'), part('osdmap', 'pending'), part('pgs', 'pending'), part('usage', 'pending'), part('mons', 'pending'), part('mgrs', 'pending')] });
 
-const fresh: AnswerData = { at: NOW, oldest_at: NOW, connection: { state: 'ok' }, stale: false };
-const stale: AnswerData = { at: THEN, oldest_at: BEFORE, connection: { state: 'lost', since: SINCE }, stale: true };
+const fresh: AnswerData = { at: NOW, oldest_at: NOW, connection: { state: 'ok' }, stale: false, parts: ['osdmap', 'pgs', 'usage', 'pool_usage'] };
+const stale: AnswerData = { at: THEN, oldest_at: BEFORE, connection: { state: 'lost', since: SINCE }, stale: true, parts: ['osdmap', 'pgs', 'usage', 'pool_usage'] };
 
 test('each way to lose the cluster says what is old, since when and why', () => {
   expect(troubleOf(cluster())).toBeUndefined();
@@ -91,13 +91,13 @@ test('a manager that is there but not active is not counted as well', () => {
 });
 
 test('an answer is old when what it was computed from is old, and only then', () => {
-  expect(ageOf(fresh, cluster(), PLACEMENT_PARTS)).toBeUndefined();
-  expect(ageOf(undefined, lost, PLACEMENT_PARTS)).toBeUndefined();
-  expect(ageOf(stale, lost, PLACEMENT_PARTS)).toMatchObject({ kind: 'old', text: expect.stringContaining(timeWords(BEFORE)!) });
-  expect(ageOf({ ...stale, connection: { state: 'ok' } }, noManager, PLACEMENT_PARTS)?.kind).toBe('old');
-  expect(ageOf({ ...fresh, stale: true }, starting, PLACEMENT_PARTS)).toMatchObject({ kind: 'incomplete' });
+  expect(ageOf(fresh, cluster())).toBeUndefined();
+  expect(ageOf(undefined, lost)).toBeUndefined();
+  expect(ageOf(stale, lost)).toMatchObject({ kind: 'old', text: expect.stringContaining(timeWords(BEFORE)!) });
+  expect(ageOf({ ...stale, connection: { state: 'ok' } }, noManager)?.kind).toBe('old');
+  expect(ageOf({ ...fresh, stale: true }, starting)).toMatchObject({ kind: 'incomplete' });
   // A denied part makes an answer less sure, not old.
-  expect(ageOf({ ...fresh, stale: true }, cluster({ parts: [part('osdmap'), part('pgs', 'denied')] }), PLACEMENT_PARTS)).toBeUndefined();
+  expect(ageOf({ ...fresh, stale: true }, cluster({ parts: [part('osdmap'), part('pgs', 'denied')] }))).toBeUndefined();
 });
 
 test('a list says over its rows that it is old, or that it is cut', () => {
@@ -125,20 +125,20 @@ test('data that is only being renewed is told quietly everywhere', () => {
     expect(listSummary(undefined, { unread: [renewed] }, undefined)).toBeUndefined();
     expect(freshnessCue({ unread: [renewed] })).toBeUndefined();
     expect(noActions(body, undefined, { ...fresh, stale: true })).toEqual({ label: 'Nothing in what was read needs an action. Newer data is on its way', role: 'info' });
-    const age = ageOf({ ...fresh, stale: true }, body, PLACEMENT_PARTS);
+    const age = ageOf({ ...fresh, stale: true }, body);
     expect(age?.kind).toBe('updating');
     expect(isSettled(age)).toBe(true);
   }
   // One part that is really old beside it is still told.
   const mixed = cluster({ parts: [part('status'), part('osdmap', 'stale', { cause: 'changed' }), part('pgs', 'stale', { cause: 'timeout' }), part('usage')] });
-  expect(ageOf({ ...fresh, stale: true }, mixed, PLACEMENT_PARTS)?.kind).toBe('old');
+  expect(ageOf({ ...fresh, stale: true }, mixed)?.kind).toBe('old');
   expect(partsLine(mixed)).toBe('1 of 4 parts is not fresh');
   expect(freshnessCue({ unread: mixed.parts.slice(1, 3) })).toBe('Placement groups: old');
 });
 
 test('an answer that is behind the record of the cluster is being updated, not doubtful', () => {
-  expect(ageOf({ ...fresh, stale: true }, cluster(), PLACEMENT_PARTS)?.kind).toBe('updating');
-  expect(ageOf({ ...fresh, stale: true, connection: { state: 'lost', since: SINCE } }, cluster(), PLACEMENT_PARTS)?.kind).toBe('old');
+  expect(ageOf({ ...fresh, stale: true }, cluster())?.kind).toBe('updating');
+  expect(ageOf({ ...fresh, stale: true, connection: { state: 'lost', since: SINCE } }, cluster())?.kind).toBe('old');
 });
 
 test('a part has data when it is current or old, and the time is that of the cluster', () => {
@@ -154,7 +154,7 @@ test('a held mark keeps the new numbers and never calls them verified', () => {
   const held = withHeldDoubt(answer);
   expect(JSON.stringify(held)).not.toContain('"verified"');
   expect(held.pools).toMatchObject([{ pgs: 8, reliability: 'unverified' }, { reliability: 'unreliable' }]);
-  expect(ageOf(held.data, cluster(), PLACEMENT_PARTS)?.kind).toBe('updating');
+  expect(ageOf(held.data, cluster())?.kind).toBe('updating');
   // Answers without a verdict, such as the next actions, are only marked.
   expect(withHeldDoubt({ data: fresh, actions: [1] })).toEqual({ data: { ...fresh, stale: true }, actions: [1] });
   const marked = withHeld(cluster(), ['osdmap']);
@@ -174,7 +174,7 @@ test('data that waits too long for its renewal says its time and why, and its ra
     const trouble = troubleOf(body)!;
     expect(trouble).toMatchObject({ kind: 'late', tone: 'warning', partly: true });
     for (const words of [why, timeWords(THEN)!, 'OSD map and CRUSH map']) expect(trouble.text).toContain(words);
-    const age = ageOf({ ...fresh, oldest_at: THEN, stale: true }, body, PLACEMENT_PARTS)!;
+    const age = ageOf({ ...fresh, oldest_at: THEN, stale: true }, body)!;
     expect(age.kind).toBe('old');
     expect(age.text).toContain(why);
     expect(age.text).toContain(timeWords(THEN));
@@ -192,7 +192,7 @@ test('data that waits too long for its renewal says its time and why, and its ra
 
 test('a cluster that keeps changing says so with the time, and its data is not called old', () => {
   const body = cluster({ restless: true, parts: [part('status'), part('osdmap', 'stale', { cause: 'changed' }), part('pgs')] });
-  const age = ageOf({ ...fresh, oldest_at: THEN, stale: true }, body, PLACEMENT_PARTS)!;
+  const age = ageOf({ ...fresh, oldest_at: THEN, stale: true }, body)!;
   expect(age.kind).toBe('updating');
   expect(age.text).toContain('keeps changing');
   expect(age.text).toContain(timeWords(THEN));
@@ -201,5 +201,19 @@ test('a cluster that keeps changing says so with the time, and its data is not c
 });
 
 test('an answer that is not computed again although the cluster is current is old', () => {
-  expect(ageOf({ ...fresh, stale: true, late: true }, cluster(), PLACEMENT_PARTS)).toMatchObject({ kind: 'old', text: expect.stringContaining('not again since') });
+  expect(ageOf({ ...fresh, stale: true, late: true }, cluster())).toMatchObject({ kind: 'old', text: expect.stringContaining('not again since') });
+});
+
+test('an answer that lacks a part for good is not told as updating or old: the part itself says why', () => {
+  // `stale` of the backend is true for as long as a part that the answer uses is refused or not offered.
+  const lacking = { ...fresh, stale: true };
+  for (const late of [{}, { late: true as const }]) {
+    for (const state of ['denied', 'unsupported', 'failed'] as const) {
+      const parts = ['status', 'health', 'osdmap', 'pgs', 'usage', 'pool_usage', 'metadata', 'devices'].map((name) => part(name));
+      expect(ageOf({ ...lacking, ...late, parts: ['status', 'osdmap', 'balancer', 'crashes'] }, cluster({ parts: [...parts, part('balancer'), part('crashes', state)] }))).toBeUndefined();
+      expect(ageOf({ ...lacking, ...late, parts: ['status', 'osdmap', 'config'] }, cluster({ parts: [...parts, part('config', state)] }))).toBeUndefined();
+    }
+  }
+  const unsupported = cluster({ parts: [...cluster().parts, part('balancer', 'unsupported')] });
+  expect(noActions(unsupported, undefined, { ...lacking, parts: ['status', 'osdmap', 'balancer'] })).toEqual({ label: 'Nothing needs an action', role: 'healthy' });
 });

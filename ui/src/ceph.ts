@@ -26,7 +26,7 @@ export type PartBody = {
 };
 
 /** Whether the cluster answers. `since` is there for every state but `ok`. */
-export type ClusterConnection = { readonly state: 'ok' | 'lost' | 'mismatch' | 'no_quorum'; readonly since?: string };
+export type ClusterConnection = { readonly state: 'ok' | 'lost' | 'mismatch' | 'no_quorum' | 'no_answer'; readonly since?: string };
 
 /** From which data an answer was computed. */
 export type AnswerData = {
@@ -36,6 +36,8 @@ export type AnswerData = {
   readonly connection: ClusterConnection;
   /** A part that the answer uses is not fresh, or the cluster does not answer. */
   readonly stale: boolean;
+  /** The parts that the answer was computed from. */
+  readonly parts: readonly string[];
   /** Set by the page and never by the backend: the answer waits too long for being computed anew. */
   readonly late?: true;
 };
@@ -289,7 +291,9 @@ export type PoolSurvival = {
   readonly error?: string;
   readonly protections: readonly Protection[];
 };
-export type Survival = Dated & { readonly check: PlacementCheck; readonly pools: readonly PoolSurvival[] };
+/** `io_stopped` says that the pause flags stop client I/O now, and names them. */
+type Pausable = { readonly io_stopped?: string };
+export type Survival = Dated & Pausable & { readonly check: PlacementCheck; readonly pools: readonly PoolSurvival[] };
 
 export type Reason = { readonly code: string; readonly text: string; readonly evidence: readonly string[] };
 
@@ -396,7 +400,7 @@ export type OSDFill = {
   readonly before_level?: FullLevel;
 };
 
-export type LossReport = Dated & {
+export type LossReport = Dated & Pausable & {
   readonly mode: LossMode;
   readonly check: PlacementCheck;
   readonly osds: number;
@@ -517,6 +521,8 @@ const CAUSE_WORDS: Readonly<Record<string, string>> = {
   connection_lost: 'the connection is lost',
   wrong_cluster: 'another cluster answers',
   no_quorum: 'the monitors do not answer',
+  no_answer: 'the status of the cluster did not come in time',
+  status_late: 'no new status came in time, so nothing shows that it is current',
   no_active_manager: 'no manager is active',
   not_found: 'the command was not found',
   timeout: 'the command took too long',

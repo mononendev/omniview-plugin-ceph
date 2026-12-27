@@ -243,8 +243,16 @@ func backoff(n int) time.Duration {
 func (c *Cluster) ok(p Part, now time.Time, took time.Duration, bytes int) {
 	ps := c.st.parts[p]
 	ps.State, ps.Cause, ps.Detail = StateOK, "", ""
-	ps.DataAt, ps.CheckedAt, ps.lastAttempt = now, now, now
+	ps.DataAt, ps.CheckedAt = now, now
 	ps.failures, ps.suspect = 0, false
+	c.gap(p, now, took, bytes)
+}
+
+// gap holds a part back after a read that ran to its end, kept or not: the
+// gap grows with the time and the size of the read. c.mu must be held.
+func (c *Cluster) gap(p Part, now time.Time, took time.Duration, bytes int) {
+	ps := c.st.parts[p]
+	ps.lastAttempt = now
 	if p != PartStatus {
 		ps.notBefore = now.Add(c.jitter(readGap(took, bytes)))
 	}
@@ -364,10 +372,14 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		}
 		c.fail(PartStatus, now, err)
 		var conn ConnState
-		switch kind {
-		case cephcmd.KindTransport:
+		var ce *cephcmd.Error
+		switch {
+		case kind == cephcmd.KindTransport:
 			conn = ConnLost
-		case cephcmd.KindUnavailable:
+		case kind == cephcmd.KindUnavailable && errors.As(err, &ce) && ce.TimeLimit:
+			// Only Ceph's own answer proves that the monitors do not answer.
+			conn = ConnNoAnswer
+		case kind == cephcmd.KindUnavailable:
 			conn = ConnNoQuorum
 		}
 		if conn != "" {
@@ -507,8 +519,10 @@ func (c *Cluster) readParts(ctx context.Context) error {
 }
 
 // commit keeps the staged reads of the pass when `status`, read after them,
-// still reports this cluster; otherwise they are dropped and nothing of
-// them is published.
+// still reports this cluster. Otherwise they are dropped and nothing of them
+// is published: without that status, an answer that carries no fsid may be
+// another cluster's. A dropped read still waits its gap, so that a link that
+// flaps does not read a part on every pass.
 func (c *Cluster) commit(ctx context.Context) error {
 	c.mu.Lock()
 	n := len(c.staged)
@@ -521,17 +535,23 @@ func (c *Cluster) commit(ctx context.Context) error {
 	defer c.mu.Unlock()
 	staged := c.staged
 	c.staged = nil
-	if err != nil {
+	if err != nil || c.st.conn.State != ConnOK || c.st.parts[PartStatus].State != StateOK {
+		for _, r := range staged {
+			r.drop()
+		}
 		return err
 	}
-	if c.st.conn.State != ConnOK || c.st.parts[PartStatus].State != StateOK {
-		return nil
-	}
-	for _, keep := range staged {
-		keep()
+	for _, r := range staged {
+		r.keep()
 	}
 	c.publish(c.now())
 	return nil
+}
+
+// stagedRead is a read of a pass that waits for commit: keep stores it, drop
+// only holds its part back for its gap. Both need c.mu.
+type stagedRead struct {
+	keep, drop func()
 }
 
 // readOne runs one command of a part. A failure is recorded at once; a good
@@ -550,10 +570,13 @@ func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part
 	if err != nil {
 		return c.failed(p, now, err)
 	}
-	c.staged = append(c.staged, func() {
-		set(v)
-		c.ok(p, now, took, len(raw))
-		c.st.parts[p].readStart, c.st.parts[p].readAfter = began, after
+	c.staged = append(c.staged, stagedRead{
+		keep: func() {
+			set(v)
+			c.ok(p, now, took, len(raw))
+			c.st.parts[p].readStart, c.st.parts[p].readAfter = began, after
+		},
+		drop: func() { c.gap(p, now, took, len(raw)) },
 	})
 	return nil
 }

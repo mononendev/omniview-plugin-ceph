@@ -2,7 +2,7 @@ import { isUpdating, LATE_WORDS, partName, timeWords, type AnswerData, type Clus
 
 /** Why everything, or a part of everything, that the pages show is old. */
 export type Trouble = {
-  readonly kind: 'lost' | 'mismatch' | 'no_quorum' | 'no_manager' | 'late' | 'old';
+  readonly kind: 'lost' | 'mismatch' | 'no_quorum' | 'no_answer' | 'no_manager' | 'late' | 'old';
   readonly tone: 'warning' | 'error';
   readonly title: string;
   readonly text: string;
@@ -14,6 +14,16 @@ export type Trouble = {
 };
 
 export const partOf = (cluster: ClusterBody | undefined, part: string): PartBody | undefined => cluster?.parts.find((candidate) => candidate.part === part);
+
+/** The named parts from which nothing can be said now: refused, not offered, failed, not read yet or old. A good verdict that rests on one of them is not known. */
+export const lackingOf = (cluster: ClusterBody | undefined, names: readonly string[]): readonly string[] =>
+  names.filter((name) => {
+    const part = partOf(cluster, name);
+    return part === undefined || (part.state !== 'ok' && !isUpdating(part));
+  });
+
+/** "how full it is, whether it crashed": what is not known, as the end of a sentence. */
+export const unknownWords = (unknown: readonly string[]): string => `Not known: ${unknown.join(', ')}.`;
 
 /** Names the data that the cluster has of a part, to the minute, or undefined while it has none. */
 export function readKey(cluster: ClusterBody | undefined, name: string): string | undefined {
@@ -62,7 +72,9 @@ export function troubleOf(cluster: ClusterBody): Trouble | undefined {
     case 'lost':
       return { kind: 'lost', tone: 'warning', title: 'The connection is lost', short: 'Connection lost', since, partly: false, text: `The hosts of this cluster have not answered${sinceWords(since)}. ${from}` };
     case 'no_quorum':
-      return { kind: 'no_quorum', tone: 'error', title: 'The monitors do not answer', short: 'Monitors do not answer', since, partly: false, text: `They have no quorum${sinceWords(since)}, or are too slow. Without a quorum clients stop too: more than half of the monitors must run. ${from}` };
+      return { kind: 'no_quorum', tone: 'error', title: 'The monitors do not answer', short: 'Monitors do not answer', since, partly: false, text: `Ceph says so itself${sinceWords(since)}: they have no quorum, or the hosts do not reach them. Without a quorum clients stop too: more than half of the monitors must run. ${from}` };
+    case 'no_answer':
+      return { kind: 'no_answer', tone: 'warning', title: 'The cluster does not answer in time', short: 'No answer in time', since, partly: false, text: `The hosts are reached, but the status of the cluster has not come within its time limit${sinceWords(since)}. Nothing shows why: the monitors may have no quorum, which stops clients too, or the link to the hosts is too slow. ${from}` };
     default:
   }
   if (status !== undefined && status.state !== 'ok' && status.state !== 'pending' && !isUpdating(status)) {
@@ -109,9 +121,9 @@ export const pendingParts = (cluster: ClusterBody): readonly PartBody[] => clust
 export type Age = { readonly kind: 'old' | 'incomplete' | 'updating'; readonly label: string; readonly text: string };
 
 /** What is wrong with the age of an answer that was computed from some parts of a cluster, or undefined when it is current. A part that is denied is not an age: the answer says that itself. */
-export function ageOf(data: AnswerData | undefined, cluster: ClusterBody | undefined, parts: readonly string[]): Age | undefined {
+export function ageOf(data: AnswerData | undefined, cluster: ClusterBody | undefined): Age | undefined {
   if (data === undefined || !data.stale) return undefined;
-  const used = parts.flatMap((part) => partOf(cluster, part) ?? []);
+  const used = data.parts.flatMap((part) => partOf(cluster, part) ?? []);
   const at = timeWords(data.oldest_at);
   const from = `computed from data${at === undefined ? ' that was not read again' : ` that was read at ${at} or later`}`;
   if (data.connection.state !== 'ok' || used.some((part) => part.state === 'stale' && !isUpdating(part))) {
@@ -129,6 +141,3 @@ export function ageOf(data: AnswerData | undefined, cluster: ClusterBody | undef
 
 /** The data is good enough to say that nothing is wrong in it: it is current, or it is only being renewed. */
 export const isSettled = (age: Age | undefined): boolean => age === undefined || age.kind === 'updating';
-
-/** The parts that the answers about placement are computed from. */
-export const PLACEMENT_PARTS = ['osdmap', 'pgs', 'usage', 'pool_usage'] as const;

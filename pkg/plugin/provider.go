@@ -231,6 +231,11 @@ func (p *provider) onStart(ctx context.Context, conn types.Connection, s *sessio
 			Code: "CONNECTION_ERROR", Title: "No quorum",
 			Message: "The hosts of the cluster answer, but its monitors did not answer `ceph status` in time: the cluster has no quorum, or the monitors are not reachable from these hosts.",
 		}
+	case cluster.ConnNoAnswer:
+		return &resource.ResourceOperationError{
+			Code: "CONNECTION_ERROR", Title: "No answer",
+			Message: "The hosts of the cluster did not finish `ceph status` within its time limit: the monitors may have no quorum, or the link to the hosts is too slow to tell.",
+		}
 	default:
 		return &resource.ResourceOperationError{
 			Code: "CONNECTION_ERROR", Title: "Cluster not reachable",
@@ -281,6 +286,8 @@ func checkConnection(_ context.Context, conn types.Connection, s *session) (type
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "The hosts of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."+transportWords(s)
 	case snap.Conn.State == cluster.ConnNoQuorum:
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No quorum", "The monitors of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": no quorum, or not reachable from its hosts."
+	case snap.Conn.State == cluster.ConnNoAnswer:
+		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No answer", "`ceph status` has not finished within its time limit since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": the monitors may have no quorum, or the link to the hosts is too slow to tell."
 	case snap.Conn.State == cluster.ConnMismatch:
 		status.Status, status.Error, status.Details = types.ConnectionStatusError, "Another cluster", "The hosts of this connection now reach the cluster "+snap.Conn.ActualFSID+", not "+snap.FSID+". The connection reads nothing more."
 	default:

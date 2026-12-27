@@ -50,6 +50,7 @@ type Node struct {
 	RefusePTY atomic.Bool
 	vanished  atomic.Bool
 	muted     atomic.Bool
+	noTTY     atomic.Bool
 	Hangups   atomic.Int64
 	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
 	DropAfter atomic.Int64
@@ -150,6 +151,25 @@ func (n *Node) ChildPID() int {
 // client sends does not reach the terminal, and the end of the connection is no hangup. Commands that start later are
 // the ones affected.
 func (n *Node) Vanish() { n.vanished.Store(true) }
+
+// NoTerminal makes the commands that start later run with no terminal at all, as on a node that gave the session no
+// pty: the shell has no job control, and no ^C or hangup exists.
+func (n *Node) NoTerminal() { n.noTTY.Store(true) }
+
+func (n *Node) execWithoutTerminal(conn net.Conn, ch ssh.Channel, cmd *exec.Cmd) {
+	w := &countingWriter{w: ch, n: n, conn: conn}
+	cmd.Stdout, cmd.Stderr = w, w
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	status := uint32(0)
+	if err := cmd.Run(); err != nil {
+		status = 127
+		if exit, ok := err.(*exec.ExitError); ok {
+			status = uint32(min(exit.ExitCode(), 255))
+		}
+	}
+	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{status}))
+	_ = ch.Close()
+}
 
 // Mute stops the answers to the requests of the connection itself (keepalive), as a node that hangs does.
 func (n *Node) Mute() { n.muted.Store(true) }
@@ -290,6 +310,10 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Env = []string{"PATH=" + filepath.Join(n.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + n.dir, "HOME=" + n.dir}
+	if n.noTTY.Load() {
+		n.execWithoutTerminal(conn, ch, cmd)
+		return
+	}
 	ptmx, err := startOnTerminal(cmd)
 	if err != nil {
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{127}))

@@ -68,7 +68,7 @@ function useFilesystemMore(connection: CephConnection): (body: FilesystemBody) =
 }
 
 const fsState = (fs: FilesystemBody): State =>
-  agedState<State>(fs.damaged.length > 0 ? { label: `Rank ${fs.damaged.join(', ')} damaged`, role: 'error' } : fs.failed.length > 0 ? { label: `Rank ${fs.failed.join(', ')} has no server`, role: 'error' } : { label: 'Every rank is served', role: 'healthy' }, isStale(fs, 'fs'));
+  agedState<State>(fs.damaged.length > 0 ? { label: `Rank ${fs.damaged.join(', ')} damaged`, role: 'error' } : fs.failed.length > 0 ? { label: `Rank ${fs.failed.join(', ')} has no server`, role: 'error' } : { label: 'No rank has failed', role: 'healthy' }, isStale(fs, 'fs'));
 const poolTag = (id: number, more: FilesystemMore) => {
   const name = more.pool(id);
   return name === undefined ? { text: `pool ${id}` } : { text: name, to: poolLink(name) };

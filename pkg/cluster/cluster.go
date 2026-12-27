@@ -149,7 +149,7 @@ type Cluster struct {
 	st *state
 	// staged keep the reads of a pass whose answers carry no fsid until
 	// status confirms the fsid after them; guarded by mu, used in the parts lane.
-	staged []func()
+	staged []stagedRead
 	latest atomic.Pointer[Snapshot]
 	subs   map[chan *Snapshot]struct{}
 

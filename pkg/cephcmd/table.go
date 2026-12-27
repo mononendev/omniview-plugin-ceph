@@ -306,7 +306,7 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 			e.Kind = KindTransport
 			e.Detail = "runner failed"
 		case rctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
-			e.Kind = KindUnavailable
+			e.Kind, e.TimeLimit = KindUnavailable, true
 			e.Detail = "timed out after " + s.Timeout.String()
 		default:
 			e.Kind = KindTransport

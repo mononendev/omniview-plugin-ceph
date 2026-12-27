@@ -566,16 +566,22 @@
       display: none;
     }
   }
-}
 
-.notOpen {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
+  .notOpen {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
 
-.passed {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  .passed {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .paused {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+  }
 }

@@ -103,7 +103,11 @@ type Error struct {
 	ExitCode int    // 0 when the command did not run to an exit
 	Path     string // KindMalformed: location of the bad value, e.g. "osds[3].up"
 	Detail   string
-	cause    error
+	// TimeLimit: the time limit of the command ended it (KindUnavailable).
+	// Nothing then proves why: the cluster or the link may be slow. Without
+	// it, a KindUnavailable is Ceph's own answer (no quorum, ETIMEDOUT).
+	TimeLimit bool
+	cause     error
 }
 
 func (e *Error) Error() string {

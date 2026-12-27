@@ -160,3 +160,17 @@ func TestUnreachedNodeIsTransport(t *testing.T) {
 		t.Errorf("slow command: %v (%v)", err, KindOf(err))
 	}
 }
+
+// TestTimeLimitIsMarked: a command that the time limit ended says so; a
+// timeout that ceph itself reports does not.
+func TestTimeLimitIsMarked(t *testing.T) {
+	var e *Error
+	_, _, err := Run(context.Background(), &fakeRunner{err: fmt.Errorf("runner: %w", context.DeadlineExceeded)}, 0, Status())
+	if !errors.As(err, &e) || e.Kind != KindUnavailable || !e.TimeLimit {
+		t.Errorf("time limit: %#v", err)
+	}
+	_, _, err = Run(context.Background(), &fakeRunner{out: Output{ExitCode: 1, Stderr: []byte("[errno 110] RADOS timed out (error connecting to the cluster)")}}, 0, Status())
+	if !errors.As(err, &e) || e.Kind != KindUnavailable || e.TimeLimit {
+		t.Errorf("ceph's own timeout: %#v", err)
+	}
+}

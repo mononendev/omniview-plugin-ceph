@@ -6,10 +6,12 @@ import { NO_VALUE, counted, formatBytes, formatCount, formatPercent, isUpdating,
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { ACTIONS, OVERVIEW_PAGE } from '../ids';
-import { ageOf, isSettled, partOf, pendingParts, PLACEMENT_PARTS, type Trouble } from '../model/freshness';
+import { ageOf, isSettled, partOf, pendingParts, type Trouble } from '../model/freshness';
+import { stoppedOf } from '../model/stopped';
 import { ActionList } from '../parts/ActionList';
 import { sshLink } from '../links';
-import { Aged, Banner } from '../parts/Banner';
+import { Aged, Banner, Paused } from '../parts/Banner';
+import { pgRole } from '../kinds/pgs';
 import { NotOpen } from '../parts/NotOpen';
 import styles from '../parts/parts.module.css';
 import { Answered } from '../parts/Shared';
@@ -31,8 +33,11 @@ const oldHealth = (cluster: ClusterBody): string | undefined => {
 export function healthState(cluster: ClusterBody): PageHeaderState {
   if (cluster.health !== undefined && oldHealth(cluster) !== undefined) return { label: 'Health not known now', role: 'attention' };
   switch (cluster.health?.status) {
-    case 'HEALTH_OK':
-      return { label: 'Healthy', role: 'healthy' };
+    case 'HEALTH_OK': {
+      // The check of Ceph for its flags can be muted: a cluster that serves nothing is not healthy.
+      const stopped = stoppedOf(cluster.flags);
+      return stopped === undefined ? { label: 'Healthy', role: 'healthy' } : { label: stopped.now, role: 'error' };
+    }
     case 'HEALTH_WARN':
       return { label: 'Warning', role: 'attention' };
     case 'HEALTH_ERR':
@@ -129,12 +134,24 @@ function Capacity({ cluster }: { readonly cluster: ClusterBody }) {
   );
 }
 
+/**
+ * That nothing moves and nothing is missing, or undefined when something does. Ceph leaves out the counts that are zero, so they say nothing by themselves: the states of the placement groups must be there, and all of them good.
+ */
+export function stillTold(cluster: ClusterBody, trouble: Trouble | undefined): { readonly label: string; readonly role: 'healthy' | 'info' } | undefined {
+  const { recovery, pg_states: states = [], counts } = cluster;
+  if (recovery === undefined || (recovery.degraded_ratio ?? 0) > 0 || (recovery.misplaced_ratio ?? 0) > 0 || (recovery.unfound_objects ?? 0) > 0 || recovery.events.length > 0) return undefined;
+  const pgs = states.reduce((sum, state) => sum + state.count, 0);
+  if (pgs === 0) return { label: counts.pools === 0 ? 'There is no pool, so there is nothing to rebuild' : 'Not known: the states of the placement groups are not reported', role: 'info' };
+  if (states.some((state) => pgRole(state.state) !== 'healthy')) return undefined;
+  return trouble === undefined ? { label: 'No data is moving and nothing is missing', role: 'healthy' } : { label: 'No data was moving and nothing was missing, by old data', role: 'info' };
+}
+
 function Recovery({ cluster, trouble }: { readonly cluster: ClusterBody; readonly trouble: Trouble | undefined }) {
   const { recovery } = cluster;
   if (recovery === undefined) return <p className={styles.prose}>The recovery state was not read.</p>;
   const { degraded_ratio: degraded, misplaced_ratio: misplaced, unfound_objects: unfound, events, rates } = recovery;
-  const still = (degraded ?? 0) === 0 && (misplaced ?? 0) === 0 && (unfound ?? 0) === 0 && events.length === 0;
-  if (still) return <div className={styles.pad}>{trouble === undefined ? <Status role="healthy">No data is moving and nothing is missing</Status> : <Status role="info">No data was moving and nothing was missing, by old data</Status>}</div>;
+  const still = stillTold(cluster, trouble);
+  if (still !== undefined) return <div className={styles.pad}><Status role={still.role}>{still.label}</Status></div>;
   return (
     <div className={styles.pad}>
       <StatStrip
@@ -200,7 +217,9 @@ export function noActions(cluster: ClusterBody, trouble: Trouble | undefined, da
   if (waiting > 0) return { label: `Nothing so far: ${counted(waiting, 'part')} of the cluster ${waiting === 1 ? 'is' : 'are'} not read yet`, role: 'info' };
   const missing = unreadParts(cluster).filter((part) => part.state !== 'unsupported' && !isUpdating(part));
   if (missing.length > 0) return { label: `Nothing in what was read needs an action. Not in it: ${missing.map((part) => partName(part.part)).join(', ')}`, role: 'info' };
-  if (data?.stale === true || cluster.parts.some(isUpdating)) return { label: 'Nothing in what was read needs an action. Newer data is on its way', role: 'info' };
+  const age = ageOf(data, cluster);
+  if (age?.kind === 'old') return { label: `Nothing in the last answer needs an action, but it is old: ${age.text}`, role: 'info' };
+  if (age?.kind === 'updating' || cluster.parts.some(isUpdating)) return { label: 'Nothing in what was read needs an action. Newer data is on its way', role: 'info' };
   return { label: 'Nothing needs an action', role: 'healthy' };
 }
 
@@ -223,13 +242,14 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
     body = <EmptyState icon="loader" title="Reading the cluster" />;
   } else {
     const shown = every ? [...urgent, ...muted] : urgent.slice(0, FIRST_ACTIONS);
-    const age = ageOf(next.data?.data, cluster, PLACEMENT_PARTS);
+    const age = ageOf(next.data?.data, cluster);
     const id = connection.connection;
     const { openPage } = context;
     const ssh = id === undefined || openPage === undefined ? undefined : () => openPage(sshLink(id));
     const hidden = urgent.length + muted.length - shown.length;
     body = (
       <Stack gap={12}>
+        <Paused cluster={cluster} />
         <Banner trouble={trouble} />
         {cluster.transport !== undefined && cluster.transport.state !== 'connected' ? <SSHCard transport={cluster.transport} onOpen={ssh} /> : null}
         <StatStrip label="Cluster" items={countItems(cluster)} />

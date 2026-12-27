@@ -177,7 +177,9 @@ type survivalOutput struct {
 	FSID  string                   `json:"fsid"`
 	Seq   uint64                   `json:"seq"`
 	Check *analysis.PlacementCheck `json:"check"`
-	Pools []analysis.PoolSurvival  `json:"pools"`
+	// IOStopped says that the pause flags stop client I/O now, whatever survives a loss.
+	IOStopped string                  `json:"io_stopped,omitempty"`
+	Pools     []analysis.PoolSurvival `json:"pools"`
 }
 
 type nextActionsOutput struct {
@@ -496,7 +498,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		}
 		out := survivalOutput{FSID: rep.FSID, Data: rep.Survival.Data, Seq: rep.Seq, Check: rep.Check, Pools: []analysis.PoolSurvival{}}
 		if rep.Survival != nil {
-			out.Pools = rep.Survival.Pools
+			out.Pools, out.IOStopped = rep.Survival.Pools, rep.Survival.IOStopped
 		}
 		if pool != "" {
 			if err := analysis.NeedOSDMap(snap); err != nil {

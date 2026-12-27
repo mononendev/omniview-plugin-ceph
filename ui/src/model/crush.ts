@@ -149,6 +149,14 @@ const STATE_ORDER = ['down, in', 'down, out', 'up, out', 'destroyed', 'not in th
 /** The place of the state in a list: what needs a person first. */
 export const osdStateOrder = (osd: OSDFlags): number => STATE_ORDER.indexOf(flagsState(osd).label);
 
+/** What the OSDs below a bucket are doing. "All up" needs OSDs, and each of them in the OSD map. */
+export function membersState(osds: readonly OSDBody[]): { readonly label: string; readonly role: 'healthy' | 'error' | 'stopped' | 'info' } {
+  const down = osds.filter((osd) => osd.exists && !osd.up).length;
+  const gone = osds.filter((osd) => !osd.exists).length;
+  const state = osds.length === 0 ? ({ label: 'no OSD', role: 'stopped' } as const) : down > 0 ? ({ label: `${down} down`, role: 'error' } as const) : gone > 0 ? ({ label: `${gone} not in the OSD map`, role: 'stopped' } as const) : ({ label: 'all up', role: 'healthy' } as const);
+  return agedState<{ readonly label: string; readonly role: 'healthy' | 'error' | 'stopped' | 'info' }>(state, osds.some((osd) => isStale(osd, 'osdmap')));
+}
+
 export const osdIsWell = (osd: OSDBody): boolean => osd.exists && osd.up && osd.in && !osd.destroyed;
 
 /** The device classes below a node, sorted. */

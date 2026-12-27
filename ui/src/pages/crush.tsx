@@ -1,4 +1,4 @@
-import { Button, EmptyState, Link, Notice, PageHeader, SearchField, SectionCard, SegmentedControl, Select, Status, ViewFrame, type SelectOption } from '@omniviewdev/kit';
+import { Button, EmptyState, Link, Notice, PageHeader, SearchField, SectionCard, SegmentedControl, Select, Stack, Status, ViewFrame, type SelectOption } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
@@ -12,7 +12,8 @@ import { osdLink, poolLink, simulateLink } from '../links';
 import { distinctOf, domainsOf, fullLevel, LEVEL_WORDS, noUseWord, osdState, reachOf, startOpen, stepWords, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
 import type { Measure } from '../model/map';
 import { levelName, lossWords, redundancyWords, spreadSentence, worstWords } from '../model/protection';
-import { Banner } from '../parts/Banner';
+import { stoppedOf } from '../model/stopped';
+import { Banner, Paused } from '../parts/Banner';
 import { NotOpen } from '../parts/NotOpen';
 import { CrushMap, MapKey, type Use } from '../parts/CrushMap';
 import { CrushTree } from '../parts/CrushTree';
@@ -78,6 +79,7 @@ function UseCard({ pool, rule, model, placement, survival, pools, cluster }: { r
     const list = [...osds];
     return [counted(list.length, 'OSD'), ...levels.map((type) => counted(distinctOf(model, list, type), type)).filter((words) => !words.startsWith('0 '))].join(', ');
   };
+  const stopped = stoppedOf(cluster?.flags, survival.data?.io_stopped);
   const outside = holds.filter((osd) => !reach.osds.has(osd));
   const row = pool === undefined ? undefined : survival.data?.pools.find((candidate) => candidate.pool === pool.id);
   return (
@@ -105,7 +107,7 @@ function UseCard({ pool, rule, model, placement, survival, pools, cluster }: { r
         ) : (
           <ul className={styles.copyList} aria-label="What the pool survives">
             {row.protections.map((level) => {
-              const loss = lossWords(level, row.reliability);
+              const loss = lossWords(level, row.reliability, stopped);
               return (
                 <li key={level.name} className={styles.copyRow}>
                   <span className={styles.copyHead}>
@@ -138,6 +140,7 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
   const [object, setObject] = useState<Lookup | undefined>(undefined);
   const [opened, setOpened] = useState<ReadonlySet<string> | undefined>(undefined);
   const { model, rules } = crush;
+  const paused = stoppedOf(cluster?.flags) !== undefined;
 
   const change = (next: Readonly<Record<string, string | undefined>>) => setParams(Object.fromEntries(Object.entries({ ...params, ...next }).filter((entry): entry is [string, string] => entry[1] !== undefined && entry[1] !== '')));
 
@@ -290,7 +293,7 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
         </>
       }
     >
-      <div className={trouble === undefined ? styles.container : `${styles.container} ${styles.bannered}`}><Banner trouble={trouble} />{body}</div>
+      <div className={trouble === undefined && !paused ? styles.container : `${styles.container} ${styles.bannered}`}>{trouble === undefined && !paused ? null : <Stack gap={8}><Paused cluster={cluster} /><Banner trouble={trouble} /></Stack>}{body}</div>
     </ViewFrame>
   );
 }

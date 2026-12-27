@@ -41,6 +41,7 @@ func TestRuleTable(t *testing.T) {
 		{"ok", ConnOK, false, ""},
 		{"lost", ConnLost, false, CauseConnectionLost},
 		{"no quorum", ConnNoQuorum, false, CauseNoQuorum},
+		{"no answer", ConnNoAnswer, false, CauseNoAnswer},
 		{"other cluster", ConnMismatch, false, CauseWrongCluster},
 		{"no manager", ConnOK, true, CauseNoManager},
 	}

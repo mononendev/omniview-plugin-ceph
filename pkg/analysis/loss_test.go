@@ -220,6 +220,27 @@ func TestLossWithoutUsage(t *testing.T) {
 	}
 }
 
+// TestLossWithTheUsageOfSomeOSDs: an OSD that does not report its use may be full, so an estimate that leaves it out is
+// approximate and says why. An OSD that is down gets no data and needs no word.
+func TestLossWithTheUsageOfSomeOSDs(t *testing.T) {
+	const why = "do not report their use"
+	unread := func(change func(*cluster.OSD)) *LossRecovery {
+		snap := *snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+		snap.OSDs = slices.Clone(snap.OSDs)
+		change(&snap.OSDs[len(snap.OSDs)-1])
+		return simulate(t, &snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}).Recovery
+	}
+	if rec := unread(func(*cluster.OSD) {}); strings.Contains(strings.Join(rec.Notes, " "), why) {
+		t.Fatalf("every OSD reports its use: %v", rec.Notes)
+	}
+	if rec := unread(func(o *cluster.OSD) { o.KB, o.KBUsed = nil, nil }); !rec.Approximate || !strings.Contains(strings.Join(rec.Notes, " "), why) {
+		t.Errorf("an OSD without its use is left out in silence: %+v", rec)
+	}
+	if rec := unread(func(o *cluster.OSD) { o.KB, o.KBUsed, o.Up = nil, nil, false }); strings.Contains(strings.Join(rec.Notes, " "), why) {
+		t.Errorf("an OSD that is down gets no data: %v", rec.Notes)
+	}
+}
+
 // TestChunksOfAnErasureCodedPoolArePositions: a chunk is not a copy; it is rebuilt when its position changes OSD.
 func TestChunksArePositions(t *testing.T) {
 	if !holds([]int32{3, 1}, 0, 1, false) || holds([]int32{3, 1}, 0, 1, true) || !holds([]int32{3, 1}, 1, 1, true) || holds([]int32{3}, 1, 3, true) {

@@ -594,9 +594,9 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 	return transport(err)
 }
 
-// NoTerminalError says that the node refused a terminal for the session: the key has the `no-pty` option in
-// authorized_keys, or sshd has `PermitTTY no`. The runner needs one: closing it is what ends a command on the node
-// when the connection is lost.
+// NoTerminalError says that the node did not give the session a terminal: the key has the `no-pty` option in
+// authorized_keys, sshd has `PermitTTY no`, or the node has no free terminal left (a full /dev/pts, or a limit of
+// pseudo terminals). The runner needs one: closing it is what ends a command on the node when the connection is lost.
 type NoTerminalError struct{ Node string }
 
 func (e *NoTerminalError) Error() string {

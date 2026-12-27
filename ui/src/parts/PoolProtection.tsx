@@ -5,16 +5,18 @@ import type { ClusterBody, PoolBody, PoolSurvival, Protection, Reliability, Rule
 import type { Answer } from '../data/useAnswer';
 import { crushLink, simulateLink } from '../links';
 import { domainsOf } from '../model/crush';
-import { domainWords, levelName, lossWords, redundancyWords, spreadWords, worstWords, type PoolWarning } from '../model/protection';
-import { ageOf, PLACEMENT_PARTS } from '../model/freshness';
-import { nothingWrong, ReasonList, type ReasonItem } from './ReasonList';
+import { domainWords, levelName, lossWords, poolUnknown, redundancyWords, spreadWords, worstWords, type PoolWarning } from '../model/protection';
+import { ageOf } from '../model/freshness';
+import { stoppedOf, type Stopped } from '../model/stopped';
+import { Paused } from './Banner';
+import { nothingWrong, notKnown, ReasonList, type ReasonItem } from './ReasonList';
 import { answerWords, Trust } from './Shared';
 import styles from './parts.module.css';
 
-const levelColumns = (erasure: boolean, reliability: Reliability, configured: readonly string[]): ReadonlyArray<DataTableColumn<Protection>> => [
+const levelColumns = (erasure: boolean, reliability: Reliability, configured: readonly string[], stopped: Stopped | undefined): ReadonlyArray<DataTableColumn<Protection>> => [
   { id: 'level', header: 'Level', fit: 'id', cell: (level) => `${levelName(level.name)}${configured.includes(level.name) ? ' (the rule asks for this)' : ''}` },
   { id: 'spread', header: 'Each PG is on', fit: 'fixed', width: 168, cell: (level) => spreadWords(level) },
-  { id: 'loss', header: 'If the disks of one are lost', fit: 'fixed', width: 210, cell: (level) => <CellView cell={{ kind: 'status', ...lossWords(level, reliability) }} /> },
+  { id: 'loss', header: 'If the disks of one are lost', fit: 'fixed', width: stopped === undefined ? 210 : 268, cell: (level) => <CellView cell={{ kind: 'status', ...lossWords(level, reliability, stopped) }} /> },
   { id: 'worst', header: 'Worst case', fit: 'flex', cell: (level) => <CellView cell={{ kind: 'text', text: worstWords(level, erasure), tip: worstWords(level, erasure) }} /> },
   { id: 'simulate', header: 'Look further', fit: 'fixed', width: 108, cell: (level) => (level.worst_group === undefined ? '' : <Link to={/^osd\.\d+$/.test(level.worst_group) ? simulateLink({ osds: [Number(level.worst_group.slice(4))], mode: 'permanent' }) : simulateLink({ buckets: [level.worst_group], mode: 'permanent' })}>Simulate it</Link>) },
 ];
@@ -29,9 +31,16 @@ export function PoolProtection({ pool, rule, survival, answer, cluster, warnings
   const erasure = pool.type === 'erasure';
   const domains = useMemo(() => (rule === undefined ? [] : domainsOf(rule)), [rule]);
   const reliability = survival?.reliability ?? 'unverified';
-  const columns = useMemo(() => levelColumns(erasure, reliability, domains), [erasure, reliability, domains]);
+  const said = answer.data?.io_stopped;
+  const stopped = useMemo(() => stoppedOf(cluster?.flags, said), [cluster?.flags, said]);
+  const columns = useMemo(() => levelColumns(erasure, reliability, domains, stopped), [erasure, reliability, domains, stopped]);
+  const unknown = poolUnknown(pool, survival, rule, cluster?.ratios);
+  const age = answer.data === undefined ? undefined : ageOf(answer.data.data, cluster);
+  const found = warnings.map((warning): ReasonItem => ({ id: warning.code, state: warning.severity === 'warning' ? { label: 'Warning', role: 'attention' } : { label: 'Note', role: 'info' }, title: warning.title, text: warning.reason, evidence: [] }));
+  const items = unknown.length > 0 ? [...found, notKnown(unknown)] : found.length > 0 ? found : [answer.data === undefined ? NOT_KNOWN : nothingWrong(age, WELL, NOT_KNOWN)];
   return (
     <Stack gap={12}>
+      <Paused cluster={cluster} said={said} />
       <SectionCard title="Configured" pad>
         <p className={styles.prose}>
           {`${redundancyWords(pool)}. `}
@@ -57,7 +66,7 @@ export function PoolProtection({ pool, rule, survival, answer, cluster, warnings
       <SectionCard title="Warnings" count={warnings.length}>
         <ReasonList
           label={`Warnings of ${pool.name}`}
-          items={warnings.length === 0 ? [answer.data === undefined ? NOT_KNOWN : nothingWrong(ageOf(answer.data.data, cluster, PLACEMENT_PARTS), WELL, NOT_KNOWN)] : warnings.map((warning) => ({ id: warning.code, state: warning.severity === 'warning' ? { label: 'Warning', role: 'attention' } : { label: 'Note', role: 'info' }, title: warning.title, text: warning.reason, evidence: [] }))}
+          items={items}
         />
       </SectionCard>
     </Stack>

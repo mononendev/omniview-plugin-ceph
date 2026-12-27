@@ -252,9 +252,26 @@ func TestStartWithoutAManager(t *testing.T) {
 	}
 }
 
-// TestNoQuorumAtStart: monitors that do not answer make the start fail with
-// words that say so.
+// TestNoQuorumAtStart: monitors that Ceph itself reports as not answering make the start fail with words that say so.
 func TestNoQuorumAtStart(t *testing.T) {
+	h := newHarness(t)
+	h.fixtures.SetHook(func(ctx context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		return cephcmd.Output{ExitCode: 1, Stderr: []byte("[errno 110] RADOS timed out (error connecting to the cluster)")}, nil, true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.client.StartConnection(ctx, "full")
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "quorum") {
+		t.Fatalf("start without quorum: %v", err)
+	}
+}
+
+// TestNoAnswerAtStart: a `status` that does not finish in its time limit proves nothing about the quorum, and the
+// words say both possible causes.
+func TestNoAnswerAtStart(t *testing.T) {
 	h := newHarness(t)
 	h.fixtures.SetHook(func(ctx context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
 		return cephcmd.Output{}, fmt.Errorf("runner: %w", context.DeadlineExceeded), true
@@ -265,8 +282,12 @@ func TestNoQuorumAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.client.StartConnection(ctx, "full")
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "quorum") {
-		t.Fatalf("start without quorum: %v", err)
+	text := ""
+	if err != nil {
+		text = strings.ToLower(err.Error())
+	}
+	if !strings.Contains(text, "quorum") || !strings.Contains(text, "too slow") {
+		t.Fatalf("start with no answer: %v", err)
 	}
 }
 

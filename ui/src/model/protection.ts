@@ -1,7 +1,8 @@
 import type { StatusRole } from '@omniviewdev/kit';
 
-import { counted, formatBytes, formatCount, formatPercent, pluralOf, type PoolBody, type PoolSurvival, type Protection, type Ratios, type Reliability, type RuleBody } from '../ceph';
+import { counted, formatBytes, formatCount, formatPercent, isStale, pluralOf, type PoolBody, type PoolSurvival, type Protection, type Ratios, type Reliability, type RuleBody } from '../ceph';
 import { domainsOf } from './crush';
+import type { Stopped } from './stopped';
 
 /** "OSD", "host", "rack": a level as a person writes it. */
 export const levelName = (type: string): string => (type === 'osd' ? 'OSD' : type);
@@ -25,17 +26,20 @@ export function qualified(told: Told, reliability: Reliability, approximate: boo
   return word === undefined ? told : { label: `${told.label} (${word})`, role: told.role === 'healthy' ? 'info' : told.role };
 }
 
-/** The loss of the disks of the worst group of a level. */
-export const lossWords = (level: Protection, reliability: Reliability): Told => (level.error === undefined && level.verdict !== 'uncertain' ? qualified(verdictWords(level), reliability, level.approximate) : verdictWords(level));
+const lower = (sentence: string): string => (sentence.startsWith('I/O') ? sentence : `${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}`);
 
-function verdictWords(level: Protection): Told {
+/** The loss of the disks of the worst group of a level. While a flag stops client I/O, nothing is told as going on. */
+export const lossWords = (level: Protection, reliability: Reliability, stopped?: Stopped): Told => (level.error === undefined && level.verdict !== 'uncertain' ? qualified(verdictWords(level, stopped), reliability, level.approximate) : verdictWords(level, stopped));
+
+function verdictWords(level: Protection, stopped?: Stopped): Told {
   if (level.error !== undefined) return { label: 'Unknown', role: 'info' };
   switch (level.verdict) {
     case 'survives':
-      return { label: 'I/O continues', role: 'healthy' };
+      return stopped === undefined ? { label: 'I/O continues', role: 'healthy' } : { label: `No change, ${lower(stopped.now)}`, role: 'attention' };
     case 'uncertain':
       return { label: 'Not certain', role: 'info' };
     case 'io_stops':
+      if (stopped !== undefined) return { label: level.uncertain > 0 ? 'Below min_size, or worse' : 'Below min_size, data is safe', role: 'attention' };
       return { label: level.uncertain > 0 ? 'I/O stops, or worse' : 'I/O stops, data is safe', role: 'attention' };
     case 'data_lost':
       return { label: 'Data is lost', role: 'error' };
@@ -76,6 +80,12 @@ export function worstWords(level: Protection, erasure: boolean): string {
 
 export type ProtectionSummary = { readonly label: string; readonly role: StatusRole; readonly tip: string };
 
+/** What a list and a header say of a pool: that a flag stops its I/O now, and only then what it survives. */
+export function protectionNow(pool: PoolSurvival | undefined, stopped: Stopped | undefined): ProtectionSummary {
+  const summary = protectionSummary(pool);
+  return stopped === undefined ? summary : { label: stopped.now, role: 'error', tip: `${stopped.flags} set. When that is ended: ${summary.label.charAt(0).toLowerCase()}${summary.label.slice(1)}.` };
+}
+
 /** The answer to "what does this pool survive" for a list: the highest level of which one can be lost with I/O going on. */
 export function protectionSummary(pool: PoolSurvival | undefined): ProtectionSummary {
   if (pool === undefined) return { label: 'Not computed', role: 'info', tip: 'The answer is not there yet.' };
@@ -100,11 +110,20 @@ export function protectionSummary(pool: PoolSurvival | undefined): ProtectionSum
   return { ...qualified(told, pool.reliability, best?.approximate ?? false), tip: `${said.join('. ')}.` };
 }
 
+/** What cannot be said of a pool, because it was not read or not computed. Without a warning, a pool is well only when this is empty. */
+export function poolUnknown(pool: PoolBody, survival: PoolSurvival | undefined, rule: RuleBody | undefined, ratios: Ratios | undefined): readonly string[] {
+  return [
+    ...(survival === undefined || survival.error !== undefined || survival.protections.every((level) => level.error !== undefined) ? ['what it survives'] : []),
+    ...(rule === undefined ? ['what its rule asks for'] : []),
+    ...(pool.percent_used === undefined || ratios === undefined || isStale(pool, 'pool_usage') ? ['how full it is'] : []),
+  ];
+}
+
 export type PoolWarning = { readonly code: string; readonly severity: 'warning' | 'info'; readonly title: string; readonly reason: string };
 
 /** What an administrator should know of a pool, each with its reason. It says only what the records and the answers hold. */
-export function poolWarnings(pool: PoolBody, survival: PoolSurvival | undefined, rule: RuleBody | undefined, ratios: Ratios | undefined): readonly PoolWarning[] {
-  const out: PoolWarning[] = [];
+export function poolWarnings(pool: PoolBody, survival: PoolSurvival | undefined, rule: RuleBody | undefined, ratios: Ratios | undefined, stopped?: Stopped): readonly PoolWarning[] {
+  const out: PoolWarning[] = stopped === undefined ? [] : [{ code: 'paused', severity: 'warning', title: stopped.title, reason: `${stopped.flags} set for the whole cluster, so this pool does not serve them either.` }];
   const erasure = pool.type === 'erasure';
   const part = erasure ? 'chunks' : 'copies';
   const domains = rule === undefined ? [] : domainsOf(rule);

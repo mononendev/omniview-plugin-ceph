@@ -1,19 +1,20 @@
-import { Button, CellView, Chip, DataTable, EmptyState, Link, Meter, Notice, PageHeader, SearchField, SectionCard, SegmentedControl, StatStrip, Status, ViewFrame, type DataTableColumn, type StatItem } from '@omniviewdev/kit';
+import { Button, CellView, Chip, DataTable, EmptyState, Link, Meter, Notice, PageHeader, SearchField, SectionCard, SegmentedControl, Stack, StatStrip, Status, ViewFrame, type DataTableColumn, type StatItem } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { agedState, counted, formatBytes, formatCount, formatPercent, isStale, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
+import { counted, formatBytes, formatCount, formatPercent, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useCrush } from '../data/useCrush';
 import { ACTIONS, SIMULATE_PAGE } from '../ids';
 import { osdLink, pgLink, poolLink } from '../links';
-import { LEVEL_WORDS, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
-import { chosenOf, headline, isLossMode, leftIn, poolVerdict, type Chosen } from '../model/loss';
-import { levelName, qualified, uncertainWords } from '../model/protection';
+import { LEVEL_WORDS, membersState, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
+import { chosenOf, headline, isLossMode, leftIn, poolVerdict, recoversTold, type Chosen } from '../model/loss';
+import { levelName, uncertainWords } from '../model/protection';
 import styles from '../parts/parts.module.css';
 import { sentence } from '../parts/ReasonList';
-import { Banner } from '../parts/Banner';
+import { stoppedOf, type Stopped } from '../model/stopped';
+import { Banner, Paused } from '../parts/Banner';
 import { NotOpen } from '../parts/NotOpen';
 import { Answered, Trust } from '../parts/Shared';
 import { PLUGIN_NAME, TILE } from '../plugin';
@@ -44,8 +45,7 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
         const state = osdState(node.osd);
         return <CellView cell={{ kind: 'status', ...state }} />;
       }
-      const down = node.osds.filter((osd) => osd.exists && !osd.up).length;
-      return <CellView cell={{ kind: 'status', ...agedState({ label: down === 0 ? 'all up' : `${down} down`, role: down === 0 ? 'healthy' : 'error' }, node.osds.some((osd) => isStale(osd, 'osdmap'))) }} />;
+      return <CellView cell={{ kind: 'status', ...membersState(node.osds) }} />;
     },
   },
   {
@@ -66,16 +66,16 @@ function tipOf(pool: PoolLoss): { readonly tip?: string } {
   return pool.approximate_reason === undefined ? {} : { tip: `Approximate: ${pool.approximate_reason}.` };
 }
 
-function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean): ReadonlyArray<DataTableColumn<PoolLoss>> {
+function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean, stopped: Stopped | undefined): ReadonlyArray<DataTableColumn<PoolLoss>> {
   const number = (id: string, header: string, width: number, value: (pool: PoolLoss) => number): DataTableColumn<PoolLoss> => ({
     id, header, fit: 'fixed', width, align: 'end', cell: (pool) => (pool.error === undefined ? formatCount(value(pool)) : <CellView cell={{ kind: 'none', reason: pool.error }} />), sortKey: value, sortKind: 'number',
   });
   return [
     { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
-    { id: 'result', header: 'Result', fit: 'fixed', width: verified ? 196 : 252, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode), ...tipOf(pool) }} />, sortKey: (pool) => pool.pgs_lose_data * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
+    { id: 'result', header: 'Result', fit: 'fixed', width: verified && stopped === undefined ? 196 : 268, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode, stopped), ...tipOf(pool) }} />, sortKey: (pool) => pool.pgs_lose_data * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
     number('pgs', 'PGs', 64, (pool) => pool.pgs),
-    number('continue', 'With I/O', 72, (pool) => pool.pgs_continue),
-    number('stop', 'I/O stops', 72, (pool) => pool.pgs_lose_availability),
+    number('continue', stopped === undefined ? 'With I/O' : 'At min_size', 80, (pool) => pool.pgs_continue),
+    number('stop', stopped === undefined ? 'I/O stops' : 'Below it', 72, (pool) => pool.pgs_lose_availability),
     ...(mode === 'permanent' ? [number('lost', 'Data lost', 72, (pool) => pool.pgs_lose_data)] : []),
     ...(uncertain ? [number('uncertain', 'Uncertain', 72, (pool) => pool.uncertain)] : []),
     // Beside the doubt there is no room for them.
@@ -87,7 +87,7 @@ function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean): Rea
   ];
 }
 
-const recoveryColumns = (approximate: boolean): ReadonlyArray<DataTableColumn<PoolLoss>> => [
+const recoveryColumns = (approximate: boolean, missing: string | undefined): ReadonlyArray<DataTableColumn<PoolLoss>> => [
   { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
   {
     id: 'recovers', header: 'Recovers', fit: 'fixed', width: 212,
@@ -98,7 +98,7 @@ const recoveryColumns = (approximate: boolean): ReadonlyArray<DataTableColumn<Po
       if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
       if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio` }} />;
       if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;
-      return <CellView cell={{ kind: 'status', ...qualified({ label: recovery.pgs_move === 0 ? 'Nothing to rebuild' : 'Fully', role: 'healthy' }, pool.reliability, approximate || pool.approximate || pool.uncertain > 0) }} />;
+      return <CellView cell={{ kind: 'status', ...recoversTold(pool, approximate, missing) }} />;
     },
   },
   { id: 'short', header: 'PGs short of copies', fit: 'fixed', width: 132, align: 'end', cell: (pool) => (pool.recovery === undefined ? <CellView cell={{ kind: 'none' }} /> : formatCount(pool.recovery.pgs_short)), sortKey: (pool) => pool.recovery?.pgs_short, sortKind: 'number' },
@@ -156,11 +156,12 @@ function MarkOut({ report }: { readonly report: LossReport }) {
 
 function Result({ report, cluster }: { readonly report: LossReport; readonly cluster: ClusterBody | undefined }) {
   const ratios = cluster?.ratios;
-  const top = headline(report);
+  const stopped = useMemo(() => stoppedOf(cluster?.flags, report.io_stopped), [cluster?.flags, report.io_stopped]);
+  const top = headline(report, stopped);
   const { recovery } = report;
   const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.pgs_lose_availability - a.pgs_lose_availability || b.uncertain_all_lost - a.uncertain_all_lost || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
-  const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified'), [report.mode, report.pools, report.check.reliability]);
-  const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true), [recovery?.approximate]);
+  const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified', stopped), [report.mode, report.pools, report.check.reliability, stopped]);
+  const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true, recovery?.missing), [recovery?.approximate, recovery?.missing]);
   const fills = useMemo(() => fillColumns(ratios), [ratios]);
   const items: readonly StatItem[] =
     recovery === undefined
@@ -274,6 +275,8 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
   const many = known !== undefined && known.osds.length > MAX_OSDS;
   const answer = useAnswer<LossReport>(connection, ACTIONS.simulateLoss, none || many || known === undefined ? undefined : { mode, buckets: known.buckets, osds: known.osds });
 
+  const paused = stoppedOf(cluster?.flags, answer.data?.io_stopped) !== undefined;
+
   const toggle = ({ node }: Target) => {
     const buckets = new Set(chosen.buckets);
     const osds = new Set(chosen.osds);
@@ -349,7 +352,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
 
   return (
     <ViewFrame label="Failure simulator content" fill header={<PageHeader title={TITLE} subtitle={connection.name ?? PLUGIN_NAME} tile={{ icon: 'flask-conical', tone: TILE.tone }} facts={[{ text: 'A calculation: nothing is changed' }]} />}>
-      <div className={trouble === undefined ? styles.container : `${styles.container} ${styles.bannered}`}><Banner trouble={trouble} />{body}</div>
+      <div className={trouble === undefined && !paused ? styles.container : `${styles.container} ${styles.bannered}`}>{trouble === undefined && !paused ? null : <Stack gap={8}><Paused cluster={cluster} said={answer.data?.io_stopped} /><Banner trouble={trouble} /></Stack>}{body}</div>
     </ViewFrame>
   );
 }

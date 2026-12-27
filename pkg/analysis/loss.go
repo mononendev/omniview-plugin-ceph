@@ -457,6 +457,17 @@ func osdBytes(snap *cluster.Snapshot) (total, used map[int32]float64) {
 	return total, used
 }
 
+// unmeasured counts the OSDs that stay and can receive data, but of which the use is not reported.
+func (a *recovered) unmeasured(snap *cluster.Snapshot) int {
+	n := 0
+	for _, o := range snap.OSDs {
+		if o.Exists && o.Up && o.In && !a.gone[o.ID] && a.total[o.ID] <= 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // recoverFrom computes the state after the loss of gone. Each PG of a pool counts with the same size, because the
 // cluster is not asked for the size of each. A PG that keeps too few copies or chunks is not rebuilt: it moves
 // nothing, and what is left of it stays where it is.
@@ -465,6 +476,8 @@ func recoverFrom(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 	a.total, a.before = osdBytes(snap)
 	if len(a.total) == 0 {
 		a.usage = "no OSD usage (" + string(snap.Part(cluster.PartUsage).State) + ")"
+	} else if n := a.unmeasured(snap); n > 0 {
+		a.note(fmt.Sprintf("OSDs that can receive data but do not report their use: %d. They may be full", n))
 	}
 	var changes []placement.Change
 	for _, o := range snap.OSDs {

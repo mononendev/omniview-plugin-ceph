@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -376,5 +377,80 @@ func TestPGsReadTwiceAfterEpochChange(t *testing.T) {
 	}
 	if s.PGsUnconfirmed || n != 2 {
 		t.Errorf("after the second read: unconfirmed %v, %d reads", s.PGsUnconfirmed, n)
+	}
+}
+
+// TestDroppedReadsKeepTheirGap: on a link that flaps, the status after a
+// pass fails and the reads of the pass are dropped; they still wait their
+// gap, so a part is not read on every pass.
+func TestDroppedReadsKeepTheirGap(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	readAll(t, c, clk)
+	var mu sync.Mutex
+	read := false // a part was read since the last status
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if spec.Name != cephcmd.CmdStatus {
+			read = true
+			return cephcmd.Output{}, nil, false
+		}
+		if read { // the status that confirms a pass
+			read = false
+			return cephcmd.Output{Stdout: []byte("{")}, nil, true
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	r.Calls()
+	for range 6 { // one minute
+		clk.add(c.opts.Interval)
+		if _, err := c.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	calls := r.Calls()
+	for _, name := range calls {
+		if name == cephcmd.CmdOSDDFTree {
+			n++
+		}
+	}
+	if n > 2 {
+		t.Errorf("osd df tree ran %d times in one minute; its result was dropped each time", n)
+	}
+}
+
+// TestTimeLimitIsNotNoQuorum: a status that the time limit ended proves
+// nothing about the monitors: the connection says that both a slow link and
+// missing quorum are possible. Only Ceph's own answer gives no_quorum.
+func TestTimeLimitIsNotNoQuorum(t *testing.T) {
+	for name, tc := range map[string]struct {
+		out  cephcmd.Output
+		err  error
+		conn ConnState
+	}{
+		"time limit":  {err: fmt.Errorf("runner: %w", context.DeadlineExceeded), conn: ConnNoAnswer},
+		"ceph answer": {out: cephcmd.Output{ExitCode: 1, Stderr: []byte("[errno 110] RADOS timed out (error connecting to the cluster)")}, conn: ConnNoQuorum},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := fixtureRunner(t, "squid")
+			c, clk := open(t, r, Options{})
+			readAll(t, c, clk)
+			r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+				return tc.out, tc.err, true
+			})
+			s := mustSnapshot(t, c, context.Background())
+			if s.Conn.State != tc.conn || s.Parts[PartOSDMap].Cause != causeOfConn(tc.conn) {
+				t.Fatalf("connection %+v, OSD map %+v", s.Conn, s.Parts[PartOSDMap])
+			}
+			if tc.conn == ConnNoAnswer {
+				words := CauseWords(CauseNoAnswer)
+				if !strings.Contains(words, "quorum") || !strings.Contains(words, "slow") {
+					t.Errorf("words %q", words)
+				}
+			}
+		})
 	}
 }

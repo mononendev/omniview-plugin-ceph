@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 
 import { formatCount, type AnswerData, type ClusterBody, type PlacementCheck } from '../ceph';
 import type { Answer } from '../data/useAnswer';
-import { ageOf, isSettled, isWaiting, MISMATCH, partOf, PLACEMENT_PARTS } from '../model/freshness';
+import { ageOf, isSettled, isWaiting, MISMATCH, partOf } from '../model/freshness';
 import { doubtWords } from '../model/protection';
 import { Aged } from './Banner';
 
@@ -38,7 +38,7 @@ export function Answered<T extends { readonly data?: AnswerData }>({ answer, wha
   return (
     <>
       {answer.state === 'failed' ? <Notice tone="warning">{`This is the last answer. ${answerWords(answer, 'It could not be renewed.')}`}</Notice> : null}
-      {aged && !isSettled(ageOf(answer.data.data, cluster, PLACEMENT_PARTS)) ? <Aged data={answer.data.data} cluster={cluster} /> : null}
+      {aged && !isSettled(ageOf(answer.data.data, cluster)) ? <Aged data={answer.data.data} cluster={cluster} /> : null}
       {children(answer.data)}
     </>
   );
@@ -47,7 +47,7 @@ export function Answered<T extends { readonly data?: AnswerData }>({ answer, wha
 /** How far the computed placement can be trusted, on which every prediction rests: a quiet line when the cluster confirms it, a warning when it does not. */
 export function Trust({ check, data, cluster }: { readonly check: PlacementCheck; readonly data: AnswerData | undefined; readonly cluster: ClusterBody | undefined }) {
   // The age of the data is why nothing confirms it: that is said once, and without alarm while the data is only being renewed.
-  const age = ageOf(data, cluster, PLACEMENT_PARTS)?.kind;
+  const age = ageOf(data, cluster)?.kind;
   if (age === 'old' || age === 'updating') return <Aged data={data} cluster={cluster} />;
   const words = doubtWords(check.reliability, check.reason);
   return words === undefined ? (

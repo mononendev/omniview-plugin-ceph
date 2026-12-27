@@ -205,7 +205,7 @@ func (classifier) classify(err error) error {
 		return keyring.public()
 	case errors.As(err, &noTerminal):
 		return &resource.ResourceOperationError{Err: err, Code: "FORBIDDEN", Title: "No terminal",
-			Message: "Node " + noTerminal.Node + " refused a terminal for the SSH session. The plugin needs one: closing it is what ends a command on the node when the connection is lost. Remove the no-pty option from the key in authorized_keys, or set PermitTTY yes for this account in sshd_config."}
+			Message: "Node " + noTerminal.Node + " gave the SSH session no terminal. The plugin needs one: closing it is what ends a command on the node when the connection is lost. Either the account may not have one (the no-pty option on the key in authorized_keys, or PermitTTY no in sshd_config), or the node has none free (/dev/pts is full, or its limit of pseudo terminals is reached)."}
 	case errors.As(err, &sessions):
 		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Too many SSH sessions",
 			Message: "Node " + sessions.Node + " refused another SSH session on the connection: sshd allows only a few at once (MaxSessions in sshd_config, ten by default) and they are in use, by this plugin's commands that are still ending or by something else on the same connection. It passes on its own; raise MaxSessions if it stays."}
@@ -249,7 +249,11 @@ func commandError(err error) error {
 		return &resource.ResourceOperationError{Err: err, Code: "FORBIDDEN", Title: "Not permitted", Message: "The cluster refused the credentials of this connection."}
 	case cephcmd.KindUnavailable:
 		// Not wrapped: the cause is a time limit of the command, which a host would take for the end of its own call.
-		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "The monitors did not answer in time: the cluster has no quorum, or its monitors are not reachable from its hosts."}
+		var ce *cephcmd.Error
+		if errors.As(err, &ce) && ce.TimeLimit {
+			return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No answer", Message: "The cluster did not answer within the time limit: its monitors may have no quorum, or the link to its hosts is too slow to tell."}
+		}
+		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "The monitors did not answer: Ceph reports that the cluster has no quorum, or that its monitors are not reachable from its hosts."}
 	case cephcmd.KindTransport:
 		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Connection lost", Message: "The connection to the hosts of the cluster failed."}
 	case cephcmd.KindUnsupported:

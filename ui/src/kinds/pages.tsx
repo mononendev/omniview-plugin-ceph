@@ -184,7 +184,7 @@ function useKindDetail<TBody extends Observed, TMore>(kind: KindDefinition<TBody
   else if (read.state.kind === 'failed') state = { kind: 'failed', message: read.state.message, retry: read.state.retry };
   else if (read.state.kind === 'loading' || !read.complete) state = { kind: 'loading' };
   else if (!read.served) state = { kind: 'failed', message: `This connection does not serve ${kind.nouns.other}.` };
-  else state = { kind: 'not-found', message: kind.type === PG_TYPE ? `${wanted} is not among the placement groups with problems: it is active+clean, or it does not exist.` : `This cluster has no ${kind.nouns.one} ${wanted}. It may have been removed.` };
+  else state = { kind: 'not-found', message: kind.type === PG_TYPE ? `${wanted} is not among the placement groups with problems: it is active+clean, or it does not exist${cluster?.counts.problem_pgs?.truncated === true ? ', or it is one of those that the list has no room for' : ''}.` : `This cluster has no ${kind.nouns.one} ${wanted}. It may have been removed.` };
   if (state.kind === 'not-found' && trouble !== undefined && wanted !== '') state = { ...state, message: `${trouble.title}. In the old data: ${state.message}` };
 
   return {
