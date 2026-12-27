@@ -178,7 +178,9 @@ type PoolSurvival struct {
 type SurvivalReport struct {
 	Data  cluster.Freshness `json:"data"`
 	Check *PlacementCheck   `json:"check"`
-	Pools []PoolSurvival    `json:"pools"`
+	// IOStopped says that the pause flags stop client I/O now, whatever survives a loss.
+	IOStopped string         `json:"io_stopped,omitempty"`
+	Pools     []PoolSurvival `json:"pools"`
 }
 
 // crushGroupings returns "osd", "host" and every other bucket type with at
@@ -210,7 +212,7 @@ func Survival(ctx context.Context, snap *cluster.Snapshot, opts Options) (*Survi
 }
 
 func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *PlacementCheck) (*SurvivalReport, error) {
-	out := &SurvivalReport{Data: snap.Freshness(placementParts...), Check: check, Pools: []PoolSurvival{}}
+	out := &SurvivalReport{Data: snap.Freshness(placementParts...), Check: check, IOStopped: ClientIOStopped(snap.Flags), Pools: []PoolSurvival{}}
 	ps := snap.Placement()
 	if ps == nil {
 		return out, nil

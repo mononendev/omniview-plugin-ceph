@@ -46,7 +46,11 @@ type Node struct {
 	Conns   atomic.Int64
 	Started atomic.Int64
 	open    atomic.Int64
-	Hangups atomic.Int64
+	// RefusePTY answers a request for a terminal with a refusal, as a key with the no-pty option does.
+	RefusePTY atomic.Bool
+	vanished  atomic.Bool
+	muted     atomic.Bool
+	Hangups   atomic.Int64
 	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
 	DropAfter atomic.Int64
 
@@ -142,6 +146,14 @@ func (n *Node) ChildPID() int {
 	return pid
 }
 
+// Vanish makes the node deaf to the client from now on, as a network that went away without a reset does: what the
+// client sends does not reach the terminal, and the end of the connection is no hangup. Commands that start later are
+// the ones affected.
+func (n *Node) Vanish() { n.vanished.Store(true) }
+
+// Mute stops the answers to the requests of the connection itself (keepalive), as a node that hangs does.
+func (n *Node) Mute() { n.muted.Store(true) }
+
 // DropConns closes every SSH connection from the server side, as a network that goes away does.
 func (n *Node) DropConns() {
 	n.mu.Lock()
@@ -210,7 +222,13 @@ func (n *Node) serve(c net.Conn) {
 		return
 	}
 	defer func() { _ = conn.Close() }()
-	go ssh.DiscardRequests(reqs)
+	go func() {
+		for req := range reqs {
+			if req.WantReply && !n.muted.Load() {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}()
 	for newChannel := range chans {
 		if newChannel.ChannelType() != "session" {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "no")
@@ -245,7 +263,9 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 	defer func() { _ = ch.Close() }()
 	for req := range requests {
 		switch req.Type {
-		case "pty-req", "env", "window-change":
+		case "pty-req":
+			_ = req.Reply(!n.RefusePTY.Load(), nil)
+		case "env", "window-change":
 			_ = req.Reply(true, nil)
 		case "exec":
 			var payload struct{ Command string }
@@ -284,6 +304,10 @@ func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
 	var finished atomic.Bool
 	go func() {
 		// What the client sends is typed at the terminal. The channel ending while the command runs is the hangup.
+		if n.vanished.Load() {
+			_, _ = io.Copy(io.Discard, ch)
+			return
+		}
 		_, _ = io.Copy(ptmx, ch)
 		if !finished.Load() {
 			n.Hangups.Add(1)

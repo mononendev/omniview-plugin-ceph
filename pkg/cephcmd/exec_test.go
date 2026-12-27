@@ -45,6 +45,14 @@ func TestClassify(t *testing.T) {
 		{1, "Error EPERM: something", KindDenied},
 		{11, "", KindUnavailable},
 		{5, "weird", KindFailed},
+		// Exit 1 or 13 alone is not a refusal: only the words of ceph are.
+		{1, "", KindFailed},
+		{1, "timeout: invalid option -- 'k'", KindFailed},
+		{1, "Traceback (most recent call last):", KindFailed},
+		{13, "", KindFailed},
+		{126, "sh: 1: ceph: Permission denied", KindFailed},
+		{1, "[errno 1] RADOS permission error (error connecting to the cluster)", KindDenied},
+		{1, "monclient(hunting): handle_auth_bad_method server allowed_methods [2] but i only support [2]", KindDenied},
 	}
 	for _, c := range cases {
 		if got := classify(c.exit, []byte(c.stderr)); got != c.want {
@@ -137,18 +145,18 @@ func TestExecTimeout(t *testing.T) {
 	}
 }
 
-func TestOKToStopAcceptsEBUSY(t *testing.T) {
-	c, _ := OSDOKToStop([]int32{1}, 0)
-	r := &fakeRunner{out: Output{ExitCode: 16, Stdout: []byte(`{"ok_to_stop":false,"osds":[1],"num_ok_pgs":0,"num_not_ok_pgs":3,"bad_become_inactive":["1.0"]}`)}}
-	v, _, err := Run(context.Background(), r, 0, c)
-	if err != nil || v.OK || len(v.BadBecomeInactive) != 1 {
-		t.Fatalf("%+v %v", v, err)
+// TestUnreachedNodeIsTransport: a runner that says the command never
+// reached the node is a transport failure, also when the time limit ran out
+// meanwhile; a command that ran out of time on the node is unavailable.
+func TestUnreachedNodeIsTransport(t *testing.T) {
+	ctx := context.Background()
+	cmd := Status()
+	r := &fakeRunner{err: fmt.Errorf("ssh: no answer from the node: %w: %w", ErrTransport, context.DeadlineExceeded)}
+	if _, _, err := Run(ctx, r, 0, cmd); KindOf(err) != KindTransport {
+		t.Errorf("unreached node: %v (%v)", err, KindOf(err))
 	}
-	r.out = Output{ExitCode: 16, Stderr: []byte("Error EBUSY: unsafe")}
-	if _, _, err := Run(context.Background(), r, 0, c); err == nil {
-		t.Fatal("empty EBUSY output decoded")
-	}
-	if _, _, err := Run(context.Background(), r, 0, Status()); KindOf(err) != KindFailed {
-		t.Fatalf("EBUSY for status must fail: %v", err)
+	r = &fakeRunner{err: fmt.Errorf("ssh: remote command: %w", context.DeadlineExceeded)}
+	if _, _, err := Run(ctx, r, 0, cmd); KindOf(err) != KindUnavailable {
+		t.Errorf("slow command: %v (%v)", err, KindOf(err))
 	}
 }

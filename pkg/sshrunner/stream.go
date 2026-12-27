@@ -16,17 +16,24 @@ import (
 // ends it when the client goes away: closing the session hangs up on the shell, which is the only process that gets
 // the hangup, and a shell that runs a command in the foreground does not run its trap until that command ends. Waiting
 // for a background job lets the trap run at once; it sends TERM to the whole group (ceph, and the podman of cephadm
-// below it), and KILL three seconds later. A limit on the node (`timeout -k`, a little above the client's own) ends
-// the command when the connection is lost without a hangup. `stty -onlcr` keeps the output byte for byte.
+// below it), and KILL three seconds later, or at once for what is left of the group when its leader has ended. A signal that arrives before the job's number is known is held (k) and acted
+// on as soon as it is. A watcher in the script (with no terminal of its own, so that what it leaves behind cannot keep the terminal open and lose the last output; it counts the limit in seconds and also ends the command when the script itself is gone) does the same after the limit of the node ($2 seconds, a little above
+// the client's own, 0 for none) when nothing hung up: a network that went away without a reset leaves sshd with a
+// session for hours. The watcher is shell, not `timeout`: it needs no program of the node and no option that an old
+// busybox lacks. `stty -onlcr` keeps the output byte for byte.
 //
 // The script is fixed text. The command is passed as arguments, which sshshell quotes one by one: no shell string is
-// built from data. $1 is the nonce, $2 the limit on the node in seconds, 0 for none.
-const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; shift 2; e=$(mktemp) || exit 125; c=; set -m 2>/dev/null; ` +
+// built from data. $1 is the nonce, $2 the limit on the node in seconds.
+const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; shift 2; e=$(mktemp) || exit 125; c=; k=; set -m 2>/dev/null; ` +
 	`trap 'rm -f "$e"' EXIT; ` +
-	`trap '[ -n "$c" ] && { kill -TERM -- "-$c" 2>/dev/null || kill -TERM "$c" 2>/dev/null; ` +
-	`( sleep 3; kill -KILL -- "-$c" ) 2>/dev/null & w=$!; wait "$c" 2>/dev/null; kill "$w" 2>/dev/null; }; exit 129' HUP INT TERM; ` +
-	`if [ "$l" -gt 0 ] && command -v timeout >/dev/null 2>&1; then timeout -k 5 "$l" "$@" 2>"$e" </dev/null & ` +
-	`else "$@" 2>"$e" </dev/null & fi; c=$!; wait "$c"; r=$?; printf '\n%s %d\n' "$n" "$r"; head -c 65536 "$e"`
+	`end() { kill -TERM "-$c" 2>/dev/null || kill -TERM "$c" 2>/dev/null; ` +
+	`( sleep 3; kill -KILL "-$c" ) </dev/null >/dev/null 2>&1 & w=$!; wait "$c" 2>/dev/null; kill "-$w" 2>/dev/null || kill "$w" 2>/dev/null; ` +
+	`[ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; kill -KILL "-$c" 2>/dev/null; exit 129; }; ` +
+	`trap 'k=1; [ -n "$c" ] && end' HUP INT TERM; ` +
+	`"$@" 2>"$e" </dev/null & c=$!; [ -n "$k" ] && end; ` +
+	`if [ "$l" -gt 0 ]; then ( i=0; while [ "$i" -lt "$l" ] && kill -0 "$$" 2>/dev/null; do sleep 1; i=$((i+1)); done; ` +
+	`kill -TERM "-$c" 2>/dev/null; sleep 5; kill -KILL "-$c" 2>/dev/null ) </dev/null >/dev/null 2>&1 & d=$!; fi; ` +
+	`wait "$c"; r=$?; [ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; printf '\n%s %d\n' "$n" "$r"; head -c 65536 "$e"`
 
 // nodeLimit is the limit the script puts on the command on the node: a little above the client's own, so that the
 // client ends the command first and the node only does it when the connection is gone.
@@ -34,8 +41,11 @@ func nodeLimit(timeout time.Duration) string {
 	if timeout <= 0 {
 		return "0"
 	}
-	return strconv.Itoa(int((timeout+time.Second-1)/time.Second) + 10)
+	return strconv.Itoa(int((timeout + nodeSlack + time.Second - 1) / time.Second))
 }
+
+// nodeSlack is how much longer than the client's own the limit on the node is.
+var nodeSlack = 10 * time.Second
 
 var errTooLarge = errors.New("sshrunner: output exceeds the limit")
 

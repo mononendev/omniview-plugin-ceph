@@ -114,10 +114,6 @@ type result struct {
 	err  error
 }
 
-// problemStates are recorded by `pg ls` (at most 10,000 rows).
-var problemStates = []cephcmd.PGState{cephcmd.PGDegraded, cephcmd.PGUndersized, cephcmd.PGPeering, cephcmd.PGDown,
-	cephcmd.PGInconsistent, cephcmd.PGRemapped, cephcmd.PGBackfillWait, cephcmd.PGRecoveryWait}
-
 func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.Writer) error {
 	run := func(c cephcmd.AnyCommand) result {
 		spec, params, err := cephcmdtest.Resolve(c.Argv())
@@ -151,14 +147,10 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 	dump := add(cephcmd.OSDDump())
 	add(cephcmd.OSDCrushDump())
 	var epoch uint32
-	var firstOSD int32 = -1
 	var profiles []string
 	if dump.err == nil {
 		d, _ := cephcmd.OSDDump().Decode(dump.out.Stdout)
 		epoch = d.Epoch
-		if len(d.OSDs) > 0 {
-			firstOSD = d.OSDs[0].ID
-		}
 		for n := range d.ECProfiles {
 			profiles = append(profiles, n)
 		}
@@ -166,9 +158,6 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 	add(cephcmd.OSDTree(epoch))
 	add(cephcmd.OSDDFTree())
 	add(cephcmd.PGDumpBrief())
-	if c, err := cephcmd.PGLsByState(problemStates, cephcmd.MaxPGLsLimit); err == nil {
-		add(c)
-	}
 	add(cephcmd.PoolLsDetail())
 	add(cephcmd.DFDetail())
 	add(cephcmd.PoolStats())
@@ -186,14 +175,6 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 	add(cephcmd.MonDump())
 	add(cephcmd.MgrDump())
 	add(cephcmd.FSDump())
-	if firstOSD >= 0 {
-		if c, err := cephcmd.OSDOKToStop([]int32{firstOSD}, 0); err == nil {
-			add(c)
-		}
-		if c, err := cephcmd.OSDSafeToDestroy([]int32{firstOSD}); err == nil {
-			add(c)
-		}
-	}
 	add(cephcmd.DeviceLs())
 	add(cephcmd.CrashLs())
 

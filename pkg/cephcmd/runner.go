@@ -58,7 +58,11 @@ type Output struct {
 }
 
 // ErrTransport marks a runner failure that is not the command's: the
-// connection is lost, refused or cannot be set up. Runners wrap it.
+// connection is lost, refused or cannot be set up, or the command did not
+// reach the node or its answer did not come back. Runners wrap it, also
+// together with context.DeadlineExceeded when the time limit ran out while
+// the node did not answer: Exec then reports a lost connection, not
+// monitors that do not answer.
 var ErrTransport = errors.New("cephcmd: transport failure")
 
 // ErrOutputTooLarge is returned by a runner when standard output exceeds

@@ -10,45 +10,80 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 )
 
-// effective is the state of a part as a snapshot shows it. The one rule: a
-// part whose data cannot be current says so. When the connection is not ok,
-// every part that is not denied or unsupported takes the connection's cause,
-// and a part with data is stale. Without an active manager, the same holds
-// for the manager's parts.
-//
-// A part that is ok is current only if it was read after the last
-// interruption of the connection or the manager, and at the version that the
-// newest status reports; else it is stale with the cause interrupted or
-// changed.
-func effective(p Part, ps *partState, st *state) Status {
-	v := ps.Status
+// evidence is what decides whether a part is current, taken from the state at
+// the time of a snapshot.
+type evidence struct {
+	conn Connection
+	// status is the status part as recorded, age the time since its last
+	// good read, and limit the age up to which it proves anything.
+	status     Status
+	age, limit time.Duration
+	// noManager: the part is the manager's and status says none is active.
+	noManager bool
+	// suspect: read before the connection or the manager was interrupted;
+	// changed: older than the version or the age the newest status allows.
+	suspect, changed bool
+}
+
+// effective is the state of a part as a snapshot shows it. The one rule:
+// a part is ok only by positive proof. The newest status was read
+// successfully less than limit ago, on a connection that is ok, the part's
+// own last read succeeded, and the part is current against that status
+// (read after the interruption, at the version or within the age that the
+// status allows). Anything else is not ok: a part with data is stale, with
+// the cause of the first reason that fails; a part without data keeps its
+// state and takes the cause when the connection or status explains it.
+// Denied and unsupported parts keep their own state.
+func effective(p Part, ps *partState, st *state, now time.Time) Status {
+	e := evidence{conn: st.conn, status: st.parts[PartStatus].Status, limit: st.statusLimit,
+		noManager: managerPart(p) && !st.manager(), suspect: ps.suspect}
+	if !e.status.DataAt.IsZero() {
+		e.age = now.Sub(e.status.DataAt)
+	}
+	// changed needs a current status; it is asked only when everything before it holds.
+	e.changed = p != PartStatus && judge(p, ps.Status, e).State == StateOK && st.changed(p)
+	return judge(p, ps.Status, e)
+}
+
+// judge applies the rule of effective to the evidence.
+func judge(p Part, v Status, e evidence) Status {
 	v.Commands = slices.Clone(v.Commands)
-	cause := causeOfConn(st.conn.State)
-	if cause == "" && managerPart(p) && !st.manager() {
-		cause = CauseNoManager
+	if v.State == StateDenied || v.State == StateUnsupported {
+		return v
 	}
-	if cause == "" && v.State == StateOK {
+	cause, detail, outside := "", "", true // outside: a reason that also explains a part without data
+	switch {
+	case e.conn.State != ConnOK:
+		cause, detail = causeOfConn(e.conn.State), e.conn.Detail
+	case e.status.DataAt.IsZero():
+		cause, detail = CauseStatusLate, "status has not been read"
+	case p != PartStatus && e.status.State != StateOK:
+		cause, detail = e.status.Cause, "the last status read failed: "+e.status.Detail
+	case e.age > e.limit:
+		cause, detail = CauseStatusLate, "the last good status is "+e.age.Truncate(time.Second).String()+" old"
+	case e.noManager:
+		cause, detail = CauseNoManager, "status says that no manager is active"
+	default:
+		outside = false
 		switch {
-		case ps.suspect:
-			v.State, v.Cause, v.Detail = StateStale, CauseInterrupted, "read before the connection or the manager was interrupted"
-		case st.changed(p):
-			v.State, v.Cause, v.Detail = StateStale, CauseChanged, "status reports a newer version"
+		case p == PartStatus || v.State != StateOK:
+			return v
+		case e.suspect:
+			cause, detail = CauseInterrupted, "read before the connection or the manager was interrupted"
+		case e.changed:
+			cause, detail = CauseChanged, "status reports a newer version"
+		default:
+			return v
 		}
-		return v
 	}
-	if cause == "" || v.State == StateDenied || v.State == StateUnsupported {
-		return v
-	}
-	v.Cause = cause
-	if cause != CauseNoManager {
-		v.Detail = st.conn.Detail
-	} else {
-		v.Detail = "status says that no manager is active"
-	}
-	if v.HasData() {
-		v.State = StateStale
-	} else if v.State == StateOK {
-		v.State = StateFailed
+	switch {
+	case v.HasData():
+		v.State, v.Cause, v.Detail = StateStale, cause, detail
+	case outside:
+		v.Cause, v.Detail = cause, detail
+		if v.State == StateOK {
+			v.State = StateFailed
+		}
 	}
 	return v
 }
@@ -63,7 +98,7 @@ func (c *Cluster) assemble(now time.Time) *Snapshot {
 		Parts: make(map[Part]Status, len(st.parts)),
 	}
 	for p, ps := range st.parts {
-		s.Parts[p] = effective(p, ps, st)
+		s.Parts[p] = effective(p, ps, st, now)
 	}
 	s.Manager = Manager{State: ManagerUnknown}
 	if st.status != nil && st.status.MgrMap != nil {
@@ -375,7 +410,7 @@ func assembleMaps(s *Snapshot, st *state) {
 
 	// Problem PGs.
 	if st.pgs != nil {
-		s.pgs, s.pgsEpoch = st.pgs.PGs, st.pgsEpoch
+		s.pgs, s.pgsEpoch, s.PGsUnconfirmed = st.pgs.PGs, st.pgsEpoch, st.pgsUnconfirmed
 		for _, pg := range st.pgs.PGs {
 			if pg.State == "active+clean" {
 				continue

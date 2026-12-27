@@ -507,9 +507,8 @@ func TestAtMostMaxSessionsRunAtOnce(t *testing.T) {
 func TestVectorsAreTheTypedTable(t *testing.T) {
 	good := [][]string{
 		{"status", "--format", "json"}, {"osd", "tree", "--format", "json"}, {"osd", "tree", "17", "--format", "json"},
-		{"pg", "ls", "degraded", "recovering", "--format", "json"}, {"osd", "erasure-code-profile", "get", "default", "--format", "json"},
-		{"osd", "ok-to-stop", "1", "4", "--format", "json"}, {"osd", "ok-to-stop", "1", "--max", "3", "--format", "json"},
-		{"osd", "safe-to-destroy", "0", "2", "--format", "json"}, {"osd", "pool", "ls", "detail", "--format", "json"}, {"pg", "dump", "pgs_brief", "--format", "json"},
+		{"osd", "erasure-code-profile", "get", "default", "--format", "json"},
+		{"osd", "pool", "ls", "detail", "--format", "json"}, {"pg", "dump", "pgs_brief", "--format", "json"},
 	}
 	for _, v := range good {
 		if !validVector(v) {
@@ -518,14 +517,73 @@ func TestVectorsAreTheTypedTable(t *testing.T) {
 	}
 	bad := [][]string{
 		{"status", "--keyring=/x", "--format", "json"}, {"status", "x", "--format", "json"}, {"osd", "dump", "foo", "--format", "json"},
-		{"osd", "ok-to-stop", "4", "1", "--format", "json"}, {"osd", "ok-to-stop", "--format", "json"}, {"osd", "safe-to-destroy", "1", "--max", "2", "--format", "json"},
-		{"pg", "ls", "degraded", "degraded", "--format", "json"}, {"pg", "ls", "nonsense", "--format", "json"}, {"pg", "ls", "--format", "json"},
+		// Commands that left the table.
+		{"osd", "ok-to-stop", "1", "--format", "json"}, {"osd", "safe-to-destroy", "1", "--format", "json"}, {"pg", "ls", "degraded", "--format", "json"},
 		{"osd", "erasure-code-profile", "get", "a b", "--format", "json"}, {"osd", "tree", "-1", "--format", "json"}, {"osd", "tree", "01", "--format", "json"},
-		{"config-key", "get", "x", "--format", "json"}, {"status"}, {"status", "--format", "json", "extra"}, {"osd", "ok-to-stop", "5000000", "--format", "json"},
+		{"config-key", "get", "x", "--format", "json"}, {"status"}, {"status", "--format", "json", "extra"},
 	}
 	for _, v := range bad {
 		if validVector(v) {
 			t.Errorf("accepted %v", v)
 		}
+	}
+}
+
+func TestRefusedTerminalHasItsOwnError(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	n.RefusePTY.Store(true)
+	_, err := r.Run(context.Background(), statusArgv, limits)
+	var refused *NoTerminalError
+	if !errors.As(err, &refused) || refused.Node != "n1" {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A network that went away without a reset leaves the node with a session and no hangup: the limit that the script
+// keeps on the node, which needs no `timeout` program, ends the command and what it started.
+func TestLimitOnTheNodeEndsACommandWhenNothingHungUp(t *testing.T) {
+	old := nodeSlack
+	nodeSlack = time.Second
+	t.Cleanup(func() { nodeSlack = old })
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "60")
+	n.Vanish() // neither ^C nor a hangup reaches the script from now on
+	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Second})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("%v", err)
+	}
+	pid, child := n.PID(), n.ChildPID()
+	if pid == 0 || child == 0 {
+		t.Fatal("the command did not start")
+	}
+	waitFor(t, "the limit on the node to end the command", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
+}
+
+// A command that ran out of time on a node whose sshd answers was too slow there; on a node that is silent it did not
+// come back, which is the transport's failure (a connection that is lost), not the cluster's.
+func TestTimeoutIsATransportFailureOnlyWhenTheNodeIsSilent(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "60")
+	short := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 500 * time.Millisecond}
+	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, short)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, cephcmd.ErrTransport) {
+		t.Fatalf("a slow command on a live node is a plain timeout: %v", err)
+	}
+	n.Mute()
+	_, err = r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, short)
+	if !errors.Is(err, cephcmd.ErrTransport) {
+		t.Fatalf("a command on a silent node is a transport failure: %v", err)
 	}
 }

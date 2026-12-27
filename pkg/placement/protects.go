@@ -139,11 +139,12 @@ type Protection struct {
 	// DistinctGroups maps a number of distinct groups to the number of clean
 	// PGs.
 	DistinctGroups map[int]int
-	// AlreadyUnavailable: PGs (any state) whose acting set has fewer than
-	// min_size distinct OSDs now. Nil when AvailabilityErr is set.
+	// AlreadyUnavailable: PGs (any state) whose acting set holds fewer than
+	// min_size copies (distinct OSDs) or chunks (positions with an OSD) now.
+	// Nil when AvailabilityErr is set.
 	AlreadyUnavailable []PGID
-	// AlreadyNoCopyReachable: PGs whose acting set has fewer than DataShards
-	// distinct OSDs now.
+	// AlreadyNoCopyReachable: PGs whose acting set holds fewer than
+	// DataShards copies or chunks now.
 	AlreadyNoCopyReachable []PGID
 	Groups                 []GroupImpact
 	// AvailabilityErr (ReasonStretchPool) is set for stretch pools; the
@@ -223,6 +224,7 @@ func (s *Snapshot) Protects(ctx context.Context, poolID int64, g Grouping, opts 
 	var impacts []GroupImpact
 	type gc struct{ g, n int }
 	var counts []gc
+	erasure := p.erasure()
 	for ps := range r.n {
 		if ps%4096 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -234,7 +236,10 @@ func (s *Snapshot) Protects(ctx context.Context, poolID int64, g Grouping, opts 
 		counts = counts[:0]
 		total := 0
 		for i, o := range set {
-			if o == NoOSD || contains(set[:i], o) {
+			// Erasure-coded: every position is a different chunk, even when
+			// one OSD holds two positions. Replicated: a repeated OSD is one
+			// copy.
+			if o == NoOSD || !erasure && contains(set[:i], o) {
 				continue
 			}
 			total++

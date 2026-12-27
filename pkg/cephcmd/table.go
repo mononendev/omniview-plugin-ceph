@@ -19,32 +19,29 @@ type Name string
 
 // The table.
 const (
-	CmdStatus           Name = "status"
-	CmdHealthDetail     Name = "health detail"
-	CmdOSDDump          Name = "osd dump"
-	CmdOSDCrushDump     Name = "osd crush dump"
-	CmdOSDTree          Name = "osd tree"
-	CmdOSDDFTree        Name = "osd df tree"
-	CmdPGDumpBrief      Name = "pg dump pgs_brief"
-	CmdPGLs             Name = "pg ls"
-	CmdPoolLsDetail     Name = "osd pool ls detail"
-	CmdDFDetail         Name = "df detail"
-	CmdPoolStats        Name = "osd pool stats"
-	CmdECProfileLs      Name = "osd erasure-code-profile ls"
-	CmdECProfileGet     Name = "osd erasure-code-profile get"
-	CmdAutoscaleStatus  Name = "osd pool autoscale-status"
-	CmdBalancerStatus   Name = "balancer status"
-	CmdProgress         Name = "progress json"
-	CmdConfigDump       Name = "config dump"
-	CmdOSDMetadata      Name = "osd metadata"
-	CmdMonDump          Name = "mon dump"
-	CmdMgrDump          Name = "mgr dump"
-	CmdFSDump           Name = "fs dump"
-	CmdVersions         Name = "versions"
-	CmdOSDOKToStop      Name = "osd ok-to-stop"
-	CmdOSDSafeToDestroy Name = "osd safe-to-destroy"
-	CmdDeviceLs         Name = "device ls"
-	CmdCrashLs          Name = "crash ls"
+	CmdStatus          Name = "status"
+	CmdHealthDetail    Name = "health detail"
+	CmdOSDDump         Name = "osd dump"
+	CmdOSDCrushDump    Name = "osd crush dump"
+	CmdOSDTree         Name = "osd tree"
+	CmdOSDDFTree       Name = "osd df tree"
+	CmdPGDumpBrief     Name = "pg dump pgs_brief"
+	CmdPoolLsDetail    Name = "osd pool ls detail"
+	CmdDFDetail        Name = "df detail"
+	CmdPoolStats       Name = "osd pool stats"
+	CmdECProfileLs     Name = "osd erasure-code-profile ls"
+	CmdECProfileGet    Name = "osd erasure-code-profile get"
+	CmdAutoscaleStatus Name = "osd pool autoscale-status"
+	CmdBalancerStatus  Name = "balancer status"
+	CmdProgress        Name = "progress json"
+	CmdConfigDump      Name = "config dump"
+	CmdOSDMetadata     Name = "osd metadata"
+	CmdMonDump         Name = "mon dump"
+	CmdMgrDump         Name = "mgr dump"
+	CmdFSDump          Name = "fs dump"
+	CmdVersions        Name = "versions"
+	CmdDeviceLs        Name = "device ls"
+	CmdCrashLs         Name = "crash ls"
 )
 
 // Service is the daemon that serves a command; it decides the cephx
@@ -131,7 +128,6 @@ var table = []Spec{
 	{Name: CmdOSDTree, Prefix: []string{"osd", "tree"}, Params: []string{"epoch (optional, uint32 > 0)"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdOSDDFTree, Prefix: []string{"osd", "df"}, Args: []string{"tree"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdPGDumpBrief, Prefix: []string{"pg", "dump"}, Args: []string{"pgs_brief"}, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
-	{Name: CmdPGLs, Prefix: []string{"pg", "ls"}, Params: []string{"states (1..8 of PGState, problem states only)", "limit (rows kept, 1..10000)"}, Service: ServiceMgr, MaxBytes: 32 * mib, Timeout: 60 * time.Second},
 	{Name: CmdPoolLsDetail, Prefix: []string{"osd", "pool", "ls"}, Args: []string{"detail"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdDFDetail, Prefix: []string{"df"}, Args: []string{"detail"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
 	{Name: CmdPoolStats, Prefix: []string{"osd", "pool", "stats"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
@@ -146,8 +142,6 @@ var table = []Spec{
 	{Name: CmdMgrDump, Prefix: []string{"mgr", "dump"}, Service: ServiceMon, MaxBytes: 16 * mib, Timeout: 30 * time.Second},
 	{Name: CmdFSDump, Prefix: []string{"fs", "dump"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdVersions, Prefix: []string{"versions"}, Service: ServiceMon, MaxBytes: 1 * mib, Timeout: 20 * time.Second},
-	{Name: CmdOSDOKToStop, Prefix: []string{"osd", "ok-to-stop"}, Params: []string{"ids (1..1024 OSD ids)", "max (optional, 1..1024)"}, Service: ServiceMgr, MaxBytes: 8 * mib, Timeout: 60 * time.Second},
-	{Name: CmdOSDSafeToDestroy, Prefix: []string{"osd", "safe-to-destroy"}, Params: []string{"ids (1..1024 OSD ids)"}, Service: ServiceMgr, MaxBytes: 8 * mib, Timeout: 60 * time.Second},
 	{Name: CmdDeviceLs, Prefix: []string{"device", "ls"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 30 * time.Second},
 	{Name: CmdCrashLs, Prefix: []string{"crash", "ls"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 30 * time.Second},
 }
@@ -202,7 +196,6 @@ type AnyCommand interface {
 	Argv() []string
 	// DecodeAny decodes the output; the error is an *Error of KindMalformed.
 	DecodeAny(stdout []byte) (any, error)
-	acceptExit(code int) bool
 }
 
 // Command is one built command with its decoder.
@@ -210,7 +203,6 @@ type Command[T any] struct {
 	spec   *Spec
 	args   []string
 	decode func([]byte) (T, error)
-	accept []int // non-zero exit codes whose output is decoded
 }
 
 func newCmd[T any](n Name, decode func([]byte) (T, error), args ...string) Command[T] {
@@ -245,8 +237,6 @@ func (c Command[T]) Decode(stdout []byte) (T, error) {
 
 // DecodeAny implements AnyCommand.
 func (c Command[T]) DecodeAny(stdout []byte) (any, error) { return c.Decode(stdout) }
-
-func (c Command[T]) acceptExit(code int) bool { return slices.Contains(c.accept, code) }
 
 func (c Command[T]) malformed(err error) *Error {
 	e := &Error{Command: c.spec.Name, Kind: KindMalformed}
@@ -284,17 +274,12 @@ func Run[T any](ctx context.Context, r Runner, release Release, c Command[T]) (T
 	}
 	v, err := c.Decode(out.Stdout)
 	if err != nil {
-		e := err.(*Error)
-		e.ExitCode = out.ExitCode
-		return z, nil, e
+		return z, nil, err
 	}
 	return v, out.Stdout, nil
 }
 
-// Exec runs a command without decoding. A non-zero exit is an *Error unless
-// the command decodes output for that exit code (ok-to-stop and
-// safe-to-destroy answer "no" with EBUSY); the returned Output then carries
-// the exit code.
+// Exec runs a command without decoding. A non-zero exit is an *Error.
 func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output, error) {
 	s := c.Spec()
 	if release != 0 && release < s.MinRelease {
@@ -315,6 +300,11 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 			e.Detail = "limit " + strconv.FormatInt(s.MaxBytes, 10) + " bytes"
 		case ctx.Err() != nil:
 			e.Kind = KindCanceled
+		case errors.Is(err, ErrTransport):
+			// The runner knows that the command did not reach the node (or its answer did not come back), also when
+			// the time limit ran out meanwhile: the connection is lost, not the monitors.
+			e.Kind = KindTransport
+			e.Detail = "runner failed"
 		case rctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
 			e.Kind = KindUnavailable
 			e.Detail = "timed out after " + s.Timeout.String()
@@ -327,7 +317,7 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 	if int64(len(out.Stdout)) > s.MaxBytes {
 		return Output{}, &Error{Command: s.Name, Kind: KindTooLarge, Detail: "limit " + strconv.FormatInt(s.MaxBytes, 10) + " bytes"}
 	}
-	if out.ExitCode != 0 && (!c.acceptExit(out.ExitCode) || len(bytes.TrimSpace(out.Stdout)) == 0) {
+	if out.ExitCode != 0 {
 		return Output{}, &Error{Command: s.Name, Kind: classify(out.ExitCode, out.Stderr), ExitCode: out.ExitCode, Detail: sanitize(out.Stderr)}
 	}
 	return out, nil
@@ -362,67 +352,6 @@ func OSDDFTree() Command[*OSDDFReport] { return newCmd(CmdOSDDFTree, decodeOSDDF
 
 // PGDumpBrief builds `ceph pg dump pgs_brief`.
 func PGDumpBrief() Command[*PGBriefReport] { return newCmd(CmdPGDumpBrief, decodePGBrief) }
-
-// PGState is a state accepted by PGLsByState: problem states only, so that
-// the output stays small on a healthy cluster.
-type PGState string
-
-// States accepted by PGLsByState.
-const (
-	PGDown            PGState = "down"
-	PGDegraded        PGState = "degraded"
-	PGInconsistent    PGState = "inconsistent"
-	PGPeering         PGState = "peering"
-	PGRepair          PGState = "repair"
-	PGRecovering      PGState = "recovering"
-	PGRecoveryWait    PGState = "recovery_wait"
-	PGRecoveryToofull PGState = "recovery_toofull"
-	PGBackfill        PGState = "backfill"
-	PGBackfillWait    PGState = "backfill_wait"
-	PGBackfillToofull PGState = "backfill_toofull"
-	PGIncomplete      PGState = "incomplete"
-	PGStale           PGState = "stale"
-	PGRemapped        PGState = "remapped"
-	PGUndersized      PGState = "undersized"
-	PGActivating      PGState = "activating"
-	PGPeered          PGState = "peered"
-	PGUnknown         PGState = "unknown"
-	PGFailedRepair    PGState = "failed_repair"
-	PGLaggy           PGState = "laggy"
-	PGSnaptrimError   PGState = "snaptrim_error"
-)
-
-var pgStates = []PGState{PGDown, PGDegraded, PGInconsistent, PGPeering, PGRepair, PGRecovering,
-	PGRecoveryWait, PGRecoveryToofull, PGBackfill, PGBackfillWait, PGBackfillToofull, PGIncomplete,
-	PGStale, PGRemapped, PGUndersized, PGActivating, PGPeered, PGUnknown, PGFailedRepair, PGLaggy,
-	PGSnaptrimError}
-
-// PGStates lists the states PGLsByState accepts.
-func PGStates() []PGState { return slices.Clone(pgStates) }
-
-// MaxPGLsLimit bounds the rows PGLsByState keeps.
-const MaxPGLsLimit = 10000
-
-// PGLsByState builds `ceph pg ls <states...>`: PGs in any of the states.
-// The decoder keeps at most limit rows and reports the total.
-func PGLsByState(states []PGState, limit int) (Command[*PGListReport], error) {
-	if len(states) == 0 || len(states) > 8 {
-		return Command[*PGListReport]{}, fmt.Errorf("cephcmd: pg ls needs 1 to 8 states")
-	}
-	if limit < 1 || limit > MaxPGLsLimit {
-		return Command[*PGListReport]{}, fmt.Errorf("cephcmd: pg ls limit must be 1..%d", MaxPGLsLimit)
-	}
-	args := make([]string, 0, len(states))
-	for _, s := range states {
-		if !slices.Contains(pgStates, s) {
-			return Command[*PGListReport]{}, fmt.Errorf("cephcmd: pg ls: state not allowed")
-		}
-		if !slices.Contains(args, string(s)) {
-			args = append(args, string(s))
-		}
-	}
-	return newCmd(CmdPGLs, func(b []byte) (*PGListReport, error) { return decodePGList(b, limit) }, args...), nil
-}
 
 // PoolLsDetail builds `ceph osd pool ls detail`.
 func PoolLsDetail() Command[[]Pool] { return newCmd(CmdPoolLsDetail, decodePoolList) }
@@ -478,56 +407,6 @@ func FSDump() Command[*FSDumpReport] { return newCmd(CmdFSDump, decodeFSDump) }
 
 // Versions builds `ceph versions`.
 func Versions() Command[*VersionsReport] { return newCmd(CmdVersions, decodeVersions) }
-
-// MaxQueryOSDs bounds the ids of OSDOKToStop and OSDSafeToDestroy.
-const MaxQueryOSDs = 1024
-
-func osdArgs(ids []int32) ([]string, error) {
-	if len(ids) == 0 || len(ids) > MaxQueryOSDs {
-		return nil, fmt.Errorf("cephcmd: 1 to %d OSD ids required", MaxQueryOSDs)
-	}
-	s := slices.Clone(ids)
-	slices.Sort(s)
-	s = slices.Compact(s)
-	out := make([]string, len(s))
-	for i, id := range s {
-		if id < 0 || id >= maxOSDID {
-			return nil, fmt.Errorf("cephcmd: OSD id out of range")
-		}
-		out[i] = strconv.Itoa(int(id))
-	}
-	return out, nil
-}
-
-// OSDOKToStop builds `ceph osd ok-to-stop <ids> [--max N]`. It only asks;
-// it changes nothing. max 0 omits --max.
-func OSDOKToStop(ids []int32, max int) (Command[*OKToStopReport], error) {
-	args, err := osdArgs(ids)
-	if err != nil {
-		return Command[*OKToStopReport]{}, err
-	}
-	if max < 0 || max > MaxQueryOSDs {
-		return Command[*OKToStopReport]{}, fmt.Errorf("cephcmd: ok-to-stop max out of range")
-	}
-	if max > 0 {
-		args = append(args, "--max", strconv.Itoa(max))
-	}
-	c := newCmd(CmdOSDOKToStop, decodeOKToStop, args...)
-	c.accept = []int{eBUSY}
-	return c, nil
-}
-
-// OSDSafeToDestroy builds `ceph osd safe-to-destroy <ids>`. It only asks;
-// it changes nothing.
-func OSDSafeToDestroy(ids []int32) (Command[*SafeToDestroyReport], error) {
-	args, err := osdArgs(ids)
-	if err != nil {
-		return Command[*SafeToDestroyReport]{}, err
-	}
-	c := newCmd(CmdOSDSafeToDestroy, decodeSafeToDestroy, args...)
-	c.accept = []int{eBUSY}
-	return c, nil
-}
 
 // DeviceLs builds `ceph device ls`.
 func DeviceLs() Command[[]Device] { return newCmd(CmdDeviceLs, decodeDeviceLs) }

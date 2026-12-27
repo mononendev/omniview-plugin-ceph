@@ -24,15 +24,12 @@ func fixture(t testing.TB, rel, file string) []byte {
 }
 
 func commands(t testing.TB) []cephcmd.AnyCommand {
-	pgls, _ := cephcmd.PGLsByState([]cephcmd.PGState{cephcmd.PGDegraded}, 50)
 	ecg, _ := cephcmd.ECProfileGet("default")
-	ok, _ := cephcmd.OSDOKToStop([]int32{0}, 0)
-	sd, _ := cephcmd.OSDSafeToDestroy([]int32{0})
 	return []cephcmd.AnyCommand{cephcmd.Status(), cephcmd.HealthDetail(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(),
-		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), pgls, cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
+		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
 		cephcmd.PoolStats(), cephcmd.ECProfileLs(), ecg, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(),
 		cephcmd.Progress(), cephcmd.ConfigDump(), cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(),
-		cephcmd.FSDump(), cephcmd.Versions(), ok, sd, cephcmd.DeviceLs(), cephcmd.CrashLs()}
+		cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(), cephcmd.CrashLs()}
 }
 
 func fileOf(t testing.TB, c cephcmd.AnyCommand) string {
@@ -178,23 +175,6 @@ func TestTrailingAndTruncated(t *testing.T) {
 	}
 }
 
-func TestPGListLimit(t *testing.T) {
-	c, err := cephcmd.PGLsByState([]cephcmd.PGState{cephcmd.PGDegraded}, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := c.Decode(fixture(t, "reef", "pg_ls.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r.PGs) != 5 || !r.Truncated || r.Total <= 5 {
-		t.Fatalf("limit not applied: %d rows, total %d, truncated %v", len(r.PGs), r.Total, r.Truncated)
-	}
-	if r.PGs[0].Bytes == nil || r.PGs[0].ObjectsDegraded == nil {
-		t.Fatal("stat_sum not decoded")
-	}
-}
-
 func TestPGBriefBareArray(t *testing.T) {
 	r, err := cephcmd.PGDumpBrief().Decode([]byte(`[{"pgid":"1.a","state":"active+clean","up":[1,2],"up_primary":1,"acting":[1,2],"acting_primary":1}]`))
 	if err != nil {
@@ -266,15 +246,6 @@ func TestPythonModuleNumbers(t *testing.T) {
 
 // TestRealTentacleShapes: shapes seen on a real Tentacle cluster.
 func TestRealTentacleShapes(t *testing.T) {
-	// pg ls with no matching PG leaves pg_stats out.
-	c, err := cephcmd.PGLsByState([]cephcmd.PGState{cephcmd.PGDegraded}, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := c.Decode([]byte(`{"pg_ready":true}`))
-	if err != nil || r.Total != 0 || len(r.PGs) != 0 || r.Truncated || r.Ready == nil || !*r.Ready {
-		t.Errorf("empty pg ls: %+v %v", r, err)
-	}
 	// pg dump pgs_brief always has pg_stats: without it the answer is malformed.
 	if _, err := cephcmd.PGDumpBrief().Decode([]byte(`{"pg_ready":true}`)); !errors.Is(err, cephcmd.ErrMalformed) {
 		t.Errorf("pgs_brief without pg_stats: %v", err)

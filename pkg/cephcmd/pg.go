@@ -139,9 +139,8 @@ func (j *pgBriefJSON) decode(p string) (PGBrief, error) {
 	return out, nil
 }
 
-// pgStatsEnvelope accepts {"pg_ready":..,"pg_stats":[...]} and a bare array. absentIsEmpty: an answer without pg_stats
-// lists no PG (pg ls with no PG in the states leaves it out); else it is malformed.
-func pgStatsEnvelope(b []byte, absentIsEmpty bool) (rows json.RawMessage, ready *bool, path string, err error) {
+// pgStatsEnvelope accepts {"pg_ready":..,"pg_stats":[...]} and a bare array.
+func pgStatsEnvelope(b []byte) (rows json.RawMessage, ready *bool, path string, err error) {
 	t := bytes.TrimSpace(b)
 	if len(t) > 0 && t[0] == '[' {
 		return t, nil, "", nil
@@ -154,16 +153,13 @@ func pgStatsEnvelope(b []byte, absentIsEmpty bool) (rows json.RawMessage, ready 
 		return nil, nil, "", err
 	}
 	if isNull(env.Stats) {
-		if absentIsEmpty && env.Ready != nil {
-			return json.RawMessage("[]"), boolp(env.Ready), "pg_stats", nil
-		}
 		return nil, nil, "", perr("pg_stats", "missing")
 	}
 	return env.Stats, boolp(env.Ready), "pg_stats", nil
 }
 
 func decodePGBrief(b []byte) (*PGBriefReport, error) {
-	rows, ready, path, err := pgStatsEnvelope(b, false)
+	rows, ready, path, err := pgStatsEnvelope(b)
 	if err != nil {
 		return nil, err
 	}
@@ -189,80 +185,9 @@ func decodePGBrief(b []byte) (*PGBriefReport, error) {
 	return out, nil
 }
 
-// PGStat is one row of `pg ls`: the brief fields plus counters and stamps.
-type PGStat struct {
-	PGBrief
-	Bytes              *uint64
-	Objects            *uint64
-	ObjectsDegraded    *uint64
-	ObjectsMisplaced   *uint64
-	ObjectsUnfound     *uint64
-	StateStamp         string
-	LastActive         string
-	LastClean          string
-	LastScrubStamp     string
-	LastDeepScrubStamp string
-}
-
-// PGListReport is the decoded output of `ceph pg ls <states>`.
-type PGListReport struct {
-	Ready     *bool
-	Total     int      // rows in the output
-	PGs       []PGStat // at most the limit, in output order
-	Truncated bool
-}
-
-type pgStatJSON struct {
-	pgBriefJSON
-	StatSum *struct {
-		NumBytes            *flexUint `json:"num_bytes"`
-		NumObjects          *flexUint `json:"num_objects"`
-		NumObjectsDegraded  *flexUint `json:"num_objects_degraded"`
-		NumObjectsMisplaced *flexUint `json:"num_objects_misplaced"`
-		NumObjectsUnfound   *flexUint `json:"num_objects_unfound"`
-	} `json:"stat_sum"`
-	StateStamp         *string `json:"state_stamp"`
-	LastActive         *string `json:"last_active"`
-	LastClean          *string `json:"last_clean"`
-	LastScrubStamp     *string `json:"last_scrub_stamp"`
-	LastDeepScrubStamp *string `json:"last_deep_scrub_stamp"`
-}
-
 func str(p *string) string {
 	if p == nil {
 		return ""
 	}
 	return *p
-}
-
-func decodePGList(b []byte, limit int) (*PGListReport, error) {
-	rows, ready, path, err := pgStatsEnvelope(b, true)
-	if err != nil {
-		return nil, err
-	}
-	out := &PGListReport{Ready: ready}
-	err = eachElem(rows, path, func(i int, j *pgStatJSON) error {
-		p := index(path, i)
-		br, err := j.decode(p)
-		if err != nil {
-			return err
-		}
-		out.Total++
-		if len(out.PGs) >= limit {
-			out.Truncated = true
-			return nil
-		}
-		st := PGStat{PGBrief: br, StateStamp: str(j.StateStamp), LastActive: str(j.LastActive), LastClean: str(j.LastClean),
-			LastScrubStamp: str(j.LastScrubStamp), LastDeepScrubStamp: str(j.LastDeepScrubStamp)}
-		if s := j.StatSum; s != nil {
-			st.Bytes, st.Objects = u64p(s.NumBytes), u64p(s.NumObjects)
-			st.ObjectsDegraded, st.ObjectsMisplaced, st.ObjectsUnfound = u64p(s.NumObjectsDegraded), u64p(s.NumObjectsMisplaced), u64p(s.NumObjectsUnfound)
-		}
-		out.PGs = append(out.PGs, st)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }

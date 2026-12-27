@@ -52,9 +52,26 @@ func check(name string, err error, detail ...any) {
 	if err != nil {
 		failed = true
 		fmt.Printf("FAIL  %-34s %v\n", name, err)
+		walk(err, 1)
 		return
 	}
 	fmt.Printf("ok    %-34s %s\n", name, fmt.Sprint(detail...))
+}
+
+// walk prints the chain of causes of an error, one line each: a failure that says only "runner failed" is told apart by it.
+func walk(err error, depth int) {
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		if e := u.Unwrap(); e != nil {
+			fmt.Printf("      %*s%T: %v\n", depth*2, "", e, e)
+			walk(e, depth+1)
+		}
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			fmt.Printf("      %*s%T: %v\n", depth*2, "", e, e)
+			walk(e, depth+1)
+		}
+	}
 }
 
 func env(name, def string) string {
@@ -185,7 +202,6 @@ func nilIf(ok bool, why string) error {
 
 // commands runs every entry of the table once, with typed parameters taken from the cluster itself.
 func commands(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) {
-	var osdID int32 = -1
 	type step struct {
 		name cephcmd.Name
 		run  func() (int, error)
@@ -201,10 +217,7 @@ func commands(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) {
 			return raw, err
 		}),
 		decode(cephcmd.CmdOSDDump, func() ([]byte, error) {
-			d, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
-			if err == nil && len(d.OSDs) > 0 {
-				osdID = d.OSDs[0].ID
-			}
+			_, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
 			return raw, err
 		}),
 		decode(cephcmd.CmdOSDCrushDump, func() ([]byte, error) {
@@ -221,14 +234,6 @@ func commands(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) {
 		}),
 		decode(cephcmd.CmdPGDumpBrief, func() ([]byte, error) {
 			_, raw, err := cephcmd.Run(ctx, r, release, cephcmd.PGDumpBrief())
-			return raw, err
-		}),
-		decode(cephcmd.CmdPGLs, func() ([]byte, error) {
-			c, err := cephcmd.PGLsByState([]cephcmd.PGState{cephcmd.PGDegraded, cephcmd.PGDown}, 100)
-			if err != nil {
-				return nil, err
-			}
-			_, raw, err := cephcmd.Run(ctx, r, release, c)
 			return raw, err
 		}),
 		decode(cephcmd.CmdPoolLsDetail, func() ([]byte, error) {
@@ -291,28 +296,6 @@ func commands(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) {
 		decode(cephcmd.CmdVersions, func() ([]byte, error) {
 			_, raw, err := cephcmd.Run(ctx, r, release, cephcmd.Versions())
 			return raw, err
-		}),
-		decode(cephcmd.CmdOSDOKToStop, func() ([]byte, error) {
-			if osdID < 0 {
-				return nil, nil
-			}
-			c, err := cephcmd.OSDOKToStop([]int32{osdID}, 0)
-			if err != nil {
-				return nil, err
-			}
-			out, err := cephcmd.Exec(ctx, r, release, c)
-			return out.Stdout, err
-		}),
-		decode(cephcmd.CmdOSDSafeToDestroy, func() ([]byte, error) {
-			if osdID < 0 {
-				return nil, nil
-			}
-			c, err := cephcmd.OSDSafeToDestroy([]int32{osdID})
-			if err != nil {
-				return nil, err
-			}
-			out, err := cephcmd.Exec(ctx, r, release, c)
-			return out.Stdout, err
 		}),
 		decode(cephcmd.CmdDeviceLs, func() ([]byte, error) {
 			_, raw, err := cephcmd.Run(ctx, r, release, cephcmd.DeviceLs())
@@ -415,15 +398,22 @@ func remote(ctx context.Context, acc *sshrunner.Access, node string, command ...
 	return out.String(), nil
 }
 
-var cephProc = regexp.MustCompile(`(?m)^\s*\d+\s+.*\bceph\b.*\b(osd dump|pg dump)\b`)
+// cephProc matches the ceph commands that the checks start and the scripts that run them, with what they left behind
+// (the watcher of the limit is a copy of the script).
+var cephProc = regexp.MustCompile(`(?m)^\s*\d+\s+.*(\bceph\b.*\b(osd dump|pg dump)\b|omniview-ceph)`)
 
 // running counts the ceph commands that the checks start on the node.
 func running(ctx context.Context, acc *sshrunner.Access, node string) (int, error) {
-	out, err := remote(ctx, acc, node, "ps", "-eo", "pid,args")
-	if err != nil {
-		return 0, err
+	// A connection that was cut a moment ago may still be handed out once: the check asks again.
+	var out string
+	var err error
+	for range 5 {
+		if out, err = remote(ctx, acc, node, "env", "COLUMNS=10000", "ps", "-eo", "pid,args"); err == nil {
+			return len(cephProc.FindAllString(out, -1)), nil
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
-	return len(cephProc.FindAllString(out, -1)), nil
+	return 0, err
 }
 
 // endOfRemote checks that cancel, timeout, the output limit and the stop of the connection end the command on the node:
@@ -439,6 +429,11 @@ func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access
 	node := r.Info().Node
 	base, err := running(ctx, acc, node)
 	check("ps: no ceph command before", err, base)
+	// The runner of a connection holds its SSH connection for as long as it lives; the runners of this proof come and
+	// go, so one lease keeps the connection from closing between two of them.
+	if keep, err := acc.Acquire(ctx, node); err == nil {
+		defer keep.Release()
+	}
 	hang := strings.TrimPrefix(os.Getenv("SANDBOX_HANG"), "client.")
 	if hang == "" {
 		check("proof with a command that never ends", errors.New("SANDBOX_HANG is not set; cancel, timeout and stop are not proven"))
@@ -524,7 +519,15 @@ func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access
 		settle(ctx, acc, node, base, "limit ends the remote command")
 	}
 
-	_, err = r.Run(ctx, []string{"status", "--format", "json"}, cephcmd.Limits{MaxBytes: 4 << 20, MaxStderrBytes: 4096, Timeout: 30 * time.Second})
+	// The connection of the main runner was cut on purpose with the lost-connection proof: the command in flight when a
+	// connection ends fails, and the next one dials again.
+	statusCmd := []string{"status", "--format", "json"}
+	statusLimits := cephcmd.Limits{MaxBytes: 4 << 20, MaxStderrBytes: 4096, Timeout: 30 * time.Second}
+	if _, err = r.Run(ctx, statusCmd, statusLimits); err != nil {
+		fmt.Printf("note  the first run after the cut failed, as a command in flight does: %v\n", err)
+		time.Sleep(1500 * time.Millisecond)
+		_, err = r.Run(ctx, statusCmd, statusLimits)
+	}
 	check("a run after the stops", err)
 }
 

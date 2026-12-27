@@ -244,3 +244,137 @@ func TestEpochAfterPGReadIsNotCurrent(t *testing.T) {
 		}
 	}
 }
+
+// TestRecoveredConnectionReadsAtOnce: when the connection recovers, the
+// backoff of parts that failed while it was bad and their slow-read gaps
+// end: the parts are read in the first pass.
+func TestRecoveredConnectionReadsAtOnce(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	readAll(t, c, clk)
+	slow := func(names ...cephcmd.Name) {
+		r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+			if slices.Contains(names, spec.Name) {
+				return cephcmd.Output{}, fmt.Errorf("runner: %w", context.DeadlineExceeded), true
+			}
+			return cephcmd.Output{}, nil, false
+		})
+	}
+	// A slow link: the OSD map times out again and again, and its backoff grows.
+	slow(cephcmd.CmdOSDDump)
+	for range 5 {
+		clk.add(6 * time.Minute)
+		if err := c.readStatus(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.readParts(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.mu.Lock()
+	failures := c.st.parts[PartOSDMap].failures
+	c.mu.Unlock()
+	if failures < 3 {
+		t.Fatalf("the OSD map failed %d times", failures)
+	}
+	// Then status times out as well; then the link is good again.
+	slow(cephcmd.CmdOSDDump, cephcmd.CmdStatus)
+	clk.add(time.Second)
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.SetHook(nil)
+	clk.add(10 * time.Second)
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.readParts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.Latest().Parts[PartOSDMap]; st.State != StateOK {
+		t.Errorf("OSD map after the connection recovered: %+v", st)
+	}
+}
+
+// TestSlowPartsFollowTheirVersion: the parts read on the slow interval are
+// tied to what makes them old: a new OSD map epoch (pools, OSDs, upmaps) for
+// autoscale, balancer, metadata and versions, the health checks for devices
+// and crashes. They are stale until read again, and read within the gap.
+func TestSlowPartsFollowTheirVersion(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	first := readAll(t, c, clk)
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = first.Epoch + 1 })
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = first.Epoch + 1 })
+	clk.add(c.opts.Interval + time.Second)
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []Part{PartAutoscale, PartBalancer, PartMetadata, PartVersions} {
+		if st := c.Latest().Parts[p]; st.State != StateStale || st.Cause != CauseChanged {
+			t.Errorf("%s after the epoch changed: %+v", p, st)
+		}
+	}
+	clk.add(time.Minute)
+	if err := c.readParts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []Part{PartAutoscale, PartBalancer, PartMetadata, PartVersions} {
+		if st := c.Latest().Parts[p]; st.State != StateOK {
+			t.Errorf("%s after a pass: %+v", p, st)
+		}
+	}
+	// A new health check (a crash, a device warning).
+	editJSON(t, r, "status.json", func(m map[string]any) {
+		h := m["health"].(map[string]any)
+		checks, _ := h["checks"].(map[string]any)
+		if checks == nil {
+			checks = map[string]any{}
+		}
+		checks["DEVICE_HEALTH"] = map[string]any{"severity": "HEALTH_WARN", "summary": map[string]any{"message": "1 device(s) expected to fail soon", "count": 1}, "muted": false}
+		h["checks"] = checks
+	})
+	clk.add(time.Second)
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []Part{PartCrashes, PartDevices} {
+		if st := c.Latest().Parts[p]; st.State != StateStale || st.Cause != CauseChanged {
+			t.Errorf("%s after a new health check: %+v", p, st)
+		}
+	}
+}
+
+// TestPGsReadTwiceAfterEpochChange: pg dump carries no epoch, and a manager
+// that lags gives an older map. After the OSD map epoch changes, the PGs are
+// read a second time after changeFloor; until then they are unconfirmed.
+func TestPGsReadTwiceAfterEpochChange(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	first := readAll(t, c, clk)
+	if first.PGsUnconfirmed {
+		t.Fatal("the first read is unconfirmed")
+	}
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = first.Epoch + 1 })
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = first.Epoch + 1 })
+	clk.add(changeFloor + 3*time.Second)
+	r.Calls()
+	s := mustSnapshot(t, c, ctx)
+	if !s.PGsUnconfirmed || s.Parts[PartPGs].State != StateOK {
+		t.Fatalf("after the first read at the new epoch: unconfirmed %v, %+v", s.PGsUnconfirmed, s.Parts[PartPGs])
+	}
+	clk.add(changeFloor + 3*time.Second)
+	s = mustSnapshot(t, c, ctx)
+	n := 0
+	for _, name := range r.Calls() {
+		if name == cephcmd.CmdPGDumpBrief {
+			n++
+		}
+	}
+	if s.PGsUnconfirmed || n != 2 {
+		t.Errorf("after the second read: unconfirmed %v, %d reads", s.PGsUnconfirmed, n)
+	}
+}

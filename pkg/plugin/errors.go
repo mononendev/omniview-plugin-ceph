@@ -195,6 +195,7 @@ func (classifier) classify(err error) error {
 	var nodeCluster *sshrunner.ClusterMismatchError
 	var keyring *accessError
 	var sessions *sshrunner.SessionLimitError
+	var noTerminal *sshrunner.NoTerminalError
 	var unsupported *connections.UnsupportedError
 	var mismatch *cluster.FSIDMismatchError
 	var release *cluster.ReleaseError
@@ -202,6 +203,9 @@ func (classifier) classify(err error) error {
 	switch {
 	case errors.As(err, &keyring):
 		return keyring.public()
+	case errors.As(err, &noTerminal):
+		return &resource.ResourceOperationError{Err: err, Code: "FORBIDDEN", Title: "No terminal",
+			Message: "Node " + noTerminal.Node + " refused a terminal for the SSH session. The plugin needs one: closing it is what ends a command on the node when the connection is lost. Remove the no-pty option from the key in authorized_keys, or set PermitTTY yes for this account in sshd_config."}
 	case errors.As(err, &sessions):
 		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Too many SSH sessions",
 			Message: "Node " + sessions.Node + " refused another SSH session on the connection: sshd allows only a few at once (MaxSessions in sshd_config, ten by default) and they are in use, by this plugin's commands that are still ending or by something else on the same connection. It passes on its own; raise MaxSessions if it stays."}

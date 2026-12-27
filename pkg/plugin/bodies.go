@@ -569,9 +569,9 @@ type transportBody struct {
 	Failure *transportFailure `json:"failure,omitempty"`
 	// WrongCluster is the fsid that the node reached, when it is not the connection's.
 	WrongCluster string `json:"wrong_cluster,omitempty"`
-	// Account is the cephx user the commands run as; FullRights says it is client.admin, which can change the cluster.
-	Account    string `json:"account"`
-	FullRights bool   `json:"full_rights,omitempty"`
+	// Account is the cephx user the commands run as; IsClientAdmin says it is exactly client.admin, which can change the cluster. Other accounts are not checked for what they may do.
+	Account       string `json:"account"`
+	IsClientAdmin bool   `json:"is_client_admin,omitempty"`
 	// Nodes are the names of the nodes in the order they are tried.
 	Nodes []string `json:"nodes,omitempty"`
 	// Passed are the nodes that were tried and did not answer before Node did, in order.
@@ -605,7 +605,7 @@ func (s *session) transportBody() *transportBody {
 	if info == nil || info.Node == "" || info.State == "" {
 		return nil
 	}
-	body := &transportBody{Node: info.Node, State: info.State, Since: info.Since.UTC().Truncate(time.Second), Account: account(s.spec), FullRights: account(s.spec) == adminAccount}
+	body := &transportBody{Node: info.Node, State: info.State, Since: info.Since.UTC().Truncate(time.Second), Account: account(s.spec), IsClientAdmin: account(s.spec) == adminAccount}
 	if f := info.Failure; f != nil {
 		body.Failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message, Suggestion: f.Suggestion}
 	}

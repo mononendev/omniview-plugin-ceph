@@ -4,6 +4,7 @@ package plugin
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -226,5 +227,87 @@ func TestSSHLearnedFSIDGuardsFailoverAfterARestart(t *testing.T) {
 			t.Fatal("the node of another cluster was used after the node of this one went away")
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// The dialog of a connection always speaks for the files as they are now: an approval never goes to a host that the
+// present configuration does not name, and what a cluster left behind is gone with it.
+func TestSSHActionsFollowTheFilesAsTheyAre(t *testing.T) {
+	old := sshdtest.NewCluster(t)
+	old.Unpinned = true
+	old.Add("n1", testFSID)
+	now := sshdtest.NewCluster(t)
+	now.Unpinned = true
+	now.Add("n3", testFSID)
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: sshFile(old, "mode: plain")})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.StartConnection(ctx, "lab"); err == nil {
+		t.Fatal("an unknown key starts")
+	}
+	state, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
+	if err != nil || state["node"] != "n1" {
+		t.Fatalf("%v %v", state, err)
+	}
+	oldKey, _ := state["hostKey"].(map[string]any)
+	oldPrint, _ := oldKey["fingerprint"].(string)
+
+	// The file changes: another node, another key.
+	if err := os.WriteFile(h.ceph, []byte(sshFile(now, "mode: plain")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err = sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
+	if err != nil || state["node"] != "n3" {
+		t.Fatalf("the dialog still speaks for the old file: %v %v", state, err)
+	}
+	if _, err := sshAction(t, h, actionSSHTrustKey, map[string]any{"connection": "lab", "fingerprint": oldPrint}); err == nil {
+		t.Error("the key of a host that the file no longer names was approved")
+	}
+	if _, err := sshAction(t, h, actionSSHTrustKey, map[string]any{"connection": "lab", "node": "n1", "fingerprint": oldPrint}); codeOf(err) != "NOT_FOUND" {
+		t.Errorf("a node that the file no longer names: %v", err)
+	}
+
+	// The cluster is removed from the file: nothing is left to approve, and nothing stays registered.
+	if err := os.WriteFile(h.ceph, []byte("clusters: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"}); err == nil {
+		t.Error("a removed cluster still answers")
+	}
+	if _, ok := h.provider.accesses.peek("lab"); ok {
+		t.Error("an access of a removed cluster stays registered")
+	}
+}
+
+// A started session keeps the access it runs on when the file changes; the dialog speaks for the new file.
+func TestSSHStartedSessionKeepsItsAccessWhenTheFileChanges(t *testing.T) {
+	old := sshdtest.NewCluster(t)
+	node := old.Add("n1", testFSID)
+	now := sshdtest.NewCluster(t)
+	now.Unpinned = true
+	now.Add("n3", testFSID)
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: sshFile(old, "mode: plain")})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
+		t.Fatalf("%+v %v", status, err)
+	}
+	running, _ := h.provider.accesses.peek("lab")
+	if err := os.WriteFile(h.ceph, []byte(sshFile(now, "mode: plain")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
+	if err != nil || state["node"] != "n3" {
+		t.Fatalf("the dialog speaks for the present file: %v %v", state, err)
+	}
+	if still, _ := h.provider.accesses.peek("lab"); still != running || node.OpenConns() != 1 {
+		t.Errorf("the running session lost its access (%d connections)", node.OpenConns())
+	}
+	if _, err := h.client.StopConnection(ctx, "lab"); err != nil {
+		t.Fatal(err)
 	}
 }

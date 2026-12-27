@@ -20,52 +20,140 @@ import (
 
 // accesses holds the SSH access of each connection, by connection id. An access outlives a failed start, so that a
 // host key that was offered can be approved; it ends with the stop of a connection that started.
+//
+// The access of a started session belongs to the session and is never rebuilt under it. The dialog of the SSH actions
+// speaks for the files as they are now: when they differ from the description a started session runs on, the dialog
+// has an access of its own, built from them.
 type accesses struct {
-	mu   sync.Mutex
-	byID map[string]*sshrunner.Access
+	mu      sync.Mutex
+	byID    map[string]*accessEntry
+	dialogs map[string]*sshrunner.Access
 }
 
-func newAccesses() *accesses { return &accesses{byID: map[string]*sshrunner.Access{}} }
+type accessEntry struct {
+	acc  *sshrunner.Access
+	live bool // a started session runs on it
+}
+
+func newAccesses() *accesses {
+	return &accesses{byID: map[string]*accessEntry{}, dialogs: map[string]*sshrunner.Access{}}
+}
 
 // same says whether an access was built from the same description of the cluster.
 func same(a, b connections.Spec) bool {
 	return a.ID == b.ID && a.File == b.File && slices.Equal(a.Hosts, b.Hosts) && reflect.DeepEqual(a.SSH, b.SSH)
 }
 
-// get returns the access of the spec's connection, building it when there is none or the file changed.
+// get returns the access of the spec's connection for a start, building it when there is none or the file changed.
 func (a *accesses) get(spec connections.Spec) (*sshrunner.Access, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if acc, ok := a.byID[spec.ID]; ok {
-		if same(acc.Spec, spec) {
-			return acc, nil
+	if e, ok := a.byID[spec.ID]; ok {
+		if same(e.acc.Spec, spec) {
+			return e.acc, nil
 		}
-		acc.Close()
+		e.acc.Close()
 		delete(a.byID, spec.ID)
 	}
 	acc, err := sshrunner.NewAccess(spec)
 	if err != nil {
 		return nil, err
 	}
-	a.byID[spec.ID] = acc
+	a.byID[spec.ID] = &accessEntry{acc: acc}
 	return acc, nil
+}
+
+// markLive records that a started session runs on acc.
+func (a *accesses) markLive(id string, acc *sshrunner.Access) {
+	a.mu.Lock()
+	if e, ok := a.byID[id]; ok && e.acc == acc {
+		e.live = true
+	}
+	a.mu.Unlock()
+}
+
+// forDialog returns the access that the dialog of the SSH actions uses for the present description of a cluster.
+func (a *accesses) forDialog(spec connections.Spec) (*sshrunner.Access, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e, ok := a.byID[spec.ID]; ok {
+		if same(e.acc.Spec, spec) {
+			return e.acc, nil
+		}
+		if !e.live {
+			// Only a failed start holds it: what the file says now replaces it.
+			e.acc.Close()
+			delete(a.byID, spec.ID)
+		}
+	}
+	if e, ok := a.byID[spec.ID]; ok && !same(e.acc.Spec, spec) {
+		// A started session runs on an older description of the cluster: the dialog has its own access.
+		if d, ok := a.dialogs[spec.ID]; ok {
+			if same(d.Spec, spec) {
+				return d, nil
+			}
+			d.Close()
+			delete(a.dialogs, spec.ID)
+		}
+		d, err := sshrunner.NewAccess(spec)
+		if err != nil {
+			return nil, err
+		}
+		a.dialogs[spec.ID] = d
+		return d, nil
+	}
+	acc, err := sshrunner.NewAccess(spec)
+	if err != nil {
+		return nil, err
+	}
+	a.byID[spec.ID] = &accessEntry{acc: acc}
+	return acc, nil
+}
+
+// forget closes what a connection that the files no longer describe left behind. The access of a started session
+// stays until its stop.
+func (a *accesses) forget(id string) {
+	a.mu.Lock()
+	var closing []*sshrunner.Access
+	if d, ok := a.dialogs[id]; ok {
+		closing = append(closing, d)
+		delete(a.dialogs, id)
+	}
+	if e, ok := a.byID[id]; ok && !e.live {
+		closing = append(closing, e.acc)
+		delete(a.byID, id)
+	}
+	a.mu.Unlock()
+	for _, acc := range closing {
+		acc.Close()
+	}
 }
 
 func (a *accesses) peek(id string) (*sshrunner.Access, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	acc, ok := a.byID[id]
-	return acc, ok
+	e, ok := a.byID[id]
+	if !ok {
+		return nil, false
+	}
+	return e.acc, true
 }
 
-// drop closes acc and forgets it, unless a later start built another for the connection.
+// drop closes acc and forgets it, unless a later start built another for the connection. It also ends the dialog's own
+// access: the session that made it different is gone.
 func (a *accesses) drop(id string, acc *sshrunner.Access) {
 	a.mu.Lock()
-	if a.byID[id] == acc {
+	var dialog *sshrunner.Access
+	if e, ok := a.byID[id]; ok && e.acc == acc {
 		delete(a.byID, id)
+		dialog = a.dialogs[id]
+		delete(a.dialogs, id)
 	}
 	a.mu.Unlock()
 	acc.Close()
+	if dialog != nil {
+		dialog.Close()
+	}
 }
 
 // sshDial is the transport of a build that reaches the cluster over SSH: the runner over the connection's access.
@@ -139,24 +227,30 @@ func (p *provider) pluginActions() *resource.PluginActionRegistration {
 	}
 }
 
-// accessOf is the access of a connection: the one of its started session or failed start, else one built from its file.
+// accessOf is the access that the dialog of a connection uses: always built from the files as they are now. A
+// connection that the files no longer describe has none, and what it left behind is closed.
 func (p *provider) accessOf(ctx context.Context, id string) (*sshrunner.Access, error) {
-	if acc, ok := p.accesses.peek(id); ok {
-		return acc, nil
+	spec, err := p.presentSpec(ctx, id)
+	if err != nil {
+		var missing *connections.NotConfiguredError
+		if !errors.As(err, &missing) {
+			p.accesses.forget(id)
+		}
+		return nil, err
 	}
+	return p.accesses.forDialog(spec)
+}
+
+func (p *provider) presentSpec(ctx context.Context, id string) (connections.Spec, error) {
 	conn, err := p.GetConnection(ctx, id)
 	if err != nil {
-		return nil, err
+		return connections.Spec{}, err
 	}
 	f, err := p.files()
 	if err != nil {
-		return nil, err
+		return connections.Spec{}, err
 	}
-	spec, err := connections.Resolve(f, conn)
-	if err != nil {
-		return nil, err
-	}
-	return p.accesses.get(spec)
+	return connections.Resolve(f, conn)
 }
 
 func (p *provider) runSSHAction(ctx context.Context, req resource.ActionRequest) (resource.Value, error) {

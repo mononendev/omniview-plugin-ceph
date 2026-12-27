@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -95,6 +96,8 @@ type Runner struct {
 	// sessions bounds the sessions of this runner that are open at once: sshd allows few per connection (MaxSessions,
 	// ten by default) and the plugin must leave some to others.
 	sessions chan struct{}
+	// trying is the node whose new connection is being checked, before it is the used one.
+	trying string
 }
 
 // MaxSessions is how many commands a runner runs at once on its connection.
@@ -201,10 +204,24 @@ func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) 
 	}
 	lease, err := r.acquire(ctx)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// The command never reached a node: not connected within the time.
+			return cephcmd.Output{}, transport(err)
+		}
 		return cephcmd.Output{}, err
 	}
-	return r.exec(ctx, lease, remote, limits)
+	out, err := r.exec(ctx, lease, remote, limits)
+	if errors.Is(err, errNoResult) && ctx.Err() == nil {
+		// sshd now and then ends a session with the last of its output not delivered (seen when the command is over and
+		// the shell leaves at once). The marker tells that the answer is incomplete, and the commands only read: once
+		// more, on the same connection.
+		return r.exec(ctx, lease, remote, limits)
+	}
+	return out, err
 }
+
+// errNoResult is the end of a session that did not report the result of its command.
+var errNoResult = errors.New("the session ended before the command reported its result")
 
 // failover says whether a failure of one node is a reason to try the next: the node could not be reached. A refused
 // host key, a refused login and a mistake of the configuration are the same on every node and say something the
@@ -335,7 +352,14 @@ func (r *Runner) dial(ctx context.Context, start int) (dialed, error) {
 			}
 			return dialed{}, r.fail(err)
 		}
-		if err := r.verify(ctx, lease, index); err != nil {
+		r.mu.Lock()
+		r.trying = nodes[index].Name
+		r.mu.Unlock()
+		err = r.verify(ctx, lease, index)
+		r.mu.Lock()
+		r.trying = ""
+		r.mu.Unlock()
+		if err != nil {
 			lease.Release()
 			if ctx.Err() != nil {
 				return dialed{}, ctx.Err()
@@ -485,6 +509,10 @@ func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []stri
 	if res.err != nil {
 		return cephcmd.Output{}, r.ended(ctx, lease, res.err)
 	}
+	if ctx.Err() != nil {
+		// The command ended while it was being ended, with the status of its interrupt: that is not an answer.
+		return cephcmd.Output{}, r.ended(ctx, lease, context.Cause(ctx))
+	}
 	exit := res.exit
 	if out.exceeded() {
 		return cephcmd.Output{}, cephcmd.ErrOutputTooLarge
@@ -492,7 +520,7 @@ func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []stri
 	stdout, stderr, code, ok := out.result()
 	if !ok {
 		if exit.Signaled() || exit.Status == 0 {
-			return cephcmd.Output{}, transport(errors.New("the session ended before the command reported its result"))
+			return cephcmd.Output{}, transport(errNoResult)
 		}
 		return cephcmd.Output{Stderr: stderr, ExitCode: exit.Status}, nil
 	}
@@ -508,6 +536,35 @@ func (e *SessionLimitError) Error() string {
 	return "node " + e.Node + " refused another SSH session: the limit of sessions per connection (MaxSessions in sshd_config) is reached"
 }
 
+// aliveWait is how long the node's sshd has to answer a keepalive request.
+const aliveWait = 2 * time.Second
+
+// alive says whether the sshd of the connection answers a request at all, whatever the answer: a command that ran out
+// of time on a node whose sshd still answers was too slow there; one whose sshd is silent never came back.
+func alive(lease *sshaccess.Lease) bool {
+	replied := make(chan error, 1)
+	go func() {
+		_, _, err := lease.Client().SendRequest("keepalive@openssh.com", true, nil)
+		replied <- err
+	}()
+	select {
+	case err := <-replied:
+		return err == nil
+	case <-time.After(aliveWait):
+		return false
+	}
+}
+
+// currentNode is the node a failure belongs to: the one being checked, else the used one.
+func (r *Runner) currentNode() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.trying != "" {
+		return r.trying
+	}
+	return r.info.Node
+}
+
 // ended maps the end of a session that did not finish to the error a Runner returns.
 func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) error {
 	switch {
@@ -515,10 +572,15 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 		return cephcmd.ErrOutputTooLarge
 	case context.Cause(ctx) != nil && errors.Is(context.Cause(ctx), ErrClosed):
 		return transport(ErrClosed)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) && !alive(lease):
+		// The time ran out and the node's sshd gave no sign of life: the answer did not come back.
+		return transport(fmt.Errorf("the node did not answer within the time limit: %w", ctx.Err()))
 	case ctx.Err() != nil:
 		return ctx.Err()
+	case isNoTerminal(err):
+		return transport(&NoTerminalError{Node: r.currentNode()})
 	case isSessionLimit(err):
-		return transport(&SessionLimitError{Node: r.Info().Node})
+		return transport(&SessionLimitError{Node: r.currentNode()})
 	case errors.Is(err, sshshell.ErrConnectionLost) || errors.Is(err, sshshell.ErrOutcomeUnknown):
 		select {
 		case <-lease.Ended():
@@ -530,6 +592,20 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 		return transport(err)
 	}
 	return transport(err)
+}
+
+// NoTerminalError says that the node refused a terminal for the session: the key has the `no-pty` option in
+// authorized_keys, or sshd has `PermitTTY no`. The runner needs one: closing it is what ends a command on the node
+// when the connection is lost.
+type NoTerminalError struct{ Node string }
+
+func (e *NoTerminalError) Error() string {
+	return "node " + e.Node + " refused a terminal for the SSH session"
+}
+
+// isNoTerminal says whether err is the refusal of a pty request.
+func isNoTerminal(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "pty-req failed")
 }
 
 // isSessionLimit says whether err is the refusal of a session by sshd: a channel that could not be opened.

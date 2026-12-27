@@ -205,6 +205,8 @@ func CheckPlacement(ctx context.Context, snap *cluster.Snapshot) (*PlacementChec
 		}
 	}
 	switch {
+	case out.Differ > 0 && snap.PGsUnconfirmed:
+		out.Reason = fmt.Sprintf("the engine places %d of %d placement groups differently from the cluster, but the placement groups were read once since the OSD map changed and the manager may have been behind: they are read again", out.Differ, out.Compared)
 	case out.Differ > 0:
 		out.Reliability = Unreliable
 		out.Reason = fmt.Sprintf("the engine places %d of %d placement groups differently from the cluster", out.Differ, out.Compared)

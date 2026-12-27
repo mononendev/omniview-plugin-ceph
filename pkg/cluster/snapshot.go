@@ -81,6 +81,9 @@ const (
 	// CauseInterrupted: the part was read before the connection or the
 	// manager was interrupted, and not since.
 	CauseInterrupted = "interrupted"
+	// CauseStatusLate: no good status was read within its limit (1.2 ×
+	// Interval + the status timeout), so nothing proves the part current.
+	CauseStatusLate = "status_late"
 )
 
 // Status is the state of one part.
@@ -225,25 +228,29 @@ type Snapshot struct {
 	IO       *IO       `json:"io,omitempty"`       // PartStatus
 	Recovery *Recovery `json:"recovery,omitempty"` // PartStatus, events from PartProgress
 
-	Hosts               []Host         `json:"hosts"`         // PartOSDMap (+ PartUsage, PartMetadata)
-	OSDs                []OSD          `json:"osds"`          // PartOSDMap (+ PartUsage, PartMetadata)
-	Pools               []Pool         `json:"pools"`         // PartOSDMap (+ PartPoolUsage, PartPoolIO, PartAutoscale)
-	CrushTypes          []CrushType    `json:"crush_types"`   // PartOSDMap
-	CrushBuckets        []CrushBucket  `json:"crush_buckets"` // PartOSDMap
-	CrushRules          []CrushRule    `json:"crush_rules"`   // PartOSDMap
-	ECProfiles          []ECProfile    `json:"ec_profiles"`   // PartOSDMap
-	PGStates            []StateCount   `json:"pg_states"`     // PartStatus
-	ProblemPGs          []PG           `json:"problem_pgs"`   // PartPGs: PGs not exactly active+clean, at most MaxProblemPGs
-	ProblemPGsTotal     int            `json:"problem_pgs_total"`
-	ProblemPGsTruncated bool           `json:"problem_pgs_truncated"`
-	Mons                []Mon          `json:"mons"`        // PartMons (+ quorum from PartStatus)
-	Mgrs                []Mgr          `json:"mgrs"`        // PartMgrs
-	MDSs                []MDS          `json:"mdss"`        // PartFS
-	Filesystems         []Filesystem   `json:"filesystems"` // PartFS
-	Balancer            *Balancer      `json:"balancer,omitempty"`
-	Config              []ConfigOption `json:"config"`  // PartConfig
-	Devices             []Device       `json:"devices"` // PartDevices
-	Crashes             []Crash        `json:"crashes"` // PartCrashes
+	Hosts               []Host        `json:"hosts"`         // PartOSDMap (+ PartUsage, PartMetadata)
+	OSDs                []OSD         `json:"osds"`          // PartOSDMap (+ PartUsage, PartMetadata)
+	Pools               []Pool        `json:"pools"`         // PartOSDMap (+ PartPoolUsage, PartPoolIO, PartAutoscale)
+	CrushTypes          []CrushType   `json:"crush_types"`   // PartOSDMap
+	CrushBuckets        []CrushBucket `json:"crush_buckets"` // PartOSDMap
+	CrushRules          []CrushRule   `json:"crush_rules"`   // PartOSDMap
+	ECProfiles          []ECProfile   `json:"ec_profiles"`   // PartOSDMap
+	PGStates            []StateCount  `json:"pg_states"`     // PartStatus
+	ProblemPGs          []PG          `json:"problem_pgs"`   // PartPGs: PGs not exactly active+clean, at most MaxProblemPGs
+	ProblemPGsTotal     int           `json:"problem_pgs_total"`
+	ProblemPGsTruncated bool          `json:"problem_pgs_truncated"`
+	// PGsUnconfirmed: the PGs were read once since the OSD map epoch changed.
+	// pg dump carries no epoch, and a manager that lags answers with an older
+	// map; the PGs are read again after a short floor.
+	PGsUnconfirmed bool           `json:"pgs_unconfirmed"`
+	Mons           []Mon          `json:"mons"`        // PartMons (+ quorum from PartStatus)
+	Mgrs           []Mgr          `json:"mgrs"`        // PartMgrs
+	MDSs           []MDS          `json:"mdss"`        // PartFS
+	Filesystems    []Filesystem   `json:"filesystems"` // PartFS
+	Balancer       *Balancer      `json:"balancer,omitempty"`
+	Config         []ConfigOption `json:"config"`  // PartConfig
+	Devices        []Device       `json:"devices"` // PartDevices
+	Crashes        []Crash        `json:"crashes"` // PartCrashes
 
 	// PlacementError explains why Placement is nil while PartOSDMap has
 	// data (the engine refused or could not load the maps).
@@ -606,6 +613,8 @@ func CauseWords(cause string) string {
 		return "the command failed"
 	case CauseChanged:
 		return "the cluster reports a newer version, which is being read"
+	case CauseStatusLate:
+		return "the cluster's status was not read in time, so the data cannot be shown as current"
 	case CauseInterrupted:
 		return "it was read before the connection or the manager was interrupted, and is being read again"
 	}

@@ -179,7 +179,7 @@ func Open(ctx context.Context, r cephcmd.Runner, opts Options) (*Cluster, error)
 		subs: map[chan *Snapshot]struct{}{}}
 	c.stop, c.stopFunc = context.WithCancel(context.Background())
 	c.st = newState()
-	c.st.interval = opts.Interval
+	c.st.interval, c.st.statusLimit = opts.Interval, StatusLimit(opts.Interval)
 	p, err := Probe(ctx, r)
 	if err != nil {
 		return nil, err
@@ -396,58 +396,6 @@ func (c *Cluster) publish(now time.Time) *Snapshot {
 		ch <- snap
 	}
 	return snap
-}
-
-// runParts executes one on-demand command in the parts lane.
-func runParts[T any](ctx context.Context, c *Cluster, cmd cephcmd.Command[T]) (T, error) {
-	var z T
-	if err := c.halted(); err != nil {
-		return z, err
-	}
-	if err := c.acquire(ctx, &c.partsLane); err != nil {
-		return z, err
-	}
-	defer c.partsLane.Unlock()
-	ctx, cancel := c.bind(ctx)
-	defer cancel()
-	c.mu.Lock()
-	rel := c.st.release()
-	c.mu.Unlock()
-	v, _, err := cephcmd.Run(ctx, c.r, rel, cmd)
-	if err != nil && c.closed() {
-		return z, ErrClosed
-	}
-	return v, err
-}
-
-// OKToStop asks the cluster whether the OSDs can be stopped. It changes
-// nothing. max 0 omits --max.
-func (c *Cluster) OKToStop(ctx context.Context, ids []int32, max int) (*cephcmd.OKToStopReport, error) {
-	cmd, err := cephcmd.OSDOKToStop(ids, max)
-	if err != nil {
-		return nil, err
-	}
-	return runParts(ctx, c, cmd)
-}
-
-// SafeToDestroy asks the cluster whether the OSDs can be destroyed without
-// reducing data durability. It changes nothing.
-func (c *Cluster) SafeToDestroy(ctx context.Context, ids []int32) (*cephcmd.SafeToDestroyReport, error) {
-	cmd, err := cephcmd.OSDSafeToDestroy(ids)
-	if err != nil {
-		return nil, err
-	}
-	return runParts(ctx, c, cmd)
-}
-
-// PGsInState lists PGs in any of the states (problem states only), at most
-// limit rows, with object counts and stamps.
-func (c *Cluster) PGsInState(ctx context.Context, states []cephcmd.PGState, limit int) (*cephcmd.PGListReport, error) {
-	cmd, err := cephcmd.PGLsByState(states, limit)
-	if err != nil {
-		return nil, err
-	}
-	return runParts(ctx, c, cmd)
 }
 
 // partCommands names the commands of each part.

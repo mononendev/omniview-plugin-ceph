@@ -16,7 +16,6 @@ var allowlist = []string{
 	"osd tree",
 	"osd df tree",
 	"pg dump pgs_brief",
-	"pg ls",
 	"osd pool ls detail",
 	"df detail",
 	"osd pool stats",
@@ -31,8 +30,6 @@ var allowlist = []string{
 	"mgr dump",
 	"fs dump",
 	"versions",
-	"osd ok-to-stop",
-	"osd safe-to-destroy",
 	"device ls",
 	"crash ls",
 }
@@ -89,25 +86,13 @@ func TestTableIsACopy(t *testing.T) {
 // allCommands builds one command of every entry.
 func allCommands(t *testing.T) []AnyCommand {
 	t.Helper()
-	pgls, err := PGLsByState([]PGState{PGDegraded, PGUndersized}, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ecg, err := ECProfileGet("default")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, err := OSDOKToStop([]int32{3, 1, 3}, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sd, err := OSDSafeToDestroy([]int32{7})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return []AnyCommand{Status(), HealthDetail(), OSDDump(), OSDCrushDump(), OSDTree(0), OSDTree(41), OSDDFTree(),
-		PGDumpBrief(), pgls, PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
-		BalancerStatus(), Progress(), ConfigDump(), OSDMetadata(), MonDump(), MgrDump(), FSDump(), Versions(), ok, sd,
+		PGDumpBrief(), PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
+		BalancerStatus(), Progress(), ConfigDump(), OSDMetadata(), MonDump(), MgrDump(), FSDump(), Versions(),
 		DeviceLs(), CrashLs()}
 }
 
@@ -138,10 +123,6 @@ func TestArgvShape(t *testing.T) {
 			t.Errorf("no constructor exercised for %q", s.Name)
 		}
 	}
-	ok, _ := OSDOKToStop([]int32{3, 1, 3}, 2)
-	if got := strings.Join(ok.Argv(), " "); got != "osd ok-to-stop 1 3 --max 2 --format json" {
-		t.Errorf("ok-to-stop argv %q", got)
-	}
 }
 
 func TestConstructorsRejectBadParameters(t *testing.T) {
@@ -149,27 +130,6 @@ func TestConstructorsRejectBadParameters(t *testing.T) {
 		if _, err := ECProfileGet(name); err == nil {
 			t.Errorf("ECProfileGet(%q) accepted", name)
 		}
-	}
-	if _, err := PGLsByState(nil, 10); err == nil {
-		t.Error("PGLsByState without states accepted")
-	}
-	if _, err := PGLsByState([]PGState{"active"}, 10); err == nil {
-		t.Error("PGLsByState accepted a state outside the problem list")
-	}
-	if _, err := PGLsByState([]PGState{PGDown}, 0); err == nil {
-		t.Error("PGLsByState accepted limit 0")
-	}
-	if _, err := PGLsByState([]PGState{PGDown}, MaxPGLsLimit+1); err == nil {
-		t.Error("PGLsByState accepted a limit over the maximum")
-	}
-	if _, err := OSDOKToStop(nil, 0); err == nil {
-		t.Error("OSDOKToStop without ids accepted")
-	}
-	if _, err := OSDOKToStop([]int32{-1}, 0); err == nil {
-		t.Error("OSDOKToStop accepted a negative id")
-	}
-	if _, err := OSDSafeToDestroy(make([]int32, MaxQueryOSDs+1)); err == nil {
-		t.Error("OSDSafeToDestroy accepted too many ids")
 	}
 }
 
@@ -183,13 +143,13 @@ func TestCapabilityPrefixes(t *testing.T) {
 	}{
 		CmdStatus: {"status", ServiceMon}, CmdHealthDetail: {"health", ServiceMon}, CmdOSDDump: {"osd dump", ServiceMon},
 		CmdOSDCrushDump: {"osd crush dump", ServiceMon}, CmdOSDTree: {"osd tree", ServiceMon}, CmdOSDDFTree: {"osd df", ServiceMgr},
-		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPGLs: {"pg ls", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
+		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
 		CmdDFDetail: {"df", ServiceMgr}, CmdPoolStats: {"osd pool stats", ServiceMgr},
 		CmdECProfileLs: {"osd erasure-code-profile ls", ServiceMon}, CmdECProfileGet: {"osd erasure-code-profile get", ServiceMon},
 		CmdAutoscaleStatus: {"osd pool autoscale-status", ServiceMgr}, CmdBalancerStatus: {"balancer status", ServiceMgr},
 		CmdProgress: {"progress json", ServiceMgr}, CmdConfigDump: {"config dump", ServiceMon}, CmdOSDMetadata: {"osd metadata", ServiceMon},
 		CmdMonDump: {"mon dump", ServiceMon}, CmdMgrDump: {"mgr dump", ServiceMon}, CmdFSDump: {"fs dump", ServiceMon},
-		CmdVersions: {"versions", ServiceMon}, CmdOSDOKToStop: {"osd ok-to-stop", ServiceMgr}, CmdOSDSafeToDestroy: {"osd safe-to-destroy", ServiceMgr},
+		CmdVersions: {"versions", ServiceMon},
 		CmdDeviceLs: {"device ls", ServiceMgr}, CmdCrashLs: {"crash ls", ServiceMgr},
 	}
 	for _, s := range Table() {

@@ -30,12 +30,15 @@ type PGMove struct {
 }
 
 // PGShortfall is a PG whose target set (up set in the second snapshot)
-// holds fewer distinct OSDs than a threshold (size or min_size of the pool
+// holds fewer copies or chunks than a threshold (size or min_size of the pool
 // in the second snapshot).
 type PGShortfall struct {
-	PG     PGID
-	Before int // distinct OSDs in the acting set of the first snapshot
-	After  int // distinct OSDs in the up set of the second snapshot
+	PG PGID
+	// Before and After count copies (distinct OSDs, replicated) or chunks
+	// (positions with an OSD, erasure-coded) in the acting set of the first
+	// snapshot and the up set of the second.
+	Before int
+	After  int
 	// Newly: the PG met the threshold in the first snapshot.
 	Newly bool
 }
@@ -207,6 +210,17 @@ func countReal(l []int32) int {
 	return n
 }
 
+// countHolders counts what a set holds: for erasure-coded pools every
+// position is a different chunk, so positions with an OSD are counted (an
+// OSD may hold two positions); for replicated pools an OSD repeated in the
+// set is one copy.
+func countHolders(l []int32, erasure bool) int {
+	if erasure {
+		return countReal(l)
+	}
+	return countDistinct(l)
+}
+
 // countDistinct counts the distinct OSDs of a set (holes excluded). Sets
 // are short; a quadratic scan avoids allocation.
 func countDistinct(l []int32) int {
@@ -321,7 +335,7 @@ func comparePool(ctx context.Context, a, b *Snapshot, id int64, sizes map[PGID]u
 			pc.ShardsMoved += moved
 			pc.Moved = append(pc.Moved, mv)
 		}
-		nb, na := countDistinct(source), countDistinct(target)
+		nb, na := countHolders(source, erasure), countHolders(target, erasure)
 		if na < pb.size {
 			pc.BelowSize = append(pc.BelowSize, PGShortfall{PG: pg, Before: nb, After: na, Newly: nb >= pa.size})
 		}

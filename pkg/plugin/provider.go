@@ -252,6 +252,9 @@ func (p *provider) onStart(ctx context.Context, conn types.Connection, s *sessio
 	p.sessions.set(conn.ID, s)
 	p.mu.Unlock()
 	s.started.Store(true)
+	if s.acc != nil {
+		p.accesses.markLive(s.spec.ID, s.acc)
+	}
 	cephLog().Infow(ctx, "ceph connected", "connection_id", conn.ID, "release", snap.Release.Name)
 	return nil
 }

@@ -180,18 +180,6 @@
    "source": "recorded by cmd/ceph-record 2026-12-27T17:18:56Z, redacted",
    "unconfirmed": []
   },
-  "osd ok-to-stop": {
-   "edited": [
-    "fsid replaced",
-    "IP addresses mapped to 198.18.0.0/15 and 2001:db8::/32",
-    "host names mapped to host-N",
-    "device ids mapped to device-N",
-    "config values other than numbers and booleans replaced",
-    "crash details reduced to id, time, entity, archived"
-   ],
-   "source": "recorded by cmd/ceph-record 2026-12-27T17:18:56Z, redacted",
-   "unconfirmed": []
-  },
   "osd pool autoscale-status": {
    "edited": [
     "fsid replaced",
@@ -228,18 +216,6 @@
    "source": "recorded by cmd/ceph-record 2026-12-27T17:18:56Z, redacted",
    "unconfirmed": []
   },
-  "osd safe-to-destroy": {
-   "edited": [
-    "fsid replaced",
-    "IP addresses mapped to 198.18.0.0/15 and 2001:db8::/32",
-    "host names mapped to host-N",
-    "device ids mapped to device-N",
-    "config values other than numbers and booleans replaced",
-    "crash details reduced to id, time, entity, archived"
-   ],
-   "source": "recorded by cmd/ceph-record 2026-12-27T17:18:56Z, redacted",
-   "unconfirmed": []
-  },
   "osd tree": {
    "edited": [
     "fsid replaced",
@@ -253,18 +229,6 @@
    "unconfirmed": []
   },
   "pg dump pgs_brief": {
-   "edited": [
-    "fsid replaced",
-    "IP addresses mapped to 198.18.0.0/15 and 2001:db8::/32",
-    "host names mapped to host-N",
-    "device ids mapped to device-N",
-    "config values other than numbers and booleans replaced",
-    "crash details reduced to id, time, entity, archived"
-   ],
-   "source": "recorded by cmd/ceph-record 2026-12-27T17:18:56Z, redacted",
-   "unconfirmed": []
-  },
-  "pg ls": {
    "edited": [
     "fsid replaced",
     "IP addresses mapped to 198.18.0.0/15 and 2001:db8::/32",

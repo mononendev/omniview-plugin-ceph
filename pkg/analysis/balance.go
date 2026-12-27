@@ -185,13 +185,8 @@ func osdReasons(snap *cluster.Snapshot, o *cluster.OSD, cb ClassBalance, density
 				Evidence: []string{fmt.Sprintf("crush weight %.4f", *o.CrushWeight), fmt.Sprintf("class median %.1f PGs per weight unit", density)}})
 		}
 	}
-	if o.CrushWeight != nil && o.KB != nil && *o.KB > 0 {
-		sizeTiB := float64(*o.KB) / (1 << 30)
-		if d := *o.CrushWeight/sizeTiB - 1; math.Abs(d) > 0.1 {
-			out = append(out, Reason{Code: "crush_weight",
-				Text:     fmt.Sprintf("CRUSH weight %.3f for a %.3f TiB device: it receives a share that does not match its size", *o.CrushWeight, sizeTiB),
-				Evidence: []string{fmt.Sprintf("crush_weight %.4f", *o.CrushWeight), fmt.Sprintf("size %.4f TiB", sizeTiB)}})
-		}
+	if r, ok := crushWeightReason(o); ok {
+		out = append(out, r)
 	}
 	if o.Reweight != nil && *o.Reweight < 1 {
 		out = append(out, Reason{Code: "reweight",
@@ -207,6 +202,31 @@ func osdReasons(snap *cluster.Snapshot, o *cluster.OSD, cb ClassBalance, density
 		}
 	}
 	return out
+}
+
+// crushWeightReason says that the CRUSH weight of an OSD does not match the size of its data device. The size is
+// bluestore_bdev_size of the metadata; without it, the size that osd df reports, which counts a dedicated DB device
+// too, so that an OSD with one is not judged.
+func crushWeightReason(o *cluster.OSD) (Reason, bool) {
+	if o.CrushWeight == nil {
+		return Reason{}, false
+	}
+	var size float64 // bytes
+	switch {
+	case o.BdevBytes != nil && *o.BdevBytes > 0:
+		size = float64(*o.BdevBytes)
+	case o.KB != nil && *o.KB > 0 && (o.DedicatedDB == nil || !*o.DedicatedDB):
+		size = float64(*o.KB) * 1024
+	default:
+		return Reason{}, false
+	}
+	sizeTiB := size / (1 << 40)
+	if d := *o.CrushWeight/sizeTiB - 1; math.Abs(d) <= 0.1 {
+		return Reason{}, false
+	}
+	return Reason{Code: "crush_weight",
+		Text:     fmt.Sprintf("CRUSH weight %.3f for a %.3f TiB data device: it receives a share that does not match its size", *o.CrushWeight, sizeTiB),
+		Evidence: []string{fmt.Sprintf("crush_weight %.4f", *o.CrushWeight), fmt.Sprintf("data device %.4f TiB", sizeTiB)}}, true
 }
 
 func clusterBalanceReasons(snap *cluster.Snapshot) []Reason {

@@ -45,7 +45,7 @@ var severityRank = map[string]int{"error": 0, "warning": 1, "info": 2}
 
 // codeRank orders checks of equal severity by data at risk.
 var codeRank = map[string]int{
-	"PG_DAMAGED": 0, "OSD_SCRUB_ERRORS": 1, "OBJECT_UNFOUND": 2, "PG_AVAILABILITY": 3, "OSD_FULL": 4,
+	"CLIENT_IO_PAUSED": -1, "PG_DAMAGED": 0, "OSD_SCRUB_ERRORS": 1, "OBJECT_UNFOUND": 2, "PG_AVAILABILITY": 3, "OSD_FULL": 4,
 	"POOL_FULL": 5, "OSD_HOST_DOWN": 6, "OSD_DOWN": 7, "PG_DEGRADED": 8, "MON_DOWN": 9, "OSD_BACKFILLFULL": 10,
 	"OSD_NEARFULL": 11, "POOL_NEARFULL": 12, "SLOW_OPS": 13,
 }
@@ -113,10 +113,76 @@ func shellWord(s string) (string, bool) {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'", true
 }
 
-// unsetFlags are cluster flags an administrator usually clears after
-// maintenance.
+// unsetFlags are cluster flags, as `osd dump` names them, that an
+// administrator usually clears after maintenance. `ceph osd set pause` sets
+// pauserd and pausewr; `ceph osd unset pause` clears both.
 var unsetFlags = []string{"noout", "noin", "nodown", "noup", "norebalance", "nobackfill", "norecover", "noscrub",
-	"nodeep-scrub", "pause", "notieragent", "noautoscale"}
+	"nodeep-scrub", "pauserd", "pausewr", "nosnaptrim", "notieragent", "noautoscale"}
+
+// unsetCommand is the command that clears a flag of unsetFlags.
+func unsetCommand(flag string) string {
+	if flag == "pauserd" || flag == "pausewr" {
+		return "ceph osd unset pause"
+	}
+	return "ceph osd unset " + flag
+}
+
+// ClientIOStopped says what the pause flags stop, "" when neither is set.
+func ClientIOStopped(flags []string) string {
+	rd, wr := slices.Contains(flags, "pauserd"), slices.Contains(flags, "pausewr")
+	switch {
+	case rd && wr:
+		return "no pool serves I/O now: the pauserd and pausewr flags stop every client read and write"
+	case rd:
+		return "no pool serves reads now: the pauserd flag stops every client read"
+	case wr:
+		return "no pool serves writes now: the pausewr flag stops every client write"
+	}
+	return ""
+}
+
+// flagActions are the actions that the flags and pools of the snapshot need whatever the health checks say: Ceph
+// does not raise its own check for them, or the check can be off or muted.
+func flagActions(snap *cluster.Snapshot) []Action {
+	var out []Action
+	if stopped := ClientIOStopped(snap.Flags); stopped != "" {
+		title := "Client I/O is stopped"
+		switch {
+		case !slices.Contains(snap.Flags, "pausewr"):
+			title = "Client reads are stopped"
+		case !slices.Contains(snap.Flags, "pauserd"):
+			title = "Client writes are stopped"
+		}
+		out = append(out, Action{ID: "CLIENT_IO_PAUSED", Severity: "error", Title: title, Reason: stopped,
+			Evidence: []string{}, Commands: []string{"ceph osd unset pause"}, Subjects: []string{}})
+	}
+	warned := snap.Health != nil && slices.ContainsFunc(snap.Health.Checks, func(c cluster.HealthCheck) bool {
+		return c.Code == "POOL_NO_REDUNDANCY" && !c.Muted
+	})
+	if !warned {
+		a := Action{ID: "POOL_SIZE_ONE", Severity: "warning", Title: "Pools keep one copy of their data",
+			Reason:   "a pool with one copy (size 1, or erasure coding with m = 0) loses data when any one of its OSDs fails",
+			Evidence: []string{}, Commands: []string{}, Subjects: []string{}}
+		b := actionBuilder{&a}
+		for _, p := range snap.Pools {
+			if (p.Type != "erasure" && p.Size == 1) || (p.Type == "erasure" && p.M != nil && *p.M == 0) {
+				name, ok := shellWord(p.Name)
+				b.evidence(fmt.Sprintf("pool %s: %s, size %d", p.Name, p.Type, p.Size))
+				b.subject("pool:" + p.Name)
+				if ok && p.Type != "erasure" && len(a.Commands) == 0 {
+					a.Commands = append(a.Commands, "ceph osd pool set "+name+" size 3   # needs room for 3 copies")
+				}
+			}
+		}
+		if len(a.Subjects) > 0 {
+			if len(a.Subjects) == 1 {
+				a.Title = "A pool keeps one copy of its data"
+			}
+			out = append(out, a)
+		}
+	}
+	return out
+}
 
 // NextActions builds the next actions from the health checks of the
 // snapshot and the analysis results (rep may be partial; nil fields are
@@ -137,6 +203,7 @@ func NextActions(snap *cluster.Snapshot, rep *Report) []Action {
 			out = append(out, a)
 		}
 	}
+	out = append(out, flagActions(snap)...)
 	if rep != nil {
 		out = append(out, analysisActions(snap, rep)...)
 	}
@@ -299,7 +366,9 @@ func explainCheck(snap *cluster.Snapshot, rep *Report, osds map[int32]*cluster.O
 		for _, f := range snap.Flags {
 			if slices.Contains(unsetFlags, f) {
 				b.evidence(f + " is set")
-				a.Commands = append(a.Commands, "ceph osd unset "+f)
+				if cmd := unsetCommand(f); !slices.Contains(a.Commands, cmd) {
+					a.Commands = append(a.Commands, cmd)
+				}
 			}
 		}
 	case "SLOW_OPS", "BLUESTORE_SLOW_OP_ALERT":

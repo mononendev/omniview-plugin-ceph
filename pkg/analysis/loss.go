@@ -148,16 +148,18 @@ type MarkOut struct {
 
 // LossReport is the result of SimulateLoss.
 type LossReport struct {
-	Data    cluster.Freshness `json:"data"`
-	FSID    string            `json:"fsid"`
-	Seq     uint64            `json:"seq"`
-	Mode    LossMode          `json:"mode"`
-	Check   *PlacementCheck   `json:"check"`
-	Targets []LossTarget      `json:"targets"`
-	OSDs    int               `json:"osds"`         // distinct OSDs lost
-	Down    int               `json:"already_down"` // of which are down now
-	Verdict Verdict           `json:"verdict"`      // the worst of the pools
-	Pools   []PoolLoss        `json:"pools"`
+	Data cluster.Freshness `json:"data"`
+	// IOStopped says that the pause flags stop client I/O now, before any loss.
+	IOStopped string          `json:"io_stopped,omitempty"`
+	FSID      string          `json:"fsid"`
+	Seq       uint64          `json:"seq"`
+	Mode      LossMode        `json:"mode"`
+	Check     *PlacementCheck `json:"check"`
+	Targets   []LossTarget    `json:"targets"`
+	OSDs      int             `json:"osds"`         // distinct OSDs lost
+	Down      int             `json:"already_down"` // of which are down now
+	Verdict   Verdict         `json:"verdict"`      // the worst of the pools
+	Pools     []PoolLoss      `json:"pools"`
 	// Recovery is present only when the disks are lost.
 	Recovery *LossRecovery `json:"recovery,omitempty"`
 }
@@ -251,7 +253,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	if err != nil {
 		return nil, err
 	}
-	out := &LossReport{Data: snap.Freshness(capacityParts...), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
+	out := &LossReport{Data: snap.Freshness(capacityParts...), IOStopped: ClientIOStopped(snap.Flags), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
 		Verdict: Survives, Pools: []PoolLoss{}}
 	reliability := Unverified
 	if check != nil {
@@ -549,7 +551,8 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 				}
 			}
 		}
-		if live(n.Up) < p.Size {
+		short := live(n.Up) < p.Size
+		if short {
 			rp.short++
 			if len(rp.shortExamples) < MaxExamples {
 				rp.shortExamples = append(rp.shortExamples, m.PG.String())
@@ -574,8 +577,10 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 			gain[o]++
 			rp.receives[o] = true
 		}
+		// A copy or chunk that moved away is deleted only when the PG is clean again; a PG that stays short never
+		// is, and its OSDs keep what they held as well.
 		for pos, o := range old {
-			if o != placement.NoOSD && !a.gone[o] && !holds(n.Up, pos, o, erasure) {
+			if !short && o != placement.NoOSD && !a.gone[o] && !holds(n.Up, pos, o, erasure) {
 				gain[o]--
 			}
 		}

@@ -33,7 +33,7 @@ import (
 //	                                                     --
 //	WorstCaseCommandsPerMinute                           82
 //
-// On-demand queries (ok-to-stop, safe-to-destroy, pg ls) come on top.
+// Nothing else runs: there are no on-demand queries.
 const (
 	minGap     = 30 * time.Second
 	maxGap     = 10 * time.Minute
@@ -109,26 +109,31 @@ type state struct {
 	confirmedPlace *placement.Snapshot
 	confirmedPGs   *cephcmd.PGBriefReport
 
-	usage     *cephcmd.OSDDFReport
-	pgs       *cephcmd.PGBriefReport
-	pgsEpoch  uint32
-	df        *cephcmd.DFReport
-	poolIO    []cephcmd.PoolIO
-	autoscale []cephcmd.AutoscaleRow
-	balancer  *cephcmd.BalancerReport
-	progress  *cephcmd.ProgressReport
-	config    []cephcmd.ConfigEntry
-	meta      []cephcmd.OSDMeta
-	mons      *cephcmd.MonDumpReport
-	mgrs      *cephcmd.MgrDumpReport
-	fs        *cephcmd.FSDumpReport
-	versions  *cephcmd.VersionsReport
-	devices   []cephcmd.Device
-	crashes   []cephcmd.Crash
+	usage    *cephcmd.OSDDFReport
+	pgs      *cephcmd.PGBriefReport
+	pgsEpoch uint32
+	// pgsUnconfirmed: the last PG read is the first at a new epoch.
+	pgsUnconfirmed bool
+	df             *cephcmd.DFReport
+	poolIO         []cephcmd.PoolIO
+	autoscale      []cephcmd.AutoscaleRow
+	balancer       *cephcmd.BalancerReport
+	progress       *cephcmd.ProgressReport
+	config         []cephcmd.ConfigEntry
+	meta           []cephcmd.OSDMeta
+	mons           *cephcmd.MonDumpReport
+	mgrs           *cephcmd.MgrDumpReport
+	fs             *cephcmd.FSDumpReport
+	versions       *cephcmd.VersionsReport
+	devices        []cephcmd.Device
+	crashes        []cephcmd.Crash
 
 	// interval is the status cadence: values that change all the time are
 	// current while they are less than one interval older than a change.
 	interval time.Duration
+	// statusLimit is the age of the last good status up to which it proves
+	// a part current: the longest regular gap between two status reads.
+	statusLimit time.Duration
 	// seen holds the versions of the newest status and when status first
 	// reported each of them.
 	seen versions
@@ -141,7 +146,7 @@ type state struct {
 
 // seenMarks hold one mark for each version that status reports.
 type seenMarks[T any] struct {
-	epoch, healthCodes, healthText, pgStates, progress, mgr, mon, fs T
+	epoch, healthCodes, healthText, checkCodes, pgStates, progress, mgr, mon, fs T
 }
 
 // see records the versions of a new status read at now. c.mu must be held.
@@ -158,6 +163,7 @@ func (s *state) see(now time.Time) {
 	mark(v.epoch != s.seen.epoch, &in.epoch, &at.epoch)
 	mark(v.healthCodes != s.seen.healthCodes, &in.healthCodes, &at.healthCodes)
 	mark(v.health != s.seen.health, &in.healthText, &at.healthText)
+	mark(v.checkCodes != s.seen.checkCodes, &in.checkCodes, &at.checkCodes)
 	mark(v.pgStates != s.seen.pgStates, &in.pgStates, &at.pgStates)
 	mark(v.progress != s.seen.progress, &in.progress, &at.progress)
 	mark(v.mgr != s.seen.mgr, &in.mgr, &at.mgr)
@@ -380,9 +386,19 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		return wrong
 	}
 	hadManager := st.manager()
+	recovered := st.conn.State != ConnOK
 	st.status = status
 	st.see(now)
 	st.conn = Connection{State: ConnOK}
+	if recovered {
+		// What failed or was slow while the connection was bad says nothing about the cluster: read every part again
+		// as soon as the pass reaches it.
+		for p, ps := range st.parts {
+			if p != PartStatus && ps.State != StateDenied && ps.State != StateUnsupported {
+				ps.notBefore, ps.changeAt, ps.failures = time.Time{}, time.Time{}, 0
+			}
+		}
+	}
 	c.ok(PartStatus, now, 0, 0)
 	switch {
 	case !st.manager() && st.mgrSince.IsZero():
@@ -569,7 +585,9 @@ type versions struct {
 	// healthCodes are the status and the checks without their texts, which
 	// carry numbers that change all the time.
 	healthCodes, health, pgStates, progress, mgr string
-	monEpoch, fsEpoch                            uint64
+	// checkCodes are the codes of the health checks only.
+	checkCodes        string
+	monEpoch, fsEpoch uint64
 }
 
 // reported returns the versions of the newest status (zero without one).
@@ -581,6 +599,9 @@ func (s *state) reported() (v versions) {
 	v.epoch = r.OSDMap.Epoch
 	v.health = healthFingerprint(r.Health)
 	v.healthCodes = healthCodes(r.Health)
+	for _, c := range r.Health.Checks {
+		v.checkCodes += c.Code + "|"
+	}
 	v.pgStates = pgStatesFingerprint(r.PGMap.PGsByState)
 	v.progress = progressFingerprint(r.ProgressEvents)
 	v.mgr = mgrFingerprint(r.MgrMap)
@@ -601,7 +622,7 @@ func (s *state) reported() (v versions) {
 // the epoch, which is never taken by age: the OSD map and the PGs follow it.
 func (s *state) changed(p Part) bool {
 	ps := s.parts[p]
-	if s.status == nil || s.parts[PartStatus].State != StateOK || !ps.HasData() {
+	if s.status == nil || !ps.HasData() {
 		return false
 	}
 	// before: the read started before the status that first reported the version.
@@ -626,6 +647,15 @@ func (s *state) changed(p Part) bool {
 		return before(in.mgr)
 	case PartFS:
 		return before(in.fs)
+	case PartAutoscale, PartBalancer, PartMetadata:
+		// Pools, their settings, upmaps and OSDs change the OSD map epoch.
+		return aged(in.epoch, at.epoch)
+	case PartVersions:
+		// A daemon that restarts with another version changes its map.
+		return aged(in.epoch, at.epoch) || before(in.mon) || before(in.mgr)
+	case PartDevices, PartCrashes:
+		// A new crash or device warning raises a health check.
+		return before(in.checkCodes)
 	}
 	return false
 }
@@ -640,7 +670,7 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 	}
 	switch p {
 	case PartVersions:
-		return simple(opts.SlowInterval, false, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.Versions(), func(v *cephcmd.VersionsReport) { st.versions = v })
 		})
 	case PartHealth:
@@ -650,8 +680,10 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 	case PartOSDMap:
 		return simple(opts.SlowInterval, st.changed(p), c.readOSDMap)
 	case PartPGs:
-		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
+		// A first read at a new epoch is read once more, in case the manager was behind.
+		return simple(opts.SlowInterval, st.changed(p) || st.pgsUnconfirmed, func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.PGDumpBrief(), func(v *cephcmd.PGBriefReport) {
+				st.pgsUnconfirmed = st.pgs != nil && st.pgsEpoch != epoch
 				st.pgs, st.pgsEpoch = v, epoch
 			})
 		})
@@ -684,15 +716,15 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 			return readOne(c, ctx, rel, p, cephcmd.FSDump(), func(v *cephcmd.FSDumpReport) { st.fs = v })
 		})
 	case PartAutoscale:
-		return simple(opts.SlowInterval, false, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.AutoscaleStatus(), func(v []cephcmd.AutoscaleRow) { st.autoscale = v })
 		})
 	case PartBalancer:
-		return simple(opts.SlowInterval, false, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.BalancerStatus(), func(v *cephcmd.BalancerReport) { st.balancer = v })
 		})
 	case PartMetadata:
-		return simple(opts.SlowInterval, false, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.OSDMetadata(), func(v []cephcmd.OSDMeta) { st.meta = v })
 		})
 	case PartConfig:
@@ -700,11 +732,11 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 			return readOne(c, ctx, rel, p, cephcmd.ConfigDump(), func(v []cephcmd.ConfigEntry) { st.config = v })
 		})
 	case PartDevices:
-		return simple(opts.SlowInterval, false, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.DeviceLs(), func(v []cephcmd.Device) { st.devices = v })
 		})
 	case PartCrashes:
-		return simple(opts.SlowInterval, false, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.CrashLs(), func(v []cephcmd.Crash) { st.crashes = v })
 		})
 	}
@@ -939,4 +971,16 @@ func mgrFingerprint(m *cephcmd.StatusMgrMap) string {
 	}
 	b.WriteString(strings.Join(m.Modules, ","))
 	return b.String()
+}
+
+// StatusLimit is how old the last good `status` may be for a snapshot to
+// show any part as ok: the status lane starts a read at most 1.2 × interval
+// after the last (the jitter), and the read takes at most the timeout of the
+// status command. So a state that the cluster changed is shown as ok for at
+// most StatusLimit, when the change is in a version that status reports
+// (an OSD map epoch, a health check), or one interval more for values that
+// change all the time (PG counts, health texts, usage).
+func StatusLimit(interval time.Duration) time.Duration {
+	spec, _ := cephcmd.Lookup(cephcmd.CmdStatus)
+	return interval*6/5 + spec.Timeout
 }

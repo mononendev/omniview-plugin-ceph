@@ -515,9 +515,6 @@ func TestWatchAndClose(t *testing.T) {
 	if _, err := c.Snapshot(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("snapshot after close: %v", err)
 	}
-	if _, err := c.OKToStop(context.Background(), []int32{1}, 0); !errors.Is(err, ErrClosed) {
-		t.Fatalf("command after close: %v", err)
-	}
 }
 
 // TestDeterministic: equal inputs give equal records.

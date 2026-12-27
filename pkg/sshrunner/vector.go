@@ -3,7 +3,6 @@ package sshrunner
 import (
 	"regexp"
 	"slices"
-	"strconv"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 )
@@ -38,46 +37,9 @@ func validParams(name cephcmd.Name, rest []string) bool {
 	switch name {
 	case cephcmd.CmdOSDTree:
 		return len(rest) == 0 || (len(rest) == 1 && number.MatchString(rest[0]))
-	case cephcmd.CmdPGLs:
-		if len(rest) < 1 || len(rest) > 8 {
-			return false
-		}
-		states := cephcmd.PGStates()
-		for i, a := range rest {
-			if !slices.Contains(states, cephcmd.PGState(a)) || slices.Contains(rest[:i], a) {
-				return false
-			}
-		}
-		return true
 	case cephcmd.CmdECProfileGet:
 		return len(rest) == 1 && profileName.MatchString(rest[0])
-	case cephcmd.CmdOSDOKToStop, cephcmd.CmdOSDSafeToDestroy:
-		return validOSDList(rest, name == cephcmd.CmdOSDOKToStop)
 	default:
 		return len(rest) == 0
 	}
-}
-
-// validOSDList is the ids the constructors write (sorted, without repeats, each below 1<<22), then for ok-to-stop
-// optionally `--max N`.
-func validOSDList(rest []string, allowMax bool) bool {
-	if allowMax && len(rest) >= 2 && rest[len(rest)-2] == "--max" {
-		n, err := strconv.Atoi(rest[len(rest)-1])
-		if err != nil || !number.MatchString(rest[len(rest)-1]) || n < 1 || n > cephcmd.MaxQueryOSDs {
-			return false
-		}
-		rest = rest[:len(rest)-2]
-	}
-	if len(rest) < 1 || len(rest) > cephcmd.MaxQueryOSDs {
-		return false
-	}
-	prev := -1
-	for _, a := range rest {
-		id, err := strconv.Atoi(a)
-		if err != nil || !number.MatchString(a) || id <= prev || id >= 1<<22 {
-			return false
-		}
-		prev = id
-	}
-	return true
 }

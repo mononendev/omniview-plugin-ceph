@@ -149,12 +149,11 @@ func KindOf(err error) Kind {
 	return KindFailed
 }
 
-// errno values the ceph CLI uses as exit codes (Linux).
+// errno values the ceph CLI uses as exit codes (Linux). EPERM and EACCES
+// are not among them: those exits count only with the words of ceph.
 const (
-	ePERM       = 1
 	eNOENT      = 2
 	eAGAIN      = 11
-	eACCES      = 13
 	eBUSY       = 16
 	eINVAL      = 22
 	eNOTSUP     = 95
@@ -162,7 +161,14 @@ const (
 	eCONNREFUSE = 111
 )
 
-// classify maps a non-zero exit and its standard error to a Kind.
+// reRefused is how ceph says that the cephx user may not run a command:
+// "Error EACCES: ..." or "Error EPERM: ...".
+var reRefused = regexp.MustCompile(`\berror (eacces|eperm)\b`)
+
+// classify maps a non-zero exit and its standard error to a Kind. A refusal
+// (KindDenied) needs the words of ceph: the exit code 1 is also what any
+// other failure gives (a tool that refuses an option, a Python traceback),
+// and a shell's "Permission denied" is about a file, not cephx.
 func classify(exit int, stderr []byte) Kind {
 	s := strings.ToLower(string(stderr))
 	// Connection setup failures carry the errno in the text; the exit code
@@ -180,8 +186,7 @@ func classify(exit int, stderr []byte) Kind {
 		strings.Contains(s, "invalid command"), strings.Contains(s, "is not enabled"),
 		strings.Contains(s, "not supported"), strings.Contains(s, "enotsup"), strings.Contains(s, "eopnotsupp"):
 		return KindUnsupported
-	case strings.Contains(s, "eacces"), strings.Contains(s, "eperm"), strings.Contains(s, "access denied"),
-		strings.Contains(s, "permission denied"):
+	case reRefused.MatchString(s):
 		return KindDenied
 	case strings.Contains(s, "etimedout"), strings.Contains(s, "timed out"), strings.Contains(s, "eagain"),
 		strings.Contains(s, "no quorum"):
@@ -192,8 +197,6 @@ func classify(exit int, stderr []byte) Kind {
 	switch exit {
 	case eNOENT:
 		return KindNotFound
-	case eACCES, ePERM:
-		return KindDenied
 	case eAGAIN, eTIMEDOUT, eCONNREFUSE:
 		return KindUnavailable
 	case eINVAL, eNOTSUP:

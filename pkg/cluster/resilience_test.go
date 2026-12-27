@@ -235,7 +235,7 @@ func TestAtMostOneBigRead(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 3 {
 		wg.Go(func() { _, _ = c.Snapshot(ctx) })
-		wg.Go(func() { _, _ = c.OKToStop(ctx, []int32{0}, 0) })
+		wg.Go(func() { _, _ = c.Snapshot(ctx) })
 	}
 	wg.Wait()
 	time.Sleep(100 * time.Millisecond)
