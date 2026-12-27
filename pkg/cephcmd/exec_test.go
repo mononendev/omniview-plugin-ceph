@@ -1,0 +1,154 @@
+package cephcmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fakeRunner struct {
+	out   Output
+	err   error
+	block bool
+	argv  []string
+	lim   Limits
+}
+
+func (f *fakeRunner) Run(ctx context.Context, argv []string, l Limits) (Output, error) {
+	f.argv, f.lim = argv, l
+	if f.block {
+		<-ctx.Done()
+		return Output{}, fmt.Errorf("killed: %w", ctx.Err())
+	}
+	return f.out, f.err
+}
+
+func (f *fakeRunner) Close() error { return nil }
+
+func TestClassify(t *testing.T) {
+	cases := []struct {
+		exit   int
+		stderr string
+		want   Kind
+	}{
+		{13, "Error EACCES: access denied: does your client key have mgr caps?", KindDenied},
+		{1, "[errno 13] RADOS permission denied (error connecting to the cluster)", KindDenied},
+		{1, "[errno 110] RADOS timed out (error connecting to the cluster)", KindUnavailable},
+		{110, "", KindUnavailable},
+		{2, "Error ENOENT: unrecognized erasure code profile 'x'", KindNotFound},
+		{22, "no valid command found; 10 closest matches:", KindUnsupported},
+		{95, "Error EOPNOTSUPP: Module 'progress' is not enabled", KindUnsupported},
+		{2, "Error ENOENT: Module not found", KindNotFound},
+		{1, "Error EPERM: something", KindDenied},
+		{11, "", KindUnavailable},
+		{5, "weird", KindFailed},
+	}
+	for _, c := range cases {
+		if got := classify(c.exit, []byte(c.stderr)); got != c.want {
+			t.Errorf("classify(%d, %q) = %v, want %v", c.exit, c.stderr, got, c.want)
+		}
+	}
+}
+
+func TestSanitizeRemovesSecrets(t *testing.T) {
+	in := "\n  auth: key = AQBjb3JyZWN0aG9yc2ViYXR0ZXJ5c3RhcGxlMTIzNA== keyring=/etc/ceph/ceph.client.admin.keyring secret: hunter2\nsecond line"
+	got := sanitize([]byte(in))
+	for _, leak := range []string{"AQBjb3Jy", "ceph.client.admin.keyring", "hunter2", "second line"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("sanitize kept %q: %q", leak, got)
+		}
+	}
+	long := sanitize([]byte(strings.Repeat("é", 500)))
+	if len(long) > maxDetail+len("…") {
+		t.Errorf("not bounded: %d bytes", len(long))
+	}
+	if !strings.HasSuffix(long, "…") {
+		t.Errorf("not marked as cut: %q", long[len(long)-8:])
+	}
+}
+
+func TestExecErrors(t *testing.T) {
+	ctx := context.Background()
+	cmd := Status()
+
+	r := &fakeRunner{err: fmt.Errorf("ssh: %w", ErrTransport)}
+	_, _, err := Run(ctx, r, 0, cmd)
+	if KindOf(err) != KindTransport || !errors.Is(err, ErrTransport) {
+		t.Errorf("transport: %v", err)
+	}
+	if r.lim.MaxBytes != cmd.Spec().MaxBytes || r.lim.Timeout != cmd.Spec().Timeout {
+		t.Errorf("limits not passed: %+v", r.lim)
+	}
+
+	r = &fakeRunner{err: ErrOutputTooLarge}
+	if _, _, err = Run(ctx, r, 0, cmd); KindOf(err) != KindTooLarge {
+		t.Errorf("too large: %v", err)
+	}
+
+	r = &fakeRunner{out: Output{Stdout: make([]byte, cmd.Spec().MaxBytes+1)}}
+	if _, _, err = Run(ctx, r, 0, cmd); KindOf(err) != KindTooLarge {
+		t.Errorf("runner ignored the limit, Exec must still refuse: %v", err)
+	}
+
+	r = &fakeRunner{out: Output{ExitCode: 13, Stderr: []byte("Error EACCES: access denied")}}
+	_, _, err = Run(ctx, r, 0, cmd)
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindDenied || e.ExitCode != 13 || e.Command != CmdStatus || !errors.Is(err, ErrDenied) {
+		t.Errorf("denied: %#v", err)
+	}
+
+	if _, _, err = Run(ctx, r, Release(17), cmd); KindOf(err) != KindUnsupported {
+		t.Errorf("old release: %v", err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err = Run(cctx, &fakeRunner{}, 0, cmd); KindOf(err) != KindCanceled {
+		t.Errorf("canceled: %v", err)
+	}
+}
+
+func TestExecTimeout(t *testing.T) {
+	saved := table
+	table = append([]Spec(nil), table...)
+	for i := range table {
+		table[i].Timeout = 30 * time.Millisecond
+	}
+	defer func() { table = saved }()
+	start := time.Now()
+	_, _, err := Run(context.Background(), &fakeRunner{block: true}, 0, Status())
+	if KindOf(err) != KindUnavailable || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("slow command: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("timeout took %v", d)
+	}
+	// The caller's own deadline is a cancellation, not a cluster fault.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	for i := range table {
+		table[i].Timeout = time.Minute
+	}
+	if _, _, err := Run(ctx, &fakeRunner{block: true}, 0, Status()); KindOf(err) != KindCanceled {
+		t.Fatalf("caller deadline: %v", err)
+	}
+}
+
+func TestOKToStopAcceptsEBUSY(t *testing.T) {
+	c, _ := OSDOKToStop([]int32{1}, 0)
+	r := &fakeRunner{out: Output{ExitCode: 16, Stdout: []byte(`{"ok_to_stop":false,"osds":[1],"num_ok_pgs":0,"num_not_ok_pgs":3,"bad_become_inactive":["1.0"]}`)}}
+	v, _, err := Run(context.Background(), r, 0, c)
+	if err != nil || v.OK || len(v.BadBecomeInactive) != 1 {
+		t.Fatalf("%+v %v", v, err)
+	}
+	r.out = Output{ExitCode: 16, Stderr: []byte("Error EBUSY: unsafe")}
+	if _, _, err := Run(context.Background(), r, 0, c); err == nil {
+		t.Fatal("empty EBUSY output decoded")
+	}
+	if _, _, err := Run(context.Background(), r, 0, Status()); KindOf(err) != KindFailed {
+		t.Fatalf("EBUSY for status must fail: %v", err)
+	}
+}

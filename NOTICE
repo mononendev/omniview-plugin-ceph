@@ -1,0 +1,19 @@
+Omniview Ceph plugin
+Copyright 2026 mononendev
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE),
+with the following exception.
+
+pkg/placement/lltable
+  The file pkg/placement/lltable/ln_ll_table.json holds 256 integer constants
+  (the "LL" table of the CRUSH fixed-point logarithm). The constants have no
+  closed formula. They were extracted, unchanged, from the read-only data of the
+  official Ceph library libceph-common.so.2 (byte-identical in Ceph 18.2.8,
+  19.2.8 and 20.2.6). Ceph is distributed under the GNU Lesser General Public
+  License, version 2.1. This data, and only this data, is therefore treated as
+  covered by the LGPL-2.1; see pkg/placement/lltable/LICENSE and
+  pkg/placement/lltable/NOTICE. The table is kept in its own Go package so that
+  it can be replaced or relicensed independently of the rest of the code.
+
+All other tables used by pkg/placement are computed at run time from the
+formulas of the clean-room specification in docs/placement/.

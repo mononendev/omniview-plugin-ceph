@@ -1,0 +1,200 @@
+// Package connections reads the clusters the plugin may connect to, from two kinds of file, and turns each into a
+// connection of the host.
+//
+// A file of the plugin itself lists direct clusters with a strict schema (see ClusterFile). The cluster file of the
+// Proxmox VE plugin lists clusters that run Ceph on their nodes; only its id, name, the host of its url and an optional
+// ssh section are read, and a cluster gets the id the Proxmox VE plugin gives it, so that the host shows one cluster.
+//
+// A connection holds no secret and no path of a key: its data names the file and the cluster in it, and the
+// plugin reads the file again when the connection starts (Resolve).
+package connections
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+)
+
+// RunMode is how the ceph command runs on a host.
+type RunMode string
+
+const (
+	// RunPlain runs the ceph command of the host.
+	RunPlain RunMode = "plain"
+	// RunCephadm runs it in `cephadm shell`.
+	RunCephadm RunMode = "cephadm"
+	// RunRook runs it in the toolbox deployment of a Rook cluster.
+	RunRook RunMode = "rook"
+)
+
+// SSH says how a host is reached. A zero field means that the SSH configuration of the person decides.
+type SSH struct {
+	User string
+	Port int
+	// IdentityFile is the path of a private key. It is read from the file when a connection starts and never put into
+	// connection data.
+	IdentityFile string
+}
+
+// Rook says where the toolbox of a Rook cluster is.
+type Rook struct {
+	// Context is the context of the kubeconfig that reaches the cluster.
+	Context    string
+	Namespace  string
+	Deployment string
+}
+
+// Run says how the ceph command runs on the hosts of a cluster.
+type Run struct {
+	Mode RunMode
+	// User is the cephx user (`--id`). Empty runs as the default, client.admin.
+	User string
+	// Cluster is the name of the cluster (`--cluster`) of a plain run. Empty is "ceph".
+	Cluster string
+	// Rook is set when, and only when, Mode is RunRook.
+	Rook *Rook
+}
+
+// Spec is one cluster, fully resolved from its file.
+type Spec struct {
+	ID   string
+	Name string
+	// FSID is the fsid the file pins, normalized, or empty. A cluster that answers with another one is refused.
+	FSID string
+	// Sensitive is the opt-in to what can be sensitive: the values of the stored configuration. Only the plugin's own
+	// file can give it.
+	Sensitive bool
+	// Hosts are the hosts to reach, in the order to try them. A Rook cluster has none.
+	Hosts []string
+	SSH   SSH
+	Run   Run
+}
+
+// UnsupportedError says that a cluster is described well but this release cannot run it.
+type UnsupportedError struct{ Reason string }
+
+func (e *UnsupportedError) Error() string { return e.Reason }
+
+// Runnable returns an *UnsupportedError for what this release cannot run, and nil for the rest.
+func (s Spec) Runnable() error {
+	if s.Run.Mode == RunRook {
+		return &UnsupportedError{Reason: "Running ceph in the toolbox of a Rook cluster is not supported in this release. Use a cluster with `mode: plain` or `mode: cephadm` and reach one of its hosts over SSH."}
+	}
+	return nil
+}
+
+const (
+	maxHosts    = 8
+	maxHostLen  = 253
+	maxIDLen    = 63
+	maxNameLen  = 128
+	maxFieldLen = 128
+)
+
+func validateID(id string) error {
+	if id == "" {
+		return errors.New("id is required")
+	}
+	if len(id) > maxIDLen {
+		return fmt.Errorf("id is longer than %d bytes", maxIDLen)
+	}
+	for i := range len(id) {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case (c == '-' || c == '.' || c == '_') && i > 0:
+		default:
+			return errors.New("id may hold lower-case letters, digits, '-', '.' and '_', and starts with a letter or digit")
+		}
+	}
+	return nil
+}
+
+func validateName(name string) error {
+	if len(name) > maxNameLen || hasControl(name) || name != strings.TrimSpace(name) {
+		return fmt.Errorf("name must be one line of at most %d bytes without a space at either end", maxNameLen)
+	}
+	return nil
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029 {
+			return true
+		}
+	}
+	return false
+}
+
+// validHost accepts a DNS name or an IP address, and nothing that SSH or a shell could read as more.
+func validHost(host string) bool {
+	if host == "" || len(host) > maxHostLen {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return !strings.Contains(host, "%")
+	}
+	if host[0] == '-' || host[0] == '.' || host[len(host)-1] == '.' {
+		return false
+	}
+	for i := range len(host) {
+		c := host[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '.', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateHosts(hosts []string) error {
+	if len(hosts) == 0 {
+		return errors.New("hosts must list at least one host to reach")
+	}
+	if len(hosts) > maxHosts {
+		return fmt.Errorf("hosts lists more than %d hosts", maxHosts)
+	}
+	seen := map[string]struct{}{}
+	for i, host := range hosts {
+		if !validHost(host) {
+			return fmt.Errorf("hosts[%d] is not a host name or an address", i)
+		}
+		key := strings.ToLower(host)
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("hosts[%d] repeats an earlier host", i)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+// validToken accepts the names the ceph command takes as one argument: a cephx user or a cluster name.
+func validToken(s string) bool {
+	if s == "" || len(s) > maxFieldLen || s[0] == '-' {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '.', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s SSH) validate() error {
+	if s.User != "" && !validToken(s.User) {
+		return errors.New("ssh.user is not a user name")
+	}
+	if s.Port < 0 || s.Port > 65535 {
+		return errors.New("ssh.port must be between 1 and 65535")
+	}
+	if hasControl(s.IdentityFile) || len(s.IdentityFile) > 4096 {
+		return errors.New("ssh.identity_file is not a path")
+	}
+	return nil
+}

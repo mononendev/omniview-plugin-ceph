@@ -1,0 +1,225 @@
+package connections
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/omniviewdev/plugin-sdk/pkg/link"
+)
+
+const fsid = "6d8c3a1e-0b6f-4a8e-9a53-1f2f4c0d7b11"
+
+func write(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// The file of the Proxmox VE plugin holds a token. Nothing of it may reach a connection, an error or a spec.
+const pveFileText = `
+clusters:
+  - id: home
+    name: Home lab
+    url: https://pve1.lan:8006
+    token_id: root@pam!omniview
+    token_secret: SECRET-TOKEN-VALUE
+    insecure_skip_verify: true
+    ssh:
+      user: root
+      port: 2222
+      identity_file: ~/.ssh/pve
+  - id: plain
+    url: https://10.1.2.3:8006
+    token_id: a@pve!b
+    token_secret: ANOTHER-SECRET
+`
+
+func TestProxmoxFileKeepsIDAndHost(t *testing.T) {
+	file := write(t, "clusters.yaml", pveFileText)
+	connections, err := Load(context.Background(), Files{Proxmox: []string{file}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(connections) != 2 || connections[0].ID != "home" || connections[0].Name != "Home lab" || connections[1].ID != "plain" || connections[1].Name != "plain" {
+		t.Fatalf("connections: %+v", connections)
+	}
+	for _, c := range connections {
+		dump := strings.Join([]string{toString(c.Data), toString(c.Labels), c.Target}, " ")
+		for _, forbidden := range []string{"SECRET", "token", "identity", ".ssh"} {
+			if strings.Contains(dump, forbidden) {
+				t.Errorf("connection %s leaks %q: %s", c.ID, forbidden, dump)
+			}
+		}
+	}
+	spec, err := Resolve(Files{Proxmox: []string{file}}, connections[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Hosts[0] != "pve1.lan" || spec.SSH != (SSH{User: "root", Port: 2222, IdentityFile: "~/.ssh/pve"}) || spec.Run.Mode != RunPlain {
+		t.Fatalf("spec: %+v", spec)
+	}
+}
+
+func toString(m map[string]any) string {
+	var b strings.Builder
+	for k, v := range m {
+		b.WriteString(k + "=")
+		b.WriteString(strings.TrimSpace(strings.ReplaceAll(strings.ToLower(anyString(v)), "\n", " ")))
+		b.WriteString(";")
+	}
+	return b.String()
+}
+
+func anyString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func TestProxmoxFileErrorsNeverQuoteTheFile(t *testing.T) {
+	for name, text := range map[string]string{
+		"syntax":    "clusters:\n  - id: a\n    token_secret: SECRET-TOKEN-VALUE\n  bad: [\n",
+		"type":      "clusters:\n  - id: {x: 1}\n    token_secret: SECRET-TOKEN-VALUE\n",
+		"url":       "clusters:\n  - id: a\n    url: ftp://x\n    token_secret: SECRET-TOKEN-VALUE\n",
+		"duplicate": "clusters:\n  - {id: a, url: 'https://x:8006', token_secret: SECRET-TOKEN-VALUE}\n  - {id: a, url: 'https://y:8006', token_secret: SECRET-TOKEN-VALUE}\n",
+	} {
+		_, err := Load(context.Background(), Files{Proxmox: []string{write(t, "c.yaml", text)}})
+		if err == nil {
+			t.Errorf("%s: no error", name)
+		} else if strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("%s: error quotes the secret: %v", name, err)
+		}
+	}
+}
+
+const cephFileText = `
+clusters:
+  - id: lab
+    name: Lab
+    fsid: ` + fsid + `
+    hosts: [ceph1.lan, 10.0.0.2]
+    ssh: {user: root, port: 22, identity_file: ~/.ssh/ceph}
+    run: {mode: cephadm, user: omniview-ro}
+  - id: manual
+    hosts: [ceph9.lan]
+    run: {mode: plain, cluster: backup}
+  - id: rook
+    run:
+      mode: rook
+      rook: {context: prod}
+`
+
+func TestCephFileDirectClusters(t *testing.T) {
+	file := write(t, "ceph.yaml", cephFileText)
+	files := Files{Ceph: []string{file}}
+	connections, err := Load(context.Background(), files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(connections) != 3 {
+		t.Fatalf("got %d connections", len(connections))
+	}
+	byID := map[string]int{}
+	for i, c := range connections {
+		byID[c.ID] = i
+	}
+	lab := connections[byID["lab"]]
+	if len(lab.Keys) != 1 || lab.Keys[0] != (link.ConnectionKey{Kind: link.KindCephFSID, Value: fsid}) {
+		t.Errorf("keys: %+v", lab.Keys)
+	}
+	if !strings.HasPrefix(lab.Target, "sha256:") || len(lab.Target) > 128 {
+		t.Errorf("target %q", lab.Target)
+	}
+	if strings.Contains(toString(lab.Data)+toString(lab.Labels), ".ssh") {
+		t.Error("the identity file reached the connection")
+	}
+	if manual := connections[byID["manual"]]; len(manual.Keys) != 0 || manual.Target != "" {
+		t.Errorf("an unpinned cluster states no key and no target: %+v %q", manual.Keys, manual.Target)
+	}
+	spec, err := Resolve(files, lab)
+	if err != nil || spec.Run != (Run{Mode: RunCephadm, User: "omniview-ro"}) || spec.SSH.IdentityFile != "~/.ssh/ceph" || spec.FSID != fsid {
+		t.Fatalf("spec %+v: %v", spec, err)
+	}
+	if err := spec.Runnable(); err != nil {
+		t.Errorf("cephadm is runnable: %v", err)
+	}
+	rook, err := Resolve(files, connections[byID["rook"]])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unsupported *UnsupportedError
+	if err := rook.Runnable(); !errors.As(err, &unsupported) || !strings.Contains(err.Error(), "Rook") {
+		t.Errorf("rook must be refused with a message, got %v", err)
+	}
+	if rook.Run.Rook.Namespace != "rook-ceph" || rook.Run.Rook.Deployment != "rook-ceph-tools" {
+		t.Errorf("rook defaults: %+v", rook.Run.Rook)
+	}
+}
+
+func TestCephFileRefusals(t *testing.T) {
+	for name, text := range map[string]string{
+		"unknown field":        "clusters:\n  - {id: a, hosts: [h], keyring: /etc/ceph/k}\n",
+		"unknown run field":    "clusters:\n  - {id: a, hosts: [h], run: {mode: plain, key: x}}\n",
+		"no hosts":             "clusters:\n  - {id: a}\n",
+		"bad host":             "clusters:\n  - {id: a, hosts: ['h; rm -rf /']}\n",
+		"option as host":       "clusters:\n  - {id: a, hosts: ['-oProxyCommand=x']}\n",
+		"user at host":         "clusters:\n  - {id: a, hosts: ['root@h']}\n",
+		"repeated host":        "clusters:\n  - {id: a, hosts: [h, H]}\n",
+		"bad id":               "clusters:\n  - {id: A b, hosts: [h]}\n",
+		"bad fsid":             "clusters:\n  - {id: a, hosts: [h], fsid: 00000000-0000-0000-0000-000000000000}\n",
+		"bad mode":             "clusters:\n  - {id: a, hosts: [h], run: {mode: docker}}\n",
+		"option as user":       "clusters:\n  - {id: a, hosts: [h], run: {user: '-x'}}\n",
+		"cluster with cephadm": "clusters:\n  - {id: a, hosts: [h], run: {mode: cephadm, cluster: c}}\n",
+		"rook with hosts":      "clusters:\n  - {id: a, hosts: [h], run: {mode: rook, rook: {context: c}}}\n",
+		"rook no context":      "clusters:\n  - {id: a, run: {mode: rook, rook: {}}}\n",
+		"rook section only":    "clusters:\n  - {id: a, hosts: [h], run: {rook: {context: c}}}\n",
+		"bad port":             "clusters:\n  - {id: a, hosts: [h], ssh: {port: 70000}}\n",
+		"two documents":        "clusters: []\n---\nclusters: []\n",
+		"duplicate":            "clusters:\n  - {id: a, hosts: [h]}\n  - {id: a, hosts: [h]}\n",
+	} {
+		if _, err := parseClusterFile([]byte(text), "f"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestSourcesDoNotShareIDs(t *testing.T) {
+	pve := write(t, "pve.yaml", pveFileText)
+	ceph := write(t, "ceph.yaml", "clusters:\n  - {id: home, hosts: [h]}\n")
+	if _, err := Load(context.Background(), Files{Ceph: []string{ceph}, Proxmox: []string{pve}}); err == nil || !strings.Contains(err.Error(), `"home"`) {
+		t.Fatalf("an id in both sources must be refused: %v", err)
+	}
+}
+
+func TestMissingFilesAreSkippedAndResolveReadsOnlyListedFiles(t *testing.T) {
+	file := write(t, "ceph.yaml", "clusters:\n  - {id: a, hosts: [h]}\n")
+	files := Files{Ceph: []string{filepath.Join(t.TempDir(), "none.yaml"), file}}
+	connections, err := Load(context.Background(), files)
+	if err != nil || len(connections) != 1 {
+		t.Fatalf("%v %+v", err, connections)
+	}
+	other := write(t, "other.yaml", "clusters:\n  - {id: a, hosts: [elsewhere]}\n")
+	c := connections[0]
+	c.Data = map[string]any{dataSource: string(SourceCeph), dataFile: other}
+	if _, err := Resolve(files, c); err == nil {
+		t.Error("a file that is not listed must not be read")
+	}
+	c.Data = map[string]any{dataSource: "x", dataFile: file}
+	if _, err := Resolve(files, c); err == nil {
+		t.Error("an unknown source must be refused")
+	}
+	if err := os.WriteFile(file, []byte("clusters: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(files, connections[0]); err == nil {
+		t.Error("a cluster removed from its file must be refused")
+	}
+}

@@ -1,0 +1,11 @@
+{
+ "release": "tentacle",
+ "weight_set_entries": 1161,
+ "entries_ge_2_24": 19,
+ "entries_not_recovered_exactly": 48,
+ "max_abs_error_in_16_16_units": 16,
+ "inputs": 12000,
+ "placements_differing_when_weights_come_from_json": 0,
+ "generated_by": "tools/float32_experiment.py tentacle <workdir> 12000 (placement model = author's private verification model)",
+ "interpretation": "weights recovered from the JSON dump differ from the true integer weights in 48 of 1161 weight_set entries (only entries >= 2^24 raw units, i.e. >= 256.0 in dump units); no placement of 12000 inputs changed"
+}

@@ -1,0 +1,66 @@
+// Package cephcmd is the fixed, typed table of read-only Ceph commands the
+// plugin may run, with strict decoders for their JSON output and a mapping of
+// exit codes and error text to typed errors.
+//
+// A command is built only by the constructors of this package (Status,
+// OSDDump, PGLsByState, ...). Parameters are typed (integers, enumerations,
+// names checked against a strict character set); no constructor accepts free
+// text. The argument vector excludes the program: a Runner adds the `ceph`
+// program and its connection options.
+//
+// The table contains no command that can change state. Commands that Ceph
+// declares as reads but that change state or reveal secrets (balancer
+// execute, balancer optimize, config-key, auth, tell, daemon) are absent; a
+// test compares the table with an explicit allowlist.
+package cephcmd
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// Runner runs one command of the fixed table on one cluster. Implementations
+// never accept free text.
+//
+// argv is the argument vector after the program name, for example
+// ["osd", "dump", "--format", "json"]. Run returns an error only when the
+// command could not be run to completion: a lost or refused connection
+// (wrap ErrTransport), output over limits.MaxBytes (ErrOutputTooLarge), or
+// the end of ctx (ctx.Err()). A command that ran and exited non-zero is not
+// an error of Run: its exit code and standard error are in Output.
+//
+// Run must return within limits.Timeout; the caller also bounds ctx.
+// Implementations must not log argv together with output, and must never
+// log output.
+type Runner interface {
+	Run(ctx context.Context, argv []string, limits Limits) (Output, error)
+	Close() error
+}
+
+// Limits bound one run.
+type Limits struct {
+	// MaxBytes is the largest standard output accepted. A runner stops
+	// reading and returns ErrOutputTooLarge when it is exceeded.
+	MaxBytes int64
+	// MaxStderrBytes bounds the standard error kept in Output.Stderr; the
+	// rest is discarded without error.
+	MaxStderrBytes int64
+	// Timeout bounds the run.
+	Timeout time.Duration
+}
+
+// Output is the result of a command that ran.
+type Output struct {
+	Stdout   []byte
+	Stderr   []byte
+	ExitCode int
+}
+
+// ErrTransport marks a runner failure that is not the command's: the
+// connection is lost, refused or cannot be set up. Runners wrap it.
+var ErrTransport = errors.New("cephcmd: transport failure")
+
+// ErrOutputTooLarge is returned by a runner when standard output exceeds
+// Limits.MaxBytes.
+var ErrOutputTooLarge = errors.New("cephcmd: output exceeds limit")
