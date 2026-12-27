@@ -87,6 +87,12 @@ test('a Rook cluster names its toolbox pod and offers no SSH host key', () => {
   expect(screen.queryByRole('button', { name: 'SSH host key' })).toBeNull();
   expect(screen.queryByText('Failover')).toBeNull();
   expect(screen.getByText('rook-ceph-tools-5f7d8-a: Kubernetes API not reachable')).toBeInTheDocument();
+  expect(screen.queryByText('The certificate of the API server is not checked')).toBeNull();
+});
+
+test('a kubeconfig that does not check the certificate is a warning on the card', () => {
+  render(<SSHCard transport={{ via: 'kubernetes', node: 'rook-ceph-tools-5f7d8-a', state: 'connected', since: '2026-12-27T12:00:00Z', insecure_tls: true }} onOpen={undefined} />);
+  expect(screen.getByText('The certificate of the API server is not checked')).toBeInTheDocument();
 });
 
 test('the Overview says the node in use, the order of the nodes, and why one was left', () => {

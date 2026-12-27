@@ -565,8 +565,10 @@ type transportFailure struct {
 // be used.
 type transportBody struct {
 	// Via is "ssh", or "kubernetes" for the toolbox of a Rook cluster, whose Node is the pod.
-	Via  string `json:"via"`
-	Node string `json:"node"`
+	Via string `json:"via"`
+	// InsecureTLS: the kubeconfig of a Rook cluster does not check the certificate of the API server.
+	InsecureTLS bool   `json:"insecure_tls,omitempty"`
+	Node        string `json:"node"`
 	// State is "connected", "failed" or "lost".
 	State   string            `json:"state"`
 	Since   time.Time         `json:"since"`
@@ -596,7 +598,7 @@ func (t *transportBody) key() string {
 	if t.Failure != nil {
 		failure = t.Failure.Class + t.Failure.Message
 	}
-	key := t.Via + "|" + t.Account + "|" + t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster + "|" + strings.Join(t.Nodes, ",")
+	key := t.Via + "|" + strconv.FormatBool(t.InsecureTLS) + "|" + t.Account + "|" + t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster + "|" + strings.Join(t.Nodes, ",")
 	for _, p := range t.Passed {
 		key += "|" + p.Node + "/" + p.Message
 	}
@@ -609,7 +611,7 @@ func (s *session) transportBody() *transportBody {
 	if info == nil || info.node == "" || info.state == "" {
 		return nil
 	}
-	body := &transportBody{Via: info.via, Node: info.node, State: info.state, Since: info.since.UTC().Truncate(time.Second), Account: account(s.spec), IsClientAdmin: account(s.spec) == adminAccount, Failure: info.failure}
+	body := &transportBody{Via: info.via, InsecureTLS: info.insecure, Node: info.node, State: info.state, Since: info.since.UTC().Truncate(time.Second), Account: account(s.spec), IsClientAdmin: account(s.spec) == adminAccount, Failure: info.failure}
 	if info.mismatch != nil {
 		body.WrongCluster = info.mismatch.Actual
 	}

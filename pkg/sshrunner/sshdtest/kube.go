@@ -97,6 +97,8 @@ type KubeconfigOptions struct {
 	NoCA bool
 	// Server replaces the URL of the server.
 	Server string
+	// Insecure sets insecure-skip-tls-verify and leaves out the authority.
+	Insecure bool
 }
 
 // Kubeconfig writes a kubeconfig with the context KubeContext and returns its path.
@@ -107,7 +109,10 @@ func (k *Kube) Kubeconfig(o KubeconfigOptions) string {
 		server = o.Server
 	}
 	ca := ""
-	if !o.NoCA {
+	switch {
+	case o.Insecure:
+		ca = "    insecure-skip-tls-verify: true\n"
+	case !o.NoCA:
 		ca = "    certificate-authority-data: " + base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: k.srv.Certificate().Raw})) + "\n"
 	}
 	user := "    token: " + k.Token + "\n"

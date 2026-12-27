@@ -68,6 +68,8 @@ export type ClassCapacity = { readonly class: string; readonly total_bytes?: num
 export type ClusterTransport = {
   /** `kubernetes`: the toolbox pod of a Rook cluster, through the Kubernetes API; `node` is then the pod. */
   readonly via?: 'ssh' | 'kubernetes';
+  /** The kubeconfig of a Rook cluster does not check the certificate of the API server (`insecure-skip-tls-verify`). */
+  readonly insecure_tls?: boolean;
   /** The node that runs ceph, or the one that was tried last. */
   readonly node: string;
   readonly state: 'connected' | 'failed' | 'lost';

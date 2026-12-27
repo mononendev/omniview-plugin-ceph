@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +25,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/klog/v2"
 	"k8s.io/streaming/pkg/httpstream"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
@@ -68,21 +71,31 @@ const (
 )
 
 // ToolboxError is a failure of the Kubernetes side, in words for a person: the names it holds are the ones of the
-// cluster's entry and of the pods, never the output of a command or a credential.
+// cluster's entry and of the pods, and the scheme, host and port of the API server, never the output of a command or a
+// credential. It wraps no error of client-go: their texts can hold the whole address of the server, with a user, a
+// password or a token in it, and the headers of the answer.
 type ToolboxError struct {
 	Class   ToolboxClass
 	Title   string
 	Message string
-	cause   error
 }
 
 func (e *ToolboxError) Error() string { return e.Title + ": " + e.Message }
-func (e *ToolboxError) Unwrap() error { return e.cause }
+
+func init() {
+	// client-go reports some failures of its streams through klog, to the standard error of the plugin, where the host
+	// logs them. The runner reads each failure from the error it is given; klog says nothing that it does not.
+	klog.SetLogger(logr.Discard())
+}
 
 // kubeAPI is the API server of one kubeconfig context.
 type kubeAPI struct {
 	config *rest.Config
 	client *rest.RESTClient
+	// server is the scheme, host and port of the API server: what a message may name of its address.
+	server string
+	// insecure: the context does not check the certificate of the server.
+	insecure bool
 	// spdy is set once an exec over WebSocket was refused or not understood: the later ones go over SPDY at once.
 	spdy atomic.Bool
 }
@@ -95,8 +108,8 @@ func where(r *connections.Rook) string {
 // loadKube reads the kubeconfig of the section, only that file, and builds the client of its context. It contacts
 // nothing: a login program of the kubeconfig runs at the first request.
 func loadKube(r *connections.Rook) (*kubeAPI, error) {
-	fail := func(class ToolboxClass, title, message string, cause error) (*kubeAPI, error) {
-		return nil, &ToolboxError{Class: class, Title: title, Message: message, cause: cause}
+	fail := func(class ToolboxClass, title, message string, _ error) (*kubeAPI, error) {
+		return nil, &ToolboxError{Class: class, Title: title, Message: message}
 	}
 	path, err := r.KubeconfigFile()
 	if err != nil {
@@ -118,7 +131,7 @@ func loadKube(r *connections.Rook) (*kubeAPI, error) {
 	config, err := clientcmd.NewNonInteractiveClientConfig(*file, r.Context, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
 	if err != nil {
 		// The validation names the context, the cluster and the user of the file, and what is missing; no value.
-		return fail(ClassKubeconfig, "Context not usable", "The "+where(r)+" is not complete: "+boundText(err.Error())+".", err)
+		return fail(ClassKubeconfig, "Context not usable", "The "+where(r)+" is not complete: "+boundText(withoutAddresses(err.Error()))+".", err)
 	}
 	config.UserAgent = "omniview-ceph"
 	config.WarningHandler = rest.NoWarnings{}
@@ -131,7 +144,7 @@ func loadKube(r *connections.Rook) (*kubeAPI, error) {
 		// A certificate or key file that the kubeconfig names and that cannot be read.
 		return fail(ClassKubeconfig, "Context not usable", "The credentials or certificates that the "+where(r)+" names cannot be used.", err)
 	}
-	return &kubeAPI{config: config, client: client}, nil
+	return &kubeAPI{config: config, client: client, server: serverName(config.Host), insecure: config.Insecure}, nil
 }
 
 // close drops the idle connections of the client. The transports of client-go are shared by every client with the
@@ -209,13 +222,51 @@ func statusCode(err error) int32 {
 	return 0
 }
 
+// serverName is the scheme, host and port of the address of an API server, without a user, a password, a path or a
+// query: those can hold credentials.
+func serverName(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" {
+		// An address without a scheme, as client-go accepts it.
+		if u, err = url.Parse("https://" + address); err != nil || u.Host == "" {
+			return "(address not shown)"
+		}
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// anAddress is an address with a scheme in a text of client-go.
+var anAddress = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"']+`)
+
+// withoutAddresses replaces every address in a text of client-go by its scheme, host and port.
+func withoutAddresses(text string) string {
+	return anAddress.ReplaceAllStringFunc(text, serverName)
+}
+
+// shellWord quotes s for a POSIX shell, so that a suggested command can be pasted as it is. A leading `~/` stays
+// outside the quotes, where the shell expands it.
+func shellWord(s string) string {
+	if rest, ok := strings.CutPrefix(s, "~/"); ok {
+		return "~/" + shellWord(rest)
+	}
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// loginCommand is the kubectl command that logs in with the context of the section and reads what the plugin reads.
+func loginCommand(r *connections.Rook) string {
+	return "`kubectl --kubeconfig " + shellWord(r.Kubeconfig) + " --context " + shellWord(r.Context) + " -n " + shellWord(r.Namespace) + " get pods`"
+}
+
 // kubeFailure words a failed request of the API server. doing says what was asked, as "list the pods in namespace x".
 func kubeFailure(r *connections.Rook, host, doing string, err error) *ToolboxError {
 	var existing *ToolboxError
 	if errors.As(err, &existing) {
 		return existing
 	}
-	e := &ToolboxError{cause: err}
+	e := &ToolboxError{}
 	text := err.Error()
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostname x509.HostnameError
@@ -225,7 +276,7 @@ func kubeFailure(r *connections.Rook, host, doing string, err error) *ToolboxErr
 	case code == http.StatusUnauthorized || (code == 0 && strings.Contains(text, "unable to upgrade") && strings.Contains(text, "Unauthorized")):
 		// The second form is a refusal of an exec over SPDY, which keeps only the text of the status.
 		e.Class, e.Title = ClassLogin, "Login refused"
-		e.Message = "The API server " + host + " refused the credentials of the " + where(r) + " (401 Unauthorized). Log in again so that the kubeconfig holds valid credentials, for example with `kubectl --kubeconfig " + r.Kubeconfig + " --context " + r.Context + " -n " + r.Namespace + " get pods` in a terminal, then connect again."
+		e.Message = "The API server " + host + " refused the credentials of the " + where(r) + " (401 Unauthorized). Log in again so that the kubeconfig holds valid credentials, for example with " + loginCommand(r) + " in a terminal, then connect again."
 	case code == http.StatusForbidden || (code == 0 && strings.Contains(text, "forbidden") && strings.Contains(text, "unable to upgrade")):
 		// The second form is a refusal of an exec over SPDY, which keeps only the text of the status.
 		e.Class, e.Title = ClassForbidden, "Not permitted in Kubernetes"
@@ -236,7 +287,7 @@ func kubeFailure(r *connections.Rook, host, doing string, err error) *ToolboxErr
 	case strings.Contains(text, "getting credentials:"):
 		// The login program (an exec plugin) of the kubeconfig failed; its output is not shown, it can hold anything.
 		e.Class, e.Title = ClassLogin, "No login"
-		e.Message = "The login program of the " + where(r) + " gave no credentials. Run it in a terminal to log in, for example with `kubectl --kubeconfig " + r.Kubeconfig + " --context " + r.Context + " -n " + r.Namespace + " get pods`, then connect again."
+		e.Message = "The login program of the " + where(r) + " gave no credentials. Run it in a terminal to log in, for example with " + loginCommand(r) + ", then connect again."
 	case errors.As(err, &unknownAuthority), errors.As(err, &hostname), errors.As(err, &invalid), errors.As(err, &verification):
 		e.Class, e.Title = ClassCertificate, "Certificate not trusted"
 		e.Message = "The API server " + host + " presented a certificate that the " + where(r) + " does not trust (unknown authority, wrong name or expired). The plugin does not connect."

@@ -46,14 +46,25 @@ var errSessionClosed = errors.New("the connection is closed")
 
 // newSession starts the refresh loop of an opened cluster. The loop has its own context: it ends in close, not with the
 // context of the call that started the connection.
-func newSession(spec connections.Spec, runner cephcmd.Runner, acc *sshrunner.Access, c *cluster.Cluster) *session {
+//
+// moved is called when the node or the toolbox pod that runs ceph is another one than at the snapshot before.
+func newSession(spec connections.Spec, runner cephcmd.Runner, acc *sshrunner.Access, c *cluster.Cluster, moved func()) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{spec: spec, runner: runner, acc: acc, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{}), simulations: make(chan struct{}, 1)}
 	updates := c.Watch(ctx)
 	go func() {
 		defer close(s.done)
+		node := ""
 		for snapshot := range updates {
 			s.publish(snapshot)
+			if info := transportOf(s); info != nil && info.state == "connected" && info.node != node {
+				if node != "" {
+					// Not on this goroutine: the stop of the connection waits for it, perhaps under the lock that the
+					// facts take.
+					go moved()
+				}
+				node = info.node
+			}
 		}
 	}()
 	return s
