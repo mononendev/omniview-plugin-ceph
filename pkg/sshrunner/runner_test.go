@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -78,7 +79,7 @@ func TestStderrAndExitCodeAreKeptApart(t *testing.T) {
 	n := c.Add("n1", fsidA)
 	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
 	n.Set("fail", "1")
-	out, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, limits)
+	out, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,10 +124,10 @@ func TestArgumentVectors(t *testing.T) {
 		fsid string
 		want string
 	}{
-		{connections.Run{Mode: connections.RunPlain}, "", "ceph status --format json"},
-		{connections.Run{Mode: connections.RunPlain, User: "ro", Cluster: "backup"}, "", "ceph --cluster backup --id ro status --format json"},
-		{connections.Run{Mode: connections.RunCephadm}, fsidA, "cephadm shell --fsid " + fsidA + " -- ceph status --format json"},
-		{connections.Run{Mode: connections.RunCephadm, User: "ro"}, "", "cephadm shell -- ceph --id ro status --format json"},
+		{connections.Run{Mode: connections.RunPlain}, "", "ceph --connect-timeout 15 status --format json"},
+		{connections.Run{Mode: connections.RunPlain, User: "ro", Cluster: "backup"}, "", "ceph --cluster backup --id ro --connect-timeout 15 status --format json"},
+		{connections.Run{Mode: connections.RunCephadm}, fsidA, "cephadm shell --fsid " + fsidA + " -- ceph --connect-timeout 15 status --format json"},
+		{connections.Run{Mode: connections.RunCephadm, User: "ro"}, "", "cephadm shell -- ceph --id ro --connect-timeout 15 status --format json"},
 	} {
 		acc, err := NewAccess(c.Spec(tc.run.Mode))
 		if err != nil {
@@ -248,7 +249,7 @@ func TestLostConnectionInTheMiddleOfABigAnswer(t *testing.T) {
 	}
 	n.Set("big", "4000000")
 	n.DropAfter.Store(200000)
-	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 8 << 20, MaxStderrBytes: 4096, Timeout: 20 * time.Second})
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), cephcmd.Limits{MaxBytes: 8 << 20, MaxStderrBytes: 4096, Timeout: 20 * time.Second})
 	if !errors.Is(err, cephcmd.ErrTransport) {
 		t.Fatalf("a lost connection is a transport failure, got %v", err)
 	}
@@ -274,7 +275,7 @@ func TestOutputAboveTheLimitStopsTheCommandAndKeepsTheConnection(t *testing.T) {
 	n := c.Add("n1", fsidA)
 	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
 	n.Set("big", "3000000")
-	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 100000, MaxStderrBytes: 4096, Timeout: 20 * time.Second})
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), cephcmd.Limits{MaxBytes: 100000, MaxStderrBytes: 4096, Timeout: 20 * time.Second})
 	if !errors.Is(err, cephcmd.ErrOutputTooLarge) {
 		t.Fatalf("%v", err)
 	}
@@ -323,7 +324,7 @@ func TestCancelAndTimeoutEndTheRemoteCommand(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.Run(ctx, []string{"osd", "dump", "--format", "json"}, limits)
+		_, err := r.Run(ctx, cephcmd.OSDDump().Argv(), limits)
 		done <- err
 	}()
 	waitFor(t, "the command to start", func() bool { return sshdtest.Alive(n.PID()) })
@@ -341,7 +342,7 @@ func TestCancelAndTimeoutEndTheRemoteCommand(t *testing.T) {
 	waitFor(t, "the command and what it started to end on the node", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
 
 	start := time.Now()
-	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 300 * time.Millisecond})
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 300 * time.Millisecond})
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 		t.Fatalf("timeout: %v after %v", err, time.Since(start))
 	}
@@ -361,7 +362,7 @@ func TestStopEndsRunningCommandsAndReleasesTheConnection(t *testing.T) {
 	n.Set("sleep", "30")
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, limits)
+		_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), limits)
 		done <- err
 	}()
 	waitFor(t, "the command to start", func() bool { return sshdtest.Alive(n.PID()) && n.Started.Load() >= 2 })
@@ -435,7 +436,7 @@ func TestLostConnectionHangsUpAndEndsTheCommandAndWhatItStarted(t *testing.T) {
 	n.Set("sleep", "60")
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, limits)
+		_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), limits)
 		done <- err
 	}()
 	waitFor(t, "the command to start", func() bool { return sshdtest.Alive(n.PID()) && sshdtest.Alive(n.ChildPID()) })
@@ -460,7 +461,7 @@ func TestManyEndedCommandsLeaveNoSessionBehind(t *testing.T) {
 	}
 	n.Set("sleep", "60")
 	for i := range 14 {
-		_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 400 * time.Millisecond})
+		_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 400 * time.Millisecond})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("run %d: %v", i, err)
 		}
@@ -505,14 +506,24 @@ func TestAtMostMaxSessionsRunAtOnce(t *testing.T) {
 }
 
 func TestVectorsAreTheTypedTable(t *testing.T) {
+	// Every vector starts with the --connect-timeout of its entry: 15 s for every entry of the table now.
+	wait := []string{"--connect-timeout", "15"}
 	good := [][]string{
 		{"status", "--format", "json"}, {"osd", "tree", "--format", "json"}, {"osd", "tree", "17", "--format", "json"},
 		{"osd", "erasure-code-profile", "get", "default", "--format", "json"},
 		{"osd", "pool", "ls", "detail", "--format", "json"}, {"pg", "dump", "pgs_brief", "--format", "json"},
 	}
 	for _, v := range good {
-		if !validVector(v) {
+		if !validVector(append(slices.Clone(wait), v...)) {
 			t.Errorf("refused %v", v)
+		}
+		if validVector(v) {
+			t.Errorf("accepted %v without --connect-timeout", v)
+		}
+	}
+	for _, w := range [][]string{{"--connect-timeout", "300"}, {"--connect-timeout", "0"}, {"--connect-timeout"}, {"--connect-timeout=15"}} {
+		if v := append(slices.Clone(w), "status", "--format", "json"); validVector(v) {
+			t.Errorf("accepted %v", v)
 		}
 	}
 	bad := [][]string{
@@ -523,7 +534,7 @@ func TestVectorsAreTheTypedTable(t *testing.T) {
 		{"config-key", "get", "x", "--format", "json"}, {"status"}, {"status", "--format", "json", "extra"},
 	}
 	for _, v := range bad {
-		if validVector(v) {
+		if validVector(v) || validVector(append(slices.Clone(wait), v...)) {
 			t.Errorf("accepted %v", v)
 		}
 	}
@@ -555,7 +566,7 @@ func TestLimitOnTheNodeEndsACommandWhenNothingHungUp(t *testing.T) {
 	}
 	n.Set("sleep", "60")
 	n.Vanish() // neither ^C nor a hangup reaches the script from now on
-	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Second})
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Second})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("%v", err)
 	}
@@ -577,12 +588,12 @@ func TestTimeoutIsATransportFailureOnlyWhenTheNodeIsSilent(t *testing.T) {
 	}
 	n.Set("sleep", "60")
 	short := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 500 * time.Millisecond}
-	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, short)
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, cephcmd.ErrTransport) {
 		t.Fatalf("a slow command on a live node is a plain timeout: %v", err)
 	}
 	n.Mute()
-	_, err = r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, short)
+	_, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
 	if !errors.Is(err, cephcmd.ErrTransport) {
 		t.Fatalf("a command on a silent node is a transport failure: %v", err)
 	}
@@ -602,7 +613,7 @@ func TestLimitOnTheNodeEndsACommandOnAShellWithoutJobControl(t *testing.T) {
 	}
 	n.Set("sleep", "60")
 	n.NoTerminal()
-	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Second})
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Second})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("%v", err)
 	}

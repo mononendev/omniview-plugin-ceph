@@ -24,6 +24,9 @@ func Resolve(argv []string) (cephcmd.Spec, []string, error) {
 		return cephcmd.Spec{}, nil, errors.New("cephcmdtest: argv does not end with --format json")
 	}
 	body := argv[:len(argv)-2]
+	if len(body) >= 2 && body[0] == "--connect-timeout" {
+		body = body[2:]
+	}
 	var best cephcmd.Spec
 	var bestWords []string
 	for _, s := range cephcmd.Table() {

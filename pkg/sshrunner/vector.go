@@ -13,7 +13,7 @@ var (
 )
 
 // validVector says whether argv is the complete vector of a command that the constructors of cephcmd build: the
-// prefix and the fixed arguments of an entry of the table, then the parameters of that entry in the form its
+// --connect-timeout of the entry, its prefix and fixed arguments, then the parameters of that entry in the form its
 // constructor writes them, then `--format json`. Nothing else is run on a node, whatever it looks like.
 func validVector(argv []string) bool {
 	if len(argv) < 3 || argv[len(argv)-2] != "--format" || argv[len(argv)-1] != "json" {
@@ -21,7 +21,7 @@ func validVector(argv []string) bool {
 	}
 	body := argv[:len(argv)-2]
 	for _, spec := range cephcmd.Table() {
-		head := append(slices.Clone(spec.Prefix), spec.Args...)
+		head := append(append(spec.ConnectArgs(), spec.Prefix...), spec.Args...)
 		if len(body) < len(head) || !slices.Equal(body[:len(head)], head) {
 			continue
 		}

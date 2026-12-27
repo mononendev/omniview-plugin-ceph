@@ -101,6 +101,22 @@ func Capabilities() (mon, mgr string) {
 	return strings.Join(m, ", "), strings.Join(g, ", ")
 }
 
+// ConnectArgs bound how long ceph waits for the monitors: 300 s by default,
+// longer than the time limit of any command. Below the limit, a cluster
+// without quorum answers with Ceph's own words ("error connecting to the
+// cluster") before the limit ends the command, which proves nothing.
+func (s Spec) ConnectArgs() []string {
+	wait := min(maxConnectWait, s.Timeout-connectMargin)
+	return []string{"--connect-timeout", strconv.Itoa(int(wait / time.Second))}
+}
+
+// maxConnectWait is the longest wait for the monitors; connectMargin leaves
+// time after it for ceph to print its answer and end.
+const (
+	maxConnectWait = 15 * time.Second
+	connectMargin  = 5 * time.Second
+)
+
 // CapabilityPrefix is the prefix as cephx `allow command` matches it.
 func (s Spec) CapabilityPrefix() string {
 	var b bytes.Buffer
@@ -215,9 +231,10 @@ func (c Command[T]) Name() Name { return c.spec.Name }
 // Spec returns the table entry.
 func (c Command[T]) Spec() Spec { s, _ := Lookup(c.spec.Name); return s }
 
-// Argv returns prefix, typed parameters and "--format json".
+// Argv returns --connect-timeout, prefix, typed parameters and "--format json".
 func (c Command[T]) Argv() []string {
-	out := make([]string, 0, len(c.spec.Prefix)+len(c.spec.Args)+len(c.args)+2)
+	out := make([]string, 0, len(c.spec.Prefix)+len(c.spec.Args)+len(c.args)+4)
+	out = append(out, c.spec.ConnectArgs()...)
 	out = append(out, c.spec.Prefix...)
 	out = append(out, c.spec.Args...)
 	out = append(out, c.args...)

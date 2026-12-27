@@ -82,7 +82,7 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 func (r *cliRunner) Run(ctx context.Context, argv []string, l cephcmd.Limits) (cephcmd.Output, error) {
 	ctx, cancel := context.WithTimeout(ctx, l.Timeout)
 	defer cancel()
-	args := append(append(append([]string{}, r.opts...), "--connect-timeout", "15"), argv...)
+	args := append(append([]string{}, r.opts...), argv...)
 	cmd := exec.CommandContext(ctx, r.bin, args...)
 	stdout := &limitWriter{max: l.MaxBytes}
 	stderr := &limitWriter{max: l.MaxStderrBytes}

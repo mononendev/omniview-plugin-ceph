@@ -89,6 +89,11 @@ type state struct {
 	parts map[Part]*partState
 	conn  Connection
 	seq   uint64
+	// okSince is when the connection last became ok; lastReset when the
+	// gaps were last reset after a break; resetPending: a break was followed
+	// by no reset yet.
+	okSince, lastReset time.Time
+	resetPending       bool
 	// wrong is set for good when another cluster answers.
 	wrong *FSIDMismatchError
 	// mgrSince is when the manager was first seen missing.
@@ -402,14 +407,16 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	st.status = status
 	st.see(now)
 	st.conn = Connection{State: ConnOK}
-	if recovered {
-		// What failed or was slow while the connection was bad says nothing about the cluster: read every part again
-		// as soon as the pass reaches it.
-		for p, ps := range st.parts {
-			if p != PartStatus && ps.State != StateDenied && ps.State != StateUnsupported {
-				ps.notBefore, ps.changeAt, ps.failures = time.Time{}, time.Time{}, 0
-			}
+	switch {
+	case recovered:
+		st.okSince = now
+		// A single break is followed at once; on a link that flaps, only after one interval without a break.
+		st.resetPending = true
+		if st.lastReset.IsZero() || now.Sub(st.lastReset) >= resetWindow {
+			c.resetGaps(now)
 		}
+	case st.resetPending && now.Sub(st.okSince) >= c.opts.Interval:
+		c.resetGaps(now)
 	}
 	c.ok(PartStatus, now, 0, 0)
 	switch {
@@ -424,6 +431,23 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	}
 	c.publish(now)
 	return nil
+}
+
+// resetWindow is the shortest time between two resets of the gaps that
+// follow a break of the connection without one interval of good connection.
+const resetWindow = time.Minute
+
+// resetGaps lets every part be read again as soon as a pass reaches it: what
+// failed or was slow while the connection was bad says nothing about the
+// cluster. c.mu must be held.
+func (c *Cluster) resetGaps(now time.Time) {
+	st := c.st
+	for p, ps := range st.parts {
+		if p != PartStatus && ps.State != StateDenied && ps.State != StateUnsupported {
+			ps.notBefore, ps.changeAt, ps.failures = time.Time{}, time.Time{}, 0
+		}
+	}
+	st.lastReset, st.resetPending = now, false
 }
 
 // errStop ends a parts pass early: the connection is gone or ctx ended.

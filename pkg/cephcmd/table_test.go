@@ -2,8 +2,10 @@ package cephcmd
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // allowlist is the complete, reviewed set of command prefixes. Adding a
@@ -102,7 +104,7 @@ func TestArgvShape(t *testing.T) {
 		covered[c.Name()] = true
 		argv := c.Argv()
 		s := c.Spec()
-		fixed := append(slices.Clone(s.Prefix), s.Args...)
+		fixed := append(append(s.ConnectArgs(), s.Prefix...), s.Args...)
 		if !slices.Equal(argv[:len(fixed)], fixed) {
 			t.Errorf("%s: argv %v does not start with the prefix", c.Name(), argv)
 		}
@@ -162,7 +164,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 			t.Errorf("%s: prefix %q service %s, want %q %s", s.Name, s.CapabilityPrefix(), s.Service, w.prefix, w.service)
 		}
 	}
-	if got := strings.Join(DFDetail().Argv(), " "); got != "df detail --format json" {
+	if got := strings.Join(DFDetail().Argv(), " "); got != "--connect-timeout 15 df detail --format json" {
 		t.Errorf("df detail argv %q", got)
 	}
 	mon, mgr := Capabilities()
@@ -174,5 +176,24 @@ func TestCapabilityPrefixes(t *testing.T) {
 	}
 	if !strings.Contains(mgr, `allow command "pg dump"`) || !strings.Contains(mgr, `allow command "osd df"`) || strings.Contains(mgr, `"status"`) {
 		t.Errorf("mgr caps %s", mgr)
+	}
+}
+
+// TestArgvBoundsTheMonitorWait: ceph waits 300 s for the monitors by
+// default, longer than the time limit of any command. Every command gives
+// --connect-timeout below its own limit, so that a cluster without quorum
+// answers with Ceph's own words before the limit ends the command.
+func TestArgvBoundsTheMonitorWait(t *testing.T) {
+	for _, c := range allCommands(t) {
+		argv := c.Argv()
+		spec, _ := Lookup(c.Name())
+		if len(argv) < 2 || argv[0] != "--connect-timeout" {
+			t.Errorf("%s: argv %q", c.Name(), argv)
+			continue
+		}
+		secs, err := strconv.Atoi(argv[1])
+		if err != nil || secs < 1 || time.Duration(secs)*time.Second >= spec.Timeout-4*time.Second {
+			t.Errorf("%s: connect timeout %q for a limit of %s", c.Name(), argv[1], spec.Timeout)
+		}
 	}
 }

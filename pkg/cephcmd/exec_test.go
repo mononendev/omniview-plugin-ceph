@@ -45,6 +45,8 @@ func TestClassify(t *testing.T) {
 		{1, "Error EPERM: something", KindDenied},
 		{11, "", KindUnavailable},
 		{5, "weird", KindFailed},
+		// What ceph --connect-timeout 15 prints without quorum (Tentacle 20.2.5, monitor stopped): exit 1 after 15 s.
+		{1, "timed out\n", KindUnavailable},
 		// Exit 1 or 13 alone is not a refusal: only the words of ceph are.
 		{1, "", KindFailed},
 		{1, "timeout: invalid option -- 'k'", KindFailed},

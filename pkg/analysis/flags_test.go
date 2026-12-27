@@ -165,3 +165,21 @@ func TestMovedShardsOfShortPGsAddUp(t *testing.T) {
 		t.Errorf("%d short PGs, %.0f bytes moved, OSDs gain %.0f", rp.short, rp.moveBytes, gain)
 	}
 }
+
+// TestDataNamesThePartsUsed: an answer's data lists every part it reads.
+func TestDataNamesThePartsUsed(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	rep, err := Analyze(context.Background(), snap, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []cluster.Part{cluster.PartMons, cluster.PartDevices, cluster.PartHealth} {
+		if !slices.Contains(rep.Data.Parts, p) {
+			t.Errorf("next actions read %s; data lists %v", p, rep.Data.Parts)
+		}
+	}
+	loss := simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}})
+	if !slices.Contains(loss.Data.Parts, cluster.PartConfig) {
+		t.Errorf("the simulator reads the stored configuration (mark out); data lists %v", loss.Data.Parts)
+	}
+}

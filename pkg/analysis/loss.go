@@ -253,7 +253,11 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	if err != nil {
 		return nil, err
 	}
-	out := &LossReport{Data: snap.Freshness(capacityParts...), IOStopped: ClientIOStopped(snap.Flags), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
+	parts := capacityParts
+	if req.Mode == LossPermanent {
+		parts = lossParts
+	}
+	out := &LossReport{Data: snap.Freshness(parts...), IOStopped: ClientIOStopped(snap.Flags), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
 		Verdict: Survives, Pools: []PoolLoss{}}
 	reliability := Unverified
 	if check != nil {

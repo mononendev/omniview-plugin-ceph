@@ -440,7 +440,7 @@ func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access
 	} else {
 		hangSpec := spec
 		hangSpec.Run.User = hang
-		forever := []string{"pg", "dump", "pgs_brief", "--format", "json"}
+		forever := cephcmd.PGDumpBrief().Argv()
 		for _, how := range []string{"cancel", "timeout", "stop", "lost connection"} {
 			hr, err := sshrunner.New(sshrunner.Options{Access: acc, Run: hangSpec.Run, FSID: fsid})
 			if err != nil {
@@ -513,7 +513,7 @@ func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access
 		}
 	}
 	if os.Getenv("SANDBOX_ONLY_END") == "" {
-		pgDump := []string{"pg", "dump", "pgs_brief", "--format", "json"}
+		pgDump := cephcmd.PGDumpBrief().Argv()
 		_, err = r.Run(ctx, pgDump, cephcmd.Limits{MaxBytes: 64, MaxStderrBytes: 4096, Timeout: time.Minute})
 		check("limit returns", nilIf(errors.Is(err, cephcmd.ErrOutputTooLarge), fmt.Sprint(err)))
 		settle(ctx, acc, node, base, "limit ends the remote command")
@@ -521,7 +521,7 @@ func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access
 
 	// The connection of the main runner was cut on purpose with the lost-connection proof: the command in flight when a
 	// connection ends fails, and the next one dials again.
-	statusCmd := []string{"status", "--format", "json"}
+	statusCmd := cephcmd.Status().Argv()
 	statusLimits := cephcmd.Limits{MaxBytes: 4 << 20, MaxStderrBytes: 4096, Timeout: 30 * time.Second}
 	if _, err = r.Run(ctx, statusCmd, statusLimits); err != nil {
 		fmt.Printf("note  the first run after the cut failed, as a command in flight does: %v\n", err)

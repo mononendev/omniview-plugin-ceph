@@ -433,6 +433,8 @@ func TestTimeLimitIsNotNoQuorum(t *testing.T) {
 	}{
 		"time limit":  {err: fmt.Errorf("runner: %w", context.DeadlineExceeded), conn: ConnNoAnswer},
 		"ceph answer": {out: cephcmd.Output{ExitCode: 1, Stderr: []byte("[errno 110] RADOS timed out (error connecting to the cluster)")}, conn: ConnNoQuorum},
+		// What ceph --connect-timeout 15 status printed on Tentacle 20.2.5 with its monitor stopped.
+		"connect timeout": {out: cephcmd.Output{ExitCode: 1, Stderr: []byte("timed out\n")}, conn: ConnNoQuorum},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := fixtureRunner(t, "squid")
@@ -452,5 +454,61 @@ func TestTimeLimitIsNotNoQuorum(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFlappingLinkKeepsTheGaps: a connection that is lost and back on every
+// other status does not reset the gaps on each return: the usage parts are
+// read at most twice a minute. A single short break still reads at once.
+func TestFlappingLinkKeepsTheGaps(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	first := readAll(t, c, clk)
+	var mu sync.Mutex
+	lost := false
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if lost {
+			return cephcmd.Output{}, fmt.Errorf("ssh: %w", cephcmd.ErrTransport), true
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	set := func(v bool) {
+		mu.Lock()
+		lost = v
+		mu.Unlock()
+	}
+	epoch := first.Epoch
+	// A single short break first, a minute after the last read: the parts are read in the first pass after it.
+	clk.add(time.Minute)
+	set(true)
+	mustSnapshot(t, c, ctx)
+	set(false)
+	clk.add(6 * time.Second)
+	r.Calls()
+	mustSnapshot(t, c, ctx)
+	if !slices.Contains(r.Calls(), cephcmd.CmdOSDDFTree) {
+		t.Fatal("after a single short break the usage was not read at once")
+	}
+	r.Calls()
+	for i := range 12 { // two minutes of a link that flaps, while the OSD map changes
+		epoch++
+		editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = epoch })
+		editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = epoch })
+		set(i%2 == 0)
+		clk.add(c.opts.Interval)
+		mustSnapshot(t, c, ctx)
+	}
+	set(false)
+	n := 0
+	for _, name := range r.Calls() {
+		if name == cephcmd.CmdOSDDFTree {
+			n++
+		}
+	}
+	if n > 4 {
+		t.Errorf("osd df tree ran %d times in two minutes of a flapping link", n)
 	}
 }
