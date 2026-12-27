@@ -45,7 +45,7 @@ const sinceWords = (since: string | undefined): string => {
 /** Another cluster answers: the backend serves nothing of the old one any more. */
 export const MISMATCH: Trouble = {
   kind: 'mismatch', tone: 'error', title: 'Another cluster answers', short: 'Another cluster answers', since: undefined, partly: false,
-  text: 'The hosts of this connection now reach a cluster with another fsid, so nothing is shown. Check the hosts and the fsid of the connection.',
+  text: 'This connection now reaches a cluster with another fsid, so nothing is shown. Check the hosts (or the Kubernetes context of a Rook cluster) and the fsid of the connection.',
 };
 
 /** Parts whose new data does not come although the cluster answers: which, from when, and why. */
@@ -66,15 +66,17 @@ export function troubleOf(cluster: ClusterBody): Trouble | undefined {
   const status = partOf(cluster, 'status');
   const read = timeWords(status?.data_at);
   const from = read === undefined ? 'What is shown is old.' : `What is shown is from ${read} or before.`;
+  // Where ceph runs: the hosts over SSH, or the toolbox pod of a Rook cluster.
+  const where = cluster.transport?.via === 'kubernetes' ? 'the toolbox pod' : 'the hosts';
   switch (state) {
     case 'mismatch':
       return { ...MISMATCH, since };
     case 'lost':
-      return { kind: 'lost', tone: 'warning', title: 'The connection is lost', short: 'Connection lost', since, partly: false, text: `The hosts of this cluster have not answered${sinceWords(since)}. ${from}` };
+      return { kind: 'lost', tone: 'warning', title: 'The connection is lost', short: 'Connection lost', since, partly: false, text: `No answer from ${where} of this cluster${sinceWords(since)}. ${from}` };
     case 'no_quorum':
-      return { kind: 'no_quorum', tone: 'error', title: 'The monitors do not answer', short: 'Monitors do not answer', since, partly: false, text: `Ceph says so itself${sinceWords(since)}: they have no quorum, or the hosts do not reach them. Without a quorum clients stop too: more than half of the monitors must run. ${from}` };
+      return { kind: 'no_quorum', tone: 'error', title: 'The monitors do not answer', short: 'Monitors do not answer', since, partly: false, text: `Ceph says so itself${sinceWords(since)}: they have no quorum, or ${where} cannot reach them. Without a quorum clients stop too: more than half of the monitors must run. ${from}` };
     case 'no_answer':
-      return { kind: 'no_answer', tone: 'warning', title: 'The cluster does not answer in time', short: 'No answer in time', since, partly: false, text: `The hosts are reached, but the status of the cluster has not come within its time limit${sinceWords(since)}. Nothing shows why: the monitors may have no quorum, which stops clients too, or the link to the hosts is too slow. ${from}` };
+      return { kind: 'no_answer', tone: 'warning', title: 'The cluster does not answer in time', short: 'No answer in time', since, partly: false, text: `${where === 'the hosts' ? 'The hosts are' : 'The toolbox pod is'} reached, but the status of the cluster has not come within its time limit${sinceWords(since)}. Nothing shows why: the monitors may have no quorum, which stops clients too, or the link to ${where} is too slow. ${from}` };
     default:
   }
   if (status !== undefined && status.state !== 'ok' && status.state !== 'pending' && !isUpdating(status)) {

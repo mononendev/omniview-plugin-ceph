@@ -64,8 +64,10 @@ export type Ratios = { readonly nearfull: number; readonly backfillfull: number;
 
 export type ClassCapacity = { readonly class: string; readonly total_bytes?: number; readonly used_bytes?: number; readonly avail_bytes?: number };
 
-/** How the commands reach the cluster over SSH (`transportBody` in `pkg/plugin/bodies.go`). */
+/** How the commands reach the cluster: over SSH, or in the toolbox pod of a Rook cluster (`transportBody` in `pkg/plugin/bodies.go`). */
 export type ClusterTransport = {
+  /** `kubernetes`: the toolbox pod of a Rook cluster, through the Kubernetes API; `node` is then the pod. */
+  readonly via?: 'ssh' | 'kubernetes';
   /** The node that runs ceph, or the one that was tried last. */
   readonly node: string;
   readonly state: 'connected' | 'failed' | 'lost';

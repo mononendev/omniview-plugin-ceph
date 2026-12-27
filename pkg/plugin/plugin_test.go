@@ -32,8 +32,8 @@ func TestPluginThroughTheSDKTransport(t *testing.T) {
 	if len(connections) != 4 || !ids["lab"] || !ids["home"] || !ids["kube"] || !ids["full"] {
 		t.Fatalf("connections: %v", ids)
 	}
-	if _, err := h.client.StartConnection(ctx, "kube"); err == nil || codeOf(err) != "UNSUPPORTED" || !strings.Contains(err.Error(), "Rook") {
-		t.Fatalf("a Rook cluster is refused with a message: %v", err)
+	if _, err := h.client.StartConnection(ctx, "kube"); err == nil || codeOf(err) != "PROVIDER_ERROR" || !strings.Contains(err.Error(), "~/.kube/none.yaml does not exist") {
+		t.Fatalf("a Rook cluster whose kubeconfig is missing says so: %v", err)
 	}
 	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
 		t.Fatalf("start: %+v %v", status, err)

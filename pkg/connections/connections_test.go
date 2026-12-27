@@ -117,7 +117,8 @@ clusters:
   - id: rook
     run:
       mode: rook
-      rook: {context: prod}
+      user: omniview-ro
+      rook: {kubeconfig: ~/.kube/prod.yaml, context: prod}
 `
 
 func TestCephFileDirectClusters(t *testing.T) {
@@ -151,19 +152,47 @@ func TestCephFileDirectClusters(t *testing.T) {
 	if err != nil || spec.Run != (Run{Mode: RunCephadm, User: "omniview-ro"}) || spec.SSH.IdentityFiles[0] != "~/.ssh/ceph" || spec.FSID != fsid {
 		t.Fatalf("spec %+v: %v", spec, err)
 	}
-	if err := spec.Runnable(); err != nil {
-		t.Errorf("cephadm is runnable: %v", err)
-	}
 	rook, err := Resolve(files, connections[byID["rook"]])
 	if err != nil {
 		t.Fatal(err)
 	}
-	var unsupported *UnsupportedError
-	if err := rook.Runnable(); !errors.As(err, &unsupported) || !strings.Contains(err.Error(), "Rook") {
-		t.Errorf("rook must be refused with a message, got %v", err)
-	}
-	if rook.Run.Rook.Namespace != "rook-ceph" || rook.Run.Rook.Deployment != "rook-ceph-tools" {
+	if want := (Rook{Kubeconfig: "~/.kube/prod.yaml", Context: "prod", Namespace: "rook-ceph", Deployment: "rook-ceph-tools"}); rook.Run.Rook == nil || *rook.Run.Rook != want || rook.Run.User != "omniview-ro" {
 		t.Errorf("rook defaults: %+v", rook.Run.Rook)
+	}
+	var noSSH *NotConfiguredError
+	if err := rook.Reachable(); !errors.As(err, &noSSH) || !noSSH.Rook || !strings.Contains(err.Error(), "Kubernetes") {
+		t.Errorf("a rook cluster has no SSH, and says so: %v", err)
+	}
+	if strings.Contains(toString(connections[byID["rook"]].Labels)+toString(connections[byID["rook"]].Data), "kube/prod") {
+		t.Error("the path of the kubeconfig reached the connection")
+	}
+}
+
+func TestRookSection(t *testing.T) {
+	spec, err := parseClusterFile([]byte("clusters:\n  - {id: a, run: {mode: rook, rook: {kubeconfig: /k, context: 'admin@prod', namespace: ceph, selector: 'app in (tools),tier=ceph', container: ceph}}}\n"), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Rook{Kubeconfig: "/k", Context: "admin@prod", Namespace: "ceph", Selector: "app in (tools),tier=ceph", Container: "ceph"}); *spec[0].Run.Rook != want {
+		t.Fatalf("%+v", spec[0].Run.Rook)
+	}
+	for name, rook := range map[string]string{
+		"no kubeconfig":        "{context: c}",
+		"relative kubeconfig":  "{kubeconfig: kube.yaml, context: c}",
+		"home without slash":   "{kubeconfig: '~kube', context: c}",
+		"no context":           "{kubeconfig: /k}",
+		"control in context":   "{kubeconfig: /k, context: \"a\\nb\"}",
+		"deployment and label": "{kubeconfig: /k, context: c, deployment: d, selector: a=b}",
+		"bad namespace":        "{kubeconfig: /k, context: c, namespace: Rook_Ceph}",
+		"bad deployment":       "{kubeconfig: /k, context: c, deployment: 'tools;sh'}",
+		"empty selector":       "{kubeconfig: /k, context: c, selector: ' '}",
+		"bad selector":         "{kubeconfig: /k, context: c, selector: 'a=(b'}",
+		"bad container":        "{kubeconfig: /k, context: c, container: '-x'}",
+		"unknown key":          "{kubeconfig: /k, context: c, token: x}",
+	} {
+		if _, err := parseClusterFile([]byte("clusters:\n  - {id: a, run: {mode: rook, rook: "+rook+"}}\n"), "f"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
 
@@ -181,9 +210,12 @@ func TestCephFileRefusals(t *testing.T) {
 		"bad mode":             "clusters:\n  - {id: a, hosts: [h], run: {mode: docker}}\n",
 		"option as user":       "clusters:\n  - {id: a, hosts: [h], run: {user: '-x'}}\n",
 		"cluster with cephadm": "clusters:\n  - {id: a, hosts: [h], run: {mode: cephadm, cluster: c}}\n",
-		"rook with hosts":      "clusters:\n  - {id: a, hosts: [h], run: {mode: rook, rook: {context: c}}}\n",
+		"rook with hosts":      "clusters:\n  - {id: a, hosts: [h], run: {mode: rook, rook: {kubeconfig: /k, context: c}}}\n",
+		"rook with ssh":        "clusters:\n  - {id: a, ssh: {user: root}, run: {mode: rook, rook: {kubeconfig: /k, context: c}}}\n",
 		"rook no context":      "clusters:\n  - {id: a, run: {mode: rook, rook: {}}}\n",
-		"rook section only":    "clusters:\n  - {id: a, hosts: [h], run: {rook: {context: c}}}\n",
+		"rook no section":      "clusters:\n  - {id: a, run: {mode: rook}}\n",
+		"rook with cluster":    "clusters:\n  - {id: a, run: {mode: rook, cluster: c, rook: {kubeconfig: /k, context: c}}}\n",
+		"rook section only":    "clusters:\n  - {id: a, hosts: [h], run: {rook: {kubeconfig: /k, context: c}}}\n",
 		"two documents":        "clusters: []\n---\nclusters: []\n",
 		"duplicate":            "clusters:\n  - {id: a, hosts: [h]}\n  - {id: a, hosts: [h]}\n",
 	} {

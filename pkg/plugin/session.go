@@ -13,7 +13,7 @@ import (
 )
 
 // Dialer reaches the hosts of a cluster and returns the runner of its ceph commands. The plugin owns the runner it is
-// given: it closes it when the connection stops. It replaces the SSH transport, for tests.
+// given: it closes it when the connection stops. It replaces the transport, for tests.
 type Dialer func(ctx context.Context, spec connections.Spec) (cephcmd.Runner, error)
 
 // session is the client of one started connection: one cluster, its runner, and the newest snapshot of its refresh loop.

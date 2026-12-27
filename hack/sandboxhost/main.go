@@ -5,7 +5,8 @@
 //
 //	SSH_AUTH_SOCK= SANDBOX_HOST=127.0.0.1 SANDBOX_PORT=28022 SANDBOX_IDENTITY=<key> go run ./hack/sandboxhost build/bin/plugin
 //
-// It accepts only a loopback IP address and writes only in a temporary home.
+// It accepts only a loopback IP address and writes only in a temporary home. SANDBOX_TRANSPORT=rook drives it against
+// the toolbox of a Rook cluster instead: see rook.go.
 package main
 
 import (
@@ -39,6 +40,10 @@ func main() {
 	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "usage: sandboxhost <plugin binary>")
 		os.Exit(2)
+	}
+	if os.Getenv("SANDBOX_TRANSPORT") == "rook" {
+		rookMain()
+		return
 	}
 	host, identity := os.Getenv("SANDBOX_HOST"), os.Getenv("SANDBOX_IDENTITY")
 	if !net.ParseIP(host).IsLoopback() || identity == "" || os.Getenv("SSH_AUTH_SOCK") != "" {
@@ -250,8 +255,8 @@ func look(ctx context.Context, c *rp.Client, pinned context.Context, route resou
 			}
 		}
 	}
-	return fmt.Sprintf("health=%v osds=%v manager=%v connection=%v transport=%v notok=%v", pick(body, "health", "status"), pick(body, "counts", "osds"),
-		pick(body, "manager", "state"), pick(body, "connection", "state"), pick(body, "transport", "state"), notOK)
+	return fmt.Sprintf("health=%v osds=%v manager=%v connection=%v transport=%v/%v notok=%v", pick(body, "health", "status"), pick(body, "counts", "osds"),
+		pick(body, "manager", "state"), pick(body, "connection", "state"), pick(body, "transport", "state"), pick(body, "transport", "node"), notOK)
 }
 
 // daemons stops one daemon at a time on the node (through the control command given), shows what the cluster record
