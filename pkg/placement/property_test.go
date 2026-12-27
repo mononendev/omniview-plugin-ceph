@@ -87,7 +87,7 @@ func TestConcurrentUse(t *testing.T) {
 				errs <- err
 				return
 			}
-			if _, err := s.Protects(ctx, 1, GroupByBucketType("host"), ProtectOptions{}); err != nil {
+			if _, err := s.Protects(ctx, 1, GroupByBucketType("host"), ProtectOptions{Mode: Outage}); err != nil {
 				errs <- err
 			}
 		})
@@ -112,19 +112,22 @@ func TestCompareEqual(t *testing.T) {
 			t.Fatalf("empty derive changed key %+v", d.Key())
 		}
 		for _, other := range []*Snapshot{s, s2, d} {
-			for _, kind := range []SetKind{UpSet, ActingSet} {
-				c, err := Compare(context.Background(), s, other, CompareOptions{Set: kind})
-				if err != nil {
-					t.Fatal(err)
-				}
-				tot := c.Total
-				if tot.PGsMoved != 0 || tot.ShardsMoved != 0 || tot.BytesMoved != 0 ||
-					tot.NewlyBelowSize != 0 || tot.NewlyBelowMinSize != 0 || tot.RefusedPools != 0 {
-					t.Fatalf("%s %s: %+v", sc, kind, tot)
-				}
-				if tot.PGs == 0 {
-					t.Fatal("no PGs compared")
-				}
+			c, err := Compare(context.Background(), s, other, CompareOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Equal snapshots: only the backfill already pending (acting
+			// differs from up through pg_temp) moves.
+			tot := c.Total
+			if tot.ShardsMoved != tot.ShardsPendingBefore || tot.NewlyBelowSize != 0 ||
+				tot.NewlyBelowMinSize != 0 || tot.RefusedPools != 0 {
+				t.Fatalf("%s: %+v", sc, tot)
+			}
+			if tot.PGs == 0 {
+				t.Fatal("no PGs compared")
+			}
+			if len(s.osd.pgTemp) == 0 && tot.PGsMoved != 0 {
+				t.Fatalf("%s without pg_temp: %+v", sc, tot)
 			}
 		}
 	}
@@ -152,7 +155,9 @@ func TestFailureDomain(t *testing.T) {
 			t.Logf("pool %d rule domain is %q", tc.pool, ruleType)
 			tc.typ = ruleType
 		}
-		pr, err := s.Protects(context.Background(), tc.pool, GroupByBucketType(tc.typ), ProtectOptions{Set: UpSet, DataShards: 8})
+		opts := cleanOpts(t, s, tc.pool)
+		opts.DataShards = 8
+		pr, err := s.Protects(context.Background(), tc.pool, GroupByBucketType(tc.typ), opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -332,8 +337,9 @@ func TestCancellation(t *testing.T) {
 func TestCancellationInsideRule(t *testing.T) {
 	crush, osd, tree := testInputs(t)
 	r := extraRule(crush)
-	// 3 replicas on a 2-device bucket with 2^31-1 tries never finishes.
-	r["steps"] = append([]any{doc{"op": "set_choose_tries", "num": float64(math.MaxInt32)}}, r["steps"].([]any)...)
+	// 3 indep slots on a 2-device bucket with the largest accepted tries
+	// count: each PG retries 10,000 rounds.
+	r["steps"] = append([]any{doc{"op": "set_choose_tries", "num": float64(maxTries)}}, r["steps"].([]any)...)
 	r["steps"].([]any)[2].(doc)["op"] = "choose_indep"
 	s := snapshotOf(t, crush, osd, tree)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

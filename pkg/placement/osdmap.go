@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	maxOSDs       = 1 << 22
+	maxOSDs       = 1 << 17
 	maxTableEntry = 1 << 10 // longest upmap / pg_temp list or item list
 	defaultMaxPGs = 1 << 20
 
@@ -60,9 +60,13 @@ type pool struct {
 	objectHash int64
 	pgNum      uint32
 	pgpNum     uint32
-	flags      uint64
-	ecProfile  string
-	err        error // refusal of the whole pool (type, object_hash)
+	// pgNumPending is pg_num_pending (equal to pg_num unless a merge is in
+	// progress). Mapping ignores it; the upmap cleanup reads it.
+	pgNumPending uint32
+	flags        uint64
+	ecProfile    string
+	stretch      bool  // is_stretch_pool or peering_crush_bucket_count > 0
+	err          error // refusal of the whole pool (type, object_hash, size)
 }
 
 func (p *pool) erasure() bool { return p.typ == poolTypeErasure }
@@ -78,6 +82,11 @@ type OSDMap struct {
 	up       []bool
 	reweight []uint32
 	affinity []uint32
+	// oldWeight is osd_xinfo[].old_weight (16.16): the reweight saved by
+	// `ceph osd out`, restored by `ceph osd in`; 0 = nothing saved.
+	oldWeight   []uint32
+	stretchMode bool   // stretch_mode.stretch_mode_enabled
+	release     string // require_osd_release
 
 	upmap          map[PGID][]int32
 	upmapItems     map[PGID][][2]int32
@@ -100,6 +109,16 @@ type osdDumpJSON struct {
 	PGTemp           *[]pgListJSON              `json:"pg_temp"`
 	PrimaryTemp      json.RawMessage            `json:"primary_temp"`
 	ECProfiles       map[string]json.RawMessage `json:"erasure_code_profiles"`
+	OSDXInfo         []osdXInfoJSON             `json:"osd_xinfo"`
+	Release          string                     `json:"require_osd_release"`
+	StretchMode      *struct {
+		Enabled *bool `json:"stretch_mode_enabled"`
+	} `json:"stretch_mode"`
+}
+
+type osdXInfoJSON struct {
+	OSD       *int32   `json:"osd"`
+	OldWeight *float64 `json:"old_weight"`
 }
 
 type poolJSON struct {
@@ -112,8 +131,11 @@ type poolJSON struct {
 	ObjectHash         *int64  `json:"object_hash"`
 	PGNum              *uint32 `json:"pg_num"`
 	PGPNum             *uint32 `json:"pg_placement_num"`
+	PGNumPending       *uint32 `json:"pg_num_pending"`
 	Flags              *uint64 `json:"flags"`
 	ErasureCodeProfile string  `json:"erasure_code_profile"`
+	IsStretchPool      bool    `json:"is_stretch_pool"`
+	PeeringBucketCount int64   `json:"peering_crush_bucket_count"`
 }
 
 type osdJSON struct {
@@ -148,12 +170,24 @@ func osdErr(path, format string, args ...any) error {
 	return &DecodeError{Doc: docOSD, Path: path, Msg: fmt.Sprintf(format, args...)}
 }
 
-// fixed16 converts a dumped float (float32 of raw/65536, raw <= 65536) to raw.
+// fixed16 converts a dumped float (float32 of raw/65536, raw <= 65536) to
+// raw. Dumps print the exact value, so rounding recovers raw; a shortened
+// print such as 0.8999939 (raw 58982) also rounds to the right value, where
+// truncation would not.
 func fixed16(v float64) (uint32, bool) {
 	if math.IsNaN(v) || v < 0 || v > 1 {
 		return 0, false
 	}
 	return uint32(math.Round(v * 65536)), true
+}
+
+// input16 converts a value typed by a user (as for `ceph osd reweight 0.3`)
+// to 16.16. Ceph truncates such inputs (0.3 becomes 19660, not 19661).
+func input16(v float64) (uint32, bool) {
+	if math.IsNaN(v) || v < 0 || v*65536 > math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(v * 65536), true
 }
 
 // ParseOSDMap decodes and validates the JSON of `ceph osd dump -f json`
@@ -196,6 +230,31 @@ func ParseOSDMap(data []byte) (*OSDMap, error) {
 		pgTemp:         map[PGID][]int32{},
 		primaryTemp:    map[PGID]int32{},
 		ecProfiles:     d.ECProfiles,
+		oldWeight:      make([]uint32, n),
+		release:        d.Release,
+	}
+	if d.StretchMode != nil && d.StretchMode.Enabled != nil {
+		m.stretchMode = *d.StretchMode.Enabled
+	}
+	for i, x := range d.OSDXInfo {
+		p := fmt.Sprintf("osd_xinfo[%d]", i)
+		if x.OSD == nil || *x.OSD < 0 || *x.OSD >= m.maxOSD {
+			return nil, osdErr(p, "osd missing or outside 0..max_osd-1")
+		}
+		if x.OldWeight == nil {
+			continue
+		}
+		// The dump may print the raw 16.16 value or the fraction; accept both
+		// (a value above 1 is raw).
+		v := *x.OldWeight
+		switch {
+		case math.IsNaN(v) || v < 0 || v > 0x10000 || v > 1 && v != math.Trunc(v):
+			return nil, osdErr(p+".old_weight", "value %v out of range", v)
+		case v > 1:
+			m.oldWeight[*x.OSD] = uint32(v)
+		default:
+			m.oldWeight[*x.OSD], _ = fixed16(v)
+		}
 	}
 	for i := range m.affinity {
 		m.affinity[i] = 0x10000
@@ -347,24 +406,32 @@ func decodePool(i int, pj poolJSON) (*pool, error) {
 		return nil, osdErr(p, "pool, pool_name, type, size, min_size, crush_rule, object_hash, pg_num, pg_placement_num and flags are required")
 	}
 	pl := &pool{
-		id:         *pj.Pool,
-		name:       *pj.PoolName,
-		typ:        *pj.Type,
-		crushRule:  *pj.CrushRule,
-		objectHash: *pj.ObjectHash,
-		pgNum:      *pj.PGNum,
-		pgpNum:     *pj.PGPNum,
-		flags:      *pj.Flags,
-		ecProfile:  pj.ErasureCodeProfile,
+		id:           *pj.Pool,
+		name:         *pj.PoolName,
+		typ:          *pj.Type,
+		crushRule:    *pj.CrushRule,
+		objectHash:   *pj.ObjectHash,
+		pgNum:        *pj.PGNum,
+		pgpNum:       *pj.PGPNum,
+		pgNumPending: *pj.PGNum,
+		flags:        *pj.Flags,
+		ecProfile:    pj.ErasureCodeProfile,
+		stretch:      pj.IsStretchPool || pj.PeeringBucketCount > 0,
 	}
-	if *pj.Size < 0 || *pj.Size > maxResult {
-		return nil, osdErr(p+".size", "value %d outside 0..%d", *pj.Size, maxResult)
+	if *pj.Size < 0 || *pj.Size > math.MaxInt32 {
+		return nil, osdErr(p+".size", "value %d is negative or too large", *pj.Size)
 	}
 	if *pj.MinSize < 0 || *pj.MinSize > *pj.Size {
 		return nil, osdErr(p+".min_size", "value %d outside 0..size", *pj.MinSize)
 	}
 	if pl.pgNum == 0 || pl.pgpNum == 0 {
 		return nil, osdErr(p, "pg_num and pg_placement_num must be positive")
+	}
+	if pj.PGNumPending != nil {
+		if *pj.PGNumPending == 0 {
+			return nil, osdErr(p+".pg_num_pending", "must be positive")
+		}
+		pl.pgNumPending = *pj.PGNumPending
 	}
 	pl.size = int(*pj.Size)
 	pl.minSize = int(*pj.MinSize)
@@ -380,6 +447,8 @@ func decodePool(i int, pj poolJSON) (*pool, error) {
 		refuse(ReasonObjectHash, "pool %q has object_hash %d", pl.name, pl.objectHash)
 	case pl.size == 0:
 		refuse(ReasonInvalidMap, "pool %q has size 0", pl.name)
+	case pl.size > maxResult:
+		refuse(ReasonLimit, "pool %q has size %d, limit %d", pl.name, pl.size, maxResult)
 	}
 	return pl, nil
 }
@@ -396,6 +465,9 @@ func (m *OSDMap) decodePrimaryTemp(raw json.RawMessage) error {
 		}
 		if _, dup := m.primaryTemp[pg]; dup {
 			return osdErr(path, "duplicate pgid %s", pg)
+		}
+		if osd == -1 {
+			return nil // -1 means "no primary_temp"
 		}
 		m.primaryTemp[pg] = osd
 		return nil
@@ -445,11 +517,16 @@ func (m *OSDMap) FSID() string { return m.fsid }
 // Epoch returns the OSD map epoch.
 func (m *OSDMap) Epoch() uint32 { return m.epoch }
 
-// OSDTree holds the per-device fields of `ceph osd tree -f json` that the
-// engine uses: the reweight of OSDs that are still in CRUSH but no longer
-// exist, and a cross-check of the other OSDs.
+// OSDTree holds the fields of `ceph osd tree -f json` that the engine uses:
+// the reweight of OSDs that are still in CRUSH but no longer exist, and the
+// hierarchy and device weights used to cross-check the CRUSH dump against the
+// OSD dump (same epoch).
 type OSDTree struct {
 	devices map[int32]treeDevice
+	buckets map[int32]treeBucket
+	// crushWeights are the printed (shortened) crush_weight values of each
+	// device, one per listing; only used for cross-checks.
+	crushWeights map[int32][]float64
 }
 
 type treeDevice struct {
@@ -457,20 +534,31 @@ type treeDevice struct {
 	up       bool
 	reweight uint32
 	affinity uint32
+	inCrush  bool // listed in nodes (not stray)
+}
+
+type treeBucket struct {
+	name     string
+	typeID   int32
+	children []int32 // reverse item order: compare as sets only
 }
 
 type treeNodeJSON struct {
 	ID              *int32   `json:"id"`
+	Name            *string  `json:"name"`
+	TypeID          *int32   `json:"type_id"`
+	Children        []int32  `json:"children"`
 	Exists          *int     `json:"exists"`
 	Status          *string  `json:"status"`
 	Reweight        *float64 `json:"reweight"`
 	PrimaryAffinity *float64 `json:"primary_affinity"`
+	CrushWeight     *float64 `json:"crush_weight"`
 }
 
 const docTree = "osd tree"
 
-// ParseOSDTree decodes `ceph osd tree -f json`. Bucket nodes are ignored
-// (their children order is reversed and must not be used).
+// ParseOSDTree decodes `ceph osd tree -f json`. The children order of
+// buckets is the reverse of the item order and is never used for placement.
 func ParseOSDTree(data []byte) (*OSDTree, error) {
 	var d struct {
 		Nodes *[]treeNodeJSON `json:"nodes"`
@@ -482,14 +570,27 @@ func ParseOSDTree(data []byte) (*OSDTree, error) {
 	if d.Nodes == nil {
 		return nil, &DecodeError{Doc: docTree, Path: "nodes", Msg: "missing"}
 	}
-	t := &OSDTree{devices: map[int32]treeDevice{}}
-	add := func(list []treeNodeJSON, name string) error {
+	t := &OSDTree{devices: map[int32]treeDevice{}, buckets: map[int32]treeBucket{}, crushWeights: map[int32][]float64{}}
+	add := func(list []treeNodeJSON, name string, inCrush bool) error {
+		if len(list) > maxOSDs+maxBucketIndex {
+			return &DecodeError{Doc: docTree, Path: name, Msg: "too many nodes"}
+		}
 		for i, n := range list {
 			p := fmt.Sprintf("%s[%d]", name, i)
 			if n.ID == nil {
 				return &DecodeError{Doc: docTree, Path: p, Msg: "id missing"}
 			}
 			if *n.ID < 0 {
+				if !inCrush {
+					return &DecodeError{Doc: docTree, Path: p, Msg: "bucket in stray"}
+				}
+				if n.Name == nil || n.TypeID == nil {
+					return &DecodeError{Doc: docTree, Path: p, Msg: "name and type_id are required for buckets"}
+				}
+				if _, dup := t.buckets[*n.ID]; dup {
+					return &DecodeError{Doc: docTree, Path: p, Msg: fmt.Sprintf("bucket %d listed twice", *n.ID)}
+				}
+				t.buckets[*n.ID] = treeBucket{name: *n.Name, typeID: *n.TypeID, children: append([]int32{}, n.Children...)}
 				continue
 			}
 			if n.Exists == nil || n.Status == nil || n.Reweight == nil || n.PrimaryAffinity == nil {
@@ -503,7 +604,13 @@ func ParseOSDTree(data []byte) (*OSDTree, error) {
 			if !ok {
 				return &DecodeError{Doc: docTree, Path: p + ".primary_affinity", Msg: fmt.Sprintf("value %v outside 0..1", *n.PrimaryAffinity)}
 			}
-			dev := treeDevice{exists: *n.Exists == 1, up: *n.Status == "up", reweight: rw, affinity: pa}
+			dev := treeDevice{exists: *n.Exists == 1, up: *n.Status == "up", reweight: rw, affinity: pa, inCrush: inCrush}
+			if inCrush {
+				if n.CrushWeight == nil {
+					return &DecodeError{Doc: docTree, Path: p, Msg: "crush_weight missing"}
+				}
+				t.crushWeights[*n.ID] = append(t.crushWeights[*n.ID], *n.CrushWeight)
+			}
 			if old, dup := t.devices[*n.ID]; dup && old != dev {
 				return &DecodeError{Doc: docTree, Path: p, Msg: fmt.Sprintf("osd %d listed twice with different values", *n.ID)}
 			}
@@ -511,11 +618,11 @@ func ParseOSDTree(data []byte) (*OSDTree, error) {
 		}
 		return nil
 	}
-	if err := add(*d.Nodes, "nodes"); err != nil {
+	if err := add(*d.Nodes, "nodes", true); err != nil {
 		return nil, err
 	}
 	if d.Stray != nil {
-		if err := add(*d.Stray, "stray"); err != nil {
+		if err := add(*d.Stray, "stray", false); err != nil {
 			return nil, err
 		}
 	}

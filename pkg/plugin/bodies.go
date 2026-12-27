@@ -101,6 +101,7 @@ type partBody struct {
 	Commands  []cephcmd.Name `json:"commands"`
 }
 
+// osdCounts counts the OSDs of the OSD map. An id that only the CRUSH map lists is none: it is not a daemon that is down.
 type osdCounts struct {
 	Total int `json:"total"`
 	Up    int `json:"up"`
@@ -163,8 +164,12 @@ func buildCluster(s *cluster.Snapshot) ([]entry, error) {
 		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Keys: clusterKeys{FSID: s.FSID},
 	}
 	if hasData(s, cluster.PartOSDMap) {
-		c := osdCounts{Total: len(s.OSDs)}
+		c := osdCounts{}
 		for _, o := range s.OSDs {
+			if !o.Exists {
+				continue
+			}
+			c.Total++
 			if o.Up {
 				c.Up++
 			}
@@ -271,6 +276,9 @@ func buildHosts(s *cluster.Snapshot) ([]entry, error) {
 			o := byID[id]
 			if o == nil {
 				complete = false
+				continue
+			}
+			if !o.Exists {
 				continue
 			}
 			b.OSDCount++

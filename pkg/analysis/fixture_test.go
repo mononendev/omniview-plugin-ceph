@@ -83,7 +83,7 @@ func TestFixtureAnalysis(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ex.State != "down, in, cluster flag noout" || len(ex.Location) == 0 || ex.Location[0] != "host00" || len(ex.Actions) == 0 {
+			if ex.State != "down, in, cluster flag noout" || !slices.Equal(ex.Location, []string{"shelf001", "host00", "rack0", "room0", "default"}) || len(ex.Actions) == 0 {
 				t.Errorf("explain osd.3: %+v", ex)
 			}
 			if _, err := ExplainOSD(context.Background(), snap, nil, 999); err == nil {

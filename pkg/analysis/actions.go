@@ -398,10 +398,18 @@ type lossPool struct {
 	erasure     bool
 	k, m        *int
 	pgs         int
-	lose        int // PGs that lose data when the host is lost for good
+	lose        int // PGs that lose data when the disks of the host are lost
 	whole       bool
 	recovery    *PoolCapacity
 	reliability Reliability
+}
+
+// stuck counts what keeps the pool from recovering without the host.
+func (p lossPool) stuck() int {
+	if p.recovery == nil {
+		return 0
+	}
+	return p.recovery.CannotRecover + len(p.recovery.RecoveryBlocked)
 }
 
 func (p lossPool) line(host string) string {
@@ -410,18 +418,23 @@ func (p lossPool) line(host string) string {
 	switch {
 	case p.lose == 0:
 	case p.erasure && p.m != nil && p.k != nil:
-		fmt.Fprintf(&b, " (erasure coded, k=%d, m=%d): %d of %d placement groups keep more than %d chunks on host %s", *p.k, *p.m, p.lose, p.pgs, *p.m, host)
+		fmt.Fprintf(&b, " (erasure coded, k=%d, m=%d): %d of %d placement groups keep more than %d chunks on the disks of host %s", *p.k, *p.m, p.lose, p.pgs, *p.m, host)
 	case p.erasure:
-		fmt.Fprintf(&b, " (erasure coded): %d of %d placement groups keep more chunks on host %s than the pool can lose", p.lose, p.pgs, host)
+		fmt.Fprintf(&b, " (erasure coded): %d of %d placement groups keep more chunks on the disks of host %s than the pool can lose", p.lose, p.pgs, host)
 	default:
-		fmt.Fprintf(&b, ": %d of %d placement groups keep every copy on host %s", p.lose, p.pgs, host)
+		fmt.Fprintf(&b, ": %d of %d placement groups keep every copy on the disks of host %s", p.lose, p.pgs, host)
+	}
+	sep := "; "
+	if p.lose == 0 {
+		sep = ": "
 	}
 	if r := p.recovery; r != nil {
 		if r.CannotRecover > 0 {
-			fmt.Fprintf(&b, "; after the loss %d placement groups cannot get all copies back", r.CannotRecover)
+			fmt.Fprintf(&b, "%swithout the OSDs of host %s, the rule finds too few places for all copies of %d placement groups", sep, host, r.CannotRecover)
+			sep = "; "
 		}
 		if len(r.RecoveryBlocked) > 0 {
-			b.WriteString("; recovery would stop at " + joinIDs(r.RecoveryBlocked) + " (backfillfull)")
+			b.WriteString(sep + "rebuilding its data would stop at " + joinIDs(r.RecoveryBlocked) + " (backfillfull)")
 		}
 	}
 	if p.reliability != Verified {
@@ -440,10 +453,12 @@ func domainWords(d string) string {
 	return d + " buckets"
 }
 
-// hostLossActions groups pools that lose data with one host by cause: the
-// rule, its failure domain and the host. Recovery limits after that host's
-// loss are merged into the same action; pools that only have recovery
-// limits get one action for each host.
+// hostLossActions groups pools that lose data with the disks of one host by
+// cause: the rule, its failure domain and the host. A server that fails is
+// not the same as lost disks: they can be in a shelf that several hosts
+// share, which the plugin does not know, so the texts name the disks.
+// Recovery limits without the OSDs of that host are merged into the same
+// action; pools that only have recovery limits get one action for each host.
 func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 	pools := map[string]cluster.Pool{}
 	usersOfRule := map[int64]int{}
@@ -501,10 +516,7 @@ func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 	}
 	byEffect := func(ps []lossPool) {
 		slices.SortFunc(ps, func(a, b lossPool) int {
-			if c := cmp.Compare(b.lose, a.lose); c != 0 {
-				return c
-			}
-			return strings.Compare(a.name, b.name)
+			return cmp.Or(cmp.Compare(b.lose, a.lose), cmp.Compare(b.stuck(), a.stuck()), strings.Compare(a.name, b.name))
 		})
 	}
 	var out []Action
@@ -523,28 +535,30 @@ func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 			rule = strconv.FormatInt(g.ruleID, 10)
 		}
 		if g.domain == "host" {
-			fmt.Fprintf(&reason, "Rule %s spreads copies over hosts, but these pools have more copies or chunks than the hosts that hold them can keep apart. ", rule)
+			fmt.Fprintf(&reason, "Rule %s spreads copies over hosts, but some placement groups depend on one host now: OSDs of the other copies are down, "+
+				"there are too few hosts, or the rule chooses in separate parts. ", rule)
 		} else {
 			fmt.Fprintf(&reason, "Rule %s spreads copies over %s, not over hosts. ", rule, domainWords(g.domain))
 		}
 		n, users := len(g.pools), usersOfRule[g.ruleID]
 		switch {
 		case all && n == 1 && users == 1:
-			fmt.Fprintf(&reason, "The only pool that uses it, %s, exists only on host %s. ", names[0], g.host)
+			fmt.Fprintf(&reason, "The only pool that uses it, %s, exists only on the disks of host %s. ", names[0], g.host)
 		case all && n == users:
-			fmt.Fprintf(&reason, "All %d pools that use it exist only on host %s. ", n, g.host)
+			fmt.Fprintf(&reason, "All %d pools that use it exist only on the disks of host %s. ", n, g.host)
 		case all:
-			fmt.Fprintf(&reason, "%d of the %d pools that use it exist only on host %s. ", n, users, g.host)
+			fmt.Fprintf(&reason, "%d of the %d pools that use it exist only on the disks of host %s. ", n, users, g.host)
 		case n == 1:
-			fmt.Fprintf(&reason, "Pool %s keeps too much of some placement groups on host %s. ", names[0], g.host)
+			fmt.Fprintf(&reason, "Pool %s keeps too much of some placement groups on the disks of host %s. ", names[0], g.host)
 		default:
-			fmt.Fprintf(&reason, "%d pools keep too much of some placement groups on host %s. ", n, g.host)
+			fmt.Fprintf(&reason, "%d pools keep too much of some placement groups on the disks of host %s. ", n, g.host)
 		}
-		fmt.Fprintf(&reason, "If host %s is lost for good (its disks destroyed), those placement groups lose data. "+
-			"A restart or a short outage of the host loses nothing; I/O to them stops until it is back.", g.host)
-		title := fmt.Sprintf("Losing host %s for good loses data of %d pools", g.host, n)
+		fmt.Fprintf(&reason, "If the disks of host %s are lost, those placement groups lose data. "+
+			"If only the server fails or restarts, nothing is lost: I/O to them stops until its OSDs run again. "+
+			"The plugin does not know if the disks are in the server or in a shelf that several hosts share.", g.host)
+		title := fmt.Sprintf("%d pools lose data if the disks of host %s are lost", n, g.host)
 		if n == 1 {
-			title = fmt.Sprintf("Losing host %s for good loses data of pool %s", g.host, names[0])
+			title = fmt.Sprintf("Pool %s loses data if the disks of host %s are lost", names[0], g.host)
 		}
 		a := Action{ID: "HOST_SINGLE_POINT:" + rule + ":" + g.host, Severity: "warning", Title: title, Reason: reason.String(),
 			Evidence: []string{}, Subjects: []string{}, Commands: []string{"ceph osd crush rule dump " + rule, "ceph osd tree"},
@@ -568,20 +582,19 @@ func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 		if _, ok := byHost[r.LostHost]; !ok {
 			hosts = append(hosts, r.LostHost)
 		}
-		byHost[r.LostHost] = append(byHost[r.LostHost], lossPool{name: name, recovery: r, reliability: r.Reliability,
-			lose: r.CannotRecover + len(r.RecoveryBlocked)})
+		byHost[r.LostHost] = append(byHost[r.LostHost], lossPool{name: name, recovery: r, reliability: r.Reliability})
 	}
 	slices.Sort(hosts)
 	for _, h := range hosts {
 		ps := byHost[h]
 		byEffect(ps)
-		title := fmt.Sprintf("%d pools cannot fully recover if host %s fails", len(ps), h)
+		title := fmt.Sprintf("%d pools cannot fully recover without the OSDs of host %s", len(ps), h)
 		if len(ps) == 1 {
-			title = fmt.Sprintf("Pool %s cannot fully recover if host %s fails", ps[0].name, h)
+			title = fmt.Sprintf("Pool %s cannot fully recover without the OSDs of host %s", ps[0].name, h)
 		}
 		a := Action{ID: "HOST_LOSS_RECOVERY:" + h, Severity: "info", Title: title,
-			Reason: fmt.Sprintf("After host %s is lost and recovery ends, some placement groups stay short of copies or "+
-				"recovery stops at OSDs above the backfillfull ratio. No data is lost by the loss itself.", h),
+			Reason: fmt.Sprintf("When the OSDs of host %s stay down, Ceph marks them out and rebuilds their data on the other OSDs. "+
+				"Some placement groups would stay short of copies, or recovery would stop at OSDs above the backfillfull ratio.", h),
 			Evidence: []string{}, Subjects: []string{"host:" + h}, Commands: []string{"ceph osd df tree"}, effect: effect(ps)}
 		b := actionBuilder{&a}
 		for _, p := range ps {

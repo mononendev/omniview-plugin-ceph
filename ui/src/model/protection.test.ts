@@ -1,0 +1,67 @@
+import { expect, test } from 'vitest';
+
+import type { LossReport } from '../ceph';
+import { chosenOf, headline, poolVerdict } from './loss';
+import { lossWords, poolWarnings, protectionSummary } from './protection';
+import { level, loss, pool, survival } from './testing';
+
+const osdRule = { id: 0, name: 'by_osd', type: 'replicated', steps: ['take default', 'choose firstn 0 type osd', 'emit'] };
+const hostRule = { ...osdRule, name: 'by_host', steps: ['take default', 'chooseleaf firstn 0 type host', 'emit'] };
+const hostLost = level('host', { verdict: 'data_lost', worst_group: 'hostA', pgs_lose_data: 15, pgs: 64, spread: [{ groups: 1, pgs: 15 }, { groups: 2, pgs: 49 }] });
+
+test('a pool is told by the highest level of which one can be lost', () => {
+  expect(protectionSummary(survival([level('osd'), level('host')]))).toMatchObject({ label: 'Survives 1 host', role: 'healthy' });
+  expect(protectionSummary(survival([level('osd'), hostLost]))).toMatchObject({ label: 'Survives 1 OSD', role: 'attention' });
+  expect(protectionSummary(survival([level('osd', { verdict: 'io_stops' })]))).toMatchObject({ label: 'No OSD can fail', role: 'error' });
+  expect(protectionSummary(survival([], { error: 'refused' }))).toMatchObject({ label: 'Not computed', role: 'info' });
+});
+
+test('a good result that is not sure is never healthy and says why', () => {
+  const good = [level('osd'), level('host')];
+  expect(protectionSummary(survival(good, { reliability: 'unverified' }))).toMatchObject({ label: 'Survives 1 host (unconfirmed)', role: 'info' });
+  expect(protectionSummary(survival(good, { reliability: 'unreliable' }))).toMatchObject({ role: 'info' });
+  const vague = { verdict: 'uncertain' as const, uncertain: 3, uncertain_reason: 'state active+degraded' };
+  expect(lossWords(level('host', vague), 'verified')).toEqual({ label: 'Not certain', role: 'info' });
+  expect(protectionSummary(survival([level('osd', vague), level('host', vague)]))).toMatchObject({ label: 'Not certain', role: 'info' });
+  expect(protectionSummary(survival([level('osd', vague), hostLost]))).toMatchObject({ label: 'Not certain', role: 'attention' });
+  expect(poolWarnings(pool(), survival([level('osd', vague)]), osdRule, undefined)[0]).toMatchObject({ code: 'uncertain', reason: '3 placement groups are not known to be complete (state active+degraded), so what they survive is not certain.' });
+  expect(lossWords(level('host', { approximate: true }), 'verified')).toEqual({ label: 'I/O continues (approximate)', role: 'info' });
+  expect(lossWords(level('host', { error: 'no answer', verdict: '' }), 'verified')).toEqual({ label: 'Unknown', role: 'info' });
+  expect(poolVerdict(loss({ verdict: 'uncertain', uncertain: 1 }), 'outage').role).toBe('info');
+  expect(lossWords(level('rack', { ...vague, verdict: 'io_stops' }), 'verified').label).not.toContain('safe');
+  // Doubt does not make a bad result milder.
+  expect(lossWords(hostLost, 'unverified').role).toBe('error');
+});
+
+test('a rule that spreads over OSDs is warned of with the host that holds every copy', () => {
+  const warnings = poolWarnings(pool({ size: 2, min_size: 1 }), survival([level('osd'), hostLost]), osdRule, undefined);
+  expect(warnings.map((warning) => warning.code)).toEqual(['host_gap', 'min_size_one']);
+  expect(warnings[0]!.reason).toBe('15 placement groups of 64 lose data if the disks of hostA are lost. The rule spreads copies over OSDs, so it can put several on one host.');
+});
+
+test('placement groups on fewer hosts than the rule asks for are warned of', () => {
+  const short = level('host', { spread: [{ groups: 2, pgs: 4 }, { groups: 3, pgs: 28 }] });
+  expect(poolWarnings(pool(), survival([level('osd'), short]), hostRule, undefined).map((warning) => warning.code)).toEqual(['domain_short']);
+  expect(poolWarnings(pool(), survival([level('osd'), level('host', { spread: [{ groups: 3, pgs: 32 }] })]), hostRule, undefined)).toEqual([]);
+});
+
+const report = (over: Partial<LossReport>): LossReport => ({ mode: 'permanent', osds: 1, already_down: 0, check: { reliability: 'verified', epoch: 1, compared: 32, differ: 0 }, pools: [loss()], ...over }) as LossReport;
+
+test('the headline of a simulation is good only when every pool is sure', () => {
+  expect(headline(report({})).tone).toBe('success');
+  expect(headline(report({ pools: [loss(), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] })).tone).toBe('info');
+  expect(headline(report({ pools: [loss(), loss({ name: 'x', reliability: 'unverified' })] })).tone).toBe('info');
+  expect(headline(report({ pools: [loss(), loss({ name: 'x', error: 'refused', verdict: '' })] })).tone).toBe('info');
+  expect(headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] }))).toMatchObject({ tone: 'warning', title: 'I/O stops in 1 pool' });
+  expect(headline(report({ pools: [loss({ verdict: 'uncertain', uncertain: 32 })] }))).toMatchObject({ tone: 'warning', title: 'It is not known what happens' });
+  const both = headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 }), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] }));
+  expect(both.text).not.toContain('No data is lost');
+  expect(both.text).toContain('It can be worse: x has');
+  expect(headline(report({ pools: [loss({ verdict: 'data_lost', pgs_lose_data: 1 }), loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] })).tone).toBe('error');
+});
+
+test('a choice is read from the address and what names nothing is left out', () => {
+  const chosen = chosenOf({ buckets: 'hostA,,hostB', osds: '1,x,-2,3' });
+  expect([...chosen.buckets]).toEqual(['hostA', 'hostB']);
+  expect([...chosen.osds]).toEqual([1, 3]);
+});

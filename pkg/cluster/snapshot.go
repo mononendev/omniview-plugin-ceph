@@ -277,7 +277,7 @@ type StateCount struct {
 type Host struct {
 	Name string  `json:"name"` // key
 	ID   int32   `json:"id"`   // bucket id
-	OSDs []int32 `json:"osds"` // sorted
+	OSDs []int32 `json:"osds"` // sorted; also those in buckets below the host
 	// Parents is the chain of ancestors from the parent to the root.
 	Parents []string `json:"parents"`
 }
@@ -394,8 +394,9 @@ type CrushRule struct {
 	Type  string `json:"type"` // "replicated", "erasure", "msr_firstn", "msr_indep", or the number
 	Root  string `json:"root,omitempty"`
 	Class string `json:"class,omitempty"`
-	// FailureDomain is the bucket type of the last choose step ("host",
-	// "osd", ...); "" when the rule has none.
+	// FailureDomain is the bucket type of the first choose step ("host",
+	// "osd", ...); "" when the rule has none. A rule with several choose
+	// steps says the rest in Steps.
 	FailureDomain string   `json:"failure_domain,omitempty"`
 	Steps         []string `json:"steps"` // e.g. "take default class hdd", "chooseleaf firstn 0 type host"
 }

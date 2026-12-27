@@ -30,8 +30,8 @@ type PoolCapacity struct {
 	UsableAfterLoss *uint64 `json:"usable_after_loss,omitempty"`
 	// BoundingOSD is the survivor that limits UsableAfterLoss.
 	BoundingOSD *int32 `json:"bounding_osd,omitempty"`
-	// RecoveryBlocked lists survivors projected above the backfillfull
-	// ratio: recovery would stop there.
+	// RecoveryBlocked lists survivors that receive data of the pool and are
+	// projected above the backfillfull ratio: recovery would stop there.
 	RecoveryBlocked []int32 `json:"recovery_blocked"`
 	// CannotRecover counts PGs that cannot get size OSDs after the loss
 	// (too few failure domains left).
@@ -61,31 +61,23 @@ func Capacity(ctx context.Context, snap *cluster.Snapshot) (*CapacityReport, err
 // shares is, per pool, the fraction of the pool's shards on each OSD.
 type shares map[int64]map[int32]float64
 
-// poolShares maps every pool. With keep, it also returns the up set of
-// every PG.
-func poolShares(ctx context.Context, ps *placement.Snapshot, keep bool) (shares, []int64, map[int64][]placement.Mapping, error) {
+// poolShares maps every pool the engine does not refuse.
+func poolShares(ctx context.Context, ps *placement.Snapshot) (shares, error) {
 	out := shares{}
-	var refused []int64
-	lists := map[int64][]placement.Mapping{}
 	for _, p := range ps.Pools() {
 		pm, err := ps.MapPool(ctx, p.ID)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, nil, nil, ctx.Err()
+				return nil, ctx.Err()
 			}
-			refused = append(refused, p.ID)
 			continue
 		}
 		count := map[int32]int{}
 		total := 0
-		var list []placement.Mapping
-		if keep {
-			list = make([]placement.Mapping, 0, pm.PGCount())
-		}
 		for i := range pm.PGCount() {
 			m, err := pm.PG(i)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 			for _, o := range m.Up {
 				if o != placement.NoOSD {
@@ -93,20 +85,14 @@ func poolShares(ctx context.Context, ps *placement.Snapshot, keep bool) (shares,
 					total++
 				}
 			}
-			if keep {
-				list = append(list, placement.Mapping{PG: m.PG, Up: m.Up})
-			}
 		}
 		sh := make(map[int32]float64, len(count))
 		for o, n := range count {
 			sh[o] = float64(n) / float64(total)
 		}
 		out[p.ID] = sh
-		if keep {
-			lists[p.ID] = list
-		}
 	}
-	return out, refused, lists, nil
+	return out, nil
 }
 
 // rawRate is raw bytes stored per client byte.
@@ -155,14 +141,7 @@ func capacity(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck
 		return out, nil
 	}
 	osds := osdIndex(snap)
-	total := map[int32]float64{} // bytes
-	used := map[int32]float64{}
-	for _, o := range snap.OSDs {
-		if o.KB != nil && o.KBUsed != nil {
-			total[o.ID] = float64(*o.KB) * 1024
-			used[o.ID] = float64(*o.KBUsed) * 1024
-		}
-	}
+	total, used := osdBytes(snap)
 	if len(total) == 0 {
 		out.Missing = "no OSD usage (" + string(snap.Part(cluster.PartUsage).State) + ")"
 		return out, nil
@@ -175,18 +154,9 @@ func capacity(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck
 		}
 		return r
 	}
-	sh, refused, _, err := poolShares(ctx, ps, false)
+	sh, err := poolShares(ctx, ps)
 	if err != nil {
 		return nil, err
-	}
-	poolUsed := map[int64]float64{}
-	usageKnown := true
-	for _, p := range snap.Pools {
-		if p.Used == nil {
-			usageKnown = false
-			continue
-		}
-		poolUsed[p.ID] = float64(*p.Used)
 	}
 
 	// The host to lose for each pool: the largest by raw capacity among
@@ -218,55 +188,18 @@ func capacity(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck
 			lost[p.ID] = best
 		}
 	}
-	type after struct {
-		shares shares
-		used   map[int32]float64
-		lists  map[int64][]placement.Mapping
-		gone   map[int32]bool
-		approx bool
-		err    string
-	}
-	cache := map[string]*after{}
-	scenario := func(host string) (*after, error) {
+	cache := map[string]*recovered{}
+	scenario := func(host string) (*recovered, error) {
 		if a, ok := cache[host]; ok {
 			return a, nil
 		}
-		a := &after{gone: map[int32]bool{}}
-		cache[host] = a
-		var changes []placement.Change
+		gone := make(map[int32]bool, len(hostOSDs[host]))
 		for _, o := range hostOSDs[host] {
-			a.gone[o] = true
-			if info, err := ps.OSD(o); err == nil && info.Exists {
-				changes = append(changes, placement.MarkDown(o), placement.MarkOut(o))
-			}
+			gone[o] = true
 		}
-		d, err := ps.Derive(changes...)
-		if err != nil {
-			a.err = errReason(err)
-			return a, nil
-		}
-		a.approx = len(d.Approximations()) > 0
-		var dRefused []int64
-		a.shares, dRefused, a.lists, err = poolShares(ctx, d, true)
-		if err != nil {
-			return nil, err
-		}
-		a.approx = a.approx || len(dRefused) > 0 || len(refused) > 0 || !usageKnown
-		a.used = make(map[int32]float64, len(used))
-		for o, u := range used {
-			if a.gone[o] {
-				continue
-			}
-			a.used[o] = u
-		}
-		for pid, newSh := range a.shares {
-			pu := poolUsed[pid]
-			oldSh := sh[pid]
-			for o := range a.used {
-				a.used[o] += (newSh[o] - oldSh[o]) * pu
-			}
-		}
-		return a, nil
+		a, err := recoverFrom(ctx, snap, ps, gone)
+		cache[host] = a
+		return a, err
 	}
 
 	for _, p := range snap.Pools {
@@ -301,36 +234,26 @@ func capacity(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck
 			out.Pools = append(out.Pools, row)
 			continue
 		}
-		row.Approximate = a.approx
-		newSh := a.shares[p.ID]
+		row.Approximate = len(a.notes) > 0
+		rp := a.pools[p.ID]
+		if rp == nil {
+			row.Missing = "the engine refuses this pool after the loss of " + host
+			out.Pools = append(out.Pools, row)
+			continue
+		}
 		r := make(map[int32]float64, len(a.used))
 		for o, u := range a.used {
 			r[o] = full*total[o] - u
 		}
-		if v, bound, ok := usable(newSh, r, rate); ok {
+		if v, bound, ok := usable(rp.shares, r, rate); ok {
 			row.UsableAfterLoss = &v
 			row.BoundingOSD = &bound
 		}
-		for o := range newSh {
-			if a.used[o] > snap.Ratios.BackfillFull*total[o] {
-				row.RecoveryBlocked = append(row.RecoveryBlocked, o)
-			}
-		}
-		slices.Sort(row.RecoveryBlocked)
+		row.RecoveryBlocked = a.blocked(snap, rp)
 		if len(row.RecoveryBlocked) > MaxExamples {
 			row.RecoveryBlocked = row.RecoveryBlocked[:MaxExamples]
 		}
-		for _, m := range a.lists[p.ID] {
-			n := 0
-			for _, o := range m.Up {
-				if o != placement.NoOSD {
-					n++
-				}
-			}
-			if n < p.Size {
-				row.CannotRecover++
-			}
-		}
+		row.CannotRecover = rp.short
 		out.Pools = append(out.Pools, row)
 	}
 	slices.SortFunc(out.Pools, func(a, b PoolCapacity) int { return cmp.Compare(a.Pool, b.Pool) })

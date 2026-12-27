@@ -113,21 +113,19 @@ func TestDerivePoolChangesShareCache(t *testing.T) {
 
 func TestDeriveCrushEdits(t *testing.T) {
 	s := healthy(t)
-	// SetCrushWeight 0: device never selected, ancestors updated, approximate.
+	// SetCrushWeight 0: device never selected, ancestors updated, exact
+	// (proven by the upmap_cleanup crush_weight vectors).
 	d, err := s.Derive(SetCrushWeight(5, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d.Approximations()) != 1 || len(s.Approximations()) != 0 {
-		t.Fatalf("approximations %v / %v", d.Approximations(), s.Approximations())
+	if len(d.Approximations()) != 0 {
+		t.Fatalf("approximations %v", d.Approximations())
 	}
 	for _, p := range d.Pools() {
 		pm, err := d.MapPool(context.Background(), p.ID)
 		if err != nil {
 			t.Fatal(err)
-		}
-		if !pm.Approximate() {
-			t.Fatal("not marked approximate")
 		}
 		for ps := range pm.PGCount() {
 			m, _ := pm.PG(ps)
@@ -181,12 +179,12 @@ func TestDeriveCrushEdits(t *testing.T) {
 			}
 		}
 	}
-	pr, err := mv.Protects(context.Background(), 1, GroupByBucketType("rack"), ProtectOptions{})
+	pr, err := mv.Protects(context.Background(), 1, GroupByBucketType("rack"), cleanOpts(t, mv, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pr.Approximate {
-		t.Fatal("move not approximate")
+	if pr.Approximate {
+		t.Fatal("verified move marked approximate")
 	}
 	for _, r := range s.crush.buckets {
 		if r != nil && !isShadow(r) && r.id != host && inSubtree(s.crush, r.id, host) {
@@ -280,8 +278,8 @@ func TestCompareMovesAndBytes(t *testing.T) {
 	}
 	for _, mv := range p1.Moved {
 		n := 0
-		for _, o := range mv.After {
-			if !slices.Contains(mv.Before, o) {
+		for _, o := range mv.Target {
+			if !slices.Contains(mv.Source, o) {
 				n++
 			}
 		}
@@ -313,7 +311,7 @@ func mustBucket(t *testing.T, m *CrushMap, typ string) int32 {
 func TestProtectsSharedShelf(t *testing.T) {
 	s := healthy(t)
 	ctx := context.Background()
-	byHost, err := s.Protects(ctx, 1, GroupByBucketType("host"), ProtectOptions{})
+	byHost, err := s.Protects(ctx, 1, GroupByBucketType("host"), cleanOpts(t, s, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +319,7 @@ func TestProtectsSharedShelf(t *testing.T) {
 		t.Fatalf("rep_host pool: min distinct hosts %d", byHost.MinDistinctGroups)
 	}
 	for _, g := range byHost.Groups {
-		if len(g.LoseAvailability) != 0 || len(g.LoseData) != 0 {
+		if len(g.Unavailable) != 0 || len(g.NoCopyReachable) != 0 || len(g.Lost) != 0 {
 			t.Fatalf("one host loss hurts %s: %+v", g.Group, g)
 		}
 	}
@@ -344,7 +342,7 @@ func TestProtectsSharedShelf(t *testing.T) {
 			groups[o] = name
 		}
 	}
-	pr, err := s.Protects(ctx, 1, GroupByOSD(groups), ProtectOptions{})
+	pr, err := s.Protects(ctx, 1, GroupByOSD(groups), cleanOpts(t, s, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,8 +373,8 @@ func TestProtectsSharedShelf(t *testing.T) {
 	var got []PGID
 	for _, g := range pr.Groups {
 		if g.Group == "physical-shelf-A" {
-			got = g.LoseAvailability
-			if len(g.LoseData) != 0 {
+			got = g.Unavailable
+			if len(g.NoCopyReachable) != 0 {
 				t.Fatal("replicated size 3 loses data with one shelf")
 			}
 		}
@@ -386,7 +384,7 @@ func TestProtectsSharedShelf(t *testing.T) {
 	}
 	// unassigned OSD
 	delete(groups, pm.r.set(2, 0)[0])
-	if _, err := s.Protects(ctx, 1, GroupByOSD(groups), ProtectOptions{}); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Protects(ctx, 1, GroupByOSD(groups), cleanOpts(t, s, 1)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unassigned osd: %v", err)
 	}
 }
@@ -395,24 +393,26 @@ func TestProtectsErasure(t *testing.T) {
 	s := loadScenario(t, "shelves_overrides", "shelves_overrides.osd_dump.json", Options{})
 	ctx := context.Background()
 	// profile name is empty in the fixture: refuse unless DataShards is given
-	_, err := s.Protects(ctx, 2, GroupByBucketType("host"), ProtectOptions{})
+	_, err := s.Protects(ctx, 2, GroupByBucketType("host"), cleanOpts(t, s, 2))
 	var ue *UnsupportedError
 	if !errors.As(err, &ue) || ue.Reason != ReasonDataShards {
 		t.Fatalf("want data shards refusal, got %v", err)
 	}
-	pr, err := s.Protects(ctx, 2, GroupByBucketType("osd"), ProtectOptions{DataShards: 4})
+	opts := cleanOpts(t, s, 2)
+	opts.DataShards = 4
+	pr, err := s.Protects(ctx, 2, GroupByBucketType("osd"), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pm, _ := s.MapPool(ctx, 2)
 	for _, g := range pr.Groups {
-		for _, pg := range g.LoseData {
+		for _, pg := range g.NoCopyReachable {
 			m, _ := pm.PG(pg.PS)
 			if countReal(m.Acting) != 4 {
 				t.Fatalf("%s loses data with %d shards", pg, countReal(m.Acting))
 			}
 		}
-		for _, pg := range g.LoseAvailability {
+		for _, pg := range g.Unavailable {
 			m, _ := pm.PG(pg.PS)
 			if countReal(m.Acting) != pr.MinSize {
 				t.Fatalf("%s loses availability with %d shards", pg, countReal(m.Acting))
@@ -425,13 +425,13 @@ func TestProtectsErasure(t *testing.T) {
 	findBy(list(osd, "pools"), "pool", 2)["size"] = 4.0
 	findBy(list(osd, "pools"), "pool", 2)["min_size"] = 3.0
 	s2 := snapshotOf(t, crush, osd, tree)
-	pr, err = s2.Protects(ctx, 2, GroupByBucketType("rack"), ProtectOptions{})
+	pr, err = s2.Protects(ctx, 2, GroupByBucketType("rack"), cleanOpts(t, s2, 2))
 	if err != nil || pr.DataShards != 2 {
 		t.Fatalf("profile k: %v %v", pr, err)
 	}
 	osd["erasure_code_profiles"].(doc)["default"].(doc)["plugin"] = "lrc"
 	s3 := snapshotOf(t, crush, osd, tree)
-	if _, err := s3.Protects(ctx, 2, GroupByBucketType("rack"), ProtectOptions{}); !errors.As(err, &ue) || ue.Reason != ReasonDataShards {
+	if _, err := s3.Protects(ctx, 2, GroupByBucketType("rack"), cleanOpts(t, s3, 2)); !errors.As(err, &ue) || ue.Reason != ReasonDataShards {
 		t.Fatalf("lrc: %v", err)
 	}
 }

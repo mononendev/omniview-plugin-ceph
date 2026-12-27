@@ -1,0 +1,428 @@
+package analysis
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
+)
+
+func simulate(t *testing.T, snap *cluster.Snapshot, req LossRequest) *LossReport {
+	t.Helper()
+	check, err := CheckPlacement(context.Background(), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := SimulateLoss(context.Background(), snap, check, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep
+}
+
+func poolLoss(t *testing.T, r *LossReport, name string) PoolLoss {
+	t.Helper()
+	i := slices.IndexFunc(r.Pools, func(p PoolLoss) bool { return p.Name == name })
+	if i < 0 {
+		t.Fatalf("no pool %s in %+v", name, r.Pools)
+	}
+	return r.Pools[i]
+}
+
+func largeSnapshot(t *testing.T) *cluster.Snapshot {
+	t.Helper()
+	r, err := cephcmdtest.NewLargeRunner(filepath.Join("..", "placement", "testdata", "vectors", "osdmaps"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshotOf(t, r, cephcmdtest.LargeFSID)
+}
+
+// TestLossAgreesWithSurvivalForEveryHost: the simulator and the survival report answer the same question for the disks
+// of one host, so every count is equal, and the recovery is the one of the capacity report.
+func TestLossAgreesWithSurvivalForEveryHost(t *testing.T) {
+	snaps := map[string]*cluster.Snapshot{
+		"design": snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID),
+		"large":  largeSnapshot(t),
+	}
+	for _, rel := range []string{"reef", "squid", "tentacle"} {
+		snaps[rel] = fixtureSnapshot(t, rel)
+	}
+	for name, snap := range snaps {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			rep, err := Analyze(ctx, snap, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hosts := snap.Hosts
+			if len(hosts) > 12 {
+				hosts = hosts[:12]
+			}
+			compared := 0
+			for _, h := range hosts {
+				loss := simulate(t, snap, LossRequest{Mode: LossPermanent, Buckets: []string{h.Name}})
+				if loss.OSDs != len(h.OSDs) {
+					t.Fatalf("host %s: %d OSDs lost, want %d", h.Name, loss.OSDs, len(h.OSDs))
+				}
+				for i, p := range snap.Pools {
+					got := loss.Pools[i]
+					pr, err := snap.Placement().Protects(ctx, p.ID, placement.GroupByBucketType("host"), placement.ProtectOptions{Mode: placement.PermanentLoss, PGStates: pgStates(snap)})
+					if err != nil {
+						if got.Err == "" {
+							t.Errorf("pool %s: survival refuses (%v), the simulator does not", p.Name, err)
+						}
+						continue
+					}
+					var want placement.GroupImpact
+					for _, g := range pr.Groups {
+						if g.Group == h.Name {
+							want = g
+						}
+					}
+					if got.PGsAffected != want.PGs+want.UncertainPGs || got.Uncertain != len(pr.Uncertain) || got.PGsLoseData != len(want.Lost) || got.PGsLoseAvailability != len(want.Unavailable) ||
+						got.AlreadyUnavailable != len(pr.AlreadyUnavailable) || got.AlreadyNoData != len(pr.AlreadyNoCopyReachable) {
+						t.Errorf("host %s pool %s: simulator %+v, survival %d/%d/%d", h.Name, p.Name, got, want.PGs, len(want.Unavailable), len(want.Lost))
+					}
+					compared++
+					// The row of the survival report for its worst host.
+					for _, ps := range rep.Survival.Pools {
+						if ps.Pool != p.ID {
+							continue
+						}
+						for _, x := range ps.Protections {
+							if x.Name == "host" && x.WorstGroup == h.Name && (x.Verdict != got.Verdict || !slices.Equal(x.Examples, got.Examples)) {
+								t.Errorf("host %s pool %s: verdict %s %v, survival %s %v", h.Name, p.Name, got.Verdict, got.Examples, x.Verdict, x.Examples)
+							}
+						}
+					}
+					c := rep.Capacity.Pools[slices.IndexFunc(rep.Capacity.Pools, func(c PoolCapacity) bool { return c.Pool == p.ID })]
+					if c.LostHost == h.Name && c.Missing == "" && (c.CannotRecover != got.Recovery.PGsShort || !slices.Equal(c.RecoveryBlocked, got.Recovery.BlockedOSDs)) {
+						t.Errorf("host %s pool %s: recovery %+v, capacity %+v", h.Name, p.Name, got.Recovery, c)
+					}
+				}
+			}
+			if compared == 0 {
+				t.Fatal("nothing compared")
+			}
+		})
+	}
+}
+
+// TestShelfLossIsAPhysicalGroup: a shelf that several hosts share is known only to the caller.
+func TestShelfLossIsAPhysicalGroup(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	shelf := LossGroup{Name: "shelf-1", OSDs: []int32{0, 1, 2, 3, 6, 7, 8, 9}}
+
+	lost := simulate(t, snap, LossRequest{Mode: LossPermanent, Groups: []LossGroup{shelf}})
+	hdd, ssd := poolLoss(t, lost, "vm-hdd"), poolLoss(t, lost, "vm-ssd")
+	if lost.Verdict != DataLost || hdd.Verdict != DataLost || hdd.PGsLoseData != 64 || hdd.PGsContinue != 0 {
+		t.Errorf("hdd pool %+v", hdd)
+	}
+	if ssd.Verdict != Survives || ssd.PGsAffected != 0 || ssd.PGsContinue != 32 || ssd.Recovery.PGsMove != 0 {
+		t.Errorf("ssd pool %+v", ssd)
+	}
+	if want := (LossTarget{Kind: "group", Name: "shelf-1", OSDs: 8}); len(lost.Targets) != 1 || lost.Targets[0] != want {
+		t.Errorf("targets %+v", lost.Targets)
+	}
+	// What is gone is not rebuilt: nothing moves.
+	if hdd.Recovery.PGsMove != 0 || *hdd.Recovery.BytesMove != 0 || hdd.Recovery.PGsShort != 64 {
+		t.Errorf("recovery of lost data: %+v", hdd.Recovery)
+	}
+
+	// The same shelf without power for a while: I/O stops and no data is lost.
+	away := simulate(t, snap, LossRequest{Mode: LossOutage, Groups: []LossGroup{shelf}})
+	hdd = poolLoss(t, away, "vm-hdd")
+	if away.Verdict != IOStops || hdd.Verdict != IOStops || hdd.PGsLoseData != 64 || hdd.PGsLoseAvailability != 64 {
+		t.Errorf("outage %+v", hdd)
+	}
+	if away.Recovery != nil || hdd.Recovery != nil {
+		t.Error("an outage has no recovery")
+	}
+
+	// A host that fails takes only its own OSDs, and overlapping targets count once.
+	both := simulate(t, snap, LossRequest{Mode: LossOutage, OSDs: []int32{0, 0, 4}, Buckets: []string{"hostA"}})
+	if both.OSDs != 6 || len(both.Targets) != 3 {
+		t.Errorf("distinct OSDs %d, targets %+v", both.OSDs, both.Targets)
+	}
+}
+
+// TestRecoveryMovesWhatIsMissing: with three OSDs and two copies, the loss of one leaves one possible place for every
+// copy, so the state after recovery is known without the engine.
+func TestRecoveryMovesWhatIsMissing(t *testing.T) {
+	devs := []dev{{0, "a", "hdd"}, {1, "b", "hdd"}, {2, "c", "hdd"}}
+	pools := []map[string]any{{"pool": 1, "pool_name": "p", "type": 1, "size": 2, "min_size": 1, "crush_rule": 0, "pg_num": 32}}
+	r := buildCluster(t, devs, pools, designRules()[:1])
+	// 32 PGs of 2 copies, 8 GiB each, as buildCluster fills the OSDs of 1 TiB.
+	const copyBytes = 8 << 30
+	r.Set("df_detail.json", mustJSON(map[string]any{"stats": map[string]any{}, "pools": []any{map[string]any{"name": "p", "id": 1,
+		"stats": map[string]any{"stored": 32 * copyBytes, "bytes_used": 64 * copyBytes, "max_avail": 1 << 40, "objects": 1000}}}}))
+	var dump map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	// 32 copies of 8 GiB fill 25% of an OSD of 1 TiB.
+	dump["nearfull_ratio"], dump["backfillfull_ratio"], dump["full_ratio"] = 0.2, 0.24, 0.95
+	r.Set("osd_dump.json", mustJSON(dump))
+	snap := snapshotOf(t, r, designFSID)
+
+	onLost := 0
+	pgs, _ := snap.PGBriefs()
+	for _, pg := range pgs {
+		if slices.Contains(pg.Acting, 0) {
+			onLost++
+		}
+	}
+	rep := simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}})
+	p := rep.Pools[0]
+	if p.Verdict != Survives || p.PGsContinue != 32 || p.PGsAffected != onLost || p.Recovery.PGsMove != onLost || p.Recovery.PGsShort != 0 {
+		t.Fatalf("pool %+v recovery %+v, %d PGs on osd.0", p, p.Recovery, onLost)
+	}
+	if want := uint64(onLost) * copyBytes; *p.Recovery.BytesMove != want || *rep.Recovery.BytesMove != want {
+		t.Errorf("bytes %d, want %d", *p.Recovery.BytesMove, want)
+	}
+	if len(rep.Recovery.OSDs) != 2 || rep.Recovery.BackfillFull != 2 || rep.Recovery.NearFull != 0 || !slices.Equal(p.Recovery.BlockedOSDs, []int32{1, 2}) {
+		t.Fatalf("recovery %+v blocked %v", rep.Recovery, p.Recovery.BlockedOSDs)
+	}
+	for _, f := range rep.Recovery.OSDs {
+		if f.After < 24.9 || f.After > 25.1 || f.Level != FindingBackfillFull {
+			t.Errorf("osd.%d after recovery %+v, want 25%%", f.OSD, f)
+		}
+	}
+
+	// Without two of three OSDs every PG has one place left.
+	short := simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0, 1}}).Pools[0]
+	if short.Recovery.PGsShort != 32 || short.PGsLoseData == 0 || short.PGsLoseData+short.PGsContinue != 32 {
+		t.Errorf("two OSDs lost: %+v %+v", short, short.Recovery)
+	}
+}
+
+// TestLossWithoutUsage: what was not read is absent, never zero.
+func TestLossWithoutUsage(t *testing.T) {
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	r.Set("osd_df_tree.json", []byte("{"))
+	r.Set("df_detail.json", []byte("{"))
+	rep := simulate(t, snapshotOf(t, r, designFSID), LossRequest{Mode: LossPermanent, OSDs: []int32{0}})
+	if rep.Recovery.Missing == "" || rep.Recovery.BytesMove != nil || poolLoss(t, rep, "vm-hdd").Recovery.BytesMove != nil {
+		t.Errorf("recovery %+v", rep.Recovery)
+	}
+	if rep.Recovery.PGsMove == 0 {
+		t.Error("the PGs that move are known without the usage")
+	}
+}
+
+// TestChunksOfAnErasureCodedPoolArePositions: a chunk is not a copy; it is rebuilt when its position changes OSD.
+func TestChunksArePositions(t *testing.T) {
+	if !holds([]int32{3, 1}, 0, 1, false) || holds([]int32{3, 1}, 0, 1, true) || !holds([]int32{3, 1}, 1, 1, true) || holds([]int32{3}, 1, 3, true) {
+		t.Error("holds")
+	}
+}
+
+func TestLossRequestErrors(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	for name, c := range map[string]struct {
+		req     LossRequest
+		field   string
+		missing bool
+	}{
+		"no mode":        {LossRequest{OSDs: []int32{1}}, "mode", false},
+		"nothing":        {LossRequest{Mode: LossOutage}, "osds", false},
+		"empty group":    {LossRequest{Mode: LossOutage, Groups: []LossGroup{{Name: "s"}}}, "osds", false},
+		"unknown osd":    {LossRequest{Mode: LossOutage, OSDs: []int32{99}}, "osds", true},
+		"negative osd":   {LossRequest{Mode: LossOutage, OSDs: []int32{-1}}, "osds", true},
+		"unknown bucket": {LossRequest{Mode: LossOutage, Buckets: []string{"nope"}}, "buckets", true},
+		"shadow bucket":  {LossRequest{Mode: LossOutage, Buckets: []string{"hostA~ssd"}}, "buckets", true},
+		"unknown member": {LossRequest{Mode: LossOutage, Groups: []LossGroup{{Name: "s", OSDs: []int32{0, 77}}}}, "groups", true},
+		"many osds":      {LossRequest{Mode: LossOutage, OSDs: make([]int32, MaxLossOSDs+1)}, "osds", false},
+		"many buckets":   {LossRequest{Mode: LossOutage, Buckets: make([]string, MaxLossBuckets+1)}, "buckets", false},
+		"many groups":    {LossRequest{Mode: LossOutage, Groups: make([]LossGroup, MaxLossGroups+1)}, "groups", false},
+	} {
+		_, err := SimulateLoss(context.Background(), snap, nil, c.req)
+		var input *LossInputError
+		if !errors.As(err, &input) || input.Field != c.field || input.Missing != c.missing {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := SimulateLoss(ctx, snap, nil, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}); !errors.Is(err, context.Canceled) {
+		t.Errorf("a call that ended: %v", err)
+	}
+}
+
+func TestLocatePGGivesTheObjectsPG(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	ctx := context.Background()
+	object, err := LocateObject(ctx, snap, nil, "vm-hdd", "", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, err := LocatePG(ctx, snap, nil, object.PG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(mustJSON(pg)) != string(mustJSON(object)) || len(pg.Crush) != 2 {
+		t.Errorf("pg %+v, object %+v", pg, object)
+	}
+	for _, id := range []string{"1.40", "9.0", "x", "", "1.zz"} {
+		if _, err := LocatePG(ctx, snap, nil, id); !errors.Is(err, ErrNoPG) {
+			t.Errorf("%q: %v", id, err)
+		}
+	}
+}
+
+func TestPlacePoolCountsTheClustersPGs(t *testing.T) {
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	snap := snapshotOf(t, r, designFSID)
+	reported, err := PlacePool(context.Background(), snap, nil, "vm-ssd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reported.Source != "cluster" || reported.PGs != 32 || len(reported.OSDs) != 2 {
+		t.Fatalf("%+v", reported)
+	}
+	primaries := 0
+	for _, o := range reported.OSDs {
+		primaries += o.Primary
+		if o.PGs != 32 {
+			t.Errorf("osd.%d holds %d of 32 PGs", o.OSD, o.PGs)
+		}
+	}
+	if primaries != 32 {
+		t.Errorf("%d primaries", primaries)
+	}
+	r.Set("pg_dump_pgs_brief.json", []byte("{"))
+	computed, err := PlacePool(context.Background(), snapshotOf(t, r, designFSID), nil, "vm-ssd")
+	if err != nil || computed.Source != "computed" || !slices.Equal(computed.OSDs, reported.OSDs) {
+		t.Errorf("without PG data: %+v %v", computed, err)
+	}
+}
+
+func TestStoredConfigOfAnOSD(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	copied := *snap
+	copied.Config = []cluster.ConfigOption{
+		{Section: "global", Name: "a"},
+		{Section: "osd", Name: "a"},
+		{Section: "osd", Name: "a", Mask: "class:ssd"},
+		{Section: "osd", Name: "b", Mask: "host:hostB"},
+		{Section: "osd", Name: "c", Mask: "class:ssd"},
+		{Section: "osd", Name: "c", Mask: "host:hostA"},
+		{Section: "osd.4", Name: "d"},
+		{Section: "osd.40", Name: "d"},
+		{Section: "mon", Name: "e"},
+		{Section: "osd", Name: "f", Mask: "rack:r1"},
+	}
+	ex, err := ExplainOSD(context.Background(), &copied, nil, 4) // ssd on hostA
+	if err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		name, section, mask string
+		overridden, unclear bool
+	}
+	var got []row
+	for _, o := range ex.Config.Options {
+		got = append(got, row{o.Name, o.Section, o.Mask, o.Overridden, o.Unclear})
+	}
+	want := []row{
+		{"a", "osd", "class:ssd", false, false}, {"a", "osd", "", true, false}, {"a", "global", "", true, false},
+		{"c", "osd", "class:ssd", false, true}, {"c", "osd", "host:hostA", false, true},
+		{"d", "osd.4", "", false, false},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("options\n%v\nwant\n%v", got, want)
+	}
+}
+
+func TestWhyAnOSDIsDown(t *testing.T) {
+	snap := fixtureSnapshot(t, "squid")
+	ex, err := ExplainOSD(context.Background(), snap, nil, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.Why) == 0 || ex.Why[0].Code != "down" || !slices.Contains(ex.Why[0].Evidence, "noout is set: it is not marked out, so its data is not rebuilt on other OSDs") {
+		t.Errorf("why %+v", ex.Why)
+	}
+	healthy, err := ExplainOSD(context.Background(), snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID), nil, 0)
+	if err != nil || len(healthy.Why) != 0 {
+		t.Errorf("a healthy OSD has no reasons: %+v %v", healthy.Why, err)
+	}
+}
+
+// TestLossScale bounds a simulation on 1,000 OSDs and 32,768 PGs.
+func TestLossScale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("scale test")
+	}
+	snap := largeSnapshot(t)
+	rep := simulate(t, snap, LossRequest{Mode: LossPermanent, Buckets: []string{snap.Hosts[0].Name, snap.Hosts[1].Name, snap.Hosts[2].Name}})
+	if raw := mustJSON(rep); len(raw) > 128<<10 {
+		t.Errorf("answer of %d bytes", len(raw))
+	}
+	if rep.Recovery.PGsMove == 0 || rep.Pools[0].PGs != 32768 {
+		t.Errorf("%+v", rep.Recovery)
+	}
+}
+
+// TestUncertainIsNeverSafe: a pool with a PG that is not clean, or whose state was not read, is never told to survive.
+func TestUncertainIsNeverSafe(t *testing.T) {
+	ctx := context.Background()
+	r, err := cephcmdtest.NewRunner(filepath.Join("..", "cephcmd", "testdata", "fixtures", "squid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Set("pg_dump_pgs_brief.json", []byte("{"))
+	for name, tc := range map[string]struct {
+		snap    *cluster.Snapshot
+		unknown bool
+	}{
+		"degraded":   {fixtureSnapshot(t, "squid"), false},
+		"not a read": {snapshotOf(t, r, fixtureFSID), true},
+	} {
+		rep, err := Survival(ctx, tc.snap, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vague := 0
+		for _, p := range rep.Pools {
+			for _, pr := range p.Protections {
+				if pr.Err != "" {
+					continue
+				}
+				if pr.Uncertain > 0 {
+					vague++
+				}
+				if pr.Uncertain > 0 && (pr.Verdict == Survives || pr.UncertainReason == "") {
+					t.Errorf("%s: pool %s, level %s: %+v", name, p.Name, pr.Name, pr)
+				}
+				if tc.unknown && (pr.Uncertain != pr.PGs || pr.Verdict != Uncertain) {
+					t.Errorf("%s: pool %s, level %s: %+v", name, p.Name, pr.Name, pr)
+				}
+			}
+		}
+		if vague == 0 {
+			t.Errorf("%s: no pool is uncertain", name)
+		}
+		for _, mode := range []LossMode{LossOutage, LossPermanent} {
+			loss := simulate(t, tc.snap, LossRequest{Mode: mode, OSDs: []int32{0}})
+			for _, p := range loss.Pools {
+				if p.Err == "" && p.Uncertain > 0 && (p.Verdict == Survives || p.PGsContinue > p.PGs-p.Uncertain) {
+					t.Errorf("%s: %s of osd.0: %+v", name, mode, p)
+				}
+			}
+			if loss.Verdict == Survives {
+				t.Errorf("%s: %s of osd.0 is told to be safe", name, mode)
+			}
+			if mode == LossPermanent && (!loss.Recovery.Approximate || len(loss.Recovery.Notes) == 0) {
+				t.Errorf("%s: recovery %+v", name, loss.Recovery)
+			}
+		}
+	}
+}

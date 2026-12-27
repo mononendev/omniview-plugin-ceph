@@ -9,12 +9,14 @@ import (
 	"strings"
 )
 
-// Limits that bound memory for hostile input. Real clusters are far below.
+// Limits that bound memory and work for hostile input. The largest known
+// clusters are far below them.
 const (
-	maxDevices     = 1 << 22
-	maxBucketIndex = 1 << 20
-	maxRuleSteps   = 1 << 10
-	maxResult      = 256 // largest pool size / result_max accepted
+	maxDevices     = 1 << 17 // device slots (OSD ids)
+	maxBucketIndex = 1 << 18 // bucket ids -1 .. -2^18
+	maxRuleSteps   = 1 << 8
+	maxResult      = 64    // largest pool size / result_max accepted
+	maxTries       = 10000 // largest choose_total_tries + 1, set_choose_tries, set_chooseleaf_tries
 )
 
 // NoOSD is the hole marker (0x7fffffff) used in raw, up and acting sets of
@@ -538,6 +540,10 @@ func (m *CrushMap) decodeRule(i int, rj ruleJSON) (*rule, error) {
 			if s.arg > 0 {
 				refuse(ReasonLocalFallback, "rule %q sets choose_local_fallback_tries %d", r.name, s.arg)
 			}
+		case opSetChooseTries, opSetChooseLeafTries:
+			if s.arg > maxTries {
+				refuse(ReasonTunableRange, "rule %q sets %d tries, limit %d", r.name, s.arg, maxTries)
+			}
 		case opSetVaryR:
 			if s.arg > 32 {
 				refuse(ReasonTunableRange, "rule %q sets chooseleaf_vary_r %d", r.name, s.arg)
@@ -575,6 +581,9 @@ func (m *CrushMap) ruleError(r *rule, subtree []error) error {
 	}
 	if m.tun.varyR > 32 {
 		return refuse(ReasonTunableRange, "tunable chooseleaf_vary_r is %d", m.tun.varyR)
+	}
+	if m.tun.totalTries+1 > maxTries {
+		return refuse(ReasonTunableRange, "tunable choose_total_tries is %d, limit %d", m.tun.totalTries, maxTries-1)
 	}
 	if m.tun.stable > 1 {
 		return refuse(ReasonTunableRange, "tunable chooseleaf_stable is %d", m.tun.stable)

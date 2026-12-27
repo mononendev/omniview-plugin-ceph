@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -29,6 +30,7 @@ type deriver struct {
 func (s *Snapshot) Derive(changes ...Change) (*Snapshot, error) {
 	n := *s
 	n.approx = append([]string(nil), s.approx...)
+	n.approxPool = s.approxPool
 	d := &deriver{s: &n, pools: map[int64]bool{}}
 	desc := make([]string, 0, len(changes))
 	for _, c := range changes {
@@ -42,6 +44,33 @@ func (s *Snapshot) Derive(changes ...Change) (*Snapshot, error) {
 	}
 	if d.crushNew {
 		n.crush.validateRules()
+	}
+	if err := n.checkShards(); err != nil {
+		return nil, err
+	}
+	if len(changes) > 0 {
+		// The monitor cleans the upmap tables in the epoch of every change
+		// (SPEC.md 18.1).
+		cleaned, err := n.cleanUpmaps()
+		assumed := errors.Is(err, errAssumedInCleanup)
+		if err != nil && !assumed {
+			return nil, err
+		}
+		for id := range cleaned {
+			d.pools[id] = true
+		}
+		n.approxPool = n.cleanupApproximations(assumed)
+		for id, why := range s.approxPool {
+			if _, ok := n.approxPool[id]; !ok {
+				n.approxPool[id] = why
+			}
+		}
+		for pg := range n.osd.pgTemp {
+			addApprox(n.approxPool, pg.Pool, tempNotModelled)
+		}
+		for pg := range n.osd.primaryTemp {
+			addApprox(n.approxPool, pg.Pool, tempNotModelled)
+		}
 	}
 	all := strings.Join(desc, "; ")
 	if s.key.Changes != "" && all != "" {
@@ -61,6 +90,18 @@ func (s *Snapshot) Derive(changes ...Change) (*Snapshot, error) {
 	return &n, nil
 }
 
+const tempNotModelled = "the monitor's pg_temp/primary_temp cleanup after a change is not modelled; acting sets keep the old entries"
+
+func addApprox(m map[int64]string, pool int64, why string) {
+	if old, ok := m[pool]; ok {
+		if !strings.Contains(old, why) {
+			m[pool] = old + "; " + why
+		}
+		return
+	}
+	m[pool] = why
+}
+
 func (d *deriver) copyOSD() {
 	if d.osdCopied {
 		return
@@ -69,6 +110,7 @@ func (d *deriver) copyOSD() {
 	s.up = append([]bool(nil), s.up...)
 	s.rw = append([]uint32(nil), s.rw...)
 	s.affinity = append([]uint32(nil), s.affinity...)
+	s.oldWeight = append([]uint32(nil), s.oldWeight...)
 	d.osdCopied = true
 	d.allPools = true
 }
@@ -102,21 +144,39 @@ func (c osdChange) apply(d *deriver) error {
 	s := d.s
 	switch c.what {
 	case "out":
+		// `ceph osd out` saves the reweight so that `ceph osd in` restores it.
+		if s.rw[c.osd] != 0 {
+			s.oldWeight[c.osd] = s.rw[c.osd]
+		}
 		s.rw[c.osd] = 0
 	case "in":
-		s.rw[c.osd] = 0x10000
+		// `ceph osd in` restores the saved weight (osd_xinfo old_weight) when
+		// there is one, else 1.0.
+		if s.rw[c.osd] == 0 {
+			s.rw[c.osd] = 0x10000
+			if old := s.oldWeight[c.osd]; old != 0 {
+				s.rw[c.osd] = old
+				s.oldWeight[c.osd] = 0
+			}
+		}
 	case "down":
 		s.up[c.osd] = false
 	case "up":
 		s.up[c.osd] = true
 	case "reweight":
-		v, ok := fixed16(c.value)
-		if !ok {
+		v, ok := input16(c.value)
+		if !ok || v > 0x10000 {
 			return fmt.Errorf("placement: reweight %v outside 0..1", c.value)
 		}
 		s.rw[c.osd] = v
+		if v != 0 {
+			s.oldWeight[c.osd] = 0 // a non-zero weight clears the saved one
+		}
 	case "primary-affinity":
-		v, ok := fixed16(c.value)
+		v, ok := input16(c.value)
+		if ok && v > 0x10000 {
+			ok = false
+		}
 		if !ok {
 			return fmt.Errorf("placement: primary affinity %v outside 0..1", c.value)
 		}
@@ -125,10 +185,13 @@ func (c osdChange) apply(d *deriver) error {
 	return nil
 }
 
-// MarkOut sets the reweight of an existing OSD to 0 (`ceph osd out`).
+// MarkOut sets the reweight of an existing OSD to 0 (`ceph osd out`) and
+// saves the previous reweight for MarkIn.
 func MarkOut(osd int32) Change { return osdChange{what: "out", osd: osd} }
 
-// MarkIn sets the reweight of an existing OSD to 1.0 (`ceph osd in`).
+// MarkIn marks an out OSD in (`ceph osd in`): its reweight becomes the
+// weight saved when it was marked out (osd_xinfo old_weight) or 1.0 when none
+// was saved. An OSD that is in is not changed.
 func MarkIn(osd int32) Change { return osdChange{what: "in", osd: osd} }
 
 // MarkDown marks an existing OSD down.
@@ -138,11 +201,13 @@ func MarkDown(osd int32) Change { return osdChange{what: "down", osd: osd} }
 func MarkUp(osd int32) Change { return osdChange{what: "up", osd: osd} }
 
 // SetReweight sets the reweight (0..1) of an existing OSD (`ceph osd reweight`).
+// The value is truncated to 16.16 as Ceph does.
 func SetReweight(osd int32, reweight float64) Change {
 	return osdChange{what: "reweight", osd: osd, value: reweight}
 }
 
-// SetPrimaryAffinity sets the primary affinity (0..1) of an existing OSD.
+// SetPrimaryAffinity sets the primary affinity (0..1) of an existing OSD,
+// truncated to 16.16.
 func SetPrimaryAffinity(osd int32, affinity float64) Change {
 	return osdChange{what: "primary-affinity", osd: osd, value: affinity}
 }
@@ -193,22 +258,38 @@ type poolSizeChange struct {
 }
 
 func (c poolSizeChange) String() string {
+	if c.minSize <= 0 {
+		return fmt.Sprintf("pool %d size %d", c.pool, c.size)
+	}
 	return fmt.Sprintf("pool %d size %d min_size %d", c.pool, c.size, c.minSize)
 }
 
 func (c poolSizeChange) apply(d *deriver) error {
-	if c.size < 1 || c.size > maxResult || c.minSize < 1 || c.minSize > c.size {
-		return fmt.Errorf("placement: invalid size %d / min_size %d", c.size, c.minSize)
+	minSize := c.minSize
+	if minSize <= 0 {
+		// `ceph osd pool set size N` resets min_size to the default for N
+		// (osd_pool_default_min_size = 0): N - N/2.
+		minSize = c.size - c.size/2
+	}
+	if c.size < 1 || c.size > maxResult || minSize > c.size {
+		return fmt.Errorf("placement: invalid size %d / min_size %d", c.size, minSize)
 	}
 	p, err := d.poolForEdit(c.pool)
 	if err != nil {
 		return err
 	}
-	p.size, p.minSize = c.size, c.minSize
+	if p.erasure() {
+		return fmt.Errorf("placement: the size of erasure-coded pool %d cannot be changed", c.pool)
+	}
+	p.size, p.minSize = c.size, minSize
 	return nil
 }
 
-// SetPoolSize changes size and min_size of a pool.
+// SetPoolSize changes the size of a replicated pool. minSize <= 0 applies
+// what `ceph osd pool set size` does: min_size becomes size - size/2 (the
+// default when osd_pool_default_min_size is 0; a cluster with that option
+// set would use it instead). A positive minSize sets min_size explicitly, as
+// a following `ceph osd pool set min_size` would.
 func SetPoolSize(pool int64, size, minSize int) Change {
 	return poolSizeChange{pool: pool, size: size, minSize: minSize}
 }
@@ -312,9 +393,6 @@ func (c crushWeightChange) String() string {
 	return fmt.Sprintf("osd.%d crush weight %g", c.osd, c.weight)
 }
 
-const unverifiedCrushEdit = "ancestor weights are recomputed as sums and shadow trees edited in place; " +
-	"Ceph's exact result is not verified (docs/placement/questions.md Q2, Q3)"
-
 func (c crushWeightChange) apply(d *deriver) error {
 	if math.IsNaN(c.weight) || c.weight < 0 || c.weight*65536 > math.MaxUint32 {
 		return fmt.Errorf("placement: crush weight %v out of range", c.weight)
@@ -326,7 +404,8 @@ func (c crushWeightChange) apply(d *deriver) error {
 	if c.osd < 0 || c.osd >= m.maxDevices {
 		return fmt.Errorf("%w: device %d", ErrNotFound, c.osd)
 	}
-	raw := uint32(math.Round(c.weight * 65536))
+	// `ceph osd crush reweight` truncates w × 65536 computed in 32-bit float.
+	raw := uint32(float32(c.weight) * float32(65536))
 	edited := map[int]bool{}
 	var dirty []int
 	for i, b := range m.buckets {
@@ -347,14 +426,14 @@ func (c crushWeightChange) apply(d *deriver) error {
 	if err := recomputeAncestors(m, dirty, edited); err != nil {
 		return err
 	}
-	d.s.approx = append(d.s.approx, c.String()+": "+unverifiedCrushEdit)
 	return nil
 }
 
 // SetCrushWeight changes the CRUSH weight of a device in every bucket that
-// lists it (original and shadow trees) and recomputes ancestor weights. The
-// resulting snapshot is marked approximate (see Snapshot.Approximations);
-// maps with choose_args are refused.
+// lists it (original and shadow trees) and sets every ancestor entry to the
+// child's new total, as `ceph osd crush reweight` does (SPEC.md 18.11; the
+// weight is truncated after a 32-bit float multiplication). Maps with
+// choose_args are refused: their weight sets are not derived.
 func SetCrushWeight(osd int32, weight float64) Change {
 	return crushWeightChange{osd: osd, weight: weight}
 }
@@ -444,7 +523,6 @@ func (c moveBucket) apply(d *deriver) error {
 	if err := recomputeAncestors(m, dirty, edited); err != nil {
 		return err
 	}
-	d.s.approx = append(d.s.approx, c.String()+": item appended at the end of the new parent; "+unverifiedCrushEdit)
 	return nil
 }
 
@@ -478,8 +556,10 @@ func inSubtree(m *CrushMap, root, item int32) bool {
 	return false
 }
 
-// MoveBucket moves a (non-shadow) bucket under another bucket, appending it
-// at the end of the new parent's items, and moves its shadow buckets the same
-// way. The resulting snapshot is marked approximate; maps with choose_args
-// are refused.
+// MoveBucket moves a (non-shadow) bucket under another bucket as `ceph osd
+// crush move` does (SPEC.md 18.11): it is appended as the last item of the new
+// parent, its shadow buckets keep their ids and are appended to the new
+// parent's shadow buckets, and ancestor weights are recomputed. Refused for
+// maps with choose_args, buckets linked in several parents, and a new parent
+// without the needed shadow bucket.
 func MoveBucket(bucket, newParent int32) Change { return moveBucket{bucket: bucket, parent: newParent} }

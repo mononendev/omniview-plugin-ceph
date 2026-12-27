@@ -331,13 +331,17 @@ func TestDesignCase(t *testing.T) {
 	if !ok {
 		t.Fatalf("actions %v", slices.Collect(maps.Keys(byID)))
 	}
-	wantReason := "Rule ssd_osd spreads copies over OSDs, not over hosts. The only pool that uses it, vm-ssd, exists only on host hostA."
-	if !strings.HasPrefix(ssdAction.Reason, wantReason) || !strings.Contains(ssdAction.Reason, "lost for good") ||
-		!strings.Contains(ssdAction.Reason, "A restart or a short outage of the host loses nothing") {
+	wantReason := "Rule ssd_osd spreads copies over OSDs, not over hosts. The only pool that uses it, vm-ssd, exists only on the disks of host hostA."
+	if !strings.HasPrefix(ssdAction.Reason, wantReason) || !strings.Contains(ssdAction.Reason, "If the disks of host hostA are lost") ||
+		!strings.Contains(ssdAction.Reason, "If only the server fails or restarts, nothing is lost") {
 		t.Errorf("reason %q", ssdAction.Reason)
 	}
-	if len(ssdAction.Evidence) != 1 || !strings.Contains(ssdAction.Evidence[0], "32 of 32 placement groups keep every copy on host hostA") ||
-		!strings.Contains(ssdAction.Evidence[0], "after the loss 32 placement groups cannot get all copies back") {
+	// A failed server is not lost disks: no title says that the host loses data.
+	if ssdAction.Title != "Pool vm-ssd loses data if the disks of host hostA are lost" {
+		t.Errorf("title %q", ssdAction.Title)
+	}
+	if len(ssdAction.Evidence) != 1 || !strings.Contains(ssdAction.Evidence[0], "32 of 32 placement groups keep every copy on the disks of host hostA") ||
+		!strings.Contains(ssdAction.Evidence[0], "the rule finds too few places for all copies of 32 placement groups") {
 		t.Errorf("evidence %q", ssdAction.Evidence)
 	}
 	hddFound := false
@@ -417,19 +421,19 @@ func TestHostLossActionsByCause(t *testing.T) {
 	}
 	for _, a := range ec {
 		text := a.Reason + strings.Join(a.Evidence, "|")
-		if strings.Contains(text, "copies on") || strings.Contains(text, "every copy") || !strings.Contains(text, "more than 2 chunks on host") ||
+		if strings.Contains(text, "copies on") || strings.Contains(text, "every copy") || !strings.Contains(text, "more than 2 chunks on the disks of host") ||
 			!strings.Contains(text, "k=8, m=2") {
 			t.Errorf("EC text: %q", text)
 		}
 	}
 	a := ssd[0]
-	if a.ID != "HOST_SINGLE_POINT:ssd_replicated:hostA" || !strings.Contains(a.Reason, "All 3 pools that use it exist only on host hostA.") {
+	if a.ID != "HOST_SINGLE_POINT:ssd_replicated:hostA" || !strings.Contains(a.Reason, "All 3 pools that use it exist only on the disks of host hostA.") {
 		t.Errorf("grouped action %+v", a)
 	}
 	if len(a.Evidence) != 3 || !strings.HasPrefix(a.Evidence[0], "pool big:") || !strings.HasPrefix(a.Evidence[1], "pool mid:") || !strings.HasPrefix(a.Evidence[2], "pool small:") {
 		t.Errorf("pools not ordered by effect: %q", a.Evidence)
 	}
-	if !strings.Contains(a.Evidence[0], "cannot get all copies back") {
+	if !strings.Contains(a.Evidence[0], "too few places for all copies") {
 		t.Errorf("recovery not merged: %q", a.Evidence[0])
 	}
 }

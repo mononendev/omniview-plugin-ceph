@@ -140,6 +140,10 @@ func TestSnapshotFromFixtures(t *testing.T) {
 			if s.Epoch != 41 || len(s.Hosts) != 6 || len(s.Pools) != 11 {
 				t.Errorf("epoch %d hosts %d pools %d", s.Epoch, len(s.Hosts), len(s.Pools))
 			}
+			// The hosts of the fixture hold their OSDs in shelf buckets.
+			if h := s.Hosts[0]; h.Name != "host00" || !slices.Equal(h.OSDs, []int32{0, 1, 2, 3, 4, 5}) {
+				t.Errorf("host with shelves %+v", h)
+			}
 			byID := map[int32]OSD{}
 			for _, o := range s.OSDs {
 				byID[o.ID] = o

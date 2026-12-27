@@ -6,8 +6,10 @@
 // protection of a pool (Snapshot.Protects).
 //
 // The engine is a clean-room implementation of the behavioural specification
-// in docs/placement (Ceph Reef 18.2, Squid 19.2, Tentacle 20.2). It is exact
-// or it refuses: everything the specification does not define returns an
+// in docs/placement. Its results were checked against the vectors of Ceph
+// 18.2.8, 19.2.8 and 20.2.6, which cover the bobtail, firefly, hammer and
+// jewel tunable profiles; other point releases and other combinations of old
+// tunables were not compared between releases. It is exact or it refuses: everything the specification does not define returns an
 // *UnsupportedError (errors.Is(err, ErrUnsupported)) that names the pool,
 // rule or bucket, and other pools are still computed.
 //

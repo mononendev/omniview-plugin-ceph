@@ -16,10 +16,15 @@ Where it comes from
   uint64 values: 56fecbea65b1d35d0d20f0327d783a870652a56356e9a5326b6ab16d6c31b6ca
   (checked by the tests of package placement).
 
+Original copyright notice of the source of the table
+  Copyright (C) 2015 Intel Corporation
+
 Licence
-  Ceph is licensed under the GNU Lesser General Public License version 2.1.
-  Because these numbers are copied data with no independent derivation, this
-  package (the JSON file and the Go code that reads it) is distributed under the
-  LGPL-2.1, whose text is in LICENSE in this directory. The rest of the module is
+  SPDX-License-Identifier: LGPL-2.1-only
+  The table comes from Ceph, which is licensed under the GNU Lesser General
+  Public License version 2.1. Because these numbers are copied data with no
+  independent derivation, this package (the JSON file and the Go code that
+  reads it) is distributed under the LGPL-2.1 only, whose text is in LICENSE in
+  this directory. The rest of the module is
   Apache-2.0. Whether such a table is copyrightable at all is an open legal
   question for the project owner (see docs/placement/README.md, open point 1).

@@ -1,0 +1,324 @@
+import { Button, CellView, Chip, DataTable, EmptyState, Link, Meter, Notice, PageHeader, SearchField, SectionCard, SegmentedControl, StatStrip, Status, ViewFrame, type DataTableColumn, type StatItem } from '@omniviewdev/kit';
+import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
+import { useMemo, useState } from 'react';
+
+import { counted, formatBytes, formatCount, formatPercent, pluralOf, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
+import { useAnswer } from '../data/useAnswer';
+import { useCluster } from '../data/useCluster';
+import { useCrush } from '../data/useCrush';
+import { ACTIONS, SIMULATE_PAGE } from '../ids';
+import { osdLink, pgLink, poolLink } from '../links';
+import { LEVEL_WORDS, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
+import { chosenOf, headline, isLossMode, poolVerdict, type Chosen } from '../model/loss';
+import { levelName, qualified, uncertainWords } from '../model/protection';
+import styles from '../parts/parts.module.css';
+import { Answered, Trust } from '../parts/Shared';
+import { PLUGIN_NAME, TILE } from '../plugin';
+
+const TITLE = 'Failure simulator';
+
+/** The most OSDs that are sent one by one. A larger set is chosen by its hosts or racks. */
+const MAX_OSDS = 1000;
+
+const MODES: Readonly<Record<LossMode, string>> = {
+  outage: 'The OSDs go away and return with their data before Ceph marks them out (after 10 minutes, unless mon_osd_down_out_interval says otherwise): a restart, a cable, a power cut. No data is lost.',
+  permanent: 'The disks are lost. Ceph marks the OSDs out and rebuilds their data on the others. A server that fails is not this: its disks can still be good, in the server or in a shelf that another host can reach.',
+};
+
+/** An estimated size. */
+const about = (size: number): string => (size === 0 ? '0 B' : `~${formatBytes(size)}`);
+
+type Target = { readonly key: string; readonly node: CrushNode };
+
+const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
+  { id: 'name', header: 'Name', fit: 'id', cell: ({ node }) => node.name, sortKey: ({ node }) => node.name, text: ({ node }) => node.name },
+  { id: 'place', header: 'In', fit: 'flex', cell: ({ node }) => node.path[node.path.length - 1] ?? '', sortKey: ({ node }) => node.path[node.path.length - 1], text: ({ node }) => node.path[node.path.length - 1] ?? '' },
+  { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: ({ node }) => (node.osd === undefined ? node.osds.length : (node.osd.class ?? '')), sortKey: ({ node }) => (node.osd === undefined ? node.osds.length : undefined), sortKind: 'number' },
+  {
+    id: 'state', header: 'State', fit: 'fixed', width: 152,
+    cell: ({ node }) => {
+      if (node.osd !== undefined) {
+        const state = osdState(node.osd);
+        return <CellView cell={{ kind: 'status', ...state }} />;
+      }
+      const down = node.osds.filter((osd) => osd.exists && !osd.up).length;
+      return <CellView cell={down === 0 ? { kind: 'status', label: 'all up', role: 'healthy' } : { kind: 'status', label: `${down} down`, role: 'error' }} />;
+    },
+  },
+  {
+    id: 'used', header: 'Used', fit: 'fixed', width: 88, align: 'end',
+    cell: ({ node }) => {
+      const percent = usedPercent(node);
+      return percent === undefined ? noUseWord(node) : formatPercent(percent);
+    },
+    sortKey: ({ node }) => usedPercent(node), sortKind: 'number',
+  },
+];
+
+/** Why a result is not there or not certain. */
+function tipOf(pool: PoolLoss): { readonly tip?: string } {
+  if (pool.error !== undefined) return { tip: pool.error };
+  return pool.uncertain > 0 || pool.availability_error !== undefined ? { tip: `${uncertainWords(pool)}.` } : {};
+}
+
+function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean): ReadonlyArray<DataTableColumn<PoolLoss>> {
+  const number = (id: string, header: string, width: number, value: (pool: PoolLoss) => number): DataTableColumn<PoolLoss> => ({
+    id, header, fit: 'fixed', width, align: 'end', cell: (pool) => (pool.error === undefined ? formatCount(value(pool)) : <CellView cell={{ kind: 'none', reason: pool.error }} />), sortKey: value, sortKind: 'number',
+  });
+  return [
+    { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
+    { id: 'result', header: 'Result', fit: 'fixed', width: verified ? 196 : 252, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode), ...tipOf(pool) }} />, sortKey: (pool) => pool.pgs_lose_data * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
+    number('pgs', 'PGs', 64, (pool) => pool.pgs),
+    number('continue', 'With I/O', 72, (pool) => pool.pgs_continue),
+    number('stop', 'I/O stops', 72, (pool) => pool.pgs_lose_availability),
+    ...(mode === 'permanent' ? [number('lost', 'Data lost', 72, (pool) => pool.pgs_lose_data)] : []),
+    ...(uncertain ? [number('uncertain', 'Uncertain', 72, (pool) => pool.uncertain)] : []),
+    {
+      id: 'examples', header: 'Examples', fit: 'flex',
+      cell: (pool) => (pool.examples.length === 0 ? <CellView cell={{ kind: 'none', reason: 'No placement group is hit' }} /> : <span className={styles.examples}>{pool.examples.slice(0, 2).map((id) => <Link key={id} to={pgLink(id)}>{id}</Link>)}</span>),
+      text: (pool) => pool.examples.slice(0, 2).join('   '),
+    },
+  ];
+}
+
+const recoveryColumns = (approximate: boolean): ReadonlyArray<DataTableColumn<PoolLoss>> => [
+  { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
+  {
+    id: 'recovers', header: 'Recovers', fit: 'fixed', width: 196,
+    cell: (pool) => {
+      const { recovery } = pool;
+      if (recovery === undefined) return <CellView cell={{ kind: 'none', reason: pool.error ?? 'Not computed' }} />;
+      if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
+      if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio` }} />;
+      if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;
+      return <CellView cell={{ kind: 'status', ...qualified({ label: recovery.pgs_move === 0 ? 'Nothing to rebuild' : 'Fully', role: 'healthy' }, pool.reliability, approximate || pool.approximate || pool.uncertain > 0) }} />;
+    },
+  },
+  { id: 'short', header: 'PGs short of copies', fit: 'fixed', width: 132, align: 'end', cell: (pool) => (pool.recovery === undefined ? <CellView cell={{ kind: 'none' }} /> : formatCount(pool.recovery.pgs_short)), sortKey: (pool) => pool.recovery?.pgs_short, sortKind: 'number' },
+  { id: 'move', header: 'PGs that move', fit: 'fixed', width: 104, align: 'end', cell: (pool) => (pool.recovery === undefined ? <CellView cell={{ kind: 'none' }} /> : formatCount(pool.recovery.pgs_move)), sortKey: (pool) => pool.recovery?.pgs_move, sortKind: 'number' },
+  { id: 'bytes', header: 'Data to move', fit: 'fixed', width: 112, align: 'end', cell: (pool) => (pool.recovery?.bytes_move === undefined ? <CellView cell={{ kind: 'none', reason: 'The usage of the pool was not read' }} /> : about(pool.recovery.bytes_move)), sortKey: (pool) => pool.recovery?.bytes_move, sortKind: 'number' },
+];
+
+const LEVEL_ROLE = { nearfull: 'attention', backfillfull: 'error', full: 'error' } as const;
+
+function fillColumns(ratios: Ratios | undefined): ReadonlyArray<DataTableColumn<OSDFill>> {
+  return [
+    { id: 'osd', header: 'OSD', fit: 'id', cell: (fill) => <Link to={osdLink(fill.osd)}>{`osd.${fill.osd}`}</Link>, sortKey: (fill) => fill.osd, sortKind: 'number', text: (fill) => `osd.${fill.osd}` },
+    { id: 'host', header: 'Host', fit: 'flex', cell: (fill) => fill.host ?? '', sortKey: (fill) => fill.host, text: (fill) => fill.host ?? '' },
+    { id: 'state', header: 'After recovery', fit: 'fixed', width: 210, cell: (fill) => <CellView cell={{ kind: 'status', label: `${LEVEL_WORDS[fill.level]}${fill.before_level === fill.level ? ', as now' : ''}`, role: LEVEL_ROLE[fill.level] }} />, sortKey: (fill) => fill.after, sortKind: 'number' },
+    {
+      id: 'fill', header: 'Used now and after', fit: 'fixed', width: 260,
+      cell: (fill) => (
+        <Meter
+          label={`Use of osd.${fill.osd}`} size="micro" max={100} valueText={`${formatPercent(fill.before)} to ${formatPercent(fill.after)}`} valueWidth={10}
+          parts={[
+            { value: Math.min(fill.before, fill.after), label: `Now ${formatPercent(fill.before)}` },
+            ...(fill.after > fill.before ? [{ value: fill.after - fill.before, label: `After recovery ${formatPercent(fill.after)}`, tone: 'warning' as const, hatch: true }] : []),
+          ]}
+          {...(ratios === undefined ? {} : { marks: [{ at: 100 * ratios.backfillfull, label: `Recovery stops at ${formatPercent(100 * ratios.backfillfull)}`, tone: 'error' as const }] })}
+        />
+      ),
+    },
+  ];
+}
+
+function Result({ report, ratios }: { readonly report: LossReport; readonly ratios: Ratios | undefined }) {
+  const top = headline(report);
+  const { recovery } = report;
+  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.pgs_lose_availability - a.pgs_lose_availability || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
+  const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified'), [report.mode, report.pools, report.check.reliability]);
+  const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true), [recovery?.approximate]);
+  const fills = useMemo(() => fillColumns(ratios), [ratios]);
+  const items: readonly StatItem[] =
+    recovery === undefined
+      ? []
+      : [
+          { label: 'Data to move', value: recovery.bytes_move === undefined ? 'Not known' : about(recovery.bytes_move), note: counted(recovery.pgs_move, 'placement group') },
+          { label: 'PGs short of copies', value: formatCount(recovery.pgs_short), ...(recovery.pgs_short > 0 ? { tone: 'error' as const, note: 'The rule finds too few places' } : {}) },
+          { label: 'OSDs near full', value: recovery.missing === undefined ? recovery.nearfull : 'Not known', ...(recovery.nearfull > 0 ? { tone: 'warning' as const } : {}) },
+          { label: 'OSDs too full to receive', value: recovery.missing === undefined ? recovery.backfillfull + recovery.full : 'Not known', ...(recovery.backfillfull + recovery.full > 0 ? { tone: 'error' as const, note: 'Recovery stops there' } : {}) },
+        ];
+  return (
+    <>
+      <Notice tone={top.tone} title={top.title} live="status">{top.text}</Notice>
+      <Trust check={report.check} />
+      <SectionCard title="Each pool at once" count={report.pools.length} meta={`${counted(report.osds, 'OSD')} away${report.already_down === 0 ? '' : `, ${report.already_down} already down`}`}>
+        <DataTable label="Effect on each pool" rows={hit} getRowKey={(pool) => String(pool.pool)} columns={columns} maxHeight={360} />
+      </SectionCard>
+      {recovery === undefined ? (
+        <Notice tone="info">If the OSDs stay away for longer, Ceph marks them out and rebuilds their data. Choose “Lost for good” to see what moves then.</Notice>
+      ) : (
+        <SectionCard title="After recovery" meta="Estimated: every placement group of a pool counts with the same size" pad>
+          <div className={styles.pane}>
+            <StatStrip label="After recovery" items={items} />
+            {recovery.missing === undefined ? null : <Notice tone="warning">{`The use of the OSDs after recovery is not known: ${recovery.missing}.`}</Notice>}
+            <DataTable label="Recovery of each pool" rows={hit} getRowKey={(pool) => String(pool.pool)} columns={rebuilt} maxHeight={360} />
+            {recovery.osds.length === 0 ? (
+              recovery.missing === undefined ? <Status role={report.check.reliability === 'verified' && !recovery.approximate ? 'healthy' : 'info'}>By this estimate, no OSD passes a full ratio</Status> : null
+            ) : (
+              <DataTable label="OSDs that pass a full ratio" rows={recovery.osds} getRowKey={(fill) => String(fill.osd)} columns={fills} maxHeight={320} />
+            )}
+            {recovery.notes.length === 0 ? null : (
+              <div>
+                <Status role="info">This part is approximate</Status>
+                <ul className={styles.evidence} aria-label="Why it is approximate">
+                  {recovery.notes.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {recovery.truncated ? <p className={`${styles.prose} ${styles.muted}`}>{`The fullest ${recovery.osds.length} OSDs are listed.`}</p> : null}
+          </div>
+        </SectionCard>
+      )}
+      <p className={`${styles.prose} ${styles.muted}`}>Monitors, managers and other daemons on the same hosts are not part of this result.</p>
+    </>
+  );
+}
+
+/** The levels a person can choose from: hosts first, then the other bucket types from the lowest, then single OSDs. */
+function levelsOf(model: CrushModel): readonly string[] {
+  const types = model.types.filter((type) => type !== 'root' && type !== 'host');
+  return [...(model.types.includes('host') ? ['host'] : []), ...types, 'osd'];
+}
+
+/** The longest list of names that is kept in the address of the page. A longer choice is kept while the page is open. */
+const MAX_PARAM = 1000;
+
+/**
+ * What is chosen, and the way to change it. The choice starts from the address of the page and is written back to it, so that Back, a saved window and a link give the same question; an address that something else changed is
+ * the new choice.
+ */
+function useChosen(params: Readonly<Record<string, string>>, setParams: CustomPageContextV1['setParams'], mode: LossMode) {
+  const asked = `${params.buckets ?? ''}|${params.osds ?? ''}`;
+  const [held, setHeld] = useState<{ readonly seen: string; readonly wrote: string | undefined; readonly chosen: Chosen }>(() => ({ seen: asked, wrote: undefined, chosen: chosenOf(params) }));
+  let { chosen } = held;
+  if (held.seen !== asked) {
+    if (held.wrote !== asked) chosen = chosenOf(params);
+    setHeld({ seen: asked, wrote: undefined, chosen });
+  }
+  const write = (buckets: ReadonlySet<string>, osds: ReadonlySet<number>, next: LossMode = mode) => {
+    const names = [...buckets].join(',');
+    const ids = [...osds].join(',');
+    const fits = names.length <= MAX_PARAM && ids.length <= MAX_PARAM;
+    setHeld({ seen: asked, wrote: fits ? `${names}|${ids}` : '|', chosen: { buckets, osds } });
+    setParams({ mode: next, ...(fits && names !== '' ? { buckets: names } : {}), ...(fits && ids !== '' ? { osds: ids } : {}) });
+  };
+  return [chosen, write] as const;
+}
+
+function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
+  const { plugin, route, setParams } = context;
+  const { params } = route;
+  const { cluster, connection } = useCluster(plugin, route.connection);
+  const crush = useCrush(connection);
+  const { model } = crush;
+  const mode: LossMode = isLossMode(params.mode) ? params.mode : 'outage';
+  const [chosen, write] = useChosen(params, setParams, mode);
+  const [level, setLevel] = useState<string | undefined>(undefined);
+  const [query, setQuery] = useState('');
+  const levels = useMemo(() => (model === undefined ? [] : levelsOf(model)), [model]);
+  const at = level !== undefined && levels.includes(level) ? level : chosen.buckets.size === 0 && chosen.osds.size > 0 ? 'osd' : (levels[0] ?? 'osd');
+
+  const targets = useMemo<readonly Target[]>(() => {
+    if (model === undefined) return [];
+    const nodes = at === 'osd' ? [...model.osdById.values()] : [...model.byKey.values()].filter((node) => node.bucket !== undefined && node.type === at);
+    return nodes.map((node) => ({ key: node.key, node })).sort((a, b) => a.node.name.localeCompare(b.node.name, 'en', { numeric: true }));
+  }, [model, at]);
+  const words = query.trim().toLowerCase();
+  const rows = useMemo(() => (words === '' ? targets : targets.filter(({ node }) => node.name.toLowerCase().includes(words) || node.osd?.class === words || node.path.some((name) => name.toLowerCase() === words))), [targets, words]);
+
+  // A name in the address that the cluster does not have is told and left out of the question.
+  const known = useMemo(() => {
+    if (model === undefined) return undefined;
+    const buckets = [...chosen.buckets].filter((name) => model.bucketByName.has(name)).sort();
+    const osds = [...chosen.osds].filter((id) => model.osdById.has(id)).sort((a, b) => a - b);
+    return { buckets, osds, unknown: [...[...chosen.buckets].filter((name) => !model.bucketByName.has(name)), ...[...chosen.osds].filter((id) => !model.osdById.has(id)).map((id) => `osd.${id}`)] };
+  }, [model, chosen]);
+  const none = known === undefined || (known.buckets.length === 0 && known.osds.length === 0);
+  const many = known !== undefined && known.osds.length > MAX_OSDS;
+  const answer = useAnswer<LossReport>(connection, ACTIONS.simulateLoss, none || many || known === undefined ? undefined : { mode, buckets: known.buckets, osds: known.osds });
+
+  const toggle = ({ node }: Target) => {
+    const buckets = new Set(chosen.buckets);
+    const osds = new Set(chosen.osds);
+    if (node.osd !== undefined) {
+      if (!osds.delete(node.osd.id)) osds.add(node.osd.id);
+    } else if (!buckets.delete(node.name)) buckets.add(node.name);
+    write(buckets, osds);
+  };
+  const selected = useMemo(() => new Set(targets.filter(({ node }) => (node.osd === undefined ? chosen.buckets.has(node.name) : chosen.osds.has(node.osd.id))).map((target) => target.key)), [targets, chosen]);
+
+  let body;
+  if (crush.failure !== undefined && model === undefined) {
+    body = <EmptyState icon="octagon-x" title="The CRUSH map could not be read" hint={crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
+  } else if (model === undefined) {
+    body = <EmptyState icon="loader" title="Reading the CRUSH map" />;
+  } else {
+    body = (
+      <div className={styles.splitWide}>
+        <div className={styles.pane}>
+          <div className={styles.toolbar} role="group" aria-label="What fails">
+            <SegmentedControl label="What fails" value={at} onValueChange={setLevel} options={levels.map((type) => ({ value: type, label: pluralOf(levelName(type)).replace(/^./, (first) => first.toUpperCase()) }))} />
+            <div className={styles.field}>
+              <SearchField label="Filter by name, place or class" placeholder="Filter by name, place or class" value={query} onValueChange={setQuery} />
+            </div>
+          </div>
+          <div className={styles.grow}>
+            <DataTable
+              label="What can fail"
+              rows={rows}
+              getRowKey={(target) => target.key}
+              columns={targetColumns}
+              selection={{ selected, onToggle: toggle, label: ({ node }) => `Simulate the failure of ${node.name}` }}
+              onRowActivate={toggle}
+            />
+          </div>
+          <p className={`${styles.prose} ${styles.muted}`}>The plugin does not know which disks share a shelf. To simulate a shelf, choose its OSDs.</p>
+        </div>
+        <div className={styles.scroll}>
+          <SectionCard title="What happens to them" pad>
+            <div className={styles.pane}>
+              <div>
+                <SegmentedControl label="What happens to them" value={mode} onValueChange={(next) => write(chosen.buckets, chosen.osds, next)} options={[{ value: 'outage', label: 'Short outage' }, { value: 'permanent', label: 'Lost for good' }]} />
+              </div>
+              <p className={styles.prose}>{MODES[mode]}</p>
+              {none ? null : (
+                <div className={styles.chips}>
+                  {[...chosen.buckets].map((name) => (
+                    <Chip key={name} onRemove={() => write(new Set([...chosen.buckets].filter((other) => other !== name)), chosen.osds)}>{name}</Chip>
+                  ))}
+                  {[...chosen.osds].sort((a, b) => a - b).map((id) => (
+                    <Chip key={id} onRemove={() => write(chosen.buckets, new Set([...chosen.osds].filter((other) => other !== id)))}>{`osd.${id}`}</Chip>
+                  ))}
+                  <Button size="row" variant="ghost" onClick={() => write(new Set(), new Set())}>Clear</Button>
+                </div>
+              )}
+            </div>
+          </SectionCard>
+          {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
+          {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
+          {none ? (
+            <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
+          ) : (
+            <Answered answer={answer} what="The result" notFound="What is chosen does not exist any more.">
+              {(report) => <Result report={report} ratios={cluster?.ratios} />}
+            </Answered>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <ViewFrame label="Failure simulator content" fill header={<PageHeader title={TITLE} subtitle={connection.name ?? PLUGIN_NAME} tile={{ icon: 'flask-conical', tone: TILE.tone }} facts={[{ text: 'A calculation: nothing is changed' }]} />}>
+      <div className={styles.container}>{body}</div>
+    </ViewFrame>
+  );
+}
+
+/** What happens to each pool when a set of OSDs, hosts or other buckets is away, for a while or for good. */
+export const simulatePage = { kind: 'custom', scope: 'connection', title: TITLE, icon: 'flask-conical', layout: 'frame', Body: Simulate } satisfies CustomPageV1;
+
+export { SIMULATE_PAGE };

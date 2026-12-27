@@ -2,6 +2,15 @@
 
 Read-only Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Rook or manual. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
 
+## Pages
+
+- **Overview**: the health, the next actions with their evidence and commands to copy, capacity, recovery, client I/O and what could not be read.
+- **CRUSH map**: the hierarchy as a tree or as a map of areas. Choose a pool or a rule to see which OSDs it can use and where its copies are; look up a placement group or an object to see each step to its OSDs.
+- **Failure simulator**: what a short outage or the loss of the disks of any hosts, buckets or OSDs does to each pool, and what recovery then moves and fills. It is a calculation on what was read.
+- **Lists with a page for each object**: pools, OSDs, placement groups with problems, monitors, managers, metadata servers and file systems.
+
+A server that fails is not the same as lost disks: its disks can be in a shelf that another host reaches. The pages say "if the disks of this host are lost" for the second. A prediction says whether the cluster confirms it; one that is unconfirmed, uncertain or approximate is never shown as safe.
+
 Releases 18 (Reef), 19 (Squid) and 20 (Tentacle) are supported.
 
 ## How it reads a cluster
@@ -84,7 +93,10 @@ Connection actions that a window and an agent both run. They change nothing, and
 | --- | --- | --- |
 | `ceph_survival` | `survival` | `pool` (optional): what survives the loss of a failure domain, for each pool, and how far to trust it |
 | `ceph_next_actions` | `next-actions` | none: what to do next, most urgent first |
-| `ceph_explain_osd` | `explain-osd` | `osd` (required): state, CRUSH path, pools, findings, problem PGs |
+| `ceph_explain_osd` | `explain-osd` | `osd` (required): why it is down, out, slow or full, CRUSH path, devices, pools, problem PGs, and its stored configuration (values only with `sensitive: true`) |
+| `ceph_simulate_loss` | `simulate-loss` | `mode` (required): `outage` or `permanent`; `osds`, `buckets` or `groups` (sets of OSDs that fail together, such as a shelf): the effect on each pool, and for `permanent` what recovery moves and fills. One simulation runs at a time for each connection |
+| `ceph_locate_pg` | `locate-pg` | `pg` (required): the OSDs of a placement group and how CRUSH chose them |
+| `ceph_pool_placement` | `pool-placement` | `pool` (required): how many placement groups of the pool each OSD holds |
 | `ceph_locate_object` | `locate-object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged |
 
 ## Development

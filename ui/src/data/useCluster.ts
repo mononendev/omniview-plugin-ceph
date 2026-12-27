@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 
 import { clusterOf, type ClusterBody } from '../ceph';
-import { CLUSTER_TYPE } from '../kinds';
+import { CLUSTER_TYPE } from '../ids';
 import { useCephConnection, type CephConnection } from './connection';
 import { useRecords } from './useRecords';
 

@@ -2,6 +2,8 @@ package analysis
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -28,13 +30,24 @@ type Options struct {
 type Verdict string
 
 const (
-	// Survives: no PG loses availability.
+	// Survives: no PG loses availability, and every PG is known to be clean.
 	Survives Verdict = "survives"
+	// Uncertain: no PG that is known to be clean is hurt, but there are PGs
+	// that are not, or it cannot be told whether I/O goes on.
+	Uncertain Verdict = "uncertain"
 	// IOStops: some PGs drop below min_size (I/O blocks), no data is lost.
 	IOStops Verdict = "io_stops"
-	// DataLost: some PGs lose every copy, or more shards than m.
+	// DataLost: some PGs lose every copy, or more shards than m, if the
+	// disks of the group are lost. While the disks are only away, for
+	// example because their server is off, the I/O of those PGs stops.
 	DataLost Verdict = "data_lost"
 )
+
+// SpreadCount is a number of PGs that lie on the same number of groups.
+type SpreadCount struct {
+	Groups int `json:"groups"`
+	PGs    int `json:"pgs"`
+}
 
 // Protection is what one grouping protects for one pool.
 type Protection struct {
@@ -46,6 +59,9 @@ type Protection struct {
 	// MinDistinctGroups is the smallest number of distinct groups holding
 	// one PG.
 	MinDistinctGroups int `json:"min_distinct_groups"`
+	// Spread counts the PGs by the number of distinct groups that hold
+	// them, fewest groups first.
+	Spread []SpreadCount `json:"spread"`
 	// Verdict is the effect of losing the worst group.
 	Verdict             Verdict  `json:"verdict"`
 	WorstGroup          string   `json:"worst_group,omitempty"`
@@ -55,9 +71,65 @@ type Protection struct {
 	Examples            []string `json:"examples"` // PGs of the worst group, at most MaxExamples
 	AlreadyUnavailable  int      `json:"already_unavailable"`
 	AlreadyNoData       int      `json:"already_no_data"`
-	Uncertain           int      `json:"uncertain"`
-	Approximate         bool     `json:"approximate"`
-	Err                 string   `json:"error,omitempty"`
+	Doubt
+	Approximate bool   `json:"approximate"`
+	Err         string `json:"error,omitempty"`
+}
+
+// Doubt says for how many PGs the effect of a loss is not certain. The other
+// numbers count only PGs that the cluster reports as clean.
+type Doubt struct {
+	Uncertain int `json:"uncertain"`
+	// UncertainReason is the most frequent reason.
+	UncertainReason string `json:"uncertain_reason,omitempty"`
+	// AvailabilityErr says why the engine cannot tell whether I/O goes on,
+	// for example in a stretch pool. Data loss is still computed.
+	AvailabilityErr string `json:"availability_error,omitempty"`
+}
+
+func doubtOf(pr *placement.Protection) Doubt {
+	d := Doubt{Uncertain: len(pr.Uncertain)}
+	count := map[string]int{}
+	for _, u := range pr.Uncertain {
+		count[u.Reason]++
+	}
+	for _, why := range slices.Sorted(maps.Keys(count)) {
+		if d.UncertainReason == "" || count[why] > count[d.UncertainReason] {
+			d.UncertainReason = why
+		}
+	}
+	if pr.AvailabilityErr != nil {
+		d.AvailabilityErr = errReason(pr.AvailabilityErr)
+	}
+	return d
+}
+
+// verdict is the effect of a loss that takes the data of lost PGs and the
+// I/O of stopped PGs.
+func (d Doubt) verdict(lost, stopped int) Verdict {
+	switch {
+	case lost > 0:
+		return DataLost
+	case stopped > 0:
+		return IOStops
+	case d.Uncertain > 0 || d.AvailabilityErr != "":
+		return Uncertain
+	}
+	return Survives
+}
+
+// pgStates are the PG states for the engine, which counts only clean PGs.
+// Nil without PG data: every PG is then uncertain.
+func pgStates(snap *cluster.Snapshot) map[placement.PGID]placement.PGStatus {
+	pgs, _ := snap.PGBriefs()
+	if pgs == nil {
+		return nil
+	}
+	out := make(map[placement.PGID]placement.PGStatus, len(pgs))
+	for _, pg := range pgs {
+		out[placement.PGID(pg.PGID)] = placement.PGStatus{State: pg.State, Acting: pg.Acting}
+	}
+	return out
 }
 
 // PoolSurvival is the protection of one pool.
@@ -119,6 +191,7 @@ func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *
 		rules[r.ID] = r
 	}
 	types := crushGroupings(snap)
+	protect := placement.ProtectOptions{Mode: placement.PermanentLoss, PGStates: pgStates(snap)}
 	for _, p := range snap.Pools {
 		row := PoolSurvival{Pool: p.ID, Name: p.Name, Type: p.Type, Size: p.Size, MinSize: p.MinSize,
 			Rule: p.RuleName, RuleDomain: rules[p.CrushRule].FailureDomain, Reliability: check.Reliability,
@@ -132,14 +205,14 @@ func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *
 			continue
 		}
 		for _, t := range types {
-			pr, err := protection(ctx, ps, p.ID, "crush", t, placement.GroupByBucketType(t))
+			pr, err := protection(ctx, ps, p.ID, "crush", t, placement.GroupByBucketType(t), protect)
 			if err != nil {
 				return nil, err
 			}
 			row.Protections = append(row.Protections, pr)
 		}
 		for _, g := range opts.Physical {
-			pr, err := protection(ctx, ps, p.ID, "physical", g.Name, placement.GroupByOSD(g.Groups))
+			pr, err := protection(ctx, ps, p.ID, "physical", g.Name, placement.GroupByOSD(g.Groups), protect)
 			if err != nil {
 				return nil, err
 			}
@@ -152,9 +225,9 @@ func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *
 
 // protection runs Protects; engine refusals become Err, context errors are
 // returned.
-func protection(ctx context.Context, ps *placement.Snapshot, pool int64, kind, name string, g placement.Grouping) (Protection, error) {
-	out := Protection{Kind: kind, Name: name, Examples: []string{}}
-	pr, err := ps.Protects(ctx, pool, g, placement.ProtectOptions{})
+func protection(ctx context.Context, ps *placement.Snapshot, pool int64, kind, name string, g placement.Grouping, opts placement.ProtectOptions) (Protection, error) {
+	out := Protection{Kind: kind, Name: name, Examples: []string{}, Spread: []SpreadCount{}}
+	pr, err := ps.Protects(ctx, pool, g, opts)
 	if err != nil {
 		if ctx.Err() != nil {
 			return out, ctx.Err()
@@ -165,29 +238,31 @@ func protection(ctx context.Context, ps *placement.Snapshot, pool int64, kind, n
 	out.Groups = len(pr.Groups)
 	out.MinDistinctGroups = pr.MinDistinctGroups
 	out.PGs = pr.PGs
-	out.AlreadyUnavailable, out.AlreadyNoData = len(pr.AlreadyUnavailable), len(pr.AlreadyNoData)
-	out.Uncertain, out.Approximate = pr.Uncertain, pr.Approximate
-	out.Verdict = Survives
+	for _, n := range slices.Sorted(maps.Keys(pr.DistinctGroups)) {
+		out.Spread = append(out.Spread, SpreadCount{Groups: n, PGs: pr.DistinctGroups[n]})
+	}
+	out.AlreadyUnavailable, out.AlreadyNoData = len(pr.AlreadyUnavailable), len(pr.AlreadyNoCopyReachable)
+	out.Doubt, out.Approximate = doubtOf(pr), pr.Approximate || pr.AssumedReweightPGs > 0
 	var worst *placement.GroupImpact
 	for i := range pr.Groups {
 		g := &pr.Groups[i]
-		if worst == nil || len(g.LoseData) > len(worst.LoseData) ||
-			(len(g.LoseData) == len(worst.LoseData) && len(g.LoseAvailability) > len(worst.LoseAvailability)) {
+		if worst == nil || len(g.Lost) > len(worst.Lost) ||
+			(len(g.Lost) == len(worst.Lost) && len(g.Unavailable) > len(worst.Unavailable)) {
 			worst = g
 		}
 	}
-	if worst != nil && (len(worst.LoseData) > 0 || len(worst.LoseAvailability) > 0) {
+	if worst != nil && (len(worst.Lost) > 0 || len(worst.Unavailable) > 0) {
 		out.WorstGroup = worst.Group
-		out.PGsLoseData, out.PGsLoseAvailability = len(worst.LoseData), len(worst.LoseAvailability)
-		ex := worst.LoseData
-		out.Verdict = DataLost
+		out.PGsLoseData, out.PGsLoseAvailability = len(worst.Lost), len(worst.Unavailable)
+		ex := worst.Lost
 		if len(ex) == 0 {
-			ex, out.Verdict = worst.LoseAvailability, IOStops
+			ex = worst.Unavailable
 		}
 		for _, pg := range ex[:min(len(ex), MaxExamples)] {
 			out.Examples = append(out.Examples, pg.String())
 		}
 	}
+	out.Verdict = out.verdict(out.PGsLoseData, out.PGsLoseAvailability)
 	return out, nil
 }
 

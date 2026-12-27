@@ -67,3 +67,6 @@ export function useRecords(connection: CephConnection, type: string): RecordsRea
     },
   };
 }
+
+/** The bodies of records, as the backend builds them for the type. */
+export const bodiesOf = <T>(records: readonly HostRecord[]): readonly T[] => records.map((record) => record.record.body as unknown as T);

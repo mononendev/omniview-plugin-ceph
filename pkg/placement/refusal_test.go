@@ -58,10 +58,40 @@ func testInputs(t testing.TB) (crush, osd, tree doc) {
 	p["pool_name"] = "extra_pool"
 	p["crush_rule"] = 50
 	osd["pools"] = append(list(osd, "pools"), p)
-	return roundTrip(t, crush), roundTrip(t, osd), tree
+	// The tree shows the extra bucket and lists osd.0 and osd.1 a second time
+	// under it with their weight there.
+	nodes := list(tree, "nodes")
+	nodes = append(nodes, doc{"id": -1000, "name": "extra", "type": "host", "type_id": 2, "children": []any{1, 0}})
+	for _, n := range list(tree, "nodes") {
+		if id := n.(doc)["id"].(float64); id == 0 || id == 1 {
+			c := doc{}
+			for k, v := range n.(doc) {
+				c[k] = v
+			}
+			c["crush_weight"] = 1.0
+			nodes = append(nodes, c)
+		}
+	}
+	tree["nodes"] = nodes
+	return roundTrip(t, crush), roundTrip(t, osd), roundTrip(t, tree)
 }
 
 // roundTrip normalises numbers to float64 as json.Unmarshal produces them.
+// cleanOpts returns Outage options with every PG of the pool reported
+// active+clean.
+func cleanOpts(t testing.TB, s *Snapshot, pool int64) ProtectOptions {
+	t.Helper()
+	pi, err := s.Pool(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := make(map[PGID]PGStatus, pi.PGNum)
+	for ps := range pi.PGNum {
+		st[PGID{pool, ps}] = PGStatus{State: "active+clean"}
+	}
+	return ProtectOptions{Mode: Outage, PGStates: st}
+}
+
 func roundTrip(t testing.TB, d doc) doc {
 	var out doc
 	if err := json.Unmarshal(marshal(t, d), &out); err != nil {
@@ -183,12 +213,19 @@ func TestRefusalsConfinedToPool(t *testing.T) {
 			r := extraRule(c)
 			r["steps"] = append([]any{doc{"opcode": 12, "arg1": 40, "arg2": 0}}, r["steps"].([]any)...)
 		}, ReasonTunableRange, "vary_r"},
+		{"tries limit", func(c, _ doc) {
+			r := extraRule(c)
+			r["steps"] = append([]any{doc{"op": "set_choose_tries", "num": 20000}}, r["steps"].([]any)...)
+		}, ReasonTunableRange, "20000 tries"},
+		{"pool size limit", func(_, o doc) { extraPool(o)["size"] = 65 }, ReasonLimit, "size 65"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			crush, osd, tree := testInputs(t)
+			crush, osd, _ := testInputs(t)
 			c.edit(crush, osd)
-			s := snapshotOf(t, crush, osd, tree)
+			// No tree: these edits deliberately break the hierarchy, which
+			// the tree cross-check would refuse as a whole.
+			s := snapshotOf(t, crush, osd, nil)
 			_, err := s.MapPool(context.Background(), 200)
 			wantReason(t, err, c.reason, c.mention)
 			info, _ := s.Pool(200)
@@ -257,12 +294,9 @@ func TestRefusalECOptimizedTemp(t *testing.T) {
 	if refused == 0 {
 		t.Fatal("no PG with pg_temp in pool 2")
 	}
-	_, err = s.Protects(context.Background(), 2, GroupByBucketType("rack"), ProtectOptions{DataShards: 4})
+	_, err = s.Protects(context.Background(), 2, GroupByBucketType("rack"), ProtectOptions{Mode: Outage, DataShards: 4})
 	wantReason(t, err, ReasonECOptimizedTemp, "")
-	if _, err := s.Protects(context.Background(), 2, GroupByBucketType("rack"), ProtectOptions{Set: UpSet, DataShards: 4}); err != nil {
-		t.Fatal(err)
-	}
-	cmp, err := Compare(context.Background(), s, s, CompareOptions{Set: ActingSet, Pools: []int64{2}})
+	cmp, err := Compare(context.Background(), s, s, CompareOptions{Pools: []int64{2}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,6 +492,11 @@ func TestMissingTreeFlagsUncertain(t *testing.T) {
 	}
 	osd := loadDoc(t, "osdmaps/shelves_states.osd_dump.json")
 	tree := loadDoc(t, "osdmaps/shelves_states.osd_tree.json")
+	for _, n := range list(tree, "nodes") {
+		if n.(doc)["id"] == 20.0 {
+			n.(doc)["crush_weight"] = 1.0
+		}
+	}
 	exact := snapshotOf(t, crush, osd, tree)
 	s := snapshotOf(t, crush, osd, nil)
 	info, _ := s.OSD(20)
@@ -474,14 +513,14 @@ func TestMissingTreeFlagsUncertain(t *testing.T) {
 			t.Fatal(err)
 		}
 		em, _ := exact.MapPool(context.Background(), p.ID)
-		if em.UncertainPGs() != 0 {
+		if em.AssumedReweightPGs() != 0 {
 			t.Fatal("uncertain PGs with osd tree")
 		}
 		for ps := range pm.PGCount() {
 			m, _ := pm.PG(ps)
 			e, _ := em.PG(ps)
 			same := canonical(m) == canonical(e)
-			if m.Uncertain {
+			if m.AssumedReweight {
 				uncertain++
 				if !same {
 					wrong++

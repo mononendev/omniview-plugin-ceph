@@ -171,6 +171,8 @@ func CheckPlacement(ctx context.Context, snap *cluster.Snapshot) (*PlacementChec
 		out.Reason = fmt.Sprintf("the engine places %d of %d placement groups differently from the cluster", out.Differ, out.Compared)
 	case out.Compared == 0:
 		out.Reason = "no placement group could be compared"
+	case ps.Unverified():
+		out.Reason = "the CRUSH hierarchy was not compared with the OSD tree"
 	default:
 		out.Reliability = Verified
 	}

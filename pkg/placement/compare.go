@@ -5,63 +5,37 @@ import (
 	"sort"
 )
 
-// SetKind selects which set of a PG an analysis uses.
-type SetKind int
-
-const (
-	// DefaultSet is UpSet for Compare and ActingSet for Protects.
-	DefaultSet SetKind = iota
-	// UpSet is where CRUSH, upmap and primary affinity place the PG.
-	UpSet
-	// ActingSet is the set that serves I/O now (pg_temp applied).
-	ActingSet
-)
-
-func (k SetKind) String() string {
-	switch k {
-	case UpSet:
-		return "up"
-	case ActingSet:
-		return "acting"
-	}
-	return "default"
-}
-
-func (k SetKind) index() int {
-	if k == ActingSet {
-		return 2
-	}
-	return 1
-}
-
 // CompareOptions configure Compare.
 type CompareOptions struct {
-	// Set is the set to compare; DefaultSet means UpSet.
-	Set SetKind
 	// ShardBytes gives, per PG, the bytes one OSD stores for one replica or
 	// shard of that PG (for an erasure-coded pool: the PG's bytes divided by
-	// k). PGs without an entry are counted in PGsWithoutSize.
+	// k). Moved PGs without an entry are counted in PGsWithoutSize.
 	ShardBytes map[PGID]uint64
 	// Pools restricts the comparison; nil means every pool of either snapshot.
 	Pools []int64
 }
 
-// PGMove describes one PG whose set gains OSDs that must receive data.
+// PGMove describes one PG whose target set holds OSDs that must receive
+// data.
 type PGMove struct {
-	PG          PGID
-	Before      []int32
-	After       []int32
+	PG PGID
+	// Source is the acting set in the first snapshot: the OSDs that serve
+	// the data now and are the source of the copy.
+	Source []int32
+	// Target is the up set in the second snapshot: where the data ends up.
+	Target      []int32
 	ShardsMoved int
 	Bytes       uint64 // ShardsMoved * ShardBytes[PG]; 0 if unknown
 	SizeKnown   bool
 }
 
-// PGShortfall is a PG whose set in the second snapshot holds fewer OSDs than
-// a threshold (size or min_size of the pool in the second snapshot).
+// PGShortfall is a PG whose target set (up set in the second snapshot)
+// holds fewer distinct OSDs than a threshold (size or min_size of the pool
+// in the second snapshot).
 type PGShortfall struct {
 	PG     PGID
-	Before int // OSDs in the set in the first snapshot
-	After  int // OSDs in the set in the second snapshot
+	Before int // distinct OSDs in the acting set of the first snapshot
+	After  int // distinct OSDs in the up set of the second snapshot
 	// Newly: the PG met the threshold in the first snapshot.
 	Newly bool
 }
@@ -71,59 +45,67 @@ type PoolComparison struct {
 	Pool int64
 	Name string
 	// Err is set when the pool cannot be compared (refused in either
-	// snapshot, different pg_num or type, only present in one snapshot);
+	// snapshot, different pg_num or type, only present in one snapshot, R7);
 	// the other fields are then zero.
-	Err            error
-	PGs            int
-	PGsMoved       int
-	ShardsMoved    int
-	BytesMoved     uint64
-	PGsWithoutSize int // moved PGs without ShardBytes entry
-	Moved          []PGMove
-	BelowSize      []PGShortfall
-	BelowMinSize   []PGShortfall
-	Uncertain      int // PGs whose result depends on an assumed reweight
-	Approximate    bool
+	Err         error
+	PGs         int
+	PGsMoved    int
+	ShardsMoved int
+	// ShardsPendingBefore counts the shards that already had to move in the
+	// first snapshot (its up set holds OSDs not in its acting set: backfill
+	// in progress). They are included in ShardsMoved when the second
+	// snapshot still places them there.
+	ShardsPendingBefore int
+	BytesMoved          uint64
+	PGsWithoutSize      int // moved PGs without ShardBytes entry
+	Moved               []PGMove
+	BelowSize           []PGShortfall
+	// BelowMinSize is nil and MinSizeErr set (ReasonStretchPool) for stretch
+	// pools, whose availability does not follow min_size alone.
+	BelowMinSize       []PGShortfall
+	MinSizeErr         error
+	AssumedReweightPGs int // PGs that read an assumed reweight (either snapshot)
+	Approximate        bool
+	Unverified         bool
 }
 
 // CompareTotals sums the comparable pools.
 type CompareTotals struct {
-	PGs               int
-	PGsMoved          int
-	ShardsMoved       int
-	BytesMoved        uint64
-	PGsWithoutSize    int
-	BelowSize         int
-	NewlyBelowSize    int
-	BelowMinSize      int
-	NewlyBelowMinSize int
-	Uncertain         int
-	RefusedPools      int
+	PGs                 int
+	PGsMoved            int
+	ShardsMoved         int
+	ShardsPendingBefore int
+	BytesMoved          uint64
+	PGsWithoutSize      int
+	BelowSize           int
+	NewlyBelowSize      int
+	BelowMinSize        int
+	NewlyBelowMinSize   int
+	AssumedReweightPGs  int
+	RefusedPools        int
 }
 
 // Comparison is the result of Compare.
 type Comparison struct {
-	Set         SetKind
 	Pools       []PoolComparison // by pool id
 	Total       CompareTotals
 	Approximate bool
+	// Unverified: either snapshot had no osd tree.
+	Unverified bool
 }
 
-// Compare reports, per pool and in total, which PGs and shards move between
-// snapshot a and snapshot b, the bytes that move, and the PGs whose set in b
-// is below size or min_size.
+// Compare reports, per pool and in total, which PGs and shards move from
+// snapshot a to snapshot b, the bytes that move, and the PGs whose target
+// set in b is below size or min_size.
 //
-// A shard moves when an OSD in b's set must receive data it does not have
-// in a's set: for replicated pools every OSD of b not in a; for erasure-coded
-// pools every position whose OSD differs (holes in b are not moves; they
-// appear in BelowSize).
+// Data moves from where it is served now (a's acting set) to where it will
+// be (b's up set). A shard moves when an OSD of b's up set does not hold it
+// in a's acting set: for replicated pools every OSD of b's up set not in a's
+// acting set; for erasure-coded pools every position whose OSD differs
+// (holes in b are not moves; they appear in BelowSize).
 func Compare(ctx context.Context, a, b *Snapshot, opts CompareOptions) (*Comparison, error) {
 	if a.key.FSID != b.key.FSID {
 		return nil, unsupported(ReasonIncomparable, "snapshots of different clusters (%s, %s)", a.key.FSID, b.key.FSID)
-	}
-	kind := opts.Set
-	if kind == DefaultSet {
-		kind = UpSet
 	}
 	ids := opts.Pools
 	if ids == nil {
@@ -139,12 +121,12 @@ func Compare(ctx context.Context, a, b *Snapshot, opts CompareOptions) (*Compari
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	}
-	out := &Comparison{Set: kind}
+	out := &Comparison{Unverified: a.unverified || b.unverified}
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		pc, err := comparePool(ctx, a, b, id, kind, opts.ShardBytes)
+		pc, err := comparePool(ctx, a, b, id, opts.ShardBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -155,6 +137,7 @@ func Compare(ctx context.Context, a, b *Snapshot, opts CompareOptions) (*Compari
 			t.PGs += pc.PGs
 			t.PGsMoved += pc.PGsMoved
 			t.ShardsMoved += pc.ShardsMoved
+			t.ShardsPendingBefore += pc.ShardsPendingBefore
 			t.BytesMoved += pc.BytesMoved
 			t.PGsWithoutSize += pc.PGsWithoutSize
 			t.BelowSize += len(pc.BelowSize)
@@ -169,7 +152,7 @@ func Compare(ctx context.Context, a, b *Snapshot, opts CompareOptions) (*Compari
 					t.NewlyBelowMinSize++
 				}
 			}
-			t.Uncertain += pc.Uncertain
+			t.AssumedReweightPGs += pc.AssumedReweightPGs
 			out.Approximate = out.Approximate || pc.Approximate
 		}
 		out.Pools = append(out.Pools, pc)
@@ -224,8 +207,63 @@ func countReal(l []int32) int {
 	return n
 }
 
-func comparePool(ctx context.Context, a, b *Snapshot, id int64, kind SetKind, sizes map[PGID]uint64) (PoolComparison, error) {
-	pc := PoolComparison{Pool: id}
+// countDistinct counts the distinct OSDs of a set (holes excluded). Sets
+// are short; a quadratic scan avoids allocation.
+func countDistinct(l []int32) int {
+	n := 0
+	for i, o := range l {
+		if o == NoOSD {
+			continue
+		}
+		dup := false
+		for _, p := range l[:i] {
+			if p == o {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			n++
+		}
+	}
+	return n
+}
+
+// shardsMissing counts the shards of target that source does not hold.
+func shardsMissing(source, target []int32, erasure bool) int {
+	moved := 0
+	if erasure {
+		for i, o := range target {
+			if o != NoOSD && (i >= len(source) || source[i] != o) {
+				moved++
+			}
+		}
+		return moved
+	}
+	for i, o := range target {
+		if o != NoOSD && !contains(source, o) && !contains(target[:i], o) {
+			moved++
+		}
+	}
+	return moved
+}
+
+// firstActingRefused returns the R7 refusal of the first PG whose acting
+// set is refused, or nil.
+func firstActingRefused(r *poolResult) error {
+	if r.actingRefs == 0 {
+		return nil
+	}
+	for ps, f := range r.flags {
+		if f&pgFlagActingRefused != 0 {
+			return actingRefusal(r.pool, uint32(ps))
+		}
+	}
+	return nil
+}
+
+func comparePool(ctx context.Context, a, b *Snapshot, id int64, sizes map[PGID]uint64) (PoolComparison, error) {
+	pc := PoolComparison{Pool: id, Unverified: a.unverified || b.unverified}
 	if p, err := b.pool(id); err == nil {
 		pc.Name = p.name
 	} else if p, err := a.pool(id); err == nil {
@@ -239,51 +277,37 @@ func comparePool(ctx context.Context, a, b *Snapshot, id int64, kind SetKind, si
 		pc.Err = refusal
 		return pc, nil
 	}
-	if kind == ActingSet && (ra.actingRefs > 0 || rb.actingRefs > 0) {
-		r := ra
-		if r.actingRefs == 0 {
-			r = rb
-		}
-		for ps, f := range r.flags {
-			if f&pgFlagActingRefused != 0 {
-				pc.Err = actingRefusal(r.pool, uint32(ps))
-				return pc, nil
-			}
-		}
+	// The source is a's acting set: refused acting sets (R7) refuse the pool.
+	if e := firstActingRefused(ra); e != nil {
+		pc.Err = e
+		return pc, nil
 	}
 	pa, pb := ra.pool, rb.pool
 	erasure := pb.erasure()
-	ki := kind.index()
+	stretch := pa.stretch || pb.stretch || a.osd.stretchMode || b.osd.stretchMode
+	if stretch {
+		e := unsupported(ReasonStretchPool, "pool %q is a stretch pool; availability does not follow min_size", pb.name)
+		e.Pool = id
+		pc.MinSizeErr = e
+	}
 	pc.PGs = int(ra.n)
-	pc.Approximate = ra.approximate || rb.approximate || len(a.approx) > 0 || len(b.approx) > 0
+	pc.Approximate = ra.approximate || rb.approximate || a.poolApprox(id) || b.poolApprox(id)
 	for ps := range ra.n {
 		if ps%4096 == 0 {
 			if err := ctx.Err(); err != nil {
 				return pc, err
 			}
 		}
-		before, after := ra.set(ki, ps), rb.set(ki, ps)
-		if ra.flags[ps]&pgFlagUncertain != 0 || rb.flags[ps]&pgFlagUncertain != 0 {
-			pc.Uncertain++
+		source, target := ra.set(2, ps), rb.set(1, ps)
+		if ra.flags[ps]&pgFlagAssumedRW != 0 || rb.flags[ps]&pgFlagAssumedRW != 0 {
+			pc.AssumedReweightPGs++
 		}
-		moved := 0
-		if erasure {
-			for i, o := range after {
-				if o != NoOSD && (i >= len(before) || before[i] != o) {
-					moved++
-				}
-			}
-		} else {
-			for _, o := range after {
-				if o != NoOSD && !contains(before, o) {
-					moved++
-				}
-			}
-		}
+		pc.ShardsPendingBefore += shardsMissing(source, ra.set(1, ps), erasure)
+		moved := shardsMissing(source, target, erasure)
 		pg := PGID{Pool: id, PS: ps}
 		if moved > 0 {
 			mv := PGMove{
-				PG: pg, Before: append([]int32{}, before...), After: append([]int32{}, after...),
+				PG: pg, Source: append([]int32{}, source...), Target: append([]int32{}, target...),
 				ShardsMoved: moved,
 			}
 			if sz, ok := sizes[pg]; ok {
@@ -297,11 +321,11 @@ func comparePool(ctx context.Context, a, b *Snapshot, id int64, kind SetKind, si
 			pc.ShardsMoved += moved
 			pc.Moved = append(pc.Moved, mv)
 		}
-		nb, na := countReal(before), countReal(after)
+		nb, na := countDistinct(source), countDistinct(target)
 		if na < pb.size {
 			pc.BelowSize = append(pc.BelowSize, PGShortfall{PG: pg, Before: nb, After: na, Newly: nb >= pa.size})
 		}
-		if na < pb.minSize {
+		if !stretch && na < pb.minSize {
 			pc.BelowMinSize = append(pc.BelowMinSize, PGShortfall{PG: pg, Before: nb, After: na, Newly: nb >= pa.minSize})
 		}
 	}

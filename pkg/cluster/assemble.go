@@ -165,13 +165,7 @@ func assembleMaps(s *Snapshot, st *state) {
 			}
 			s.CrushBuckets = append(s.CrushBuckets, cb)
 			if b.TypeName == "host" {
-				h := Host{Name: b.Name, ID: b.ID, OSDs: []int32{}, Parents: []string{}}
-				for _, it := range b.Items {
-					if it.ID >= 0 {
-						h.OSDs = append(h.OSDs, it.ID)
-					}
-				}
-				slices.Sort(h.OSDs)
+				h := Host{Name: b.Name, ID: b.ID, OSDs: devicesBelow(bucketByID, b.ID), Parents: []string{}}
 				seen := map[int32]bool{b.ID: true}
 				for p, ok := parent[b.ID]; ok && !seen[p]; p, ok = parent[p] {
 					seen[p] = true
@@ -380,6 +374,33 @@ func maps(m map[string]string) map[string]string {
 	for k, v := range m {
 		out[k] = v
 	}
+	return out
+}
+
+// devicesBelow returns the devices of a bucket and of the buckets under it, sorted: a host can hold its OSDs in
+// buckets of its own, such as shelves.
+func devicesBelow(buckets map[int32]*cephcmd.CrushBucket, id int32) []int32 {
+	out := []int32{}
+	seen := map[int32]bool{id: true}
+	for stack := []int32{id}; len(stack) > 0; {
+		b := buckets[stack[len(stack)-1]]
+		stack = stack[:len(stack)-1]
+		if b == nil {
+			continue
+		}
+		for _, it := range b.Items {
+			if seen[it.ID] {
+				continue
+			}
+			seen[it.ID] = true
+			if it.ID >= 0 {
+				out = append(out, it.ID)
+			} else {
+				stack = append(stack, it.ID)
+			}
+		}
+	}
+	slices.Sort(out)
 	return out
 }
 

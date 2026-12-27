@@ -94,3 +94,82 @@ stage). No vector covers this case, so a test was requested.
 
 **Engine.** Implemented literally. Test: `TestIndepLeafKeepsRejectedDevice`.
 This behaviour is not covered by a reference vector.
+
+## Q6. Upmap cleanup after a map change
+
+**Question.** After a map change, which `pg_upmap`, `pg_upmap_items` and
+`pg_upmap_primaries` entries does the monitor remove, under which conditions,
+after which events, and are single pairs dropped or whole entries?
+
+**First answer.** Partly unknown, from memory. The project owner then asked
+the specification author to establish the rules with the official tools.
+
+**Final answer.** `SPEC.md` section 18 with 79 official vectors in
+`pkg/placement/testdata/vectors/upmap_cleanup/`: the cleanup runs at every
+epoch over every PG with an entry; nine ordered checks (pool and pending
+`pg_num`, merge targets, rule exists, structure of the applied set against
+the rule, weight of every applied OSD including `NONE`, redundant or
+wrong-length `pg_upmap`, pairs judged against the raw set, primaries valid
+only at raw index ≥ 1, pool-wide primary reset). Squid and Tentacle agree;
+Reef does not clean `pg_upmap_primaries`.
+
+**Engine.** `pkg/placement/upmapclean.go` implements section 18.3–18.6 with
+Squid/Tentacle semantics. `Derive` runs it after every change. All 79 vectors
+give exactly the official tables and mappings (`TestUpmapCleanupVectors`),
+and the 49 cluster cases also match end to end through `Derive`
+(`TestUpmapCleanupDeriveVectors`), so these results are not marked
+approximate. Still approximate: pools with `pg_temp`/`primary_temp` entries
+(their cleanup is not specified), pools with primaries when
+`require_osd_release` is Reef or older, maps with `choose_args`, and cleanups
+that read an assumed reweight.
+
+## Q7. `osd out` / `osd in` and `old_weight`
+
+**Answer.** SPEC 18.10: `osd out` saves the current non-zero weight in
+`osd_xinfo[].old_weight`; `osd in` of an out OSD restores it when it is
+greater than 0 (then clears it), else sets 1.0; an OSD that is in is not
+changed; any non-zero weight clears `old_weight`; `osd reweight 0` saves
+nothing.
+
+**Engine.** Implemented in `MarkOut`, `MarkIn` and `SetReweight`.
+
+## Q8. Stretch pools
+
+**Answer (observed).** Pools carry `is_stretch_pool`,
+`peering_crush_bucket_count`, `peering_crush_bucket_target`,
+`peering_crush_bucket_barrier` and `peering_crush_bucket_mandatory_member`;
+the dump has a top-level `stretch_mode` object.
+
+**Engine.** A pool with `is_stretch_pool` or a positive
+`peering_crush_bucket_count`, or any pool when
+`stretch_mode.stretch_mode_enabled` is true, gets no availability answer
+(`ReasonStretchPool` in `Protection.AvailabilityErr` and
+`PoolComparison.MinSizeErr`).
+
+## Q9. Float to 16.16
+
+**Answer.** SPEC 18.10: `osd reweight` and `osd primary-affinity` truncate
+`w × 65536` computed in 64-bit float; `osd crush reweight` truncates it
+computed in 32-bit float. Dumps must be decoded with rounding (a printed
+0.8999939 is raw 58982).
+
+**Engine.** Implemented as stated.
+
+## Q10, Q11
+
+`pgs_brief` shape and the states that guarantee complete copies: unknown;
+`active+clean` is sufficient. The engine counts only PGs whose state has
+`active` and `clean` and no degraded, undersized, recovery, backfill, stale,
+inconsistent or similar flag. Tree versus CRUSH dump consistency rules: not
+known; the tree's `crush_weight` is printed shortened, so the engine compares
+it only within 5·10⁻⁵ relative.
+
+## Q12. `osd pool set size`
+
+**Answer.** SPEC 18.10: refused for erasure pools; for replicated pools
+`min_size` is reset to `osd_pool_default_min_size` capped at N, or
+`N − ⌊N/2⌋` when that option is 0 (the default).
+
+**Engine.** `SetPoolSize(pool, size, 0)` applies `N − ⌊N/2⌋` (the option's
+value is not in the dumps); a positive third argument sets `min_size`
+explicitly. Erasure pools are refused.

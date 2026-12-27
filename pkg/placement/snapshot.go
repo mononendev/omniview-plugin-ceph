@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -17,6 +18,13 @@ type Options struct {
 	// MaxPGsPerPool refuses pools with a larger pg_num (bounded memory).
 	// 0 means 1<<20.
 	MaxPGsPerPool uint32
+	// MaxShardsPerPool refuses pools whose pg_num × size is larger.
+	// 0 means 1<<22 (4,194,304).
+	MaxShardsPerPool int
+	// MaxShardsPerSnapshot refuses snapshots whose sum of pg_num × size over
+	// all pools is larger. A cached pool costs about 16 bytes per shard.
+	// 0 means 1<<24 (16,777,216).
+	MaxShardsPerSnapshot int
 }
 
 func (o Options) workers() int {
@@ -31,6 +39,20 @@ func (o Options) maxPGs() uint32 {
 		return o.MaxPGsPerPool
 	}
 	return defaultMaxPGs
+}
+
+func (o Options) maxShardsPool() int {
+	if o.MaxShardsPerPool > 0 {
+		return o.MaxShardsPerPool
+	}
+	return 1 << 22
+}
+
+func (o Options) maxShardsSnapshot() int {
+	if o.MaxShardsPerSnapshot > 0 {
+		return o.MaxShardsPerSnapshot
+	}
+	return 1 << 24
 }
 
 // Key identifies a snapshot: the cluster, the OSD map epoch it was decoded
@@ -56,12 +78,20 @@ type Snapshot struct {
 	up        []bool
 	rw        []uint32
 	affinity  []uint32
+	oldWeight []uint32
 	rwUnknown []bool // nil, or true for non-existent OSDs whose reweight is unknown
 
-	approx []string // reasons the snapshot is not exact (derived edits)
-	opts   Options
-	ln     *lnTables
-	slots  []*poolSlot // parallel to pools
+	// upmap tables; shared with osd until Derive cleans them
+	upmap          map[PGID][]int32
+	upmapItems     map[PGID][][2]int32
+	upmapPrimaries map[PGID]int32
+
+	approx     []string         // reasons every pool is not exact (derived edits)
+	approxPool map[int64]string // per-pool reasons (upmap cleanup)
+	unverified bool             // no osd tree: the CRUSH dump was not cross-checked
+	opts       Options
+	ln         *lnTables
+	slots      []*poolSlot // parallel to pools
 }
 
 type poolSlot struct {
@@ -96,8 +126,8 @@ func (sl *poolSlot) get(ctx context.Context, compute func() (*poolResult, error)
 
 // Load decodes the three documents and builds a snapshot. osdTree may be
 // nil; then the reweight of OSDs that are in CRUSH but no longer exist is
-// unknown, assumed 0, and every PG whose result depends on it is marked
-// Uncertain.
+// unknown, assumed 0, every PG whose result depends on it is marked
+// AssumedReweight, and the snapshot is Unverified.
 func Load(crushDump, osdDump, osdTree []byte, opts Options) (*Snapshot, error) {
 	cm, err := ParseCrushMap(crushDump)
 	if err != nil {
@@ -138,8 +168,21 @@ func New(crush *CrushMap, osdMap *OSDMap, tree *OSDTree, opts Options) (*Snapsho
 		affinity: osdMap.affinity,
 		opts:     opts,
 		ln:       ln,
+
+		oldWeight:      osdMap.oldWeight,
+		upmap:          osdMap.upmap,
+		upmapItems:     osdMap.upmapItems,
+		upmapPrimaries: osdMap.upmapPrimaries,
 	}
 	if err := s.applyTree(tree); err != nil {
+		return nil, err
+	}
+	if tree == nil {
+		s.unverified = true
+	} else if err := crossCheck(crush, osdMap, tree); err != nil {
+		return nil, err
+	}
+	if err := s.checkShards(); err != nil {
 		return nil, err
 	}
 	s.indexPools()
@@ -185,14 +228,13 @@ func (s *Snapshot) applyTree(tree *OSDTree) error {
 				continue
 			}
 		}
-		// No value: assume 0 and flag PGs whose result depends on it.
+		// No value: assume 0 and flag PGs whose result depends on it (CRUSH
+		// is_out, upmap targets, upmap primaries).
 		rw[o] = 0
-		if o < int(s.crush.maxDevices) {
-			if unknown == nil {
-				unknown = make([]bool, len(s.exists))
-			}
-			unknown[o] = true
+		if unknown == nil {
+			unknown = make([]bool, len(s.exists))
 		}
+		unknown[o] = true
 	}
 	if tree != nil {
 		for id, d := range tree.devices {
@@ -208,6 +250,23 @@ func (s *Snapshot) applyTree(tree *OSDTree) error {
 	return nil
 }
 
+// checkShards enforces MaxShardsPerSnapshot over all pools.
+func (s *Snapshot) checkShards() error {
+	total := 0
+	for _, p := range s.pools {
+		total += int(p.pgNum) * p.size
+		if total > s.opts.maxShardsSnapshot() {
+			return unsupported(ReasonLimit, "pg_num × size over all pools exceeds the limit %d", s.opts.maxShardsSnapshot())
+		}
+	}
+	return nil
+}
+
+// Unverified reports that no osd tree was given, so the CRUSH dump was not
+// cross-checked against the OSD map and the reweight of OSDs that no longer
+// exist is assumed 0.
+func (s *Snapshot) Unverified() bool { return s.unverified }
+
 // Key returns the identity of the snapshot.
 func (s *Snapshot) Key() Key { return s.key }
 
@@ -216,7 +275,24 @@ func (s *Snapshot) CrushMap() *CrushMap { return s.crush }
 
 // Approximations lists why results of this snapshot may differ from Ceph
 // (derived edits whose effect in Ceph is not verified). Empty: exact.
-func (s *Snapshot) Approximations() []string { return append([]string(nil), s.approx...) }
+func (s *Snapshot) Approximations() []string {
+	out := append([]string(nil), s.approx...)
+	ids := make([]int64, 0, len(s.approxPool))
+	for id := range s.approxPool {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		out = append(out, fmt.Sprintf("pool %d: %s", id, s.approxPool[id]))
+	}
+	return out
+}
+
+// poolApprox reports whether results of pool id may differ from Ceph.
+func (s *Snapshot) poolApprox(id int64) bool {
+	_, ok := s.approxPool[id]
+	return len(s.approx) > 0 || ok
+}
 
 // PoolInfo describes a pool.
 type PoolInfo struct {
@@ -275,6 +351,11 @@ func (s *Snapshot) poolRule(p *pool) (*rule, error) {
 	}
 	if p.pgNum > s.opts.maxPGs() {
 		e := unsupported(ReasonLimit, "pool %q has pg_num %d, limit %d", p.name, p.pgNum, s.opts.maxPGs())
+		e.Pool = p.id
+		return nil, e
+	}
+	if int(p.pgNum)*p.size > s.opts.maxShardsPool() {
+		e := unsupported(ReasonLimit, "pool %q has pg_num × size %d, limit %d", p.name, int(p.pgNum)*p.size, s.opts.maxShardsPool())
 		e.Pool = p.id
 		return nil, e
 	}
@@ -351,7 +432,7 @@ func placementSeed(p *pool, ps uint32) uint32 {
 type pgOut struct {
 	raw, up, acting    []int32
 	rawP, upP, actingP int32
-	uncertain          bool
+	assumedRW          bool
 	actingRefused      bool
 }
 
@@ -370,7 +451,7 @@ func (s *Snapshot) existsOSD(o int32) bool { return o >= 0 && int(o) < len(s.exi
 // rwOf returns the reweight of a valid OSD id and notes when it is assumed.
 func (s *Snapshot) rwOf(w *work, o int32) uint32 {
 	if s.rwUnknown != nil && s.rwUnknown[o] {
-		w.uncertain = true
+		w.assumedRW = true
 	}
 	return s.rw[o]
 }
@@ -410,7 +491,7 @@ func keep(l []int32, erasure bool, ok func(int32) bool) []int32 {
 }
 
 func (s *Snapshot) mapPG(ctx context.Context, w *work, p *pool, r *rule, ps uint32, o *pgOut) error {
-	w.uncertain = false
+	w.assumedRW = false
 	pg := PGID{Pool: p.id, PS: ps}
 	x := placementSeed(p, ps)
 	ec := p.erasure()
@@ -470,12 +551,12 @@ func (s *Snapshot) mapPG(ctx context.Context, w *work, p *pool, r *rule, ps uint
 		o.acting = o.acting[:0]
 		o.actingP = -1
 	}
-	o.uncertain = w.uncertain
+	o.assumedRW = w.assumedRW
 	return nil
 }
 
 func (s *Snapshot) applyUpmap(w *work, pg PGID, l []int32) []int32 {
-	if um, ok := s.osd.upmap[pg]; ok {
+	if um, ok := s.upmap[pg]; ok {
 		for _, t := range um {
 			if s.targetOut(w, t) {
 				return l // whole entry ignored; items and primaries not applied
@@ -483,7 +564,7 @@ func (s *Snapshot) applyUpmap(w *work, pg PGID, l []int32) []int32 {
 		}
 		l = append(l[:0], um...)
 	}
-	if items, ok := s.osd.upmapItems[pg]; ok {
+	if items, ok := s.upmapItems[pg]; ok {
 		for _, pr := range items {
 			from, to := pr[0], pr[1]
 			if contains(l, to) {
@@ -500,7 +581,7 @@ func (s *Snapshot) applyUpmap(w *work, pg PGID, l []int32) []int32 {
 			}
 		}
 	}
-	if q, ok := s.osd.upmapPrimaries[pg]; ok && q != NoOSD && q >= 0 && int(q) < len(s.rw) && s.rwOf(w, q) != 0 {
+	if q, ok := s.upmapPrimaries[pg]; ok && q != NoOSD && q >= 0 && int(q) < len(s.rw) && s.rwOf(w, q) != 0 {
 		for i := 1; i < len(l); i++ {
 			if l[i] == q {
 				l[0], l[i] = l[i], l[0]
@@ -553,7 +634,7 @@ func (s *Snapshot) applyAffinity(x uint32, l []int32, ec bool, upP int32) int32 
 // ---- pool results ----------------------------------------------------------
 
 const (
-	pgFlagUncertain uint8 = 1 << iota
+	pgFlagAssumedRW uint8 = 1 << iota
 	pgFlagActingRefused
 )
 
@@ -565,7 +646,7 @@ type poolResult struct {
 	off         []uint32 // 3n+1 offsets into data
 	prim        []int32  // 3n primaries
 	flags       []uint8  // n
-	uncertain   int
+	assumedRW   int
 	actingRefs  int
 	approximate bool
 }
@@ -639,8 +720,8 @@ func (s *Snapshot) computePool(ctx context.Context, idx int) (*poolResult, error
 					cr.off = append(cr.off, uint32(len(cr.data)))
 					cr.prim = append(cr.prim, o.rawP, o.upP, o.actingP)
 					var f uint8
-					if o.uncertain {
-						f |= pgFlagUncertain
+					if o.assumedRW {
+						f |= pgFlagAssumedRW
 					}
 					if o.actingRefused {
 						f |= pgFlagActingRefused
@@ -676,8 +757,8 @@ func (s *Snapshot) computePool(ctx context.Context, idx int) (*poolResult, error
 		results[i] = chunkResult{}
 	}
 	for _, f := range res.flags {
-		if f&pgFlagUncertain != 0 {
-			res.uncertain++
+		if f&pgFlagAssumedRW != 0 {
+			res.assumedRW++
 		}
 		if f&pgFlagActingRefused != 0 {
 			res.actingRefs++
@@ -712,15 +793,16 @@ type Mapping struct {
 	// ActingErr is set (R7) when the acting set cannot be computed; Acting is
 	// then nil and ActingPrimary -1. Raw and Up are still exact.
 	ActingErr error
-	// Uncertain: the result depends on the reweight of a non-existent OSD
-	// that was assumed 0 because no osd tree was given.
-	Uncertain bool
+	// AssumedReweight: the result read the reweight of an OSD that does not
+	// exist, assumed 0 because no osd tree was given.
+	AssumedReweight bool
 }
 
 // PoolMapping holds the placement of every PG of one pool. It is immutable.
 type PoolMapping struct {
-	r      *poolResult
-	approx bool
+	r          *poolResult
+	approx     bool
+	unverified bool
 }
 
 // MapPool computes (or returns the cached) placement of every PG of a pool.
@@ -733,7 +815,7 @@ func (s *Snapshot) MapPool(ctx context.Context, pool int64) (*PoolMapping, error
 	if r.err != nil {
 		return nil, r.err
 	}
-	return &PoolMapping{r: r, approx: r.approximate || len(s.approx) > 0}, nil
+	return &PoolMapping{r: r, approx: r.approximate || s.poolApprox(pool), unverified: s.unverified}, nil
 }
 
 // Pool returns the pool id.
@@ -743,11 +825,14 @@ func (pm *PoolMapping) Pool() int64 { return pm.r.pool.id }
 func (pm *PoolMapping) PGCount() uint32 { return pm.r.n }
 
 // Approximate reports float32 choose_args weights >= 256.0 or unverified
-// derived edits (see Snapshot.Approximations).
+// derived edits of this pool (see Snapshot.Approximations).
 func (pm *PoolMapping) Approximate() bool { return pm.approx }
 
-// UncertainPGs returns how many PGs depend on an assumed reweight.
-func (pm *PoolMapping) UncertainPGs() int { return pm.r.uncertain }
+// AssumedReweightPGs returns how many PGs read an assumed reweight.
+func (pm *PoolMapping) AssumedReweightPGs() int { return pm.r.assumedRW }
+
+// Unverified reports that the snapshot had no osd tree (Snapshot.Unverified).
+func (pm *PoolMapping) Unverified() bool { return pm.unverified }
 
 // PG returns the placement of PG ps (0 <= ps < pg_num).
 func (pm *PoolMapping) PG(ps uint32) (Mapping, error) {
@@ -756,14 +841,14 @@ func (pm *PoolMapping) PG(ps uint32) (Mapping, error) {
 		return Mapping{}, fmt.Errorf("%w: pg %s (pg_num %d)", ErrNotFound, PGID{r.pool.id, ps}, r.n)
 	}
 	m := Mapping{
-		PG:            PGID{Pool: r.pool.id, PS: ps},
-		Raw:           append([]int32{}, r.set(0, ps)...),
-		RawPrimary:    r.prim[3*ps],
-		Up:            append([]int32{}, r.set(1, ps)...),
-		UpPrimary:     r.prim[3*ps+1],
-		Acting:        append([]int32{}, r.set(2, ps)...),
-		ActingPrimary: r.prim[3*ps+2],
-		Uncertain:     r.flags[ps]&pgFlagUncertain != 0,
+		PG:              PGID{Pool: r.pool.id, PS: ps},
+		Raw:             append([]int32{}, r.set(0, ps)...),
+		RawPrimary:      r.prim[3*ps],
+		Up:              append([]int32{}, r.set(1, ps)...),
+		UpPrimary:       r.prim[3*ps+1],
+		Acting:          append([]int32{}, r.set(2, ps)...),
+		ActingPrimary:   r.prim[3*ps+2],
+		AssumedReweight: r.flags[ps]&pgFlagAssumedRW != 0,
 	}
 	if r.flags[ps]&pgFlagActingRefused != 0 {
 		m.Acting = nil
@@ -806,7 +891,7 @@ func (s *Snapshot) MapPG(ctx context.Context, pg PGID) (Mapping, error) {
 	}
 	m := Mapping{
 		PG: pg, Raw: o.raw, RawPrimary: o.rawP, Up: o.up, UpPrimary: o.upP,
-		Acting: o.acting, ActingPrimary: o.actingP, Uncertain: o.uncertain,
+		Acting: o.acting, ActingPrimary: o.actingP, AssumedReweight: o.assumedRW,
 	}
 	if o.actingRefused {
 		m.Acting = nil

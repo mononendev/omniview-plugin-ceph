@@ -39,6 +39,8 @@ type session struct {
 
 	entries entryCache
 	reports reportCache
+	// simulations holds one token while a simulated failure is computed.
+	simulations chan struct{}
 
 	mu      sync.Mutex
 	latest  *cluster.Snapshot
@@ -52,7 +54,7 @@ var errSessionClosed = errors.New("the connection is closed")
 // context of the call that started the connection.
 func newSession(spec connections.Spec, runner cephcmd.Runner, c *cluster.Cluster) *session {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{spec: spec, runner: runner, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{})}
+	s := &session{spec: spec, runner: runner, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{}), simulations: make(chan struct{}, 1)}
 	updates := c.Watch(ctx)
 	go func() {
 		defer close(s.done)

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 
-import { clusterOf, formatBytes, partWords, rateWords, unreadParts, type ClusterBody } from './ceph';
+import { absentWord, clusterOf, formatBytes, formatPercent, partWords, rateWords, unreadParts, type ClusterBody } from './ceph';
 
 const cluster: ClusterBody = {
   fsid: '6d8c3a1e-0b6f-4a8e-9a53-1f2f4c0d7b11',
@@ -35,5 +35,18 @@ test('the parts that are not fresh say why, apart from each other', () => {
   expect(parts.map((part) => part.part)).toEqual(['pgs', 'usage']);
   expect(partWords(parts[0]!)).toContain('refused');
   expect(partWords(parts[0]!)).toContain('pg dump pgs_brief');
-  expect(partWords(parts[1]!)).toContain('2026-12-27T10:00:00.000Z');
+  expect(partWords(parts[1]!)).toContain(new Date('2026-12-27T10:00:00Z').toLocaleString());
+});
+
+test('a value that is absent is told by why it is absent', () => {
+  const body = { unread: [{ part: 'usage', state: 'denied' as const }, { part: 'metadata', state: 'unsupported' as const }, { part: 'pool_io', state: 'stale' as const }] };
+  expect(absentWord(body, 'usage')).toBe('Denied');
+  expect(absentWord(body, 'metadata')).toBe('Not offered');
+  expect(absentWord(body, 'pool_io')).toBeUndefined();
+  expect(absentWord(body, 'autoscale')).toBeUndefined();
+});
+
+test('a use that is not zero is not shown as zero', () => {
+  expect(formatPercent(0)).toBe('0%');
+  expect(formatPercent(0.02)).toBe('<0.1%');
 });

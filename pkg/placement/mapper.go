@@ -14,7 +14,7 @@ type work struct {
 
 	rw        []uint32 // reweight per OSD id (16.16)
 	rwUnknown []bool   // nil, or true where rw is assumed (non-existent OSD, no osd tree)
-	uncertain bool     // an assumed reweight influenced the current result
+	assumedRW bool     // an assumed reweight influenced the current result
 
 	// per-rule run state (tunables copies)
 	tries, leafTries   int
@@ -256,7 +256,7 @@ func (w *work) isOut(o int32, x uint32) bool {
 		return true
 	}
 	if w.rwUnknown != nil && w.rwUnknown[o] {
-		w.uncertain = true
+		w.assumedRW = true
 	}
 	wt := w.rw[o]
 	if wt >= 0x10000 {

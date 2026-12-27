@@ -325,3 +325,143 @@ Erasure pools keep positions: position `i` is shard `i`. `raw`, `up`, `acting` h
 ## 17. What this specification does not define exactly
 
 See `README.md` "Open points". The most important: (1) legal status of the 256-number `LL` data; (2) namespace/locator hashing is source-derived; (3) the weights of non-existent OSDs come only from `osd tree`; (4) float32 weight sets; (5) behaviour on malformed maps; (6) releases other than 18.2.8, 19.2.8, 20.2.6 were not run.
+
+## 18. Upmap cleanup at epoch change (monitor behaviour)
+
+Status: Reef 18.2.8, Squid 19.2.8, Tentacle 20.2.6; behaviour read from the sources and exercised with the official `osdmaptool` (79 cases, `testdata/vectors/upmap_cleanup/`). Marked **[verified]** = reproduced by a vector; **[source-only]** = derived by reading, no vector.
+
+### 18.1 When it runs and what it looks at
+
+* The cleanup runs **every time the monitor builds a new OSD map epoch**, whatever the reason (an OSD marked out/in/down, a reweight, a primary-affinity change, a CRUSH map replaced or edited, a pool created, deleted or changed, a new upmap command, …). There is no list of triggering events and no attempt to restrict the work to "affected" PGs: **every PG that has an entry in `pg_upmap`, `pg_upmap_items` or `pg_upmap_primaries`, in every pool, is re-validated at every epoch**.
+* It evaluates the map **as it will be after the epoch's own change** (the map after the pending change was applied, including upmap entries added in the same epoch; entries that fail are also withdrawn from the pending change). Its removals and rewrites become part of the same epoch, so the published map never carries an entry that fails the checks below against its own CRUSH map and OSD weights. For a client holding only the published maps: *the map after the change is already clean*; the "before cleanup" map exists only inside the monitor. The vectors name it `after_change`.
+* The PGs are checked independently of each other. The only internal tunable is the chunking of the work (an inline pass when fewer than 512 PGs have entries, otherwise parallel chunks of 256 PGs; a developer-level monitor option). It does not change the result. **[source-only]**
+* Cleaning of `pg_temp` and `primary_temp` happens in the same step but is a different procedure and is not described here. When a pool is **deleted**, all three tables lose the pool's entries immediately (all releases, including `pg_upmap_primaries`, and entries still pending in the same epoch). **[source-only]**
+* Running the cleanup twice is a no-op. **[verified]** (second pass after each of the 79 cases printed nothing.)
+
+### 18.2 Quantities
+
+For a PG `pg` of pool `P` let:
+
+* `raw` — the CRUSH result of section 14.1: the rule evaluated with the current OSD weights and `pool.size`, non-existent OSDs removed (replicated) or `NONE` (erasure). **No upmap applied.**
+* `applied` — `raw` with the three upmap tables applied exactly as in section 14.2 (so a `pg_upmap` list or an item pair whose target is out is *not* applied; see 14.2). Down OSDs are still in it, `NONE` holes are still in it.
+* `size`, `rule` — the pool's current size and crush rule; `max_osd`; `rw[o]` — reweight of OSD `o` (16.16).
+
+### 18.3 The checks, in order, per PG
+
+"**Whole PG**" means: the PG's entries in `pg_upmap`, `pg_upmap_items` **and** `pg_upmap_primaries` are all removed (Reef: only the first two, see 18.8). Checks 1–6 always remove the whole PG; 7 may remove it or rewrite the entry; 8 and 9 remove only primaries. The first check that removes the whole PG ends the examination of that PG.
+
+| # | Check | Outcome when it fails |
+|---|---|---|
+| 1 | The pool exists and `ps < pg_num_pending` (the pool's pending PG count; equals `pg_num` unless a merge is in progress) | whole PG; additionally the pool is marked for the pool-wide primary reset of step 9 |
+| 2 | The PG is not the **merge target** of a pending merge: with `pg_num_pending < pg_num`, a PG `t < pg_num_pending` is a target when some `ps` in `[pg_num_pending, pg_num)` has `t` as its parent (parent = `ps` with its highest set bit cleared; for `pg_num` 32 and pending 24 the targets are 8…15). The merge sources themselves are already caught by check 1 | whole PG; pool marked as in step 9 **[verified]** (`hand_30`; check 1 with a pending merge: `hand_18`) |
+| 3 | The pool's crush rule exists | whole PG (the pool cannot be mapped) **[verified]** `hand_19` |
+| 4 | Structure check of `applied` against the rule (18.4) | whole PG |
+| 5 | Weight check of every OSD in `applied` (18.5) | whole PG |
+| 6 | `pg_upmap` only: if the list is identical to `raw` (same order, same length) the entry is redundant; if its length differs from the pool's **current** size it is stale. The identical-to-raw test is made first | whole PG |
+| 7 | `pg_upmap_items`: pairs are examined **in order**; a pair is dropped if its source OSD is not in `raw`, or if its target is a real OSD id (`0 ≤ t < max_osd`) with `rw[t] = 0`. Targets that are `NONE`, negative or `≥ max_osd` are never "out". Pairs are **not** dropped for: target already in `raw`, swap pairs, duplicate pairs, target down, target not existing, source = target | no pair left: whole PG. Some pairs dropped: the entry is **rewritten** with the surviving pairs in the original order (only `pg_upmap_items` changes). None dropped: untouched |
+| 8 | `pg_upmap_primaries`: the entry is valid only if the named OSD is a member of `raw` at an index **≥ 1** (the position in the plain CRUSH list, not in `applied`). Equal to `raw[0]`, absent from `raw`, or introduced by an item pair (not in `raw`) are all invalid. No pool-type or existence check | **only the primary entry** of that PG is removed (Squid, Tentacle) |
+| 9 | Pool-wide primary reset: if check 1 or 2 fired for any PG of a pool (a pool that is gone, shrunk or merging) | **all** `pg_upmap_primaries` entries of that pool are removed, valid or not, including entries still pending (Squid, Tentacle) |
+
+**[verified]** for 1–9 by the hand cases `hand_01` … `hand_30` and the 49 cluster cases. Details that the vectors show and that are easy to get wrong:
+
+* The pair test and the primary test look at `raw`, **not** at `applied`: after a `pg_upmap` list replaced the CRUSH result, an items pair whose source is only in the list but not in `raw` is dropped; a primary that was made possible only by an item pair is removed (`hand_14`, entry `1.14`). (In `hand_28` a `pg_upmap` list and an items pair coexist; the pair's source happens to be in `raw` too, so both are kept.)
+* A `pg_upmap` whose list contains an OSD with reweight 0 is **kept**: the application of 14.2 ignores such a list, so `applied = raw`, and nothing in 6 or 5 fails. The entry stays in the map and has no effect (`hand_13`).
+* Pairs that change nothing are kept when they pass the two pair tests: target already in `raw`, `[(a,b),(b,a)]` (`hand_29`).
+* A down OSD, a partially-out OSD (reweight strictly between 0 and 1), or an OSD that does not exist but is still in the CRUSH tree with non-zero reweight never causes removal (`hand_12`, `hand_26`).
+* Whole-PG removal also removes a perfectly valid primary entry of the same PG (`hand_15`, Squid/Tentacle).
+* After a pool's `pg_num` was lowered (or a merge is pending) a valid primary entry of a PG below the new count is removed too (`hand_16`, `hand_18`: `1.5`, `1.1d`).
+* After `pg_num` was *raised* nothing is removed (`hand_17`).
+
+### 18.4 Structure check of `applied` against the rule (check 4)
+
+The check needs only the rule's steps; it does not re-run CRUSH. It walks the steps once:
+
+* Every `take` sets the current root (the last `take` seen before an `emit` counts; a root that is a device id makes the subtree test of that block vacuous).
+* For a `chooseleaf` step (firstn or indep) with count `n` and type `T`: `n ≤ 0` means `n + pool size`; the pair `(T, n)` is recorded for the current block (the first record per type wins; the pair is recorded for the device type too). If `T` is not the device type, **every OSD of `applied`** is mapped to its ancestor of type `T`: the search starts at each `take` root of the **whole rule** (all `take` steps, shadow roots included) and finds the bucket of type `T` that contains the OSD. OSDs with no such ancestor (including `NONE`) are skipped silently. If two or more OSDs share an ancestor, the check fails — failure-domain violation. For `T` = device type nothing is checked, so a rule that chooses leaves of type `osd` never fails here (`hand_22`).
+* For a `choose` step (firstn or indep) with count `n` and type `T` not the device type: the number of distinct ancestors of type `T` over all OSDs in `applied` must not exceed `n` (with `n ≤ 0` replaced by `n + pool size`), otherwise failure. The pair `(T, n)` is recorded as above. **[verified]** `hand_08` (a replica moved into a third rack of a "2 racks" rule).
+* At each `emit`: the expected number of OSDs of the block is the product of the recorded counts (an empty product is 1); the next that many OSDs of `applied` (a cursor that **continues across emits**, in list order) must all lie in the subtree of the block's root; a shadow (device-class) root contains only the OSDs of that class, so an OSD of another class fails (`hand_24`). Then the block state is cleared.
+* Other steps (set-steps, noop) are ignored.
+
+Consequences: with several `take`/`emit` blocks (`hand_23`, racks 0 and 1): the first OSD(s) must be under the first root, the next under the second; an OSD from a third rack fails; replacing within the same root passes if the domain rule holds. With indep rules the list positions are shard positions; the check is positional in exactly the same way. The failure-domain test ignores which block an OSD belongs to: all OSDs of `applied` are compared against every `chooseleaf` type of the rule.
+
+### 18.5 Weight check of every OSD in `applied` (check 5)
+
+For every `take` of the rule the engine builds a table `OSD → normalised CRUSH weight`: a device take gives that device weight 1; a bucket take gives every device found at any depth below it, with the weight stored for it in the item list of its **own parent bucket in that tree** (the shadow bucket's number for a class root). Only the zero test below matters, so the normalisation (division by the sum of the weights) can be ignored; an OSD reachable through several takes has one entry (one of the stored weights; this only matters if some are zero).
+
+Each OSD of `applied` must then satisfy:
+
+1. it is in the table — otherwise failure ("gone or moved out of the rule's tree"): this covers an OSD removed from the CRUSH tree, an OSD outside the rule's root or class, an OSD id that is not in CRUSH at all, **and `NONE`** (a hole of an erasure pool's raw set, or a pair with target `NONE`, makes the **whole PG** fail) — **[verified]** `hand_20`, `hand_27`, `hand_11`, `hand_24`, `hand_25`;
+2. `rw[o]/65536 × normalised weight ≠ 0` — failure if the reweight is 0 (out) or the CRUSH weight in the parent bucket is 0 — **[verified]** `hand_09`, and the `out`, `crush_weight` clusters. A partial reweight passes.
+
+Not checked: whether the OSD exists in the OSD map, whether it is up, class membership other than through the shadow root of a class `take`. An OSD whose id is `≥ max_osd` **and** present in the CRUSH tree makes the monitor abort ("assertion", reading its reweight); treat as undefined, refuse to compute. **[source-only]**
+
+### 18.6 Erasure-coded pools, `NONE`, holes
+
+* Erasure pools are cleaned by the same checks (items, `pg_upmap`; the `ceph osd pg-upmap-primary` command refuses erasure pools, but the cleanup has no pool-type test).
+* **Any `NONE` in `applied` removes the whole PG** (check 5, point 1): raw holes caused by OSDs out or too few failure domains, an item pair with target `NONE`, a `pg_upmap` list containing `NONE`. After OSDs 0–5 were marked out in `hand_27` both EC entries disappeared; their raw sets had holes.
+* An item pair with source `NONE` only matches a hole in `raw` (check 7); with no hole in `raw` it is dropped like any pair with an absent source (`hand_20`: `2.3`).
+* A pool size change of an erasure pool cannot be made by the command; a `pg_upmap` of the wrong length is removed (`hand_21`).
+
+### 18.7 Which pool/OSD/CRUSH events remove what (derived from the table)
+
+| change | typical effect on entries |
+|---|---|
+| OSD marked out (`rw = 0`) | pairs targeting it dropped (partial entries rewritten, check 7); entries whose `applied` still contains it can only arise through `pg_upmap` (kept if the application ignored it, else removed by 5.2); `raw` changes, so pairs whose source left `raw` are dropped; primaries no longer in `raw[1:]` removed |
+| OSD marked in (including restored old weight) | `raw` now contains the OSD: pairs whose source is no longer in `raw` and primaries that changed index are removed/dropped; entries stay otherwise |
+| OSD down | nothing (down is not examined); acting/up are affected, not the tables |
+| partial reweight | nothing unless it changes `raw` |
+| CRUSH map replaced/edited, CRUSH weight 0, bucket moved | checks 4 and 5 against the new tree: duplicates in a failure domain, OSD outside the root/class or gone, weight zero → whole PG; changed `raw` → check 7/8 |
+| pool rule changed | checks 3–5 against the new rule (class roots, failure domains) and new `raw` |
+| pool size changed (replicated; `min_size` follows, 18.10) | `pg_upmap` lists of the old length removed; `raw` changes with the size, so pairs/primaries (index ≥ 1 in the shorter or longer `raw`) are re-judged. **[verified]** `pool_size_*` |
+| `pg_num` lowered / merge pending | PGs above the count and merge parents: whole PG; Squid+: all primaries of the pool |
+| `pg_num` raised | nothing |
+| pool deleted | everything of that pool (at deletion) |
+
+Statistics of the 49 cluster vectors (7 each of out, in, crush replacement, pool rule, pool size, crush weight, bucket move; 20 of them with official `--read` primaries): the cleanup printed 746 `rm-pg-upmap-items` commands (whole items entries removed), 62 `pg-upmap-items` commands (entries rewritten with fewer pairs) and 156 `rm-pg-upmap-primary` commands; `pool_size_42_1` removes nothing (a size increase that leaves every entry valid).
+
+### 18.8 Differences between the releases
+
+* **Squid 19.2.8 = Tentacle 20.2.6**: identical cleanup code and identical command lists for all 79 cases. **[verified]**
+* **Reef 18.2.8** has no cleanup for `pg_upmap_primaries` at all: no check 8, no step 9, and a whole-PG removal leaves the primary entry behind. Items/`pg_upmap` handling (checks 1–7) is identical. A pool deletion still removes the pool's primaries. **[verified]** 24 cases (`reef_differs`: 20 cluster cases, 4 hand cases), e.g. `hand_14`, `hand_15`, `hand_16`, `hand_18`.
+* Mapping results of the `before` and `after_change` maps (including tables with primaries) are identical in all three releases. **[verified]**
+
+### 18.9 `osdmaptool --upmap-cleanup` versus the monitor
+
+The tool runs the same validation code on the map file it is given and prints the commands (`ceph osd rm-pg-upmap-items …`, `ceph osd pg-upmap-items …` for rewrites, `ceph osd rm-pg-upmap-primary …`). It does **not** cover:
+
+* the change itself — it validates the map as loaded; to get the monitor's view the change must first be applied: `--mark-out` and `--adjust-crush-weight` are applied before the cleanup in the same run, `--import-crush` is applied **after** it (a replaced CRUSH map needs a separate run or an edited file); the tool also knows nothing about entries pending in the monitor in the same epoch;
+* the removal of a deleted pool's entries (that happens in the pool-removal command, section 18.1);
+* `pg_temp`/`primary_temp` cleaning;
+* persistence: used alone it prints commands and does not rewrite the map file **[source-only]**; the vectors apply the printed commands themselves;
+* Reef: like the monitor, no primary cleanup.
+
+`--upmap` (the balancer) runs the same cleanup first. The vectors apply the printed commands to the changed map to obtain `after_cleanup`; applying them reproduces exactly the tables of the monitor's new epoch. **[verified]** only in the sense that the same function is used; no monitor was run.
+
+### 18.10 `ceph osd out`, `ceph osd in` and the saved weight; value conversions; `osd pool set size`
+
+* **Saved weight.** `osd dump` has, per OSD, an `osd_xinfo` object with `old_weight` (unsigned 16.16, `0` = nothing saved). Rules: (a) `osd out`: if the OSD is not already out, weight := 0; the **current** weight (if non-zero) is stored in `old_weight`, overwriting any earlier value. (b) The monitor's automatic down→out (after `mon_osd_down_out_interval`, or destroyed OSDs): weight := 0, the AUTOOUT state bit is set, `old_weight` := the weight at that time. (c) `osd in`: if the OSD is already in (exists and weight ≠ 0) nothing happens (a partial reweight stays); otherwise weight := `old_weight` if it is greater than 0 and `old_weight` := 0; if `old_weight` is 0 the weight becomes `0x10000` (1.0). (d) When an OSD boots and the monitor marks it in automatically (the options for auto-out OSDs, new OSDs, or "always"): same restore rule as (c). (e) Any incremental that sets a non-zero weight (including `osd reweight`, `osd in`) clears the AUTOOUT and NEW bits and resets `old_weight` to 0 in the resulting map; `osd reweight 0` sets weight 0 **without** saving anything, so a later `osd in` gives 1.0. (f) Destroying/purging an OSD clears its record. Consequence for the engine: a "mark in" prediction is `old_weight` when `> 0`, else 1.0; the vectors `in_*` restore 1.0 (even variants) or 0.5 (odd variants). **[source-only]** for (b), (d), (f); (a), (c), (e) read in the command code, not run (no monitor).
+* **Floating-point conversions** (truncation, never rounding): `osd reweight w` → `weight = (int)(w × 65536)` computed in 64-bit float; `osd primary-affinity w` → `(int)(w × 65536)` likewise; `osd crush reweight` / `crushtool --reweight-item` → `(int)(w × 65536)` computed in **32-bit** float. The dumps print the resulting 16.16 value as a 32-bit float of `raw/65536`; the loader must decode with `round(v × 65536)`, never truncation (a printed `0.8999939` is raw 58982). **[source-only]**; decoding **[verified]** by every vector.
+* **`osd pool set size N`**: refused for erasure pools; for replicated pools `min_size` is **reset** to the default for N — the option `osd_pool_default_min_size` capped at N, or if that option is 0 (the default) `N − ⌊N/2⌋` (size 2 → 1, 3 → 2, 4 → 2). The cleanup vectors apply the same rule. **[source-only]**; the resulting maps were built to match.
+
+### 18.11 Effects of CRUSH edits on the weights stored in the map
+
+From `crush_edit_effects.json` (one cluster with device classes and two-position weight sets; `crushtool --reweight-item` and `--move`, the same `CrushWrapper` operations that the monitor's `ceph osd crush reweight` (equivalence read from source, weight-set update enabled by the default option) and `ceph osd crush move` call; identical output from Reef, Squid and Tentacle). **[verified]**
+
+* **Reweight of a device.** The stored weight of the device changes in **every bucket that lists it — original and shadow buckets**. Each ancestor's entry for its child is then set to the **child's new total** (the stored sum), not to "old + delta"; with consistent sums this equals the old value plus the same delta (e.g. device 2.0 → 0.5: host 3.0 → 1.5, rack entry for the host 3.0 → 1.5, root entry for the rack 10.5 → 9.0 in the weight set). Ancestors above, original and shadow trees alike, are updated.
+* **Weight sets (`choose_args`) on reweight.** The device's entry is set to the new weight **in every position** of the weight set (not scaled); the ancestors' entries are adjusted, per position, by the change of the child's weight-set sum in that position. Shadow buckets that had no weight-set entry before the edit have one afterwards (created while the shadow tree is rebuilt). Never derive weight sets yourself: use the dump.
+* **Move of a bucket** (`crush move`): the bucket is **appended as the last item** of the new parent (not sorted); in the old parent the remaining items keep their order. Weights of both parents and all their ancestors (original and shadow) are recomputed from the new totals. Shadow bucket **ids are unchanged** (all 34 shadow ids identical before and after), the moved bucket's shadow bucket is appended to the new parent's shadow bucket. Weight-set rows of the parents lose/gain one column; the weight sets of rebuilt shadow buckets may contain zeros in a position (the vector shows `0` values in position 0 of `rack0~ssd` after the move) — another reason not to derive them.
+* **Not verified**: `crush link`/`unlink`/`set`, adding a device, the monitor's own re-encoding after the edit, bucket types other than straw2.
+
+### 18.12 Vectors, regeneration and provenance of this section
+
+Files: `testdata/vectors/upmap_cleanup/index.json` (format description, tool versions, sha256 of the three `crushtool`, `osdmaptool`, `libceph-common.so.2`), `clusters/<kind>/<id>.json` (49), `hand/<id>.json` (30), `crush_edit_effects.json`. Total 2.2 MB.
+
+Clusters: 12–36 OSDs (3–4 racks × 2–3 hosts × 2–3 OSDs, weights 0.5–4.0, every third with `ssd`/`hdd` classes), pools: replicated 3 on hosts (128 PGs), erasure size 4 on hosts (64), replicated 2 on racks (64), plus replicated 2 on class ssd where classes exist. Upmaps by `osdmaptool --upmap … --upmap-max 40 --upmap-deviation 1` (the official balancer, Tentacle), primaries (clusters with `variant % 3 = 0`) by `osdmaptool --read … --read-pool rep_host`. Change kinds: out, in (balancer ran with the OSD out; then in with weight 1.0 or 0.5), crush replacement (OSD removed from the tree; one host's OSDs at weight 0; host moved to another rack — all re-compiled with `crushtool -c`), pool rule, pool size (3→2, 3→4), crush weight (`crushtool --reweight-item` to 0, 0, 0.25), bucket move (`crushtool --move`). Each case: `before`, `after_change`, `cleanup_commands` printed by `osdmaptool --upmap-cleanup`, `after_cleanup` (commands applied), explicit rows of the affected PGs and the sha256 of all PGs per pool. The cleanup and the mappings were run on all three releases: mappings equal, Squid = Tentacle commands, Reef differences recorded.
+
+Validation with the existing Go engine (outside this document): loading `before` and `after_change` of every case and comparing the pool hashes matched for 512 of 513 pool states; the exception is `hand_19` (pool with missing crush rule: the engine refuses it, which section 1 R6 requires).
+
+Regeneration: `docs/placement/tools/gen_upmap_cleanup.py <outdir> --part all` after `docs/placement/tools/fetch_ceph.sh` (official packages below `/tmp/ceph`, nothing installed; package sha256 in `docs/placement/tools/PACKAGES.sha256`). The fixture editor `osdmap_edit.py` re-encodes the client part of the OSD map (round trip verified); it was extended with the pool fields `pg_num_target`, `pgp_num_target`, `pg_num_pending` (offsets found by experiment). The earlier fixtures of this repository left those three fields stale (default map values) — they do not matter for mapping, but section 18 reads `pg_num_pending`.
+
+Provenance for this section (clean-room): read for understanding, from tags `v18.2.8`, `v19.2.8`, `v20.2.6` of `ceph/ceph` (LGPL-2.1 or LGPL-3; nothing copied, no code or identifiers reproduced): `src/osd/OSDMap.cc/.h` (upmap validation, apply, incremental application, `osd_xinfo`), `src/mon/OSDMonitor.cc/.h` (when the validation runs, pool removal, `osd out/in/reweight/primary-affinity`, `osd pool set size`, crush reweight), `src/crush/CrushWrapper.cc/.h` (rule-structure verification, per-rule weight table, reweight/move operations), `src/tools/osdmaptool.cc`, `src/tools/crushtool.cc`, `src/osd/osd_types.cc` (merge test), `src/common/options/global.yaml.in` and `config.h` (min_size default). The source files were deleted from `/tmp` after use. The official binaries (same packages as sections 1–17) were executed only.
+
+**Not defined exactly / not verified:** the monitor was never run (all monitor behaviour is read from source: 18.1, 18.10); `NaN` behaviour when a rule's takes have total CRUSH weight 0; the abort for OSD ids at or above `max_osd`; pool-deleted primaries removal in the cleanup (only the explicit removal at deletion is read); release point versions other than the three listed; maps with `choose_args` (not exercised by the cleanup vectors); EC pools with the Tentacle optimisation flag; legacy bucket algorithms.

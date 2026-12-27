@@ -56,14 +56,21 @@ type OSDPool struct {
 // OSDExplanation explains one OSD.
 type OSDExplanation struct {
 	OSD cluster.OSD `json:"osd"`
-	// Location is the CRUSH path from the host to the root.
+	// Location is the CRUSH path from the bucket that holds the OSD (a host,
+	// or a shelf in it) to the root.
 	Location []string `json:"location"`
 	// State is a sentence about up/in/destroyed and flags.
-	State    string       `json:"state"`
+	State string `json:"state"`
+	// Why says why the OSD is down, out or slow, most severe first; Findings
+	// say why it is full. Empty: nothing that was read explains a problem.
+	Why      []Reason     `json:"why"`
 	Findings []OSDFinding `json:"findings"` // full or unbalanced, with reasons
 	Pools    []OSDPool    `json:"pools"`    // from pgs_brief; empty without it
 	Problems []PGCause    `json:"problems"` // problem PGs that involve the OSD, by cause
 	Actions  []Action     `json:"actions"`  // next actions naming the OSD
+	// Devices are the physical devices that the cluster knows for the OSD.
+	Devices []cluster.Device `json:"devices"`
+	Config  OSDConfig        `json:"config"`
 }
 
 // ErrNoOSD is returned for an OSD id the snapshot does not know.
@@ -79,14 +86,14 @@ func ExplainOSD(ctx context.Context, snap *cluster.Snapshot, rep *Report, id int
 		return nil, fmt.Errorf("%w: osd.%d", ErrNoOSD, id)
 	}
 	out := &OSDExplanation{OSD: *o, Location: []string{}, Findings: []OSDFinding{}, Pools: []OSDPool{},
-		Problems: []PGCause{}, Actions: []Action{}}
-	if o.Host != "" {
-		out.Location = append(out.Location, o.Host)
-		for _, h := range snap.Hosts {
-			if h.Name == o.Host {
-				out.Location = append(out.Location, h.Parents...)
-			}
+		Problems: []PGCause{}, Actions: []Action{}, Devices: []cluster.Device{}, Why: whyOSD(snap, o), Config: osdConfig(snap, o)}
+	for _, d := range snap.Devices {
+		if slices.Contains(d.Daemons, osdName(id)) {
+			out.Devices = append(out.Devices, d)
 		}
+	}
+	for _, b := range crushPath(snap, id) {
+		out.Location = append(out.Location, b.Name)
 	}
 	var words []string
 	switch {
@@ -175,7 +182,7 @@ type Copy struct {
 	Position int    `json:"position"` // shard index for erasure-coded pools
 	OSD      int32  `json:"osd"`      // cephcmd.NoOSD for a missing shard
 	Host     string `json:"host,omitempty"`
-	// Path is the CRUSH path from the host to the root.
+	// Path is the CRUSH path from the bucket that holds the OSD to the root.
 	Path    []string `json:"path"`
 	Primary bool     `json:"primary"`
 }
@@ -183,9 +190,12 @@ type Copy struct {
 // Location is where an object is stored. It does not repeat the object
 // name.
 type Location struct {
-	Pool        int64       `json:"pool"`
-	PoolName    string      `json:"pool_name"`
-	PG          string      `json:"pg"`
+	Pool     int64  `json:"pool"`
+	PoolName string `json:"pool_name"`
+	PG       string `json:"pg"`
+	// Crush is what the CRUSH rule chooses, before exceptions of the OSD map
+	// (upmap) and before OSDs that are down are left out.
+	Crush       []Copy      `json:"crush"`
 	Up          []Copy      `json:"up"`
 	Acting      []Copy      `json:"acting"`
 	Epoch       uint32      `json:"epoch"`
@@ -194,8 +204,12 @@ type Location struct {
 	ClusterState string `json:"cluster_state,omitempty"`
 }
 
-// ErrNoPool is returned for a pool name the snapshot does not know.
-var ErrNoPool = errors.New("analysis: no such pool")
+// ErrNoPool is returned for a pool name the snapshot does not know, ErrNoPG
+// for a placement group id.
+var (
+	ErrNoPool = errors.New("analysis: no such pool")
+	ErrNoPG   = errors.New("analysis: no such placement group")
+)
 
 // LocateObject computes the PG and the OSDs of an object. The object name
 // and namespace come from the user; they are used only for the hash and are
@@ -204,45 +218,70 @@ var ErrNoPool = errors.New("analysis: no such pool")
 func LocateObject(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, pool, namespace, name string) (*Location, error) {
 	ps := snap.Placement()
 	if ps == nil {
-		return nil, errors.New("analysis: the placement engine has no maps")
+		return nil, ErrNoMaps
 	}
-	var p *cluster.Pool
-	for i := range snap.Pools {
-		if snap.Pools[i].Name == pool {
-			p = &snap.Pools[i]
-		}
-	}
-	if p == nil {
+	i := slices.IndexFunc(snap.Pools, func(p cluster.Pool) bool { return p.Name == pool })
+	if i < 0 {
 		return nil, ErrNoPool
 	}
-	m, err := ps.LocateObject(ctx, p.ID, placement.ObjectLocator{Name: name, Namespace: namespace})
+	m, err := ps.LocateObject(ctx, snap.Pools[i].ID, placement.ObjectLocator{Name: name, Namespace: namespace})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, errors.New("analysis: " + errReason(err))
 	}
-	out := &Location{Pool: p.ID, PoolName: p.Name, PG: m.PG.String(), Epoch: ps.Key().Epoch, Reliability: Unverified}
+	return location(snap, check, snap.Pools[i], m), nil
+}
+
+// LocatePG computes the OSDs of a placement group, named by its id
+// ("3.1f"). check may be nil (then Reliability is Unverified).
+func LocatePG(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, id string) (*Location, error) {
+	ps := snap.Placement()
+	if ps == nil {
+		return nil, ErrNoMaps
+	}
+	pg, ok := cephcmd.ParsePGID(id)
+	if !ok {
+		return nil, ErrNoPG
+	}
+	i := slices.IndexFunc(snap.Pools, func(p cluster.Pool) bool { return p.ID == pg.Pool })
+	if i < 0 {
+		return nil, ErrNoPG
+	}
+	m, err := ps.MapPG(ctx, placement.PGID{Pool: pg.Pool, PS: pg.PS})
+	switch {
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case errors.Is(err, placement.ErrNotFound):
+		return nil, ErrNoPG
+	case err != nil:
+		return nil, errors.New("analysis: " + errReason(err))
+	}
+	return location(snap, check, snap.Pools[i], m), nil
+}
+
+func location(snap *cluster.Snapshot, check *PlacementCheck, p cluster.Pool, m placement.Mapping) *Location {
+	out := &Location{Pool: p.ID, PoolName: p.Name, PG: m.PG.String(), Epoch: snap.Placement().Key().Epoch, Reliability: Unverified}
 	if check != nil {
 		out.Reliability = check.Reliability
 	}
 	osds := osdIndex(snap)
-	parents := map[string][]string{}
-	for _, h := range snap.Hosts {
-		parents[h.Name] = h.Parents
-	}
 	copies := func(set []int32, primary int32) []Copy {
 		res := make([]Copy, len(set))
 		for i, o := range set {
 			c := Copy{Position: i, OSD: o, Path: []string{}, Primary: o == primary && o != cephcmd.NoOSD}
-			if x := osds[o]; x != nil && x.Host != "" {
+			if x := osds[o]; x != nil {
 				c.Host = x.Host
-				c.Path = append(append(c.Path, x.Host), parents[x.Host]...)
+				for _, b := range crushPath(snap, o) {
+					c.Path = append(c.Path, b.Name)
+				}
 			}
 			res[i] = c
 		}
 		return res
 	}
+	out.Crush = copies(m.Raw, m.RawPrimary)
 	out.Up = copies(m.Up, m.UpPrimary)
 	out.Acting = []Copy{}
 	if m.ActingErr == nil {
@@ -255,5 +294,5 @@ func LocateObject(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 			out.ClusterState = pgs[i].State
 		}
 	}
-	return out, nil
+	return out
 }

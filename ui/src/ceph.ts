@@ -22,12 +22,18 @@ export type HealthCheck = {
   readonly details?: readonly string[];
 };
 
-type Rates = {
+export type Rates = {
   readonly read_bytes_sec?: number;
   readonly write_bytes_sec?: number;
   readonly read_ops_sec?: number;
   readonly write_ops_sec?: number;
 };
+
+export type RecoveryRates = { readonly bytes_sec?: number; readonly objects_sec?: number; readonly keys_sec?: number };
+
+export type Ratios = { readonly nearfull: number; readonly backfillfull: number; readonly full: number };
+
+export type ClassCapacity = { readonly class: string; readonly total_bytes?: number; readonly used_bytes?: number; readonly avail_bytes?: number };
 
 /** The body of the cluster record (`clusterBody` in `pkg/plugin/bodies.go`). A member that is absent was not read. */
 export type ClusterBody = {
@@ -35,16 +41,322 @@ export type ClusterBody = {
   readonly release: { readonly major: number; readonly name: string; readonly mixed: boolean };
   readonly connection: { readonly state: 'ok' | 'lost' | 'mismatch'; readonly since?: string };
   readonly flags: readonly string[];
+  readonly ratios?: Ratios;
   readonly health?: { readonly status: string; readonly checks: readonly HealthCheck[] };
-  readonly capacity?: { readonly total_bytes?: number; readonly used_bytes?: number; readonly avail_bytes?: number };
+  readonly capacity?: { readonly total_bytes?: number; readonly used_bytes?: number; readonly avail_bytes?: number; readonly data_bytes?: number; readonly by_class?: readonly ClassCapacity[] };
   readonly io?: { readonly client: Rates };
+  readonly recovery?: {
+    readonly degraded_ratio?: number;
+    readonly degraded_objects?: number;
+    readonly misplaced_ratio?: number;
+    readonly misplaced_objects?: number;
+    readonly unfound_objects?: number;
+    readonly rates: RecoveryRates;
+    readonly events: ReadonlyArray<{ readonly id: string; readonly message: string; readonly progress: number }>;
+  };
+  readonly pg_states?: ReadonlyArray<{ readonly state: string; readonly count: number }>;
   readonly counts: {
     readonly osds?: { readonly total: number; readonly up: number; readonly in: number };
     readonly pools?: number;
     readonly problem_pgs?: { readonly total: number; readonly truncated: boolean };
     readonly mons?: { readonly total: number; readonly in_quorum?: number };
+    readonly mgrs?: number;
   };
   readonly parts: readonly PartBody[];
+};
+
+/** A part that fills a record and is not fresh. */
+export type Unread = { readonly part: string; readonly state: PartState; readonly data_at?: string; readonly cause?: string };
+type Observed = { readonly unread?: readonly Unread[] };
+
+export type OSDBody = Observed & {
+  readonly id: number;
+  readonly name: string;
+  readonly host?: string;
+  readonly class?: string;
+  readonly exists: boolean;
+  readonly up: boolean;
+  readonly in: boolean;
+  readonly destroyed: boolean;
+  readonly status: string;
+  readonly crush_weight?: number;
+  readonly reweight?: number;
+  readonly primary_affinity?: number;
+  readonly kb?: number;
+  readonly kb_used?: number;
+  readonly kb_avail?: number;
+  readonly kb_used_omap?: number;
+  readonly kb_used_meta?: number;
+  readonly utilization?: number;
+  readonly pgs?: number;
+  readonly hostname?: string;
+  readonly version?: string;
+  readonly objectstore?: string;
+  readonly rotational?: boolean;
+  readonly devices?: readonly string[];
+  readonly device_ids?: readonly string[];
+  readonly dedicated_db?: boolean;
+  readonly bdev_bytes?: number;
+};
+
+export type PoolBody = Observed & {
+  readonly id: number;
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+  readonly min_size: number;
+  readonly crush_rule: number;
+  readonly rule_name?: string;
+  readonly pg_num: number;
+  readonly pgp_num: number;
+  readonly pg_num_target?: number;
+  readonly flags: readonly string[];
+  readonly applications: readonly string[];
+  readonly ec_profile?: string;
+  readonly k?: number;
+  readonly m?: number;
+  readonly autoscale_mode?: string;
+  readonly quota_max_bytes?: number;
+  readonly quota_max_objects?: number;
+  readonly stored?: number;
+  readonly objects?: number;
+  readonly used?: number;
+  /** A fraction. */
+  readonly percent_used?: number;
+  readonly max_avail?: number;
+  readonly io?: Rates;
+  readonly recovery?: RecoveryRates;
+  readonly autoscale?: {
+    readonly pg_num_ideal?: number;
+    readonly pg_num_final?: number;
+    readonly would_adjust?: boolean;
+    readonly bulk?: boolean;
+    readonly target_ratio?: number;
+    readonly target_bytes?: number;
+  };
+};
+
+export type BucketBody = Observed & {
+  readonly id: number;
+  readonly name: string;
+  readonly type: string;
+  readonly parent?: number;
+  readonly children: readonly number[];
+  readonly weight: number;
+  readonly alg: string;
+};
+
+export type RuleBody = Observed & {
+  readonly id: number;
+  readonly name: string;
+  readonly type: string;
+  readonly root?: string;
+  readonly class?: string;
+  readonly failure_domain?: string;
+  readonly steps: readonly string[];
+};
+
+export type PGBody = Observed & {
+  readonly id: string;
+  readonly pool: number;
+  readonly state: string;
+  readonly up: readonly number[];
+  readonly acting: readonly number[];
+  readonly up_primary: number;
+  readonly acting_primary: number;
+};
+
+export type MonBody = Observed & { readonly name: string; readonly rank: number; readonly addrs: readonly string[]; readonly in_quorum?: boolean };
+export type MgrBody = Observed & { readonly name: string; readonly active: boolean };
+export type MDSBody = Observed & { readonly name: string; readonly filesystem?: string; readonly rank: number; readonly state: string };
+export type FilesystemBody = Observed & {
+  readonly name: string;
+  readonly id: number;
+  readonly metadata_pool: number;
+  readonly data_pools: readonly number[];
+  readonly max_mds: number;
+  readonly failed: readonly number[];
+  readonly damaged: readonly number[];
+};
+
+/** The id that stands for a missing chunk in the set of a placement group (`cephcmd.NoOSD`). */
+export const NO_OSD = 0x7fffffff;
+
+// ---- answers of the read actions (`pkg/analysis`) ----
+
+export type Reliability = 'verified' | 'unverified' | 'unreliable';
+export type PlacementCheck = { readonly reliability: Reliability; readonly reason?: string; readonly epoch: number; readonly compared: number; readonly differ: number };
+
+export type NextAction = {
+  readonly id: string;
+  readonly severity: 'error' | 'warning' | 'info';
+  readonly title: string;
+  readonly reason: string;
+  readonly evidence: readonly string[];
+  readonly commands: readonly string[];
+  readonly subjects: readonly string[];
+  readonly muted: boolean;
+  readonly truncated: boolean;
+};
+export type NextActions = { readonly actions: readonly NextAction[] };
+
+/** `uncertain`: no placement group of which the state is sure is hurt, but there are others. */
+export type Verdict = 'survives' | 'uncertain' | 'io_stops' | 'data_lost';
+
+export type Protection = {
+  readonly kind: 'crush' | 'physical';
+  readonly name: string;
+  readonly groups: number;
+  readonly min_distinct_groups: number;
+  readonly spread: ReadonlyArray<{ readonly groups: number; readonly pgs: number }>;
+  readonly verdict: Verdict | '';
+  readonly worst_group?: string;
+  readonly pgs: number;
+  readonly pgs_lose_availability: number;
+  readonly pgs_lose_data: number;
+  readonly examples: readonly string[];
+  readonly already_unavailable: number;
+  readonly already_no_data: number;
+  /** Placement groups for which it is not certain what the loss does, and why for the first of them. */
+  readonly uncertain: number;
+  readonly uncertain_reason?: string;
+  /** Why it cannot be told whether I/O goes on. */
+  readonly availability_error?: string;
+  readonly approximate: boolean;
+  readonly error?: string;
+};
+
+export type PoolSurvival = {
+  readonly pool: number;
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+  readonly min_size: number;
+  readonly rule?: string;
+  readonly rule_domain?: string;
+  readonly reliability: Reliability;
+  readonly error?: string;
+  readonly protections: readonly Protection[];
+};
+export type Survival = { readonly check: PlacementCheck; readonly pools: readonly PoolSurvival[] };
+
+export type Reason = { readonly code: string; readonly text: string; readonly evidence: readonly string[] };
+
+export type OSDExplanation = {
+  readonly osd: OSDBody;
+  readonly location: readonly string[];
+  readonly state: string;
+  readonly why: readonly Reason[];
+  readonly findings: ReadonlyArray<{ readonly kind: string; readonly utilization: number; readonly reasons: readonly Reason[] }>;
+  readonly pools: ReadonlyArray<{ readonly pool: number; readonly name: string; readonly pgs: number; readonly primary: number }>;
+  readonly problems: ReadonlyArray<{ readonly cause: string; readonly title: string; readonly count: number; readonly examples: readonly string[] }>;
+  readonly actions: readonly NextAction[];
+  readonly devices: ReadonlyArray<{ readonly id: string; readonly life_expectancy_min?: string; readonly life_expectancy_max?: string; readonly wear_level?: number }>;
+  readonly config: {
+    readonly state: PartState;
+    readonly cause?: string;
+    readonly options: ReadonlyArray<{
+      readonly name: string;
+      readonly section: string;
+      readonly mask?: string;
+      readonly value?: string;
+      readonly value_hidden: boolean;
+      readonly secret: boolean;
+      readonly runtime_updatable?: boolean;
+      readonly overridden: boolean;
+      readonly unclear: boolean;
+    }>;
+    readonly truncated: boolean;
+  };
+};
+
+export type Copy = { readonly position: number; readonly osd: number; readonly host?: string; readonly path: readonly string[]; readonly primary: boolean };
+export type Location = {
+  readonly pool: number;
+  readonly pool_name: string;
+  readonly pg: string;
+  readonly crush: readonly Copy[];
+  readonly up: readonly Copy[];
+  readonly acting: readonly Copy[];
+  readonly epoch: number;
+  readonly reliability: Reliability;
+  readonly cluster_state?: string;
+};
+
+export type PoolPlacement = {
+  readonly pool: number;
+  readonly name: string;
+  readonly pgs: number;
+  readonly source: 'cluster' | 'computed';
+  readonly reliability: Reliability;
+  readonly osds: ReadonlyArray<{ readonly osd: number; readonly pgs: number; readonly primary: number }>;
+};
+
+export type LossMode = 'outage' | 'permanent';
+export type FullLevel = 'nearfull' | 'backfillfull' | 'full';
+
+export type PoolLoss = {
+  readonly pool: number;
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+  readonly min_size: number;
+  readonly verdict: Verdict | '';
+  readonly pgs: number;
+  readonly pgs_affected: number;
+  readonly pgs_continue: number;
+  readonly pgs_lose_availability: number;
+  readonly pgs_lose_data: number;
+  readonly already_unavailable: number;
+  readonly already_no_data: number;
+  readonly uncertain: number;
+  readonly uncertain_reason?: string;
+  readonly availability_error?: string;
+  readonly examples: readonly string[];
+  readonly reliability: Reliability;
+  readonly approximate: boolean;
+  readonly error?: string;
+  readonly recovery?: {
+    readonly pgs_short: number;
+    readonly short_examples: readonly string[];
+    readonly pgs_move: number;
+    readonly bytes_move?: number;
+    readonly blocked_osds: readonly number[];
+    readonly blocked_more: boolean;
+  };
+};
+
+export type OSDFill = {
+  readonly osd: number;
+  readonly host?: string;
+  readonly class?: string;
+  readonly before: number;
+  readonly after: number;
+  readonly level: FullLevel;
+  readonly before_level?: FullLevel;
+};
+
+export type LossReport = {
+  readonly mode: LossMode;
+  readonly check: PlacementCheck;
+  readonly osds: number;
+  readonly already_down: number;
+  readonly verdict: Verdict;
+  readonly pools: readonly PoolLoss[];
+  readonly recovery?: {
+    readonly pgs_move: number;
+    readonly pgs_short: number;
+    readonly bytes_move?: number;
+    readonly osds: readonly OSDFill[];
+    readonly truncated: boolean;
+    readonly nearfull: number;
+    readonly backfillfull: number;
+    readonly full: number;
+    readonly approximate: boolean;
+    /** Why the result is approximate. */
+    readonly notes: readonly string[];
+    readonly missing?: string;
+  };
 };
 
 /** The body of a record as a cluster, or undefined for a body that is not one. */
@@ -64,33 +376,113 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     unit += 1;
   }
-  return `${unit === 0 ? value : value.toFixed(value < 10 ? 2 : 1)} ${UNITS[unit]}`;
+  return `${unit === 0 ? Math.round(value) : value.toFixed(value < 10 ? 2 : 1)} ${UNITS[unit]}`;
+}
+
+const grouped = new Intl.NumberFormat('en-US');
+export const formatCount = (value: number): string => grouped.format(value);
+
+/** The plural of a word of the CRUSH hierarchy: "hosts", "shelves", "chassis". */
+export const pluralOf = (one: string): string => (one.endsWith('shelf') ? `${one.slice(0, -1)}ves` : /(?:s|x|ch)$/.test(one) ? (one === 'chassis' ? one : `${one}es`) : one.endsWith('copy') ? `${one.slice(0, -1)}ies` : `${one}s`);
+
+/** "1 placement group", "32 placement groups". */
+export const counted = (value: number, one: string, other = pluralOf(one)): string => `${formatCount(value)} ${value === 1 ? one : other}`;
+
+/** A percent with one decimal under 10, and never "0%" for a value above zero or "100%" for one below. */
+export function formatPercent(percent: number): string {
+  if (percent > 0 && percent < 0.1) return '<0.1%';
+  if (percent < 100 && percent > 99.9) return '99.9%';
+  return `${percent < 10 && !Number.isInteger(percent) ? percent.toFixed(1) : percent > 99 && percent < 100 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
 /** What a rate says, or that the cluster did not report one: no value is not zero. */
 export const rateWords = (value: number | undefined, unit: 'bytes' | 'ops'): string =>
-  value === undefined ? 'Not reported' : unit === 'bytes' ? `${formatBytes(value)}/s` : `${value} ops/s`;
+  value === undefined ? 'Not reported' : unit === 'bytes' ? `${formatBytes(value)}/s` : `${formatCount(value)} ops/s`;
 
 export const PART_ROLE: Readonly<Record<PartState, StatusRole>> = { ok: 'healthy', stale: 'attention', failed: 'error', denied: 'error', unsupported: 'stopped' };
 
 export const PART_LABEL: Readonly<Record<PartState, string>> = { ok: 'Read', stale: 'Stale', failed: 'Not read', denied: 'Denied', unsupported: 'Not offered' };
 
+/** What a person calls a part of the cluster. A part this table does not know is called by its id. */
+const PART_NAMES: Readonly<Record<string, string>> = {
+  status: 'Status and health',
+  health: 'Health details',
+  osd_map: 'OSD map and CRUSH map',
+  osdmap: 'OSD map and CRUSH map',
+  usage: 'OSD usage',
+  pool_usage: 'Pool usage',
+  pool_io: 'Pool I/O',
+  autoscale: 'PG autoscaler',
+  pgs: 'Placement groups',
+  metadata: 'OSD metadata',
+  mons: 'Monitors',
+  mgrs: 'Managers',
+  fs: 'File systems',
+  balancer: 'Balancer',
+  progress: 'Recovery progress',
+  config: 'Stored configuration',
+  versions: 'Daemon versions',
+  devices: 'Devices',
+  crashes: 'Crash reports',
+};
+export const partName = (part: string): string => PART_NAMES[part] ?? part;
+
 /** The parts that are not fresh, in the order the backend lists them. */
 export const unreadParts = (cluster: ClusterBody): readonly PartBody[] => cluster.parts.filter((part) => part.state !== 'ok');
+
+const timeWords = (iso: string | undefined): string | undefined => {
+  const at = iso === undefined ? Number.NaN : Date.parse(iso);
+  return Number.isNaN(at) ? undefined : new Date(at).toLocaleString();
+};
 
 /** Why a part is not fresh, in words: what was refused, what is missing, or when the data is from. */
 export function partWords(part: PartBody): string {
   const commands = part.commands.length === 0 ? '' : ` (${part.commands.join(', ')})`;
   switch (part.state) {
     case 'denied':
-      return `The cluster refused the commands${commands}.`;
+      return `The cluster refused the commands${commands}.${part.data_at === undefined ? '' : ` The data is from ${timeWords(part.data_at)}.`}`;
     case 'unsupported':
       return `This cluster does not offer the commands${commands}.`;
     case 'stale': {
-      const at = part.data_at === undefined ? Number.NaN : Date.parse(part.data_at);
-      return Number.isNaN(at) ? 'The last read failed.' : `The last read failed. The data is from ${new Date(at).toISOString()}.`;
+      const at = timeWords(part.data_at);
+      return at === undefined ? 'The last read failed.' : `The last read failed. The data is from ${at}.`;
     }
+    case 'ok':
+      return part.data_at === undefined ? 'Read.' : `Read ${timeWords(part.data_at)}.`;
     default:
       return `Not read yet${commands}.`;
   }
+}
+
+/** Why a value of a record is absent: the state of the part that would hold it, or that the cluster did not report it. */
+export function absentWords(body: Observed, part: string): string {
+  const note = body.unread?.find((candidate) => candidate.part === part);
+  switch (note?.state) {
+    case 'denied':
+      return `Denied: the credentials may not read ${partName(part).toLowerCase()}`;
+    case 'unsupported':
+      return `Not offered: this cluster has no ${partName(part).toLowerCase()} data`;
+    case 'failed':
+      return `Not read: ${partName(part).toLowerCase()} could not be read`;
+    default:
+      return 'The cluster did not report it';
+  }
+}
+
+/** The one word that stands for a value that is absent, so that denied, not offered and not read are told apart at a glance. Undefined: the part was read and the cluster did not report the value. */
+export function absentWord(body: Observed | undefined, part: string): string | undefined {
+  const state = body?.unread?.find((candidate) => candidate.part === part)?.state;
+  return state === undefined || state === 'ok' || state === 'stale' ? undefined : PART_LABEL[state];
+}
+
+/** The value of a part that is no longer renewed. */
+export const isStale = (body: Observed | undefined, part: string): boolean => body?.unread?.some((note) => note.part === part && note.state === 'stale') === true;
+
+/** The one short line over a list whose records hold parts that are not fresh, at most 40 characters. */
+export function freshnessCue(body: Observed | undefined): string | undefined {
+  const unread = body?.unread ?? [];
+  const first = unread[0];
+  if (first === undefined) return undefined;
+  const text = `${partName(first.part)}: ${PART_LABEL[first.state].toLowerCase()}${unread.length > 1 ? `, ${unread.length - 1} more` : ''}`;
+  return text.length > 40 ? `${text.slice(0, 39)}…` : text;
 }

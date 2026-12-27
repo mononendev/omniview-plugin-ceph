@@ -94,8 +94,13 @@ func TestFullDataThroughTheSDKTransport(t *testing.T) {
 	if health, _ := c["health"].(map[string]any); health["status"] != "HEALTH_WARN" {
 		t.Errorf("health %v", c["health"])
 	}
-	if counts, _ := c["counts"].(map[string]any); counts["mons"] == nil || counts["problem_pgs"] == nil {
+	counts, _ := c["counts"].(map[string]any)
+	if counts["mons"] == nil || counts["problem_pgs"] == nil {
 		t.Errorf("counts %v", c["counts"])
+	}
+	// osd.20 is in the CRUSH map only: it is not one of the OSDs that are down.
+	if osds, _ := counts["osds"].(map[string]any); fmt.Sprint(osds["total"], osds["up"], osds["in"]) != "35 33 34" {
+		t.Errorf("OSD counts %v", counts["osds"])
 	}
 
 	session, _ := h.sessionOf(t, "full")

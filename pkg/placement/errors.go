@@ -45,6 +45,13 @@ const (
 	ReasonDataShards Reason = "unknown data shards"
 	// ReasonIncomparable: two snapshots cannot be compared PG by PG.
 	ReasonIncomparable Reason = "incomparable"
+	// ReasonStretchPool: the pool is a stretch pool (or the cluster is in
+	// stretch mode); its availability depends on peering rules that the
+	// engine does not model, so availability answers are refused.
+	ReasonStretchPool Reason = "stretch pool"
+	// ReasonInconsistentDumps: the osd crush dump, osd dump and osd tree do
+	// not describe the same map (different epochs or a corrupted input).
+	ReasonInconsistentDumps Reason = "inconsistent dumps"
 )
 
 // ErrUnsupported matches every *UnsupportedError with errors.Is.

@@ -90,8 +90,8 @@ func TestOSDMapScenarios(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if m.Uncertain {
-						t.Errorf("%s uncertain", m.PG)
+					if m.AssumedReweight {
+						t.Errorf("%s read an assumed reweight", m.PG)
 					}
 					got, want := canonical(m), expectedCanonical(t, e)
 					pgs++

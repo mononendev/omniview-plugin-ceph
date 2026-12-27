@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,20 +21,32 @@ import (
 // The read actions give the results of pkg/analysis for a window and for an agent alike. Every action reads the newest
 // snapshot and changes nothing; the commands that a result suggests are text to show, which the plugin never runs.
 
-// Action ids. An agent reads them as ceph_survival, ceph_next_actions, ceph_explain_osd and ceph_locate_object.
+// Action ids. An agent reads them with the plugin's prefix and underscores, such as ceph_survival and
+// ceph_simulate_loss.
 const (
-	actionSurvival     = "survival"
-	actionNextActions  = "next-actions"
-	actionExplainOSD   = "explain-osd"
-	actionLocateObject = "locate-object"
+	actionSurvival      = "survival"
+	actionNextActions   = "next-actions"
+	actionExplainOSD    = "explain-osd"
+	actionLocateObject  = "locate-object"
+	actionLocatePG      = "locate-pg"
+	actionPoolPlacement = "pool-placement"
+	actionSimulateLoss  = "simulate-loss"
 
 	// maxActionBytes bounds the JSON of an answer. The analyses bound their own lists; this is the last guard, and an
 	// answer that exceeds it is refused with the way to narrow it, never cut.
 	maxActionBytes = 512 << 10
 	// maxObjectNameBytes is the longest object name RADOS accepts.
 	maxObjectNameBytes = 4096
+	maxNameBytes       = 256
 	analysisTimeout    = 60 * time.Second
+	// followInterval is the shortest time between two runs that a change of the cluster causes: the usage of the OSDs
+	// changes with every refresh, and an answer that is a few seconds old is still right.
+	followInterval = 15 * time.Second
 )
+
+// followed are the types whose records an answer depends on: every analysis reads the whole snapshot. A window that
+// shows an answer runs the action again when one of them changes, and never on a timer.
+var followed = []string{typeCluster, typeOSD, typePool, typeBucket, typeRule, typePG}
 
 // reportCache holds the analysis of the newest snapshot, so that the actions of one snapshot run it once. Only the
 // newest snapshot of the session is analysed, and one analysis runs at a time for each connection: a caller that
@@ -139,6 +152,25 @@ func (s *session) report(ctx context.Context) (*cluster.Snapshot, *analysis.Repo
 	})
 }
 
+// simulate runs one simulation at a time for each connection, so that a caller that asks again and again does not pile
+// up work. It ends with the call, with the session, or after analysisTimeout.
+func (s *session) simulate(ctx context.Context, req analysis.LossRequest) (*analysis.LossReport, error) {
+	snap, check, err := s.placementCheck(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, analysisTimeout)
+	defer cancel()
+	defer context.AfterFunc(s.life, cancel)()
+	select {
+	case s.simulations <- struct{}{}:
+		defer func() { <-s.simulations }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return analysis.SimulateLoss(ctx, snap, check, req)
+}
+
 type survivalOutput struct {
 	FSID  string                   `json:"fsid"`
 	Seq   uint64                   `json:"seq"`
@@ -157,7 +189,9 @@ func descriptor(id, label, icon, description string, params *sdkaction.Schema, o
 		ID: id, Label: label, Icon: icon, Scope: sdkaction.ScopeConnection, Effect: sdkaction.EffectRead, Idempotent: true,
 		Description: description, ParamsSchema: params, OutputSchema: actionSchemaOf(output),
 		// A palette entry for a read with no target would be a command that shows nothing.
-		Presentation: &sdkaction.Presentation{Palette: new(false), Agent: new(true)},
+		Presentation:  &sdkaction.Presentation{Palette: new(false), Agent: new(true)},
+		Follows:       &sdkaction.Follows{Types: followed, Where: sdkaction.FollowEverywhere},
+		MinIntervalMs: uint32(followInterval.Milliseconds()),
 	}
 }
 
@@ -166,7 +200,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 	return &resource.ConnectionActionRegistration[session]{
 		Actions: []sdkaction.Descriptor{
 			descriptor(actionSurvival, "What survives a failure", "shield",
-				"Shows what survives the loss of one failure domain, for each pool. For each failure domain that the pool's CRUSH rule spreads over, such as host or rack, it says whether data stays available, io stops or data is lost, and how many placement groups are affected. It says how far the prediction can be trusted.",
+				"Shows what survives the loss of the disks of one failure domain, for each pool. For OSDs, hosts and each higher level of the CRUSH hierarchy it says whether data stays available, io stops or data is lost, and how many placement groups are affected. A server that fails without its disks stops io and loses no data. It says how far the prediction can be trusted.",
 				&sdkaction.Schema{
 					Properties:           map[string]sdkaction.SchemaProperty{"pool": {Type: sdkaction.SchemaString, Description: "Only this pool, by name. Every pool when omitted.", MinLength: new(uint64(1))}},
 					AdditionalProperties: new(false),
@@ -192,6 +226,45 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					Required:             []string{"pool", "name"},
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.Location]()),
+			descriptor(actionLocatePG, "Locate placement group", "search",
+				"Computes where a placement group is stored. It gives the OSDs that the CRUSH rule chooses, the up set and the acting set, with the host and CRUSH path of each copy or chunk.",
+				&sdkaction.Schema{
+					Properties:           map[string]sdkaction.SchemaProperty{"pg": {Type: sdkaction.SchemaString, Description: "The id of the placement group, such as 3.1f.", MinLength: new(uint64(1))}},
+					Required:             []string{"pg"},
+					AdditionalProperties: new(false),
+				}, reflect.TypeFor[analysis.Location]()),
+			descriptor(actionPoolPlacement, "Pool placement", "chart-pie",
+				"Shows on which OSDs the copies or chunks of one pool are now, with the number of placement groups on each OSD and how many of them it leads.",
+				&sdkaction.Schema{
+					Properties:           map[string]sdkaction.SchemaProperty{"pool": {Type: sdkaction.SchemaString, Description: "The name of the pool.", MinLength: new(uint64(1))}},
+					Required:             []string{"pool"},
+					AdditionalProperties: new(false),
+				}, reflect.TypeFor[analysis.PoolPlacement]()),
+			descriptor(actionSimulateLoss, "Simulate a failure", "triangle-alert",
+				"Predicts what happens when a set of OSDs, CRUSH buckets or physical groups is away at the same time. Nothing is changed. For each pool it says whether io continues, io stops or data is lost, with placement group counts and examples. For lost disks it also gives the state after recovery: how much data moves, which OSDs pass a full ratio, and which placement groups cannot get all copies back.",
+				&sdkaction.Schema{
+					Properties: map[string]sdkaction.SchemaProperty{
+						"mode": {Type: sdkaction.SchemaString, Enum: []string{string(analysis.LossOutage), string(analysis.LossPermanent)},
+							Description: "outage: the OSDs return with their data before Ceph rebuilds it, as after a restart of a server. permanent: the disks are lost and Ceph rebuilds the data elsewhere."},
+						"osds": {Type: sdkaction.SchemaArray, Description: "Ids of OSDs, such as 3 for osd.3.",
+							Items: &sdkaction.SchemaProperty{Type: sdkaction.SchemaInteger, Minimum: sdkaction.Number("0")}},
+						"buckets": {Type: sdkaction.SchemaArray, Description: "Names of CRUSH buckets of any type, such as a host or a rack. Every OSD below them is lost.",
+							Items: &sdkaction.SchemaProperty{Type: sdkaction.SchemaString, MinLength: new(uint64(1))}},
+						"groups": {Type: sdkaction.SchemaArray, Description: "Physical groups that CRUSH does not know, such as a disk shelf that several hosts share, with the ids of their OSDs.",
+							Items: &sdkaction.SchemaProperty{
+								Type: sdkaction.SchemaObject,
+								Properties: map[string]sdkaction.SchemaProperty{
+									"name": {Type: sdkaction.SchemaString, Description: "What the group is called.", MinLength: new(uint64(1))},
+									"osds": {Type: sdkaction.SchemaArray, Description: "Ids of the OSDs in the group.",
+										Items: &sdkaction.SchemaProperty{Type: sdkaction.SchemaInteger, Minimum: sdkaction.Number("0")}},
+								},
+								Required:             []string{"name", "osds"},
+								AdditionalProperties: new(false),
+							}},
+					},
+					Required:             []string{"mode"},
+					AdditionalProperties: new(false),
+				}, reflect.TypeFor[analysis.LossReport]()),
 		},
 		Action: p.runConnectionAction,
 	}
@@ -251,6 +324,106 @@ func intParam(params map[string]any, key string) (int32, error) {
 	if !present {
 		return 0, invalidInput(key, "Required.")
 	}
+	return wholeNumber(v, key)
+}
+
+// listParam reads an array of at most max items. An absent one is empty.
+func listParam[T any](params map[string]any, key string, max int, item func(v any, key string) (T, error)) ([]T, error) {
+	v, present := params[key]
+	if !present {
+		return nil, nil
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return nil, invalidInput(key, "Must be a list.")
+	}
+	if len(list) > max {
+		return nil, invalidInput(key, "Has more than "+strconv.Itoa(max)+" items.")
+	}
+	out := make([]T, 0, len(list))
+	for _, v := range list {
+		x, err := item(v, key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, nil
+}
+
+func nameItem(v any, key string) (string, error) {
+	return textParam(map[string]any{key: v}, key, true, maxNameBytes)
+}
+
+func groupItem(v any, key string) (analysis.LossGroup, error) {
+	group, ok := v.(map[string]any)
+	if !ok {
+		return analysis.LossGroup{}, invalidInput(key, "Each group must be an object with a name and osds.")
+	}
+	for member := range group {
+		if member != "name" && member != "osds" {
+			return analysis.LossGroup{}, invalidInput(key, "A group has only a name and osds.")
+		}
+	}
+	name, ok := group["name"].(string)
+	if !ok {
+		return analysis.LossGroup{}, invalidInput(key, "Each group needs a name.")
+	}
+	if _, err := nameItem(name, key); err != nil {
+		return analysis.LossGroup{}, err
+	}
+	if _, present := group["osds"]; !present {
+		return analysis.LossGroup{}, invalidInput(key, "Each group needs osds.")
+	}
+	osds, err := listParam(map[string]any{key: group["osds"]}, key, analysis.MaxLossOSDs, wholeNumber)
+	return analysis.LossGroup{Name: name, OSDs: osds}, err
+}
+
+func lossRequest(input resource.Value) (analysis.LossRequest, error) {
+	var req analysis.LossRequest
+	params, err := parameters(input, "mode", "osds", "buckets", "groups")
+	if err != nil {
+		return req, err
+	}
+	mode, err := textParam(params, "mode", true, maxNameBytes)
+	if err != nil {
+		return req, err
+	}
+	req.Mode = analysis.LossMode(mode)
+	if req.OSDs, err = listParam(params, "osds", analysis.MaxLossOSDs, wholeNumber); err != nil {
+		return req, err
+	}
+	if req.Buckets, err = listParam(params, "buckets", analysis.MaxLossBuckets, nameItem); err != nil {
+		return req, err
+	}
+	req.Groups, err = listParam(params, "groups", analysis.MaxLossGroups, groupItem)
+	return req, err
+}
+
+// placementError is the public form of an error of the placement questions.
+func placementError(err error) error {
+	var input *analysis.LossInputError
+	switch {
+	case errors.As(err, &input):
+		code, title := "INVALID_INPUT", "Invalid parameters"
+		if input.Missing {
+			code, title = "NOT_FOUND", "Not found"
+		}
+		return &resource.ResourceOperationError{Code: code, Title: title, Message: "In " + input.Field + ": " + input.Message + ".",
+			Fields: map[string]string{"/" + input.Field: input.Message}}
+	case errors.Is(err, analysis.ErrNoMaps):
+		return &resource.ResourceOperationError{
+			Code: "UNAVAILABLE", Title: "No placement maps", Message: "The OSD map and the CRUSH map of this cluster are not loaded, so placement cannot be computed.",
+		}
+	case errors.Is(err, analysis.ErrNoPool):
+		return &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no pool of that name."}
+	case errors.Is(err, analysis.ErrNoPG):
+		return &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no placement group with that id."}
+	}
+	return err
+}
+
+func wholeNumber(v any, key string) (int32, error) {
 	var n int64
 	switch x := v.(type) {
 	case int64:
@@ -367,19 +540,57 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
-		if snap.Placement() == nil {
-			return resource.Value{}, &resource.ResourceOperationError{
-				Code: "UNAVAILABLE", Title: "No placement maps", Message: "The OSD map and the CRUSH map of this cluster are not loaded, so placement cannot be computed.",
-			}
-		}
 		location, err := analysis.LocateObject(ctx, snap, check, pool, namespace, name)
-		if errors.Is(err, analysis.ErrNoPool) {
-			return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no pool of that name."}
+		if err != nil {
+			return resource.Value{}, placementError(err)
 		}
+		return answer(location)
+	case actionLocatePG:
+		params, err := parameters(req.Input, "pg")
 		if err != nil {
 			return resource.Value{}, err
 		}
+		pg, err := textParam(params, "pg", true, maxNameBytes)
+		if err != nil {
+			return resource.Value{}, err
+		}
+		snap, check, err := s.placementCheck(ctx)
+		if err != nil {
+			return resource.Value{}, err
+		}
+		location, err := analysis.LocatePG(ctx, snap, check, pg)
+		if err != nil {
+			return resource.Value{}, placementError(err)
+		}
 		return answer(location)
+	case actionPoolPlacement:
+		params, err := parameters(req.Input, "pool")
+		if err != nil {
+			return resource.Value{}, err
+		}
+		pool, err := textParam(params, "pool", true, maxNameBytes)
+		if err != nil {
+			return resource.Value{}, err
+		}
+		snap, check, err := s.placementCheck(ctx)
+		if err != nil {
+			return resource.Value{}, err
+		}
+		placed, err := analysis.PlacePool(ctx, snap, check, pool)
+		if err != nil {
+			return resource.Value{}, placementError(err)
+		}
+		return answer(placed)
+	case actionSimulateLoss:
+		loss, err := lossRequest(req.Input)
+		if err != nil {
+			return resource.Value{}, err
+		}
+		report, err := s.simulate(ctx, loss)
+		if err != nil {
+			return resource.Value{}, placementError(err)
+		}
+		return answer(report)
 	}
 	return resource.Value{}, resource.NewError("UNSUPPORTED", "This connection has no action "+req.Action+".")
 }
