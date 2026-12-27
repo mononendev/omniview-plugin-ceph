@@ -20,8 +20,11 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 
 	"github.com/omniviewdev/systems-broker/pkg/sshsection"
 
@@ -42,6 +45,7 @@ type Node struct {
 
 	Conns   atomic.Int64
 	Started atomic.Int64
+	open    atomic.Int64
 	Hangups atomic.Int64
 	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
 	DropAfter atomic.Int64
@@ -60,7 +64,7 @@ func Status(fsid string) string {
 const fakeCeph = `#!/bin/sh
 echo "$$" > "$FAKE/pid"
 echo "$@" >> "$FAKE/calls"
-if [ -f "$FAKE/sleep" ]; then sleep "$(cat "$FAKE/sleep")"; fi
+if [ -f "$FAKE/sleep" ]; then sleep "$(cat "$FAKE/sleep")" & echo "$!" > "$FAKE/child"; wait "$!"; fi
 if [ -f "$FAKE/big" ]; then head -c "$(cat "$FAKE/big")" /dev/zero | tr '\0' 'x'; exit 0; fi
 if [ -f "$FAKE/fail" ]; then echo "Error EACCES: access denied" >&2; exit 13; fi
 case " $* " in
@@ -128,6 +132,25 @@ func (n *Node) PID() int {
 	return pid
 }
 
+// ChildPID is the process that the last fake ceph that slept started: it must end with its parent.
+func (n *Node) ChildPID() int {
+	b, err := os.ReadFile(filepath.Join(n.dir, "child"))
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return pid
+}
+
+// DropConns closes every SSH connection from the server side, as a network that goes away does.
+func (n *Node) DropConns() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for c := range n.active {
+		_ = c.Close()
+	}
+}
+
 func Alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
 
 func (n *Node) PubLine() string {
@@ -157,6 +180,9 @@ func (n *Node) accept() {
 		go n.serve(c)
 	}
 }
+
+// OpenSessions is the number of commands that run now.
+func (n *Node) OpenSessions() int { return int(n.open.Load()) }
 
 // OpenConns is the number of SSH connections that are still open.
 func (n *Node) OpenConns() int {
@@ -229,35 +255,48 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 			}
 			_ = req.Reply(true, nil)
 			n.Started.Add(1)
-			go n.exec(conn, ch, payload.Command)
+			n.open.Add(1)
+			go func() { defer n.open.Add(-1); n.exec(conn, ch, payload.Command) }()
 		default:
 			_ = req.Reply(false, nil)
 		}
 	}
 }
 
+// exec runs the command the way sshd does for a session with a terminal: the command is the leader of a session of
+// its own with a pseudo terminal, the bytes that the client sends go to the terminal (so ^C is the line discipline's
+// to turn into SIGINT for the foreground group), and when the client closes the channel while the command runs the
+// terminal is closed, which makes the kernel send the hangup to the session leader and nobody else.
 func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Env = []string{"PATH=" + filepath.Join(n.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + n.dir, "HOME=" + n.dir}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	w := &countingWriter{w: ch, n: n, conn: conn}
-	cmd.Stdout, cmd.Stderr = w, w
-	if err := cmd.Start(); err != nil {
+	ptmx, err := startOnTerminal(cmd)
+	if err != nil {
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{127}))
 		_ = ch.Close()
 		return
 	}
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(&countingWriter{w: ch, n: n, conn: conn}, ptmx)
+	}()
 	var finished atomic.Bool
 	go func() {
-		// The client closing the channel while the command runs is the hangup.
-		_, _ = io.Copy(io.Discard, ch)
+		// What the client sends is typed at the terminal. The channel ending while the command runs is the hangup.
+		_, _ = io.Copy(ptmx, ch)
 		if !finished.Load() {
 			n.Hangups.Add(1)
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+			_ = ptmx.Close()
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	finished.Store(true)
+	// A process left on the terminal keeps its master open: sshd drains what is there and stops.
+	timer := time.AfterFunc(300*time.Millisecond, func() { _ = ptmx.Close() })
+	<-copied
+	timer.Stop()
+	_ = ptmx.Close()
 	status := uint32(0)
 	if exit, ok := err.(*exec.ExitError); ok {
 		status = uint32(exit.ExitCode())
@@ -359,3 +398,31 @@ func (c *Cluster) SectionYAML() string {
 
 // ClientKey is the public key the nodes accept.
 func (c *Cluster) ClientKey() ssh.PublicKey { return c.key.PublicKey() }
+
+// startOnTerminal starts cmd as the leader of a new session with a new pseudo terminal as its controlling terminal,
+// and returns the master. The master is non-blocking, so that closing it while a read is waiting really closes it:
+// that is the hangup.
+func startOnTerminal(cmd *exec.Cmd) (*os.File, error) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = slave.Close() }()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	fd, err := unix.FcntlInt(master.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	_ = master.Close()
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	ptmx := os.NewFile(uintptr(fd), "ptmx")
+	if err := cmd.Start(); err != nil {
+		_ = ptmx.Close()
+		return nil, err
+	}
+	return ptmx, nil
+}

@@ -123,7 +123,7 @@ func (p *provider) pluginActions() *resource.PluginActionRegistration {
 				Description: "Add the host key the node offered, by its fingerprint, to the first known-hosts file.",
 				Scope:       sdkaction.ScopePlugin, Effect: sdkaction.EffectWrite,
 				Confirmation: &sdkaction.Confirmation{
-					Title: "Trust the SSH host key of {node}?",
+					Title: "Trust this SSH host key?",
 					Message: "Trust the key only if its fingerprint is identical to the one the node prints on its own console " +
 						"(or a local login) with ssh-keygen -lf /etc/ssh/ssh_host_<type>_key.pub. " +
 						"A wrong key lets someone else read everything the plugin runs on the node.",

@@ -62,6 +62,21 @@ export type Ratios = { readonly nearfull: number; readonly backfillfull: number;
 
 export type ClassCapacity = { readonly class: string; readonly total_bytes?: number; readonly used_bytes?: number; readonly avail_bytes?: number };
 
+/** How the commands reach the cluster over SSH (`transportBody` in `pkg/plugin/bodies.go`). */
+export type ClusterTransport = {
+  /** The node that runs ceph, or the one that was tried last. */
+  readonly node: string;
+  readonly state: 'connected' | 'failed' | 'lost';
+  readonly since: string;
+  readonly failure?: { readonly class: string; readonly title: string; readonly message: string; readonly suggestion?: string };
+  /** The fsid that the node reached, when it is not that of the connection. */
+  readonly wrong_cluster?: string;
+  /** Every node, in the order in which they are tried. */
+  readonly nodes?: readonly string[];
+  /** The nodes that were tried before the present one and did not answer. */
+  readonly passed?: ReadonlyArray<{ readonly node: string; readonly title: string; readonly message: string }>;
+};
+
 /** The body of the cluster record (`clusterBody` in `pkg/plugin/bodies.go`). A member that is absent was not read. */
 export type ClusterBody = {
   readonly fsid: string;
@@ -92,6 +107,8 @@ export type ClusterBody = {
     readonly mons?: { readonly total: number; readonly in_quorum?: number };
     readonly mgrs?: number;
   };
+  /** Absent when the commands do not go over SSH. */
+  readonly transport?: ClusterTransport;
   readonly parts: readonly PartBody[];
   /** Set by the page and never by the backend: the cluster has kept changing for some minutes, so there is always newer data on its way. */
   readonly restless?: true;

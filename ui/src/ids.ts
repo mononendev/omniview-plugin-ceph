@@ -22,6 +22,7 @@ export const PART_OF_TYPE: Readonly<Record<string, string>> = {
 export const OVERVIEW_PAGE = 'overview';
 export const CRUSH_PAGE = 'crush';
 export const SIMULATE_PAGE = 'simulate';
+export const SSH_PAGE = 'ssh';
 export const POOL_PAGE = 'detail-pool';
 export const OSD_PAGE = 'detail-osd';
 export const PG_PAGE = 'detail-pg';

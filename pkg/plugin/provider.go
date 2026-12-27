@@ -172,6 +172,9 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 	if fsid == "" {
 		if known, ok := p.learned.Load(conn.ID); ok {
 			fsid = known.(string)
+			if setter, ok := runner.(interface{ SetFSID(string) }); ok {
+				setter.SetFSID(fsid)
+			}
 		}
 	}
 	if fsid == "" {
@@ -279,8 +282,22 @@ func checkConnection(_ context.Context, conn types.Connection, s *session) (type
 		status.Status, status.Error, status.Details = types.ConnectionStatusError, "Another cluster", "The hosts of this connection now reach the cluster "+snap.Conn.ActualFSID+", not "+snap.FSID+". The connection reads nothing more."
 	default:
 		status.Status, status.Details = types.ConnectionStatusConnected, "Connected to a Ceph "+snap.Release.Name+" cluster"
+		if account(s.spec) == adminAccount {
+			status.Details += ". Read as " + adminAccount + ", which can change the cluster: the plugin runs only the read commands of its table, but a read-only cephx user (see the README) takes the risk away."
+		}
 	}
 	return status, nil
+}
+
+// adminAccount is the cephx user that ceph uses when the connection names none.
+const adminAccount = "client.admin"
+
+// account is the cephx user the commands of the connection run as.
+func account(spec connections.Spec) string {
+	if spec.Run.User != "" {
+		return "client." + spec.Run.User
+	}
+	return adminAccount
 }
 
 // connectionMetadata publishes what does not change while the connection stands: the identity and the release.
@@ -291,6 +308,7 @@ func (p *provider) connectionMetadata(_ context.Context, _ types.Connection, s *
 	}
 	now := time.Now().UTC()
 	update.Set[FactFSID] = resource.ConnectionMetadataObservation{State: "success", Value: s.cluster.FSID(), ObservedAt: now}
+	update.Set[FactAccount] = resource.ConnectionMetadataObservation{State: "success", Value: account(s.spec), ObservedAt: now}
 	if info := transportOf(s); info != nil && info.Node != "" {
 		update.Set[FactNode] = resource.ConnectionMetadataObservation{State: "success", Value: info.Node, ObservedAt: now}
 	}
@@ -309,6 +327,8 @@ const (
 	FactRelease = "ceph.release"
 	// FactNode is the node that runs ceph for the connection.
 	FactNode = "ceph.node"
+	// FactAccount is the cephx user the commands run as: client.admin when the connection names none.
+	FactAccount = "ceph.account"
 )
 
 var errNotStarted = errors.New("connection is not started")

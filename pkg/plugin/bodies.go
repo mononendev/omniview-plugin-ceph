@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
@@ -568,6 +569,19 @@ type transportBody struct {
 	Failure *transportFailure `json:"failure,omitempty"`
 	// WrongCluster is the fsid that the node reached, when it is not the connection's.
 	WrongCluster string `json:"wrong_cluster,omitempty"`
+	// Account is the cephx user the commands run as; FullRights says it is client.admin, which can change the cluster.
+	Account    string `json:"account"`
+	FullRights bool   `json:"full_rights,omitempty"`
+	// Nodes are the names of the nodes in the order they are tried.
+	Nodes []string `json:"nodes,omitempty"`
+	// Passed are the nodes that were tried and did not answer before Node did, in order.
+	Passed []passedNode `json:"passed,omitempty"`
+}
+
+type passedNode struct {
+	Node    string `json:"node"`
+	Title   string `json:"title"`
+	Message string `json:"message"`
 }
 
 func (t *transportBody) key() string {
@@ -578,7 +592,11 @@ func (t *transportBody) key() string {
 	if t.Failure != nil {
 		failure = t.Failure.Class + t.Failure.Message
 	}
-	return t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster
+	key := t.Account + "|" + t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster + "|" + strings.Join(t.Nodes, ",")
+	for _, p := range t.Passed {
+		key += "|" + p.Node + "/" + p.Message
+	}
+	return key
 }
 
 // transportBody is the transport of the session, nil when its runner is not the SSH one or has not tried a node.
@@ -587,12 +605,18 @@ func (s *session) transportBody() *transportBody {
 	if info == nil || info.Node == "" || info.State == "" {
 		return nil
 	}
-	body := &transportBody{Node: info.Node, State: info.State, Since: info.Since.UTC().Truncate(time.Second)}
+	body := &transportBody{Node: info.Node, State: info.State, Since: info.Since.UTC().Truncate(time.Second), Account: account(s.spec), FullRights: account(s.spec) == adminAccount}
 	if f := info.Failure; f != nil {
 		body.Failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message, Suggestion: f.Suggestion}
 	}
 	if info.Mismatch != nil {
 		body.WrongCluster = info.Mismatch.Actual
+	}
+	if s.acc != nil {
+		body.Nodes = s.acc.NodeNames()
+	}
+	for _, p := range info.Passed {
+		body.Passed = append(body.Passed, passedNode{Node: p.Node, Title: p.Title, Message: p.Message})
 	}
 	return body
 }

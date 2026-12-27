@@ -82,7 +82,9 @@ type Spec struct {
 // `allow service mon r`, the read of the monitors' own maps: a user with only
 // named commands cannot subscribe to them, and every manager command then
 // waits for ever. It grants neither `config-key`, `auth` nor any command that
-// changes state.
+// changes state, but it does let the user run other monitor reads outside
+// the table, among them `log last` (also of the audit channel), `report`,
+// `mon metadata` and `node ls`.
 func Capabilities() (mon, mgr string) {
 	var m, g []string
 	for _, s := range table {

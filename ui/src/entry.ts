@@ -1,11 +1,12 @@
 import type { ContributionV1 } from '@omniviewdev/runtime/ui/pages/v1';
 
-import { BUCKET_TYPE, CLUSTER_TYPE, CRUSH_PAGE, HOST_TYPE, OVERVIEW_PAGE, PROVIDER, SIMULATE_PAGE } from './ids';
+import { BUCKET_TYPE, CLUSTER_TYPE, CRUSH_PAGE, HOST_TYPE, OVERVIEW_PAGE, PROVIDER, SIMULATE_PAGE, SSH_PAGE } from './ids';
 import { KIND_ENTRIES } from './kinds';
 import { crushLink } from './links';
 import { crushPage } from './pages/crush';
 import { overviewPage } from './pages/overview';
 import { simulatePage } from './pages/simulate';
+import { sshPage } from './pages/ssh';
 import { PLUGIN_NAME, TILE } from './plugin';
 import { sidebarNodes } from './sidebar';
 
@@ -23,6 +24,7 @@ export const contributionV1 = {
     [OVERVIEW_PAGE]: overviewPage,
     [CRUSH_PAGE]: crushPage,
     [SIMULATE_PAGE]: simulatePage,
+    [SSH_PAGE]: sshPage,
     ...Object.assign({}, ...KIND_ENTRIES.map((kind) => kind.pages)),
   },
   home: OVERVIEW_PAGE,

@@ -567,3 +567,15 @@
     }
   }
 }
+
+.notOpen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.passed {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}

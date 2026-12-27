@@ -1,6 +1,6 @@
 import type { PageLinkTarget } from '@omniviewdev/kit';
 
-import { CRUSH_PAGE, OSD_PAGE, POOL_PAGE, SIMULATE_PAGE } from './ids';
+import { CRUSH_PAGE, OSD_PAGE, POOL_PAGE, SIMULATE_PAGE, SSH_PAGE } from './ids';
 import type { LossMode } from './ceph';
 
 // Where each thing of the cluster is shown: the one place a name, a reference and the palette all open.
@@ -26,6 +26,9 @@ export const simulateLink = (lost: { readonly buckets?: readonly string[]; reado
     ...(lost.mode === undefined ? {} : { mode: lost.mode }),
   },
 });
+
+/** The SSH access of a connection: a page of the plugin, so the connection is a parameter. */
+export const sshLink = (connection: string): PageLinkTarget => ({ page: SSH_PAGE, params: { id: connection } });
 
 /** Where a subject of a next action is shown: "osd.3", "host:ceph1", "pool:rbd", "pg:1.a". A subject with no page of its own has none. */
 export function subjectLink(subject: string): { readonly label: string; readonly to: PageLinkTarget | undefined } {

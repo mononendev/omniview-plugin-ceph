@@ -13,24 +13,26 @@ import (
 )
 
 // redactor replaces identifying values consistently across all files:
-// the fsid, IP addresses, host names and device serials. Configuration
-// values other than numbers and booleans, crash backtraces and host
-// details are dropped.
+// the fsid, other UUIDs (OSD uuids), IP addresses, host names and device
+// serials; kernel versions become one generic value. Configuration values
+// other than numbers and booleans, crash backtraces and host details are
+// dropped.
 type redactor struct {
 	fakeFSID string
 	realFSID string
 	hosts    map[string]string // real host name to host-N
 	devices  map[string]string // device id to device-N
 	ips      map[string]string
+	uuids    map[string]string // other UUIDs to 0a1b2c3d-0000-4000-8000-N
 	hostRe   *regexp.Regexp
 }
 
 func newRedactor(fakeFSID string) *redactor {
-	return &redactor{fakeFSID: fakeFSID, hosts: map[string]string{}, devices: map[string]string{}, ips: map[string]string{}}
+	return &redactor{fakeFSID: fakeFSID, hosts: map[string]string{}, devices: map[string]string{}, ips: map[string]string{}, uuids: map[string]string{}}
 }
 
 func (r *redactor) notes() []string {
-	return []string{"fsid replaced", "IP addresses mapped to 198.18.0.0/15 and 2001:db8::/32", "host names mapped to host-N",
+	return []string{"fsid replaced", "other UUIDs mapped to 0a1b2c3d-0000-4000-8000-N", "kernel versions replaced by " + genericKernel, "IP addresses mapped to 198.18.0.0/15 and 2001:db8::/32", "host names mapped to host-N",
 		"device ids mapped to device-N", "config values other than numbers and booleans replaced", "crash details reduced to id, time, entity, archived"}
 }
 
@@ -173,7 +175,25 @@ var (
 	// version lines must keep the word "ceph" even if a host is called so
 	reVersion = regexp.MustCompile(`^ceph version `)
 	reNumBool = regexp.MustCompile(`^(true|false|-?\d+(\.\d+)?([eE][-+]?\d+)?)$`)
+	reUUID    = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 )
+
+// genericKernel replaces every kernel version: it names the distribution and build of the hosts.
+const genericKernel = "6.1.0-generic"
+
+// uuid maps a UUID other than the fake fsid consistently.
+func (r *redactor) uuid(s string) string {
+	if strings.EqualFold(s, r.fakeFSID) {
+		return s
+	}
+	key := strings.ToLower(s)
+	if out, ok := r.uuids[key]; ok {
+		return out
+	}
+	out := fmt.Sprintf("0a1b2c3d-0000-4000-8000-%012x", len(r.uuids))
+	r.uuids[key] = out
+	return out
+}
 
 func (r *redactor) ip(s string) string {
 	if out, ok := r.ips[s]; ok {
@@ -198,6 +218,7 @@ func (r *redactor) str(s string) string {
 	if r.realFSID != "" {
 		s = strings.ReplaceAll(s, r.realFSID, r.fakeFSID)
 	}
+	s = reUUID.ReplaceAllStringFunc(s, r.uuid)
 	s = reIPv4.ReplaceAllStringFunc(s, func(m string) string { return r.ip(m) })
 	s = reIPv6.ReplaceAllStringFunc(s, func(m string) string {
 		inner := strings.Trim(m, "[]")
@@ -232,6 +253,10 @@ func (r *redactor) walk(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {
+			if _, isText := e.(string); isText && k == "kernel_version" {
+				out[k] = genericKernel
+				continue
+			}
 			out[r.str(k)] = r.walk(e)
 		}
 		return out

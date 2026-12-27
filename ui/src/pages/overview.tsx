@@ -8,9 +8,12 @@ import { useCluster } from '../data/useCluster';
 import { ACTIONS, OVERVIEW_PAGE } from '../ids';
 import { ageOf, isSettled, partOf, pendingParts, PLACEMENT_PARTS, type Trouble } from '../model/freshness';
 import { ActionList } from '../parts/ActionList';
+import { sshLink } from '../links';
 import { Aged, Banner } from '../parts/Banner';
+import { NotOpen } from '../parts/NotOpen';
 import styles from '../parts/parts.module.css';
 import { Answered } from '../parts/Shared';
+import { nodeFact, SSHCard } from '../parts/SSHCard';
 import { PLUGIN_NAME, TILE } from '../plugin';
 
 const TITLE = 'Overview';
@@ -212,17 +215,23 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
   const states = useMemo(() => [...(cluster?.pg_states ?? [])].sort((a, b) => b.count - a.count), [cluster]);
 
   let body;
-  if (read.failure !== undefined) {
-    body = trouble === undefined ? <EmptyState icon="octagon-x" title={connection.status === 'failed' ? 'This connection is not open' : 'The cluster could not be read'} hint={read.failure} action={{ label: 'Retry', onSelect: read.retry }} /> : <Stack gap={12}><Banner trouble={trouble} /><EmptyState icon="octagon-x" title="Nothing is shown" action={{ label: 'Retry', onSelect: read.retry }} /></Stack>;
+  if (connection.status === 'failed' && cluster === undefined) {
+    body = <NotOpen connection={connection} openPage={context.openPage} />;
+  } else if (read.failure !== undefined) {
+    body = trouble === undefined ? <EmptyState icon="octagon-x" title="The cluster could not be read" hint={read.failure} action={{ label: 'Retry', onSelect: read.retry }} /> : <Stack gap={12}><Banner trouble={trouble} /><EmptyState icon="octagon-x" title="Nothing is shown" action={{ label: 'Retry', onSelect: read.retry }} /></Stack>;
   } else if (cluster === undefined) {
     body = <EmptyState icon="loader" title="Reading the cluster" />;
   } else {
     const shown = every ? [...urgent, ...muted] : urgent.slice(0, FIRST_ACTIONS);
     const age = ageOf(next.data?.data, cluster, PLACEMENT_PARTS);
+    const id = connection.connection;
+    const { openPage } = context;
+    const ssh = id === undefined || openPage === undefined ? undefined : () => openPage(sshLink(id));
     const hidden = urgent.length + muted.length - shown.length;
     body = (
       <Stack gap={12}>
         <Banner trouble={trouble} />
+        {cluster.transport !== undefined && cluster.transport.state !== 'connected' ? <SSHCard transport={cluster.transport} onOpen={ssh} /> : null}
         <StatStrip label="Cluster" items={countItems(cluster)} />
         <SectionCard
           title="Next actions"
@@ -251,6 +260,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
                 </SectionCard>
               ),
             },
+            ...(cluster.transport?.state === 'connected' ? [{ id: 'ssh', content: <SSHCard transport={cluster.transport} onOpen={ssh} /> }] : []),
           ]}
         />
         <Parts cluster={cluster} />
@@ -269,6 +279,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
           {...(cluster === undefined ? {} : { state: healthState(cluster), note: healthLine(cluster, urgent.filter((action) => action.severity !== 'info').length) })}
           facts={[
             ...(cluster === undefined || cluster.release.name === '' ? [] : [{ text: `Ceph ${cluster.release.name.charAt(0).toUpperCase()}${cluster.release.name.slice(1)}${cluster.release.mixed ? ' (upgrading)' : ''}` }]),
+            ...(cluster?.transport === undefined ? [] : [{ text: nodeFact(cluster.transport) }]),
             ...(cluster === undefined ? [] : [{ text: cluster.fsid, mono: true }]),
           ]}
         />

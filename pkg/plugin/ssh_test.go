@@ -59,6 +59,16 @@ func TestSSHFailoverIsVisibleOnTheClusterRecord(t *testing.T) {
 	if transport["node"] != "n2" || transport["state"] != "connected" {
 		t.Fatalf("the used node is visible: %v", transport)
 	}
+	if nodes, _ := transport["nodes"].([]any); len(nodes) != 2 || nodes[0] != "n1" || nodes[1] != "n2" {
+		t.Fatalf("the nodes in the order they are tried: %v", transport["nodes"])
+	}
+	passed, _ := transport["passed"].([]any)
+	if len(passed) != 1 {
+		t.Fatalf("n1 was passed over: %v", transport["passed"])
+	}
+	if p, _ := passed[0].(map[string]any); p["node"] != "n1" || p["title"] == "" || p["message"] == "" {
+		t.Fatalf("n1 is named with the reason: %v", passed[0])
+	}
 	snapshot, err := h.client.GetConnectionMetadata(ctx, "lab")
 	if err != nil || snapshot.Entries[FactNode].Value != "n2" {
 		t.Errorf("%v %+v", err, snapshot.Entries)
@@ -176,5 +186,45 @@ func TestSSHAccountThatCannotUseCephSaysWhatItNeeds(t *testing.T) {
 	}
 	if len(foldAdvice("m", (&accessError{node: "n1", sshUser: "tester"}).public().Suggestions)) > maxMessage {
 		t.Error("the advice does not fit a message")
+	}
+}
+
+// The fsid a connection learned on its first start is the runner's on every later start: a node that another cluster
+// answers on is then not a failover target.
+func TestSSHLearnedFSIDGuardsFailoverAfterARestart(t *testing.T) {
+	const other = "11111111-2222-4333-8444-555555555555"
+	c := sshdtest.NewCluster(t)
+	first := c.Add("n1", testFSID)
+	c.Add("n2", other)
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: sshFile(c, "mode: plain")})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the first start learns the fsid, the second one uses what was learned
+		if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
+			t.Fatalf("%+v %v", status, err)
+		}
+		if _, err := h.client.StopConnection(ctx, "lab"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.client.StartConnection(ctx, "lab"); err != nil {
+		t.Fatal(err)
+	}
+	first.Stop()
+	pinned, _ := h.pinned(ctx, t, "lab")
+	deadline := time.Now().Add(40 * time.Second)
+	for {
+		records, err := h.list(pinned, t, "lab", typeCluster)
+		if err == nil && len(records) == 1 {
+			if tr, _ := bodyMap(t, records[0])["transport"].(map[string]any); tr["wrong_cluster"] == other {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the node of another cluster was used after the node of this one went away")
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }

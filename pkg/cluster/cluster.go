@@ -179,6 +179,7 @@ func Open(ctx context.Context, r cephcmd.Runner, opts Options) (*Cluster, error)
 		subs: map[chan *Snapshot]struct{}{}}
 	c.stop, c.stopFunc = context.WithCancel(context.Background())
 	c.st = newState()
+	c.st.interval = opts.Interval
 	p, err := Probe(ctx, r)
 	if err != nil {
 		return nil, err

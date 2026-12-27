@@ -13,6 +13,7 @@ import { distinctOf, domainsOf, fullLevel, LEVEL_WORDS, noUseWord, osdState, rea
 import type { Measure } from '../model/map';
 import { levelName, lossWords, redundancyWords, spreadSentence, worstWords } from '../model/protection';
 import { Banner } from '../parts/Banner';
+import { NotOpen } from '../parts/NotOpen';
 import { CrushMap, MapKey, type Use } from '../parts/CrushMap';
 import { CrushTree } from '../parts/CrushTree';
 import styles from '../parts/parts.module.css';
@@ -223,7 +224,9 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
   };
 
   let body;
-  if (crush.failure !== undefined && model === undefined) {
+  if (connection.status === 'failed' && model === undefined) {
+    body = <NotOpen connection={connection} openPage={context.openPage} />;
+  } else if (crush.failure !== undefined && model === undefined) {
     body = <EmptyState icon="octagon-x" title={trouble?.kind === 'mismatch' ? 'Nothing is shown' : 'The CRUSH map could not be read'} hint={trouble?.kind === 'mismatch' ? undefined : crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
   } else if (model === undefined) {
     body = <EmptyState icon="loader" title="Reading the CRUSH map" />;

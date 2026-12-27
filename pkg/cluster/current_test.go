@@ -174,3 +174,73 @@ func TestAnotherClusterWithinAPass(t *testing.T) {
 		t.Error("PGs of the other cluster stored")
 	}
 }
+
+// TestRecoveryKeepsPGsCurrent: while PG state counts change with every status,
+// a PG part read after the status that first reported its counts, or less
+// than one interval before a change, is current.
+func TestRecoveryKeepsPGsCurrent(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	// A long interval keeps the gap after a read, which grows with its real duration (slow under the race detector),
+	// shorter than one interval.
+	c, clk := open(t, r, Options{Interval: time.Minute})
+	readAll(t, c, clk)
+	count := 100
+	recover := func() {
+		count++
+		editJSON(t, r, "status.json", func(m map[string]any) {
+			m["pgmap"].(map[string]any)["pgs_by_state"] = []any{
+				map[string]any{"state_name": "active+clean", "count": count},
+				map[string]any{"state_name": "active+recovering", "count": 1000 - count},
+			}
+		})
+	}
+	// The counts change again between the status before pg dump and the one after it.
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		if spec.Name == cephcmd.CmdPGDumpBrief {
+			recover()
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	stale := 0
+	for range 30 {
+		recover()
+		clk.add(c.opts.Interval)
+		s := mustSnapshot(t, c, ctx)
+		if s.Parts[PartPGs].State != StateOK {
+			stale++
+		}
+	}
+	if stale > 0 {
+		t.Errorf("the PG part was not current in %d of 30 snapshots during a recovery", stale)
+	}
+}
+
+// TestEpochAfterPGReadIsNotCurrent: when the status after pg dump reports a
+// newer OSD map epoch (an OSD just failed), neither the OSD map nor the PGs
+// are current.
+func TestEpochAfterPGReadIsNotCurrent(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	first := readAll(t, c, clk)
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		if spec.Name == cephcmd.CmdPGDumpBrief {
+			editJSON(t, r, "status.json", func(m map[string]any) {
+				m["osdmap"].(map[string]any)["epoch"] = first.Epoch + 1
+			})
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	// Make the PGs due: their counts change.
+	editJSON(t, r, "status.json", func(m map[string]any) {
+		m["pgmap"].(map[string]any)["pgs_by_state"] = []any{map[string]any{"state_name": "active+clean", "count": 1}}
+	})
+	clk.add(time.Minute)
+	s := mustSnapshot(t, c, ctx)
+	for _, p := range []Part{PartOSDMap, PartPGs} {
+		if st := s.Parts[p]; st.State != StateStale || st.Cause != CauseChanged {
+			t.Errorf("%s after the epoch changed: %+v", p, st)
+		}
+	}
+}

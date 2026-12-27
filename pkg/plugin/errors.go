@@ -194,6 +194,7 @@ func (classifier) classify(err error) error {
 	var notConfigured *connections.NotConfiguredError
 	var nodeCluster *sshrunner.ClusterMismatchError
 	var keyring *accessError
+	var sessions *sshrunner.SessionLimitError
 	var unsupported *connections.UnsupportedError
 	var mismatch *cluster.FSIDMismatchError
 	var release *cluster.ReleaseError
@@ -201,6 +202,9 @@ func (classifier) classify(err error) error {
 	switch {
 	case errors.As(err, &keyring):
 		return keyring.public()
+	case errors.As(err, &sessions):
+		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Too many SSH sessions",
+			Message: "Node " + sessions.Node + " refused another SSH session on the connection: sshd allows only a few at once (MaxSessions in sshd_config, ten by default) and they are in use, by this plugin's commands that are still ending or by something else on the same connection. It passes on its own; raise MaxSessions if it stays."}
 	case errors.As(err, &ssh):
 		return sshFailure(ssh)
 	case errors.As(err, &notConfigured):

@@ -134,5 +134,8 @@ export function compareText(key: OfferedKey): string {
   return `On ${where}, run ${key.verify} and approve only if it prints ${key.fingerprint}.`;
 }
 
+/** Whether a connection did not start because of a host key. The host passes on only the sentence of the failure, and each one of the shared SSH package about a host key says so. */
+export const hostKeyRefused = (message: string | undefined): boolean => message !== undefined && /\bhost key\b/i.test(message);
+
 /** A changed, revoked or refused key: the dialog shows it and offers no approval. */
 export const REFUSED_CLASSES: ReadonlySet<string> = new Set(['host_key_changed', 'host_key_revoked', 'host_key_refused']);

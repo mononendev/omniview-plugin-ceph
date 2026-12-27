@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -90,5 +91,35 @@ func TestRedactKeepsVersionLinesAndRefusesKeys(t *testing.T) {
 	}
 	if !reKey.MatchString("key = AQBMQh1jAAAAABAAp4F1V6fJp0X/VkKQjK5qbQ==") {
 		t.Fatal("key pattern does not match a cephx key")
+	}
+}
+
+// TestRedactMapsUUIDsAndKernels: OSD uuids are mapped the same way in every
+// file, and kernel versions are replaced.
+func TestRedactMapsUUIDsAndKernels(t *testing.T) {
+	r := newRedactor(fake)
+	const osdUUID = "5f0e9a2c-1b3d-4e8f-9a7b-6c5d4e3f2a10"
+	dump, err := r.apply("osd dump", []byte(`{"fsid":"`+fake+`","osds":[{"osd":0,"uuid":"`+osdUUID+`"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := r.apply("osd metadata", []byte(`[{"id":0,"osd_fsid":"`+osdUUID+`","kernel_version":"7.0.14-30-pve","kernel_description":"#1 SMP"}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{string(dump), string(meta)} {
+		if strings.Contains(out, osdUUID) || strings.Contains(out, "pve") {
+			t.Errorf("not redacted: %s", out)
+		}
+	}
+	if !strings.Contains(string(dump), fake) {
+		t.Errorf("fsid lost: %s", dump)
+	}
+	mapped := regexp.MustCompile(`0a1b2c3d-0000-4000-8000-[0-9a-f]{12}`)
+	if a, b := mapped.FindString(string(dump)), mapped.FindString(string(meta)); a == "" || a != b {
+		t.Errorf("uuid mapped to %q and %q", a, b)
+	}
+	if !strings.Contains(string(meta), `"kernel_version":"6.1.0-generic"`) {
+		t.Errorf("kernel: %s", meta)
 	}
 }

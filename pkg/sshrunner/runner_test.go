@@ -278,7 +278,6 @@ func TestOutputAboveTheLimitStopsTheCommandAndKeepsTheConnection(t *testing.T) {
 	if !errors.Is(err, cephcmd.ErrOutputTooLarge) {
 		t.Fatalf("%v", err)
 	}
-	waitFor(t, "the command on the node to be hung up", func() bool { return n.Hangups.Load() == 1 })
 	waitFor(t, "the command on the node to end", func() bool { return !sshdtest.Alive(n.PID()) })
 	n.Unset("big")
 	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
@@ -338,14 +337,15 @@ func TestCancelAndTimeoutEndTheRemoteCommand(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancel did not return")
 	}
-	waitFor(t, "the command on the node to be hung up", func() bool { return n.Hangups.Load() == 1 && !sshdtest.Alive(pid) })
+	child := n.ChildPID()
+	waitFor(t, "the command and what it started to end on the node", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
 
 	start := time.Now()
 	_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 300 * time.Millisecond})
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 		t.Fatalf("timeout: %v after %v", err, time.Since(start))
 	}
-	waitFor(t, "the timed out command to end", func() bool { return n.Hangups.Load() == 2 && !sshdtest.Alive(n.PID()) })
+	waitFor(t, "the timed out command to end", func() bool { return !sshdtest.Alive(n.PID()) && !sshdtest.Alive(n.ChildPID()) })
 	if n.Conns.Load() != 1 {
 		t.Errorf("%d connections", n.Conns.Load())
 	}
@@ -421,4 +421,111 @@ func newRunner(t *testing.T, c *sshdtest.Cluster, mode connections.RunMode, fsid
 	}
 	t.Cleanup(func() { _ = r.Close(); acc.Close() })
 	return r, acc
+}
+
+// A connection that goes away while a command runs hangs up on the terminal. A shell that runs a command in the
+// foreground does not act on the hangup until that command ends, which is why the script waits for a background job.
+func TestLostConnectionHangsUpAndEndsTheCommandAndWhatItStarted(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "60")
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, limits)
+		done <- err
+	}()
+	waitFor(t, "the command to start", func() bool { return sshdtest.Alive(n.PID()) && sshdtest.Alive(n.ChildPID()) })
+	pid, child := n.PID(), n.ChildPID()
+	n.DropConns()
+	if err := <-done; err == nil {
+		t.Fatal("a command whose connection was lost reports success")
+	}
+	waitFor(t, "the command and what it started to end after the hangup", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
+	if n.Hangups.Load() == 0 {
+		t.Error("the node saw no hangup")
+	}
+}
+
+// Commands that are ended before they finish do not pile up on the node: sshd allows ten sessions per connection.
+func TestManyEndedCommandsLeaveNoSessionBehind(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "60")
+	for i := range 14 {
+		_, err := r.Run(context.Background(), []string{"osd", "dump", "--format", "json"}, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 400 * time.Millisecond})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		waitFor(t, "the timed out command to end", func() bool { return !sshdtest.Alive(n.PID()) && !sshdtest.Alive(n.ChildPID()) })
+	}
+	n.Unset("sleep")
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	if n.Conns.Load() != 1 {
+		t.Errorf("%d connections", n.Conns.Load())
+	}
+}
+
+func TestAtMostMaxSessionsRunAtOnce(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "1")
+	var wg sync.WaitGroup
+	for range 3 * MaxSessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = r.Run(context.Background(), statusArgv, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: time.Minute})
+		}()
+	}
+	peak := 0
+	for range 20 {
+		if open := n.OpenSessions(); open > peak {
+			peak = open
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	wg.Wait()
+	if peak == 0 || peak > MaxSessions {
+		t.Errorf("%d sessions open at once, want 1 to %d", peak, MaxSessions)
+	}
+}
+
+func TestVectorsAreTheTypedTable(t *testing.T) {
+	good := [][]string{
+		{"status", "--format", "json"}, {"osd", "tree", "--format", "json"}, {"osd", "tree", "17", "--format", "json"},
+		{"pg", "ls", "degraded", "recovering", "--format", "json"}, {"osd", "erasure-code-profile", "get", "default", "--format", "json"},
+		{"osd", "ok-to-stop", "1", "4", "--format", "json"}, {"osd", "ok-to-stop", "1", "--max", "3", "--format", "json"},
+		{"osd", "safe-to-destroy", "0", "2", "--format", "json"}, {"osd", "pool", "ls", "detail", "--format", "json"}, {"pg", "dump", "pgs_brief", "--format", "json"},
+	}
+	for _, v := range good {
+		if !validVector(v) {
+			t.Errorf("refused %v", v)
+		}
+	}
+	bad := [][]string{
+		{"status", "--keyring=/x", "--format", "json"}, {"status", "x", "--format", "json"}, {"osd", "dump", "foo", "--format", "json"},
+		{"osd", "ok-to-stop", "4", "1", "--format", "json"}, {"osd", "ok-to-stop", "--format", "json"}, {"osd", "safe-to-destroy", "1", "--max", "2", "--format", "json"},
+		{"pg", "ls", "degraded", "degraded", "--format", "json"}, {"pg", "ls", "nonsense", "--format", "json"}, {"pg", "ls", "--format", "json"},
+		{"osd", "erasure-code-profile", "get", "a b", "--format", "json"}, {"osd", "tree", "-1", "--format", "json"}, {"osd", "tree", "01", "--format", "json"},
+		{"config-key", "get", "x", "--format", "json"}, {"status"}, {"status", "--format", "json", "extra"}, {"osd", "ok-to-stop", "5000000", "--format", "json"},
+	}
+	for _, v := range bad {
+		if validVector(v) {
+			t.Errorf("accepted %v", v)
+		}
+	}
 }

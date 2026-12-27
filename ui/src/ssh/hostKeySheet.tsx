@@ -1,5 +1,5 @@
 import { FormActions, KeyValue, Notice, Sheet, Stack, Text, type KeyValueRow } from '@omniviewdev/kit';
-import { callAction, jsonToValue, parseAppError, runAction, valueToJSON, type ActionRequest, type Value } from '@omniviewdev/runtime/ui/v2';
+import { callAction, jsonToValue, parseAppError, runAction, valueToJSON, type PluginActionRequest, type Value } from '@omniviewdev/runtime/ui/v2';
 import { useEffect, useState } from 'react';
 
 import { PROVIDER } from '../ids';
@@ -9,11 +9,8 @@ import { compareText, endpointText, REFUSED_CLASSES, sshStateOf, STATE_LABELS, t
 /** The actions of the backend (`pkg/plugin/ssh.go`). They run on the plugin, not on a started connection: a host key is approved while the connection cannot start. */
 const ACTION = { state: 'ssh-state', check: 'ssh-check-host-key', trust: 'ssh-trust-host-key' } as const;
 
-/**
- * A plugin action has no connection and no target: the host reads an empty route with no target as plugin scope (`HostActionRequest`), and the connection it is about is a parameter. The page lane's `ActionRequest` names only the
- * variants with a target, so the request is written as the host's own type and narrowed here, in one place.
- */
-const pluginRequest = (action: string, input: Value): ActionRequest => ({ route: { connection: '' }, action, input }) as unknown as ActionRequest;
+/** The connection that an action is about is a parameter: the route is empty. The window sends such a request only for a page of scope `plugin`, so the sheet works on no other. */
+const pluginRequest = (action: string, input: Value): PluginActionRequest => ({ route: { connection: '' }, action, input });
 
 export type HostKeySheetProps = {
   /** The id of the connection whose nodes are shown. */

@@ -164,9 +164,13 @@ func run() error {
 		check("failover: the refused node is skipped", nilIf(info.Node != "s0", "still on s0"), "uses ", info.Node)
 	}
 
-	commands(ctx, runner, probe.Release)
-	views(ctx, runner, probe.FSID)
-	endOfRemote(ctx, runner, acc)
+	// SANDBOX_ONLY_END runs only the proof that commands end on the node: for a host whose `ceph` is a stand-in, as in a
+	// container with each login shell.
+	if os.Getenv("SANDBOX_ONLY_END") == "" {
+		commands(ctx, runner, probe.Release)
+		views(ctx, runner, probe.FSID)
+	}
+	endOfRemote(ctx, runner, acc, spec, probe.FSID)
 	state, err := acc.State(ctx, info.Node)
 	check("one connection, leases", err, "sessions=", state.Sessions, " state=", state.State)
 	return nil
@@ -422,47 +426,103 @@ func running(ctx context.Context, acc *sshrunner.Access, node string) (int, erro
 	return len(cephProc.FindAllString(out, -1)), nil
 }
 
-// endOfRemote checks that cancel, timeout and the output limit end the command on the node: a remote process that
-// outlives its session would keep loading the monitors.
-func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access) {
+// endOfRemote checks that cancel, timeout, the output limit and the stop of the connection end the command on the node:
+// a remote process that outlives its session would keep loading the monitors, and ten of them make sshd refuse new
+// sessions.
+//
+// The commands of the table end in a second, so the proof needs one that runs for ever. A cephx user whose monitor caps
+// lack `allow service mon r` cannot subscribe to the maps, and its manager commands never end: SANDBOX_HANG names such
+// a user (client.<id>; for instance `ceph auth get-or-create client.hang mon 'allow command "status"' mgr 'allow
+// command "pg dump"'`, removed after the run). The proof counts only when the command was seen running on the node
+// before it was ended and was still there after a pause, and when `ps` shows nothing of it afterwards.
+func endOfRemote(ctx context.Context, r *sshrunner.Runner, acc *sshrunner.Access, spec connections.Spec, fsid string) {
 	node := r.Info().Node
 	base, err := running(ctx, acc, node)
 	check("ps: no ceph command before", err, base)
-	osdDump := []string{"osd", "dump", "--format", "json"}
-	pgDump := []string{"pg", "dump", "pgs_brief", "--format", "json"}
-
-	// The proof counts only when the command was seen running on the node before it was ended.
-	seen := func(name string, end func(context.Context) error) {
-		rctx, stop := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() {
-			_, err := r.Run(rctx, osdDump, cephcmd.Limits{MaxBytes: 64 << 20, MaxStderrBytes: 4096, Timeout: time.Minute})
-			done <- err
-		}()
-		saw := false
-		for range 60 {
-			if n, err := running(ctx, acc, node); err == nil && n > base {
-				saw = true
-				break
+	hang := strings.TrimPrefix(os.Getenv("SANDBOX_HANG"), "client.")
+	if hang == "" {
+		check("proof with a command that never ends", errors.New("SANDBOX_HANG is not set; cancel, timeout and stop are not proven"))
+	} else {
+		hangSpec := spec
+		hangSpec.Run.User = hang
+		forever := []string{"pg", "dump", "pgs_brief", "--format", "json"}
+		for _, how := range []string{"cancel", "timeout", "stop", "lost connection"} {
+			hr, err := sshrunner.New(sshrunner.Options{Access: acc, Run: hangSpec.Run, FSID: fsid})
+			if err != nil {
+				check("hanging runner", err)
+				continue
 			}
-			time.Sleep(50 * time.Millisecond)
+			rctx, stop := context.WithCancel(ctx)
+			limits := cephcmd.Limits{MaxBytes: 64 << 20, MaxStderrBytes: 4096, Timeout: time.Hour}
+			if how == "timeout" {
+				limits.Timeout = 3 * time.Second
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := hr.Run(rctx, forever, limits)
+				done <- err
+			}()
+			saw := false
+			for range 100 {
+				if n, err := running(ctx, acc, node); err == nil && n > base {
+					saw = true
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			check("ps: "+how+": command seen running", nilIf(saw, "never seen on the node; the proof below is void"))
+			if how == "timeout" {
+				time.Sleep(time.Second)
+			} else {
+				time.Sleep(2 * time.Second)
+				n, _ := running(ctx, acc, node)
+				check("ps: "+how+": still running after 2 s", nilIf(n > base, "it ended on its own: the proof below is void"))
+			}
+			started := time.Now()
+			switch how {
+			case "cancel":
+				stop()
+			case "stop":
+				_ = hr.Close()
+			case "lost connection":
+				// The TCP connection is closed under the run, so that no interrupt and no close reaches the node: only
+				// the hangup of the terminal and the limit on the node are left to end the command.
+				lease, err := acc.Acquire(ctx, node)
+				check("connection reached", err)
+				if err != nil {
+					stop()
+					break
+				}
+				_ = lease.Client().Close()
+				lease.Release()
+			}
+			err = <-done
+			want := map[string]error{"cancel": context.Canceled, "timeout": context.DeadlineExceeded, "stop": sshrunner.ErrClosed}[how]
+			if how == "lost connection" {
+				check(how+" returns an error", nilIf(err != nil, "it reports success"))
+			} else {
+				check(how+" returns", nilIf(errors.Is(err, want), fmt.Sprint(err)), " after ", time.Since(started).Round(time.Millisecond))
+			}
+			settle(ctx, acc, node, base, how+" ends the remote command")
+			stop()
+			_ = hr.Close()
 		}
-		check("ps: "+name+": command seen running", nilIf(saw, "never seen on the node; the proof below is void"))
-		stop()
-		err := <-done
-		check(name+" returns", nilIf(errors.Is(err, context.Canceled), fmt.Sprint(err)))
-		settle(ctx, acc, node, base, name+" ends the remote command")
-		_ = end
+		// Ten of them did not pile up: the connection still takes a command.
+		hr, err := sshrunner.New(sshrunner.Options{Access: acc, Run: hangSpec.Run})
+		if err == nil {
+			for range 12 {
+				_, _ = hr.Run(ctx, forever, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 700 * time.Millisecond})
+			}
+			settle(ctx, acc, node, base, "twelve timed out commands leave nothing")
+			_ = hr.Close()
+		}
 	}
-	seen("cancel", nil)
-
-	_, err = r.Run(ctx, osdDump, cephcmd.Limits{MaxBytes: 64 << 20, MaxStderrBytes: 4096, Timeout: 40 * time.Millisecond})
-	check("timeout returns", nilIf(errors.Is(err, context.DeadlineExceeded), fmt.Sprint(err)))
-	settle(ctx, acc, node, base, "timeout ends the remote command")
-
-	_, err = r.Run(ctx, pgDump, cephcmd.Limits{MaxBytes: 64, MaxStderrBytes: 4096, Timeout: time.Minute})
-	check("limit returns", nilIf(errors.Is(err, cephcmd.ErrOutputTooLarge), fmt.Sprint(err)))
-	settle(ctx, acc, node, base, "limit ends the remote command")
+	if os.Getenv("SANDBOX_ONLY_END") == "" {
+		pgDump := []string{"pg", "dump", "pgs_brief", "--format", "json"}
+		_, err = r.Run(ctx, pgDump, cephcmd.Limits{MaxBytes: 64, MaxStderrBytes: 4096, Timeout: time.Minute})
+		check("limit returns", nilIf(errors.Is(err, cephcmd.ErrOutputTooLarge), fmt.Sprint(err)))
+		settle(ctx, acc, node, base, "limit ends the remote command")
+	}
 
 	_, err = r.Run(ctx, []string{"status", "--format", "json"}, cephcmd.Limits{MaxBytes: 4 << 20, MaxStderrBytes: 4096, Timeout: 30 * time.Second})
 	check("a run after the stops", err)

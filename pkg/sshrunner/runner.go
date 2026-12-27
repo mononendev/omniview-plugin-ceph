@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"slices"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
 	"github.com/omniviewdev/systems-broker/pkg/sshshell"
@@ -59,6 +60,16 @@ type Info struct {
 	Failure *sshaccess.Error
 	// Mismatch is set when the node reached another cluster.
 	Mismatch *ClusterMismatchError
+	// Passed are the nodes that were tried and did not answer before Node did, in the order they were tried. A dial
+	// that reaches a node with the first try leaves it empty.
+	Passed []Passed
+}
+
+// Passed is a node that was given up in favour of the next one.
+type Passed struct {
+	Node    string
+	Title   string
+	Message string
 }
 
 // Runner runs the commands of the table on the nodes of one cluster, over one SSH connection at a time.
@@ -81,7 +92,16 @@ type Runner struct {
 	closed  bool
 	info    Info
 	nowFn   func() time.Time
+	// sessions bounds the sessions of this runner that are open at once: sshd allows few per connection (MaxSessions,
+	// ten by default) and the plugin must leave some to others.
+	sessions chan struct{}
 }
+
+// MaxSessions is how many commands a runner runs at once on its connection.
+const MaxSessions = 4
+
+// interruptGrace is how long a command that is cancelled gets to end after the interrupt before its session is closed.
+const interruptGrace = 2 * time.Second
 
 var _ cephcmd.Runner = (*Runner)(nil)
 
@@ -94,7 +114,7 @@ func New(o Options) (*Runner, error) {
 		o.Backoff = DefaultBackoff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now}, nil
+	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions)}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -141,31 +161,12 @@ func (r *Runner) Close() error {
 // ErrClosed is returned by a run after Close.
 var ErrClosed = errors.New("sshrunner: closed")
 
-// argPattern is what a parameter of a table command may look like: the constructors of cephcmd write ids, numbers,
-// names and states, and nothing with a space or a shell character.
-var argPattern = regexp.MustCompile(`^[A-Za-z0-9_.,:=@/+-]{1,160}$`)
-
-// command is the argument vector that runs argv on a node. argv must be an entry of the table of cephcmd followed by
-// its typed parameters and `--format json`; anything else is refused before a connection is used.
+// command is the argument vector that runs argv on a node. argv must be the complete vector of a command of the
+// typed table of cephcmd: its prefix, its fixed arguments, its parameters in the form of its constructor, and
+// `--format json`; anything else is refused before a connection is used.
 func (r *Runner) command(argv []string) ([]string, error) {
-	invalid := func(why string) error { return fmt.Errorf("sshrunner: %s: %w", why, os.ErrInvalid) }
-	if len(argv) < 3 || argv[len(argv)-2] != "--format" || argv[len(argv)-1] != "json" {
-		return nil, invalid("a command is a table entry followed by --format json")
-	}
-	body := argv[:len(argv)-2]
-	known := false
-	for _, spec := range cephcmd.Table() {
-		if len(body) >= len(spec.Prefix) && slices.Equal(body[:len(spec.Prefix)], spec.Prefix) {
-			known = true
-		}
-	}
-	if !known {
-		return nil, invalid("the command is not in the table")
-	}
-	for _, a := range argv {
-		if !argPattern.MatchString(a) {
-			return nil, invalid("an argument is not a name, number or state")
-		}
+	if !validVector(argv) {
+		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", os.ErrInvalid)
 	}
 	r.mu.Lock()
 	fsid := r.fsid
@@ -184,7 +185,7 @@ func (r *Runner) command(argv []string) ([]string, error) {
 			out = append(out, "--cluster", r.run.Cluster)
 		}
 	default:
-		return nil, invalid("this mode cannot run on a node")
+		return nil, fmt.Errorf("sshrunner: this mode cannot run on a node: %w", os.ErrInvalid)
 	}
 	if r.run.User != "" {
 		out = append(out, "--id", r.run.User)
@@ -279,7 +280,7 @@ func (r *Runner) acquire(ctx context.Context) (*sshaccess.Lease, error) {
 		}
 		r.lease, r.leased = lease.lease, lease.index
 		r.lastErr, r.wait, r.retryAt = nil, 0, time.Time{}
-		r.info = Info{Node: r.acc.Nodes[lease.index].Name, State: "connected", Since: r.nowFn()}
+		r.info = Info{Node: r.acc.Nodes[lease.index].Name, State: "connected", Since: r.nowFn(), Passed: lease.passed}
 		r.mu.Unlock()
 		return lease.lease, nil
 	}
@@ -291,7 +292,7 @@ func (r *Runner) lost(l *sshaccess.Lease) {
 	var failure *sshaccess.Error
 	errors.As(l.Err(), &failure)
 	if !errors.Is(l.Err(), sshaccess.ErrClosed) {
-		r.info = Info{Node: r.info.Node, State: "lost", Since: r.nowFn(), Failure: failure}
+		r.info = Info{Node: r.info.Node, State: "lost", Since: r.nowFn(), Failure: failure, Passed: r.info.Passed}
 	}
 	r.mu.Unlock()
 	l.Release()
@@ -299,8 +300,18 @@ func (r *Runner) lost(l *sshaccess.Lease) {
 }
 
 type dialed struct {
-	lease *sshaccess.Lease
-	index int
+	lease  *sshaccess.Lease
+	index  int
+	passed []Passed
+}
+
+// passedNode words why a node was given up, in the words of the shared package when it has them.
+func passedNode(node string, err error) Passed {
+	var failure *sshaccess.Error
+	if errors.As(err, &failure) {
+		return Passed{Node: node, Title: failure.Title, Message: failure.Message}
+	}
+	return Passed{Node: node, Title: "No answer", Message: "ceph did not answer on this node."}
 }
 
 // dial acquires the first node that answers, from start on and round the list once. A node that cannot be reached
@@ -308,6 +319,7 @@ type dialed struct {
 func (r *Runner) dial(ctx context.Context, start int) (dialed, error) {
 	nodes := r.acc.Nodes
 	var last error
+	var passed []Passed
 	for i := range nodes {
 		index := (start + i) % len(nodes)
 		lease, err := r.acc.Acquire(ctx, nodes[index].Name)
@@ -316,8 +328,9 @@ func (r *Runner) dial(ctx context.Context, start int) (dialed, error) {
 				return dialed{}, ctx.Err()
 			}
 			last = err
-			r.noteFailure(index, err)
+			r.noteFailure(index, err, passed)
 			if failover(err) {
+				passed = append(passed, passedNode(nodes[index].Name, err))
 				continue
 			}
 			return dialed{}, r.fail(err)
@@ -330,24 +343,25 @@ func (r *Runner) dial(ctx context.Context, start int) (dialed, error) {
 			var mismatch *ClusterMismatchError
 			if errors.As(err, &mismatch) {
 				r.mu.Lock()
-				r.info = Info{Node: nodes[index].Name, State: "failed", Since: r.nowFn(), Mismatch: mismatch}
+				r.info = Info{Node: nodes[index].Name, State: "failed", Since: r.nowFn(), Mismatch: mismatch, Passed: slices.Clone(passed)}
 				r.mu.Unlock()
 				return dialed{}, r.fail(err)
 			}
 			last = err
-			r.noteFailure(index, err)
+			r.noteFailure(index, err, passed)
+			passed = append(passed, passedNode(nodes[index].Name, err))
 			continue
 		}
-		return dialed{lease: lease, index: index}, nil
+		return dialed{lease: lease, index: index, passed: passed}, nil
 	}
 	return dialed{}, r.fail(last)
 }
 
-func (r *Runner) noteFailure(index int, err error) {
+func (r *Runner) noteFailure(index int, err error, passed []Passed) {
 	var failure *sshaccess.Error
 	errors.As(err, &failure)
 	r.mu.Lock()
-	r.info = Info{Node: r.acc.Nodes[index].Name, State: "failed", Since: r.nowFn(), Failure: failure}
+	r.info = Info{Node: r.acc.Nodes[index].Name, State: "failed", Since: r.nowFn(), Failure: failure, Passed: slices.Clone(passed)}
 	r.mu.Unlock()
 }
 
@@ -423,24 +437,55 @@ func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []stri
 		case <-ctx.Done():
 		}
 	}()
+	select {
+	case r.sessions <- struct{}{}:
+		defer func() { <-r.sessions }()
+	case <-ctx.Done():
+		return cephcmd.Output{}, r.ended(ctx, lease, context.Cause(ctx))
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return cephcmd.Output{}, err
 	}
 	out := newSink(hex.EncodeToString(nonce[:]), limits.MaxBytes, limits.MaxStderrBytes)
 	out.onLimit = func() { stop(errTooLarge) }
-	stdin, release := io.Pipe()
-	defer func() { _ = release.Close() }()
-	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:])}, remote...)
-	session, err := sshshell.Start(ctx, lease.Client(), &sshshell.Options{Stdin: stdin, Output: out, Term: "dumb", Command: argv, Rows: 24, Columns: 200})
+	stdin, input := io.Pipe()
+	defer func() { _ = input.Close() }()
+	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
+	// The session does not follow ctx: a command that is cancelled is interrupted first, and the session is closed
+	// when the command has ended on the node or after the grace.
+	sctx, closeSession := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeSession()
+	session, err := sshshell.Start(sctx, lease.Client(), &sshshell.Options{Stdin: stdin, Output: out, Term: "dumb", Command: argv, Rows: 24, Columns: 200})
 	if err != nil {
 		return cephcmd.Output{}, r.ended(ctx, lease, err)
 	}
 	defer func() { _ = session.Close() }()
-	exit, err := session.Wait()
-	if err != nil {
-		return cephcmd.Output{}, r.ended(ctx, lease, err)
+	type result struct {
+		exit sshshell.Exit
+		err  error
 	}
+	done := make(chan result, 1)
+	go func() {
+		exit, err := session.Wait()
+		done <- result{exit, err}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		// ^C on the terminal is the interrupt: the shell of the script gets SIGINT, and ends the command and its group.
+		go func() { _, _ = input.Write([]byte{3}) }()
+		select {
+		case <-done:
+		case <-time.After(interruptGrace):
+		}
+		return cephcmd.Output{}, r.ended(ctx, lease, context.Cause(ctx))
+	}
+	if res.err != nil {
+		return cephcmd.Output{}, r.ended(ctx, lease, res.err)
+	}
+	exit := res.exit
 	if out.exceeded() {
 		return cephcmd.Output{}, cephcmd.ErrOutputTooLarge
 	}
@@ -454,6 +499,15 @@ func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []stri
 	return cephcmd.Output{Stdout: stdout, Stderr: stderr, ExitCode: code}, nil
 }
 
+// SessionLimitError says that the node refused one more session on the connection: sshd allows few at once
+// (MaxSessions), other users of the connection may hold them, and commands that were cancelled end on the node only
+// after a moment.
+type SessionLimitError struct{ Node string }
+
+func (e *SessionLimitError) Error() string {
+	return "node " + e.Node + " refused another SSH session: the limit of sessions per connection (MaxSessions in sshd_config) is reached"
+}
+
 // ended maps the end of a session that did not finish to the error a Runner returns.
 func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) error {
 	switch {
@@ -463,6 +517,8 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 		return transport(ErrClosed)
 	case ctx.Err() != nil:
 		return ctx.Err()
+	case isSessionLimit(err):
+		return transport(&SessionLimitError{Node: r.Info().Node})
 	case errors.Is(err, sshshell.ErrConnectionLost) || errors.Is(err, sshshell.ErrOutcomeUnknown):
 		select {
 		case <-lease.Ended():
@@ -474,4 +530,10 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 		return transport(err)
 	}
 	return transport(err)
+}
+
+// isSessionLimit says whether err is the refusal of a session by sshd: a channel that could not be opened.
+func isSessionLimit(err error) bool {
+	var refused *ssh.OpenChannelError
+	return errors.As(err, &refused) && (refused.Reason == ssh.ResourceShortage || refused.Reason == ssh.ConnectionFailed)
 }

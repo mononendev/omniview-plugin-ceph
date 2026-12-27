@@ -14,6 +14,7 @@ import { levelName, qualified, uncertainWords } from '../model/protection';
 import styles from '../parts/parts.module.css';
 import { sentence } from '../parts/ReasonList';
 import { Banner } from '../parts/Banner';
+import { NotOpen } from '../parts/NotOpen';
 import { Answered, Trust } from '../parts/Shared';
 import { PLUGIN_NAME, TILE } from '../plugin';
 
@@ -284,7 +285,9 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
   const selected = useMemo(() => new Set(targets.filter(({ node }) => (node.osd === undefined ? chosen.buckets.has(node.name) : chosen.osds.has(node.osd.id))).map((target) => target.key)), [targets, chosen]);
 
   let body;
-  if (crush.failure !== undefined && model === undefined) {
+  if (connection.status === 'failed' && model === undefined) {
+    body = <NotOpen connection={connection} openPage={context.openPage} />;
+  } else if (crush.failure !== undefined && model === undefined) {
     body = <EmptyState icon="octagon-x" title={trouble?.kind === 'mismatch' ? 'Nothing is shown' : 'The CRUSH map could not be read'} hint={trouble?.kind === 'mismatch' ? undefined : crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
   } else if (model === undefined) {
     body = <EmptyState icon="loader" title="Reading the CRUSH map" />;
