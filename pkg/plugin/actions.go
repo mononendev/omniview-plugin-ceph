@@ -172,6 +172,8 @@ func (s *session) simulate(ctx context.Context, req analysis.LossRequest) (*anal
 }
 
 type survivalOutput struct {
+	// Data says how current the parts behind the answer are.
+	Data  cluster.Freshness        `json:"data"`
 	FSID  string                   `json:"fsid"`
 	Seq   uint64                   `json:"seq"`
 	Check *analysis.PlacementCheck `json:"check"`
@@ -179,6 +181,7 @@ type survivalOutput struct {
 }
 
 type nextActionsOutput struct {
+	Data    cluster.Freshness `json:"data"`
 	FSID    string            `json:"fsid"`
 	Seq     uint64            `json:"seq"`
 	Actions []analysis.Action `json:"actions"`
@@ -234,9 +237,12 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.Location]()),
 			descriptor(actionPoolPlacement, "Pool placement", "chart-pie",
-				"Shows on which OSDs the copies or chunks of one pool are now, with the number of placement groups on each OSD and how many of them it leads.",
+				"Shows on which OSDs the copies or chunks of one pool are now, with the number of placement groups on each OSD and how many of them it leads. A pool on more than 2,000 OSDs comes in pages: ask again with after set to next_after.",
 				&sdkaction.Schema{
-					Properties:           map[string]sdkaction.SchemaProperty{"pool": {Type: sdkaction.SchemaString, Description: "The name of the pool.", MinLength: new(uint64(1))}},
+					Properties: map[string]sdkaction.SchemaProperty{
+						"pool":  {Type: sdkaction.SchemaString, Description: "The name of the pool.", MinLength: new(uint64(1))},
+						"after": {Type: sdkaction.SchemaInteger, Description: "Give the OSDs with an id above this one: next_after of the previous answer when it was truncated."},
+					},
 					Required:             []string{"pool"},
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.PoolPlacement]()),
@@ -317,6 +323,15 @@ func textParam(params map[string]any, key string, required bool, max int) (strin
 		return "", invalidInput(key, "Is too long or holds a NUL character.")
 	}
 	return s, nil
+}
+
+// optionalInt reads an integer that may be absent (then def).
+func optionalInt(params map[string]any, key string, def int32) (int32, error) {
+	v, present := params[key]
+	if !present {
+		return def, nil
+	}
+	return wholeNumber(v, key)
 }
 
 func intParam(params map[string]any, key string) (int32, error) {
@@ -454,7 +469,7 @@ func answer(v any) (resource.Value, error) {
 	}
 	if len(raw) > maxActionBytes {
 		return resource.Value{}, &resource.ResourceOperationError{
-			Code: "RESOURCE_LIMIT", Title: "Answer too large", Message: "The answer is larger than this action returns. Narrow the question, for example to one pool.",
+			Code: "RESOURCE_LIMIT", Title: "Answer too large", Message: "The answer is larger than the " + strconv.Itoa(maxActionBytes>>10) + " KiB that an action returns.",
 		}
 	}
 	return resource.JSONToValue(raw)
@@ -478,7 +493,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
-		out := survivalOutput{FSID: rep.FSID, Seq: rep.Seq, Check: rep.Check, Pools: []analysis.PoolSurvival{}}
+		out := survivalOutput{FSID: rep.FSID, Data: rep.Survival.Data, Seq: rep.Seq, Check: rep.Check, Pools: []analysis.PoolSurvival{}}
 		if rep.Survival != nil {
 			out.Pools = rep.Survival.Pools
 		}
@@ -497,7 +512,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
-		return answer(nextActionsOutput{FSID: rep.FSID, Seq: rep.Seq, Actions: nonNil(rep.Actions)})
+		return answer(nextActionsOutput{Data: rep.Data, FSID: rep.FSID, Seq: rep.Seq, Actions: nonNil(rep.Actions)})
 	case actionExplainOSD:
 		params, err := parameters(req.Input, "osd")
 		if err != nil {
@@ -564,7 +579,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		}
 		return answer(location)
 	case actionPoolPlacement:
-		params, err := parameters(req.Input, "pool")
+		params, err := parameters(req.Input, "pool", "after")
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -572,11 +587,15 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
+		after, err := optionalInt(params, "after", -1)
+		if err != nil {
+			return resource.Value{}, err
+		}
 		snap, check, err := s.placementCheck(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
-		placed, err := analysis.PlacePool(ctx, snap, check, pool)
+		placed, err := analysis.PlacePool(ctx, snap, check, pool, after)
 		if err != nil {
 			return resource.Value{}, placementError(err)
 		}

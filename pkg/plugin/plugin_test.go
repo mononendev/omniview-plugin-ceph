@@ -38,6 +38,7 @@ func TestPluginThroughTheSDKTransport(t *testing.T) {
 	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
 		t.Fatalf("start: %+v %v", status, err)
 	}
+	h.waitAllRead(t, "lab")
 
 	// The catalog holds every type, the identity of the cluster, and the key that the connection holds.
 	pinned, catalog := h.pinned(ctx, t, "lab")
@@ -99,6 +100,10 @@ func TestPluginThroughTheSDKTransport(t *testing.T) {
 	_, err = h.list(pinned, t, "lab", typePG)
 	if codeOf(err) != "FORBIDDEN" || !strings.Contains(err.Error(), "pg dump pgs_brief") {
 		t.Fatalf("denied part: %v", err)
+	}
+	// The capability names the prefix that cephx matches, not the arguments.
+	if !strings.Contains(err.Error(), `mgr 'allow command \"pg dump\"'`) || strings.Contains(err.Error(), `\"pg dump pgs_brief\"`) {
+		t.Fatalf("denied part asks for %v", err)
 	}
 	if _, err := h.list(pinned, t, "lab", typeMonitor); codeOf(err) != "FORBIDDEN" {
 		t.Fatalf("mons were refused too: %v", err)

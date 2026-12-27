@@ -76,10 +76,49 @@ func skipState(state string) bool {
 	return cephcmd.HasState(state, "unknown") || cephcmd.HasState(state, "stale")
 }
 
+// unreadWords says in words why the OSD map or the PGs part is not current.
+func unreadWords(p cluster.Part, st cluster.Status) string {
+	noun, was, is := "the OSD map", "was", "is"
+	if p == cluster.PartPGs {
+		noun, was, is = "the placement groups", "were", "are"
+	}
+	why := cluster.CauseWords(st.Cause)
+	switch st.State {
+	case cluster.StatePending:
+		if why != "" {
+			return noun + " cannot be read now: " + why
+		}
+		return noun + " " + was + " not read yet"
+	case cluster.StateStale:
+		if why != "" {
+			return noun + " " + is + " not current: " + why
+		}
+		return noun + " " + is + " not current"
+	case cluster.StateDenied:
+		return noun + " may not be read by the cephx user of this connection"
+	case cluster.StateUnsupported:
+		return noun + " cannot be read from this release"
+	}
+	if why != "" {
+		return noun + " could not be read: " + why
+	}
+	return noun + " could not be read"
+}
+
 // CheckPlacement compares the engine's up and acting set of every PG with
 // the cluster's pgs_brief.
 func CheckPlacement(ctx context.Context, snap *cluster.Snapshot) (*PlacementCheck, error) {
 	out := &PlacementCheck{Reliability: Unverified, Diffs: []PGDiff{}, RefusedPools: []RefusedPool{}}
+	// A prediction from data that is not current is never verified.
+	for _, p := range []cluster.Part{cluster.PartOSDMap, cluster.PartPGs} {
+		if st := snap.Part(p); st.State != cluster.StateOK {
+			out.Reason = unreadWords(p, st)
+			if snap.Placement() != nil {
+				out.Epoch = snap.Placement().Key().Epoch
+			}
+			return out, nil
+		}
+	}
 	ps := snap.Placement()
 	if ps == nil {
 		out.Reason = "the placement engine has no maps"

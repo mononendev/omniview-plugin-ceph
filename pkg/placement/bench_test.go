@@ -68,7 +68,7 @@ func BenchmarkDeriveReweight(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		d, err := s.Derive(SetReweight(123, 0.5))
+		d, err := s.Derive(context.Background(), SetReweight(123, 0.5))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -105,7 +105,7 @@ func BenchmarkCompareLarge1000(b *testing.B) {
 	s := large1000(b, Options{Workers: 1})
 	b.ReportAllocs()
 	for b.Loop() {
-		d, _ := s.Derive(MarkOut(123))
+		d, _ := s.Derive(context.Background(), MarkOut(123))
 		if _, err := Compare(context.Background(), s, d, CompareOptions{}); err != nil {
 			b.Fatal(err)
 		}

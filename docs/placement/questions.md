@@ -173,3 +173,20 @@ it only within 5·10⁻⁵ relative.
 **Engine.** `SetPoolSize(pool, size, 0)` applies `N − ⌊N/2⌋` (the option's
 value is not in the dumps); a positive third argument sets `min_size`
 explicitly. Erasure pools are refused.
+
+## Later findings (attack rechecks, behaviour stated by the project owner)
+
+- **Repeated OSD in a raw set (N1).** With several take/emit blocks the same
+  OSD can appear twice in `raw`. The structure check groups the *distinct*
+  OSDs per failure domain, so a repeated OSD is one copy and does not fail
+  the check. Tests: `TestCleanupRepeatedOSDIsOneCopy` and the official
+  `dup` vectors.
+- **One Derive is one epoch (N2).** All changes of one `Derive` call are
+  cleaned once, like one incremental (`ceph osd out 1 2 3`, or the
+  monitor's automatic out of all eligible OSDs in one tick). Commands run one
+  after another are separate epochs: chain one `Derive` per command.
+- **Bucket linked under two parents (N3).** `osd tree` lists it once per
+  parent with identical content; identical repeats are accepted.
+- **Work limits (N4).** `Options.MaxDrawsPerPG` and `MaxDrawsPerCall` bound
+  the CRUSH work (one draw = one straw2 item evaluation) and refuse with
+  `ReasonLimit`; `Derive` takes a context.

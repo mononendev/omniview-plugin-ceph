@@ -78,7 +78,7 @@ func TestConcurrentUse(t *testing.T) {
 					return
 				}
 			}
-			d, err := s.Derive(MarkOut(int32(g)))
+			d, err := s.Derive(context.Background(), MarkOut(int32(g)))
 			if err != nil {
 				errs <- err
 				return
@@ -104,7 +104,7 @@ func TestCompareEqual(t *testing.T) {
 	for _, sc := range []string{"shelves_states", "shelves_overrides", "shelves_args"} {
 		s := loadScenario(t, sc, sc+".osd_dump.json", Options{})
 		s2 := loadScenario(t, sc, sc+".osd_dump.json", Options{})
-		d, err := s.Derive()
+		d, err := s.Derive(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,7 +195,7 @@ func TestMinimalMovement(t *testing.T) {
 	if info, _ := s.OSD(victim); !info.Exists || !info.Up || info.Reweight == 0 {
 		t.Skip("victim not in")
 	}
-	d, err := s.Derive(MarkOut(victim))
+	d, err := s.Derive(context.Background(), MarkOut(victim))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -72,8 +73,10 @@ type Protection struct {
 	AlreadyUnavailable  int      `json:"already_unavailable"`
 	AlreadyNoData       int      `json:"already_no_data"`
 	Doubt
-	Approximate bool   `json:"approximate"`
-	Err         string `json:"error,omitempty"`
+	Approximate bool `json:"approximate"`
+	// ApproximateReason says why.
+	ApproximateReason string `json:"approximate_reason,omitempty"`
+	Err               string `json:"error,omitempty"`
 }
 
 // Doubt says for how many PGs the effect of a loss is not certain. The other
@@ -102,6 +105,31 @@ func doubtOf(pr *placement.Protection) Doubt {
 		d.AvailabilityErr = errReason(pr.AvailabilityErr)
 	}
 	return d
+}
+
+// approximateWhy says why a result may differ from Ceph, "" when it is exact.
+func approximateWhy(ctx context.Context, ps *placement.Snapshot, pr *placement.Protection) (string, error) {
+	if pr.AssumedReweightPGs > 0 {
+		pm, err := ps.MapPool(ctx, pr.Pool)
+		if err != nil {
+			return "", err
+		}
+		return assumedWhy(pm), nil
+	}
+	if !pr.Approximate {
+		return "", nil
+	}
+	if why := ps.Approximations(); len(why) > 0 {
+		return why[0], nil
+	}
+	return "the CRUSH map has weight sets with weights that its dump rounds", nil
+}
+
+// assumedWhy says that placements of a pool depend on OSDs that do not exist.
+func assumedWhy(pm *placement.PoolMapping) string {
+	osds := pm.AssumedReweightOSDs()
+	return fmt.Sprintf("%d placement groups depend on %s, which the OSD map names but the cluster does not have; the reweight is taken as 0",
+		pm.AssumedReweightPGs(), joinIDs(osds))
 }
 
 // verdict is the effect of a loss that takes the data of lost PGs and the
@@ -148,8 +176,9 @@ type PoolSurvival struct {
 
 // SurvivalReport covers every pool.
 type SurvivalReport struct {
-	Check *PlacementCheck `json:"check"`
-	Pools []PoolSurvival  `json:"pools"`
+	Data  cluster.Freshness `json:"data"`
+	Check *PlacementCheck   `json:"check"`
+	Pools []PoolSurvival    `json:"pools"`
 }
 
 // crushGroupings returns "osd", "host" and every other bucket type with at
@@ -181,7 +210,7 @@ func Survival(ctx context.Context, snap *cluster.Snapshot, opts Options) (*Survi
 }
 
 func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *PlacementCheck) (*SurvivalReport, error) {
-	out := &SurvivalReport{Check: check, Pools: []PoolSurvival{}}
+	out := &SurvivalReport{Data: snap.Freshness(placementParts...), Check: check, Pools: []PoolSurvival{}}
 	ps := snap.Placement()
 	if ps == nil {
 		return out, nil
@@ -201,6 +230,13 @@ func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *
 				return nil, ctx.Err()
 			}
 			row.Err = errReason(err)
+			// Every level says so: unknown is never safe.
+			for _, t := range types {
+				row.Protections = append(row.Protections, refused("crush", t, row.Err))
+			}
+			for _, g := range opts.Physical {
+				row.Protections = append(row.Protections, refused("physical", g.Name, row.Err))
+			}
 			out.Pools = append(out.Pools, row)
 			continue
 		}
@@ -223,6 +259,11 @@ func survival(ctx context.Context, snap *cluster.Snapshot, opts Options, check *
 	return out, nil
 }
 
+// refused is a level that the engine cannot compute: uncertain, never safe.
+func refused(kind, name, why string) Protection {
+	return Protection{Kind: kind, Name: name, Examples: []string{}, Spread: []SpreadCount{}, Verdict: Uncertain, Err: why}
+}
+
 // protection runs Protects; engine refusals become Err, context errors are
 // returned.
 func protection(ctx context.Context, ps *placement.Snapshot, pool int64, kind, name string, g placement.Grouping, opts placement.ProtectOptions) (Protection, error) {
@@ -232,8 +273,7 @@ func protection(ctx context.Context, ps *placement.Snapshot, pool int64, kind, n
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
-		out.Err = errReason(err)
-		return out, nil
+		return refused(kind, name, errReason(err)), nil
 	}
 	out.Groups = len(pr.Groups)
 	out.MinDistinctGroups = pr.MinDistinctGroups
@@ -242,7 +282,11 @@ func protection(ctx context.Context, ps *placement.Snapshot, pool int64, kind, n
 		out.Spread = append(out.Spread, SpreadCount{Groups: n, PGs: pr.DistinctGroups[n]})
 	}
 	out.AlreadyUnavailable, out.AlreadyNoData = len(pr.AlreadyUnavailable), len(pr.AlreadyNoCopyReachable)
-	out.Doubt, out.Approximate = doubtOf(pr), pr.Approximate || pr.AssumedReweightPGs > 0
+	out.Doubt = doubtOf(pr)
+	if out.ApproximateReason, err = approximateWhy(ctx, ps, pr); err != nil {
+		return out, err
+	}
+	out.Approximate = out.ApproximateReason != ""
 	var worst *placement.GroupImpact
 	for i := range pr.Groups {
 		g := &pr.Groups[i]

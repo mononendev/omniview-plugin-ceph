@@ -15,10 +15,11 @@ jobs:
   publish:
     runs-on: [homelab]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Check marketplace URL
         env:
@@ -36,17 +37,17 @@ jobs:
           kind: plugin
           channels-url: ${{ vars.OMNIVIEW_API_URL }}/v1/plugins/ceph/channels
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         if: steps.channel.outputs.enabled == 'true'
         with:
           go-version-file: go.mod
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         if: steps.channel.outputs.enabled == 'true'
         with:
           version: 12.14.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.channel.outputs.enabled == 'true'
         with:
           node-version: "26.13.0"

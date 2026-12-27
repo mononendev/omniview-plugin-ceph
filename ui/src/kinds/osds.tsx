@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 
 import type { DetailListRow, DetailTableSection } from '@omniviewdev/runtime/ui/pages/v1';
 
-import { counted, formatBytes, formatPercent, PART_LABEL, partName, type OSDBody, type OSDExplanation, type Ratios } from '../ceph';
+import { counted, formatBytes, formatPercent, PART_LABEL, partName, type OSDBody, type ClusterBody, type OSDExplanation, type Ratios } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
@@ -85,7 +85,7 @@ function configSection(explanation: OSDExplanation): KindDetail['sections'] {
 }
 
 /** The page of one OSD: its record, and what the backend explains of it once that is there. */
-export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>): KindDetail {
+export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster: ClusterBody | undefined): KindDetail {
   const state = osdState(osd);
   const explanation = answer.data;
   const waiting: DetailListRow =
@@ -132,7 +132,7 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>): KindDet
         : [{ kind: 'table', id: 'pools', title: 'Pools on this OSD', count: explanation.pools.length, columns: poolColumns, rows: explanation.pools, getRowKey: (pool: PoolShare) => String(pool.pool) } satisfies DetailTableSection<PoolShare>]),
     ],
     tabs: {
-      explain: { kind: 'custom', content: <OSDExplain name={osd.name} answer={answer} /> },
+      explain: { kind: 'custom', content: <OSDExplain name={osd.name} answer={answer} cluster={cluster} /> },
       config: { kind: 'overview', sections: explanation === undefined ? [{ kind: 'list', id: 'config', title: 'Stored configuration', rows: [waiting] }] : configSection(explanation) },
     },
   };
@@ -140,12 +140,13 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>): KindDet
 
 function useOSDDetail(connection: CephConnection, body: OSDBody | undefined): KindDetail | undefined {
   const answer = useAnswer<OSDExplanation>(connection, ACTIONS.explainOSD, body === undefined ? undefined : { osd: body.id });
+  const { cluster } = useCluster(connection.plugin, connection.connection);
   const { data, state, code, message, retry } = answer;
-  return useMemo(() => (body === undefined ? undefined : osdDetail(body, { data, state, code, message, retry })), [body, data, state, code, message, retry]);
+  return useMemo(() => (body === undefined ? undefined : osdDetail(body, { data, state, code, message, retry }, cluster)), [body, data, state, code, message, retry, cluster]);
 }
 
 export const OSDS: KindDefinition<OSDBody, OSDMore> = {
-  type: OSD_TYPE, part: 'osdmap', listPage: 'list-osd', detailPage: OSD_PAGE, nouns: { one: 'OSD', other: 'OSDs' }, icon: 'hard-drive', identity: 'id', name: (osd) => osd.name,
+  type: OSD_TYPE, listPage: 'list-osd', detailPage: OSD_PAGE, nouns: { one: 'OSD', other: 'OSDs' }, icon: 'hard-drive', identity: 'id', name: (osd) => osd.name,
   columns, defaultSort: { column: 'state', direction: 'ascending' },
   quickFilters: {
     label: 'OSDs',

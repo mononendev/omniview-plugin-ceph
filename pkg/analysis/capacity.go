@@ -43,8 +43,9 @@ type PoolCapacity struct {
 
 // CapacityReport covers every pool.
 type CapacityReport struct {
-	Check *PlacementCheck `json:"check"`
-	Pools []PoolCapacity  `json:"pools"`
+	Data  cluster.Freshness `json:"data"`
+	Check *PlacementCheck   `json:"check"`
+	Pools []PoolCapacity    `json:"pools"`
 	// Missing says why nothing could be computed.
 	Missing string `json:"missing,omitempty"`
 }
@@ -130,7 +131,7 @@ func usable(sh map[int32]float64, room map[int32]float64, rate float64) (uint64,
 }
 
 func capacity(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck) (*CapacityReport, error) {
-	out := &CapacityReport{Check: check, Pools: []PoolCapacity{}}
+	out := &CapacityReport{Data: snap.Freshness(capacityParts...), Check: check, Pools: []PoolCapacity{}}
 	ps := snap.Placement()
 	switch {
 	case ps == nil:

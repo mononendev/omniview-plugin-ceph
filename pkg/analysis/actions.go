@@ -8,8 +8,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
 )
 
 // Action is a next step for an administrator. Commands are text to show;
@@ -91,6 +93,26 @@ func osdsIn(texts ...string) []int32 {
 	return out
 }
 
+// shellSafe are the characters a word of a command to copy may hold
+// unquoted.
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_.:/=@%+,-]+$`)
+
+// shellWord quotes a name from the cluster for a POSIX shell: as it is when
+// it holds only safe characters, otherwise in single quotes (a quote inside
+// becomes '\”). A name with a control or format character gets no command
+// (ok false): a terminal may show it as something else than it is.
+func shellWord(s string) (string, bool) {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return "", false
+		}
+	}
+	if shellSafe.MatchString(s) && !strings.HasPrefix(s, "-") {
+		return s, true
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'", true
+}
+
 // unsetFlags are cluster flags an administrator usually clears after
 // maintenance.
 var unsetFlags = []string{"noout", "noin", "nodown", "noup", "norebalance", "nobackfill", "norecover", "noscrub",
@@ -165,6 +187,9 @@ func explainCheck(snap *cluster.Snapshot, rep *Report, osds map[int32]*cluster.O
 			}
 		}
 		a.Reason = fmt.Sprintf("%d OSDs are down; their placement groups run with fewer copies until the OSDs return or are marked out and data is rebuilt elsewhere", len(down))
+		if !snap.Part(cluster.PartOSDMap).HasData() { // the health check names them; the OSD map that would was not read
+			a.Reason = "OSDs are down; their placement groups run with fewer copies until the OSDs return or are marked out and data is rebuilt elsewhere"
+		}
 		for _, o := range down {
 			x := osds[o]
 			e := osdName(o)
@@ -226,7 +251,7 @@ func explainCheck(snap *cluster.Snapshot, rep *Report, osds map[int32]*cluster.O
 				b.subject("pool:" + p.Name)
 			}
 		}
-		a.Commands = append(a.Commands, "ceph df detail", "ceph osd pool get-quota <pool>")
+		a.Commands = append(a.Commands, "ceph df detail", "ceph osd pool get-quota POOL")
 	case "PG_AVAILABILITY", "PG_DEGRADED", "PG_RECOVERY_FULL", "PG_BACKFILL_FULL", "OBJECT_MISPLACED", "OBJECT_UNFOUND":
 		switch c.Code {
 		case "PG_AVAILABILITY":
@@ -267,7 +292,7 @@ func explainCheck(snap *cluster.Snapshot, rep *Report, osds map[int32]*cluster.O
 		}
 		a.Commands = append(a.Commands, "ceph pg dump_stuck", "ceph pg ls undersized degraded")
 		if c.Code == "OBJECT_UNFOUND" {
-			a.Commands = append(a.Commands, "ceph health detail", "ceph pg <pgid> list_unfound")
+			a.Commands = append(a.Commands, "ceph health detail", "ceph pg PGID list_unfound")
 		}
 	case "OSDMAP_FLAGS", "OSD_FLAGS":
 		a.Reason = "cluster flags change how Ceph reacts to failures; clear them when maintenance is over"
@@ -313,7 +338,7 @@ func explainCheck(snap *cluster.Snapshot, rep *Report, osds map[int32]*cluster.O
 				b.subject(cr.Entity)
 			}
 		}
-		a.Commands = append(a.Commands, "ceph crash ls-new", "ceph crash info <id>", "ceph crash archive <id>")
+		a.Commands = append(a.Commands, "ceph crash ls-new", "ceph crash info CRASH_ID", "ceph crash archive CRASH_ID")
 	case "OSD_SCRUB_ERRORS", "PG_DAMAGED":
 		a.Reason = "scrub found inconsistent objects; inspect before repairing, a repair copies from the primary"
 		if rep != nil && rep.PGs != nil {
@@ -337,13 +362,15 @@ func explainCheck(snap *cluster.Snapshot, rep *Report, osds map[int32]*cluster.O
 				b.evidence(f + " is set")
 			}
 		}
-		a.Commands = append(a.Commands, "ceph pg dump pgs | sort -k 22 | head", "ceph pg deep-scrub <pgid>")
+		a.Commands = append(a.Commands, "ceph pg dump pgs | sort -k 22 | head", "ceph pg deep-scrub PGID")
 	case "POOL_APP_NOT_ENABLED":
-		a.Reason = "a pool has no application tag; clients may be refused by some tools"
+		a.Reason = "a pool has no application tag; clients may be refused by some tools. APPLICATION is rbd, cephfs or rgw"
 		for _, p := range snap.Pools {
 			if len(p.Applications) == 0 {
 				b.subject("pool:" + p.Name)
-				a.Commands = append(a.Commands, "ceph osd pool application enable "+p.Name+" <rbd|cephfs|rgw>")
+				if name, ok := shellWord(p.Name); ok {
+					a.Commands = append(a.Commands, "ceph osd pool application enable "+name+" APPLICATION")
+				}
 			}
 		}
 	case "POOL_TOO_FEW_PGS", "POOL_TOO_MANY_PGS", "MANY_OBJECTS_PER_PG":
@@ -381,7 +408,7 @@ func analysisActions(snap *cluster.Snapshot, rep *Report) []Action {
 	if rep.Check != nil && rep.Check.Reliability == Unreliable {
 		a := Action{ID: "PLACEMENT_MISMATCH", Severity: "info", Title: "Placement predictions are unreliable",
 			Reason:   rep.Check.Reason + "; survival and capacity predictions are marked unreliable",
-			Evidence: []string{}, Commands: []string{"ceph pg map <pgid>"}, Subjects: []string{}}
+			Evidence: []string{}, Commands: []string{"ceph pg map PGID"}, Subjects: []string{}}
 		b := actionBuilder{&a}
 		for _, d := range rep.Check.Diffs {
 			b.evidence(fmt.Sprintf("%s %s: engine %v, cluster %v", d.PG, d.Set, d.Engine, d.Cluster))
@@ -389,7 +416,51 @@ func analysisActions(snap *cluster.Snapshot, rep *Report) []Action {
 		}
 		out = append(out, a)
 	}
+	if len(rep.leftovers) > 0 {
+		out = append(out, leftoverAction(rep.leftovers))
+	}
 	return append(out, hostLossActions(snap, rep)...)
+}
+
+// leftoverAction names the exceptions (upmap) of the OSD map for OSDs that do
+// not exist, those that change a placement first.
+func leftoverAction(all []placement.LeftoverUpmap) Action {
+	a := Action{ID: "UPMAP_LEFTOVER", Severity: "info", Title: fmt.Sprintf("%d exceptions of the OSD map name OSDs that do not exist", len(all)),
+		Reason: "the OSD map keeps exceptions (upmap) for OSDs that were removed. One without effect changes nothing now, " +
+			"but it can take effect when an OSD with the same id is created",
+		Evidence: []string{}, Subjects: []string{}, Commands: []string{"ceph osd dump | grep upmap"}}
+	if len(all) == 1 {
+		a.Title = "1 exception of the OSD map names an OSD that does not exist"
+	}
+	remove := map[string]string{"pg_upmap": "rm-pg-upmap", "pg_upmap_items": "rm-pg-upmap-items", "pg_upmap_primaries": "rm-pg-upmap-primary"}
+	sorted := slices.Clone(all)
+	slices.SortStableFunc(sorted, func(x, y placement.LeftoverUpmap) int {
+		rank := func(l placement.LeftoverUpmap) int {
+			switch {
+			case l.HasEffect:
+				return 0
+			case l.AssumedReweight:
+				return 1
+			}
+			return 2
+		}
+		return cmp.Compare(rank(x), rank(y))
+	})
+	b := actionBuilder{&a}
+	for _, l := range sorted {
+		effect := "has no effect, left over"
+		switch {
+		case l.HasEffect:
+			effect = "changes where the placement group is"
+		case l.AssumedReweight:
+			effect = "has no effect as far as computed; the cluster does not confirm it"
+		case len(a.Commands) == 1:
+			a.Commands = append(a.Commands, "ceph osd "+remove[l.Table]+" "+l.PG.String()+"   # removes an entry that has no effect now")
+		}
+		b.evidence(fmt.Sprintf("%s of %s names %s: %s", l.Table, l.PG, joinIDs(l.OSDs), effect))
+		b.subject("pg:" + l.PG.String())
+	}
+	return a
 }
 
 // lossPool is one pool of a host-loss action.
@@ -561,8 +632,11 @@ func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 			title = fmt.Sprintf("Pool %s loses data if the disks of host %s are lost", names[0], g.host)
 		}
 		a := Action{ID: "HOST_SINGLE_POINT:" + rule + ":" + g.host, Severity: "warning", Title: title, Reason: reason.String(),
-			Evidence: []string{}, Subjects: []string{}, Commands: []string{"ceph osd crush rule dump " + rule, "ceph osd tree"},
+			Evidence: []string{}, Subjects: []string{}, Commands: []string{"ceph osd tree"},
 			effect: effect(g.pools)}
+		if word, ok := shellWord(rule); ok {
+			a.Commands = []string{"ceph osd crush rule dump " + word, "ceph osd tree"}
+		}
 		b := actionBuilder{&a}
 		b.subject("host:" + g.host)
 		for _, p := range g.pools {

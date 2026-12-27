@@ -2,16 +2,18 @@ import { Button, CellView, Chip, DataTable, EmptyState, Link, Meter, Notice, Pag
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { counted, formatBytes, formatCount, formatPercent, pluralOf, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
+import { counted, formatBytes, formatCount, formatPercent, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useCrush } from '../data/useCrush';
 import { ACTIONS, SIMULATE_PAGE } from '../ids';
 import { osdLink, pgLink, poolLink } from '../links';
 import { LEVEL_WORDS, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
-import { chosenOf, headline, isLossMode, poolVerdict, type Chosen } from '../model/loss';
+import { chosenOf, headline, isLossMode, leftIn, poolVerdict, type Chosen } from '../model/loss';
 import { levelName, qualified, uncertainWords } from '../model/protection';
 import styles from '../parts/parts.module.css';
+import { sentence } from '../parts/ReasonList';
+import { Banner } from '../parts/Banner';
 import { Answered, Trust } from '../parts/Shared';
 import { PLUGIN_NAME, TILE } from '../plugin';
 
@@ -22,7 +24,7 @@ const MAX_OSDS = 1000;
 
 const MODES: Readonly<Record<LossMode, string>> = {
   outage: 'The OSDs go away and return with their data before Ceph marks them out (after 10 minutes, unless mon_osd_down_out_interval says otherwise): a restart, a cable, a power cut. No data is lost.',
-  permanent: 'The disks are lost. Ceph marks the OSDs out and rebuilds their data on the others. A server that fails is not this: its disks can still be good, in the server or in a shelf that another host can reach.',
+  permanent: 'The disks are lost. Once the OSDs are marked out, Ceph rebuilds their data on the others. A server that fails is not this: its disks can still be good, in the server or in a shelf that another host can reach.',
 };
 
 /** An estimated size. */
@@ -46,7 +48,7 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
     },
   },
   {
-    id: 'used', header: 'Used', fit: 'fixed', width: 88, align: 'end',
+    id: 'used', header: 'Used', fit: 'fixed', width: 104, align: 'end',
     cell: ({ node }) => {
       const percent = usedPercent(node);
       return percent === undefined ? noUseWord(node) : formatPercent(percent);
@@ -58,7 +60,9 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
 /** Why a result is not there or not certain. */
 function tipOf(pool: PoolLoss): { readonly tip?: string } {
   if (pool.error !== undefined) return { tip: pool.error };
-  return pool.uncertain > 0 || pool.availability_error !== undefined ? { tip: `${uncertainWords(pool)}.` } : {};
+  const bare = pool.uncertain_all_lost === 0 ? '' : ` ${counted(pool.uncertain_all_lost, 'of them loses', 'of them lose')} every OSD that serves it.`;
+  if (pool.uncertain > 0 || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}` };
+  return pool.approximate_reason === undefined ? {} : { tip: `Approximate: ${pool.approximate_reason}.` };
 }
 
 function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean): ReadonlyArray<DataTableColumn<PoolLoss>> {
@@ -73,21 +77,23 @@ function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean): Rea
     number('stop', 'I/O stops', 72, (pool) => pool.pgs_lose_availability),
     ...(mode === 'permanent' ? [number('lost', 'Data lost', 72, (pool) => pool.pgs_lose_data)] : []),
     ...(uncertain ? [number('uncertain', 'Uncertain', 72, (pool) => pool.uncertain)] : []),
-    {
-      id: 'examples', header: 'Examples', fit: 'flex',
-      cell: (pool) => (pool.examples.length === 0 ? <CellView cell={{ kind: 'none', reason: 'No placement group is hit' }} /> : <span className={styles.examples}>{pool.examples.slice(0, 2).map((id) => <Link key={id} to={pgLink(id)}>{id}</Link>)}</span>),
-      text: (pool) => pool.examples.slice(0, 2).join('   '),
-    },
+    // Beside the doubt there is no room for them.
+    ...(uncertain && !verified ? [] : [{
+      id: 'examples', header: 'Examples', fit: 'flex' as const,
+      cell: (pool: PoolLoss) => (pool.examples.length === 0 ? <CellView cell={{ kind: 'none', reason: 'No placement group is hit' }} /> : <span className={styles.examples}>{pool.examples.slice(0, 2).map((id) => <Link key={id} to={pgLink(id)}>{id}</Link>)}</span>),
+      text: (pool: PoolLoss) => pool.examples.slice(0, 2).join('   '),
+    }]),
   ];
 }
 
 const recoveryColumns = (approximate: boolean): ReadonlyArray<DataTableColumn<PoolLoss>> => [
   { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
   {
-    id: 'recovers', header: 'Recovers', fit: 'fixed', width: 196,
+    id: 'recovers', header: 'Recovers', fit: 'fixed', width: 212,
     cell: (pool) => {
       const { recovery } = pool;
       if (recovery === undefined) return <CellView cell={{ kind: 'none', reason: pool.error ?? 'Not computed' }} />;
+      if (pool.uncertain_all_lost > 0) return <CellView cell={{ kind: 'status', label: 'Not certain, data can be lost', role: 'attention', ...tipOf(pool) }} />;
       if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
       if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio` }} />;
       if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;
@@ -122,10 +128,36 @@ function fillColumns(ratios: Ratios | undefined): ReadonlyArray<DataTableColumn<
   ];
 }
 
-function Result({ report, ratios }: { readonly report: LossReport; readonly ratios: Ratios | undefined }) {
+/** Whether the recovery that is shown starts at all: Ceph rebuilds what an OSD held only once the OSD is out. */
+function MarkOut({ report }: { readonly report: LossReport }) {
+  if (report.recovery === undefined || report.recovery.mark_out.in === 0) return null;
+  const { in: count, automatic, reasons, assumed } = report.recovery.mark_out;
+  const left = leftIn(report);
+  if (left === 0) return <Status role="info">{`Ceph marks these OSDs out by itself${assumed.length === 0 ? '' : ', if its options have their default values'}, and then rebuilds`}</Status>;
+  return (
+    <div>
+      <Notice tone="warning" title={automatic === 0 ? 'Ceph does not start this recovery by itself' : 'Ceph starts only a part of this recovery by itself'}>
+        {`It marks ${automatic === 0 ? 'none' : `only ${formatCount(automatic)}`} of the ${counted(count, 'lost OSD')} out. Nothing of ${automatic === 0 ? 'them' : `the other ${formatCount(left)}`} is rebuilt until someone runs “ceph osd out”. The numbers here are those after that.`}
+      </Notice>
+      {reasons.length + assumed.length === 0 ? null : (
+        <ul className={styles.evidence} aria-label="Why Ceph marks the OSDs out or not">
+          {reasons.map((reason) => (
+            <li key={reason}>{sentence(reason)}</li>
+          ))}
+          {assumed.map((option) => (
+            <li key={option}>{`Assumed: ${option}`}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function Result({ report, cluster }: { readonly report: LossReport; readonly cluster: ClusterBody | undefined }) {
+  const ratios = cluster?.ratios;
   const top = headline(report);
   const { recovery } = report;
-  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.pgs_lose_availability - a.pgs_lose_availability || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
+  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.pgs_lose_availability - a.pgs_lose_availability || b.uncertain_all_lost - a.uncertain_all_lost || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
   const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified'), [report.mode, report.pools, report.check.reliability]);
   const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true), [recovery?.approximate]);
   const fills = useMemo(() => fillColumns(ratios), [ratios]);
@@ -141,15 +173,16 @@ function Result({ report, ratios }: { readonly report: LossReport; readonly rati
   return (
     <>
       <Notice tone={top.tone} title={top.title} live="status">{top.text}</Notice>
-      <Trust check={report.check} />
+      <Trust check={report.check} data={report.data} cluster={cluster} />
       <SectionCard title="Each pool at once" count={report.pools.length} meta={`${counted(report.osds, 'OSD')} away${report.already_down === 0 ? '' : `, ${report.already_down} already down`}`}>
         <DataTable label="Effect on each pool" rows={hit} getRowKey={(pool) => String(pool.pool)} columns={columns} maxHeight={360} />
       </SectionCard>
       {recovery === undefined ? (
-        <Notice tone="info">If the OSDs stay away for longer, Ceph marks them out and rebuilds their data. Choose “Lost for good” to see what moves then.</Notice>
+        <Notice tone="info">If the OSDs stay away for longer, Ceph can mark them out and rebuild their data. Choose “Lost for good” to see if it does, and what moves then.</Notice>
       ) : (
         <SectionCard title="After recovery" meta="Estimated: every placement group of a pool counts with the same size" pad>
           <div className={styles.pane}>
+            <MarkOut report={report} />
             <StatStrip label="After recovery" items={items} />
             {recovery.missing === undefined ? null : <Notice tone="warning">{`The use of the OSDs after recovery is not known: ${recovery.missing}.`}</Notice>}
             <DataTable label="Recovery of each pool" rows={hit} getRowKey={(pool) => String(pool.pool)} columns={rebuilt} maxHeight={360} />
@@ -211,7 +244,7 @@ function useChosen(params: Readonly<Record<string, string>>, setParams: CustomPa
 function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, setParams } = context;
   const { params } = route;
-  const { cluster, connection } = useCluster(plugin, route.connection);
+  const { cluster, connection, trouble } = useCluster(plugin, route.connection);
   const crush = useCrush(connection);
   const { model } = crush;
   const mode: LossMode = isLossMode(params.mode) ? params.mode : 'outage';
@@ -252,7 +285,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
 
   let body;
   if (crush.failure !== undefined && model === undefined) {
-    body = <EmptyState icon="octagon-x" title="The CRUSH map could not be read" hint={crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
+    body = <EmptyState icon="octagon-x" title={trouble?.kind === 'mismatch' ? 'Nothing is shown' : 'The CRUSH map could not be read'} hint={trouble?.kind === 'mismatch' ? undefined : crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
   } else if (model === undefined) {
     body = <EmptyState icon="loader" title="Reading the CRUSH map" />;
   } else {
@@ -302,8 +335,8 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
           {none ? (
             <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
           ) : (
-            <Answered answer={answer} what="The result" notFound="What is chosen does not exist any more.">
-              {(report) => <Result report={report} ratios={cluster?.ratios} />}
+            <Answered answer={answer} cluster={cluster} aged={false} what="The result" notFound="What is chosen does not exist any more.">
+              {(report) => <Result report={report} cluster={cluster} />}
             </Answered>
           )}
         </div>
@@ -313,7 +346,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
 
   return (
     <ViewFrame label="Failure simulator content" fill header={<PageHeader title={TITLE} subtitle={connection.name ?? PLUGIN_NAME} tile={{ icon: 'flask-conical', tone: TILE.tone }} facts={[{ text: 'A calculation: nothing is changed' }]} />}>
-      <div className={styles.container}>{body}</div>
+      <div className={trouble === undefined ? styles.container : `${styles.container} ${styles.bannered}`}><Banner trouble={trouble} />{body}</div>
     </ViewFrame>
   );
 }

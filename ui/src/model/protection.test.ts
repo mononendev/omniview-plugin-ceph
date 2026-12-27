@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 
 import type { LossReport } from '../ceph';
-import { chosenOf, headline, poolVerdict } from './loss';
+import { chosenOf, headline, leftIn, poolVerdict } from './loss';
 import { lossWords, poolWarnings, protectionSummary } from './protection';
 import { level, loss, pool, survival } from './testing';
 
@@ -26,7 +26,7 @@ test('a good result that is not sure is never healthy and says why', () => {
   expect(protectionSummary(survival([level('osd', vague), hostLost]))).toMatchObject({ label: 'Not certain', role: 'attention' });
   expect(poolWarnings(pool(), survival([level('osd', vague)]), osdRule, undefined)[0]).toMatchObject({ code: 'uncertain', reason: '3 placement groups are not known to be complete (state active+degraded), so what they survive is not certain.' });
   expect(lossWords(level('host', { approximate: true }), 'verified')).toEqual({ label: 'I/O continues (approximate)', role: 'info' });
-  expect(lossWords(level('host', { error: 'no answer', verdict: '' }), 'verified')).toEqual({ label: 'Unknown', role: 'info' });
+  expect(lossWords(level('host', { error: 'no answer', verdict: 'uncertain' }), 'verified')).toEqual({ label: 'Unknown', role: 'info' });
   expect(poolVerdict(loss({ verdict: 'uncertain', uncertain: 1 }), 'outage').role).toBe('info');
   expect(lossWords(level('rack', { ...vague, verdict: 'io_stops' }), 'verified').label).not.toContain('safe');
   // Doubt does not make a bad result milder.
@@ -51,13 +51,32 @@ test('the headline of a simulation is good only when every pool is sure', () => 
   expect(headline(report({})).tone).toBe('success');
   expect(headline(report({ pools: [loss(), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] })).tone).toBe('info');
   expect(headline(report({ pools: [loss(), loss({ name: 'x', reliability: 'unverified' })] })).tone).toBe('info');
-  expect(headline(report({ pools: [loss(), loss({ name: 'x', error: 'refused', verdict: '' })] })).tone).toBe('info');
+  expect(headline(report({ pools: [loss(), loss({ name: 'x', error: 'refused', verdict: 'uncertain' })] })).tone).toBe('info');
   expect(headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] }))).toMatchObject({ tone: 'warning', title: 'I/O stops in 1 pool' });
   expect(headline(report({ pools: [loss({ verdict: 'uncertain', uncertain: 32 })] }))).toMatchObject({ tone: 'warning', title: 'It is not known what happens' });
   const both = headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 }), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] }));
   expect(both.text).not.toContain('No data is lost');
   expect(both.text).toContain('It can be worse: x has');
   expect(headline(report({ pools: [loss({ verdict: 'data_lost', pgs_lose_data: 1 }), loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] })).tone).toBe('error');
+});
+
+test('placement groups that lose every OSD that serves them are counted, though they are not certain', () => {
+  const bare = loss({ name: 'x', verdict: 'uncertain', uncertain: 9, uncertain_all_lost: 4 });
+  expect(headline(report({ pools: [loss(), bare] }))).toMatchObject({ tone: 'warning', title: '4 placement groups lose every OSD that serves them', text: expect.stringContaining('their data is lost') });
+  expect(headline(report({ mode: 'outage', pools: [bare] })).text).toContain('I/O to them can stop until the OSDs are back');
+  expect(headline(report({ pools: [loss({ verdict: 'data_lost', pgs_lose_data: 1 }), bare] })).text).toContain('4 more placement groups that are not known to be complete lose every OSD that serves them');
+  expect(poolVerdict(bare, 'permanent')).toEqual({ label: 'Data can be lost', role: 'attention' });
+  expect(poolVerdict(bare, 'outage').label).toBe('I/O can stop');
+  // A pool that the engine refuses is told by that, not as uncertain.
+  expect(poolVerdict(loss({ verdict: 'uncertain', error: 'refused' }), 'outage').label).toBe('Not computed');
+});
+
+test('a recovery that Ceph does not start is not promised', () => {
+  const recovery = (automatic: number) => ({ mark_out: { in: 6, automatic, reasons: [], assumed: [] } }) as unknown as LossReport['recovery'];
+  const stopped = [loss({ verdict: 'io_stops', pgs_lose_availability: 3 })];
+  expect(leftIn(report({ recovery: recovery(2) }))).toBe(4);
+  expect(headline(report({ pools: stopped, recovery: recovery(0) })).text).toContain('which does not start by itself');
+  expect(headline(report({ pools: stopped, recovery: recovery(6) })).text).not.toContain('by itself');
 });
 
 test('a choice is read from the address and what names nothing is left out', () => {

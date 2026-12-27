@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -130,9 +131,12 @@ type counts struct {
 }
 
 type clusterBody struct {
-	FSID           string               `json:"fsid"`
+	FSID string `json:"fsid"`
+	// Time is the time of the snapshot.
+	Time           time.Time            `json:"time"`
 	Release        cluster.ReleaseInfo  `json:"release"`
 	Connection     cluster.Connection   `json:"connection"`
+	Manager        cluster.Manager      `json:"manager"`
 	Flags          []string             `json:"flags"`
 	Ratios         *cluster.Ratios      `json:"ratios,omitempty"`
 	Health         *cluster.Health      `json:"health,omitempty"`
@@ -159,7 +163,7 @@ func hasData(s *cluster.Snapshot, p cluster.Part) bool { return s.Parts[p].HasDa
 
 func buildCluster(s *cluster.Snapshot) ([]entry, error) {
 	body := clusterBody{
-		FSID: s.FSID, Release: s.Release, Connection: s.Conn, Flags: nonNil(s.Flags), Ratios: s.Ratios, Health: s.Health,
+		FSID: s.FSID, Time: s.Time, Release: s.Release, Connection: s.Conn, Manager: s.Manager, Flags: nonNil(s.Flags), Ratios: s.Ratios, Health: s.Health,
 		Capacity: s.Capacity, IO: s.IO, Recovery: s.Recovery, PGStates: nonNil(s.PGStates), Balancer: s.Balancer,
 		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Keys: clusterKeys{FSID: s.FSID},
 	}
@@ -421,6 +425,15 @@ type pgBody struct {
 	Clean bool `json:"clean"`
 	Refs  refs `json:"refs"`
 	observedBody
+}
+
+// cutPGs says that the problem-PG list of the snapshot holds only the first of them.
+func cutPGs(s *cluster.Snapshot) (int, string, bool) {
+	if !s.ProblemPGsTruncated {
+		return 0, "", false
+	}
+	return s.ProblemPGsTotal, fmt.Sprintf("the list holds the first %d of the %d placement groups that are not active+clean",
+		len(s.ProblemPGs), s.ProblemPGsTotal), true
 }
 
 func pgEntry(pg cluster.PG, notes []partNote) (entry, error) {

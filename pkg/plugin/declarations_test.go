@@ -64,6 +64,7 @@ func TestBodiesFollowTheirSchemas(t *testing.T) {
 	if _, err := h.client.StartConnection(ctx, "lab"); err != nil {
 		t.Fatal(err)
 	}
+	h.waitAllRead(t, "lab")
 	s, _ := h.sessionOf(t, "lab")
 	snap, _ := s.current()
 	for _, k := range kinds {

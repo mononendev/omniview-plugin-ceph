@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -587,10 +588,16 @@ func ParseOSDTree(data []byte) (*OSDTree, error) {
 				if n.Name == nil || n.TypeID == nil {
 					return &DecodeError{Doc: docTree, Path: p, Msg: "name and type_id are required for buckets"}
 				}
-				if _, dup := t.buckets[*n.ID]; dup {
-					return &DecodeError{Doc: docTree, Path: p, Msg: fmt.Sprintf("bucket %d listed twice", *n.ID)}
+				nb := treeBucket{name: *n.Name, typeID: *n.TypeID, children: append([]int32{}, n.Children...)}
+				if old, dup := t.buckets[*n.ID]; dup {
+					// A bucket linked under several parents is listed once per
+					// parent with identical content.
+					if old.name != nb.name || old.typeID != nb.typeID || !sameMembers(old.children, nb.children) {
+						return &DecodeError{Doc: docTree, Path: p, Msg: fmt.Sprintf("bucket %d listed twice with different content", *n.ID)}
+					}
+					continue
 				}
-				t.buckets[*n.ID] = treeBucket{name: *n.Name, typeID: *n.TypeID, children: append([]int32{}, n.Children...)}
+				t.buckets[*n.ID] = nb
 				continue
 			}
 			if n.Exists == nil || n.Status == nil || n.Reweight == nil || n.PrimaryAffinity == nil {
@@ -627,4 +634,15 @@ func ParseOSDTree(data []byte) (*OSDTree, error) {
 		}
 	}
 	return t, nil
+}
+
+// sameMembers compares two member lists as multisets.
+func sameMembers(a, b []int32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
 }

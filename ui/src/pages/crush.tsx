@@ -2,7 +2,7 @@ import { Button, EmptyState, Link, Notice, PageHeader, SearchField, SectionCard,
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { counted, formatBytes, formatPercent, type Location, type PoolBody, type PoolPlacement, type Ratios, type RuleBody, type Survival } from '../ceph';
+import { counted, formatBytes, formatPercent, type Location, type PoolBody, type PoolPlacement, type Ratios, type ClusterBody, type RuleBody, type Survival } from '../ceph';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useCrush } from '../data/useCrush';
@@ -11,7 +11,8 @@ import { ACTIONS, CRUSH_PAGE, POOL_TYPE } from '../ids';
 import { osdLink, poolLink, simulateLink } from '../links';
 import { distinctOf, domainsOf, fullLevel, LEVEL_WORDS, noUseWord, osdState, reachOf, startOpen, stepWords, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
 import type { Measure } from '../model/map';
-import { levelName, lossWords, redundancyWords, spreadWords, worstWords } from '../model/protection';
+import { levelName, lossWords, redundancyWords, spreadSentence, worstWords } from '../model/protection';
+import { Banner } from '../parts/Banner';
 import { CrushMap, MapKey, type Use } from '../parts/CrushMap';
 import { CrushTree } from '../parts/CrushTree';
 import styles from '../parts/parts.module.css';
@@ -67,7 +68,7 @@ function NodeCard({ node, model, rules, pools, ratios }: { readonly node: CrushN
   );
 }
 
-function UseCard({ pool, rule, model, placement, survival, pools }: { readonly pool: PoolBody | undefined; readonly rule: RuleBody; readonly model: CrushModel; readonly placement: Answer<PoolPlacement>; readonly survival: Answer<Survival>; readonly pools: readonly PoolBody[] }) {
+function UseCard({ pool, rule, model, placement, survival, pools, cluster }: { readonly cluster: ClusterBody | undefined; readonly pool: PoolBody | undefined; readonly rule: RuleBody; readonly model: CrushModel; readonly placement: Answer<PoolPlacement>; readonly survival: Answer<Survival>; readonly pools: readonly PoolBody[] }) {
   const reach = useMemo(() => reachOf(rule, model), [rule, model]);
   const domains = domainsOf(rule);
   const levels = model.types.filter((type) => type !== 'root');
@@ -86,7 +87,7 @@ function UseCard({ pool, rule, model, placement, survival, pools }: { readonly p
             ...(pool === undefined ? [{ label: 'Used by', value: pools.filter((candidate) => candidate.crush_rule === rule.id).length === 0 ? 'No pool' : <span className={styles.subjects}>{pools.filter((candidate) => candidate.crush_rule === rule.id).map((candidate) => <Link key={candidate.id} to={poolLink(candidate.name)}>{candidate.name}</Link>)}</span> }] : [{ label: 'Rule', value: rule.name }]),
             { label: 'Failure domain', value: domains.length === 0 ? 'None: the rule has no choose step' : domains.filter((domain, i) => domain !== domains[i - 1]).map(levelName).join(', then ') },
             { label: 'Can use', value: across(reach.osds) },
-            ...(pool === undefined ? [] : [{ label: 'Copies are on', value: placement.data === undefined ? (placement.state === 'failed' ? 'Not known' : 'Reading') : across(holds) }]),
+            ...(pool === undefined ? [] : [{ label: 'Copies are on', value: placement.data === undefined ? (placement.state === 'failed' ? 'Not known' : 'Reading') : placement.data.truncated ? counted(placement.data.total_osds, 'OSD') : across(holds) }]),
           ]}
         />
         {reach.missing.length === 0 ? null : <Notice tone="warning">{`The rule starts at ${reach.missing.join(', ')}, which the CRUSH map does not have.`}</Notice>}
@@ -97,7 +98,7 @@ function UseCard({ pool, rule, model, placement, survival, pools }: { readonly p
           ))}
         </ul>
         {pool === undefined ? null : row === undefined ? (
-          <Answered answer={survival} what="What the pool survives">{() => null}</Answered>
+          <Answered answer={survival} cluster={cluster} what="What the pool survives">{() => null}</Answered>
         ) : row.error !== undefined ? (
           <Notice tone="warning">{`What the pool survives cannot be computed: ${row.error}.`}</Notice>
         ) : (
@@ -110,13 +111,13 @@ function UseCard({ pool, rule, model, placement, survival, pools }: { readonly p
                     <span>{`The disks of one ${levelName(level.name)} lost`}</span>
                     {loss.role === 'progress' ? null : <Status role={loss.role}>{loss.label}</Status>}
                   </span>
-                  <span className={styles.muted}>{level.error ?? `Each placement group is on ${spreadWords(level)}. ${worstWords(level, pool.type === 'erasure')}.`}</span>
+                  <span className={styles.muted}>{level.error ?? `${spreadSentence(level)}${worstWords(level, pool.type === 'erasure')}.`}</span>
                 </li>
               );
             })}
           </ul>
         )}
-        {row === undefined || row.error !== undefined || survival.data === undefined ? null : <Trust check={survival.data.check} />}
+        {row === undefined || row.error !== undefined || survival.data === undefined ? null : <Trust check={survival.data.check} data={survival.data.data} cluster={cluster} />}
       </div>
     </SectionCard>
   );
@@ -125,7 +126,7 @@ function UseCard({ pool, rule, model, placement, survival, pools }: { readonly p
 function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, setParams } = context;
   const { params } = route;
-  const { cluster, connection } = useCluster(plugin, route.connection);
+  const { cluster, connection, trouble } = useCluster(plugin, route.connection);
   const crush = useCrush(connection);
   const poolRecords = useRecords(connection, POOL_TYPE).records;
   const pools = useMemo(() => [...bodiesOf<PoolBody>(poolRecords)].sort((a, b) => a.name.localeCompare(b.name)), [poolRecords]);
@@ -156,7 +157,7 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
     const { keys } = reachOf(rule, model);
     if (place !== undefined) return { keys, copies: new Map(place.acting.map((copy) => [copy.osd, 1])) };
     if (pool === undefined) return { keys, copies: undefined };
-    return { keys, copies: placement.data === undefined ? undefined : new Map(placement.data.osds.map((share) => [share.osd, share.pgs])) };
+    return { keys, copies: placement.data === undefined || placement.data.truncated ? undefined : new Map(placement.data.osds.map((share) => [share.osd, share.pgs])) };
   }, [model, rule, pool, place, placement.data]);
 
   const selected = useMemo(() => {
@@ -223,7 +224,7 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
 
   let body;
   if (crush.failure !== undefined && model === undefined) {
-    body = <EmptyState icon="octagon-x" title="The CRUSH map could not be read" hint={crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
+    body = <EmptyState icon="octagon-x" title={trouble?.kind === 'mismatch' ? 'Nothing is shown' : 'The CRUSH map could not be read'} hint={trouble?.kind === 'mismatch' ? undefined : crush.failure} action={{ label: 'Retry', onSelect: crush.retry }} />;
   } else if (model === undefined) {
     body = <EmptyState icon="loader" title="Reading the CRUSH map" />;
   } else if (model.roots.length === 0) {
@@ -244,13 +245,13 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
         <div className={styles.scroll}>
           {lookup === undefined ? null : (
             <SectionCard title={place === undefined ? (lookup.kind === 'pg' ? `Placement group ${lookup.pg}` : 'Object') : lookup.kind === 'pg' ? `Placement group ${place.pg}` : `Object in ${place.pg}`} pad actions={<Button size="row" variant="ghost" onClick={clear}>Clear</Button>}>
-              <Answered answer={located} what="The place" notFound={lookup.kind === 'pg' ? `No pool has a placement group ${lookup.pg}.` : 'The pool does not exist any more.'}>
+              <Answered answer={located} cluster={cluster} what="The place" notFound={lookup.kind === 'pg' ? `No pool has a placement group ${lookup.pg}.` : 'The pool does not exist any more.'}>
                 {(data) => <PlacementPath location={data} object={lookup.kind === 'object'} pool={pool} rule={rule} model={model} />}
               </Answered>
             </SectionCard>
           )}
           {selected === undefined ? null : <NodeCard node={selected} model={model} rules={rules} pools={pools} ratios={cluster?.ratios} />}
-          {rule === undefined || lookup !== undefined ? null : <UseCard pool={pool} rule={rule} model={model} placement={placement} survival={survival} pools={pools} />}
+          {rule === undefined || lookup !== undefined ? null : <UseCard pool={pool} rule={rule} model={model} placement={placement} survival={survival} pools={pools} cluster={cluster} />}
           {lookup === undefined && selected === undefined && rule === undefined ? (
             <EmptyState compact icon="mouse-pointer-click" title="Choose what to look at" hint="Select a bucket or an OSD. Choose a pool or a rule to see which OSDs it can use and where its copies are. Find a placement group or an object to see each step to its OSDs." />
           ) : null}
@@ -286,7 +287,7 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
         </>
       }
     >
-      <div className={styles.container}>{body}</div>
+      <div className={trouble === undefined ? styles.container : `${styles.container} ${styles.bannered}`}><Banner trouble={trouble} />{body}</div>
     </ViewFrame>
   );
 }

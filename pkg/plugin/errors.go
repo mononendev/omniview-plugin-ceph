@@ -3,10 +3,12 @@ package plugin
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
@@ -26,8 +28,23 @@ func (e *partError) Error() string { return "no data for part " + string(e.part)
 func commandLines(names []cephcmd.Name) string {
 	var lines []string
 	for _, name := range names {
+		if _, ok := cephcmd.Lookup(name); ok {
+			lines = append(lines, "ceph "+string(name))
+		}
+	}
+	return strings.Join(lines, ", ")
+}
+
+// capabilityLines are the cephx capabilities that permit the commands: cephx matches the command prefix, and the daemon
+// that serves the command checks its own section (mon or mgr).
+func capabilityLines(names []cephcmd.Name) string {
+	var lines []string
+	for _, name := range names {
 		if spec, ok := cephcmd.Lookup(name); ok {
-			lines = append(lines, "ceph "+strings.Join(spec.Prefix, " "))
+			line := string(spec.Service) + ` 'allow command "` + spec.CapabilityPrefix() + `"'`
+			if !slices.Contains(lines, line) {
+				lines = append(lines, line)
+			}
 		}
 	}
 	return strings.Join(lines, ", ")
@@ -39,19 +56,52 @@ func (e *partError) public(cause error) *resource.ResourceOperationError {
 	case cluster.StateDenied:
 		return &resource.ResourceOperationError{
 			Err: cause, Code: "FORBIDDEN", Title: "Not permitted",
-			Message:     "The cephx user of this connection may not run what reads " + e.kind.noun + " records: " + commands + ".",
-			Suggestions: []string{"Allow the commands of the plugin's command table for the cephx user of this connection (allow command \"...\"); `allow r` is not enough and allows too much."},
+			// The capability is in the message too: a host may show only the message.
+			Message: "The cephx user of this connection may not run what reads " + e.kind.noun + " records: " + commands +
+				". It needs " + capabilityLines(e.status.Commands) + ".",
+			Suggestions: []string{"Allow them for the cephx user of this connection: " + capabilityLines(e.status.Commands) + ". The README lists the capabilities of the whole command table; `allow r` would also permit commands that change state (balancer execute) or read secrets (config-key)."},
 		}
 	case cluster.StateUnsupported:
 		return &resource.ResourceOperationError{
 			Err: cause, Code: "UNSUPPORTED", Title: "Not offered by this cluster",
 			Message: "This cluster does not offer what reads " + e.kind.noun + " records: " + commands + ". Its release or an unloaded manager module lacks it.",
 		}
-	default:
-		return &resource.ResourceOperationError{
-			Err: cause, Code: "UNAVAILABLE", Title: "Not read yet",
-			Message: "The " + e.kind.noun + " records have not been read from the cluster yet.",
+	case cluster.StatePending:
+		message := "The " + e.kind.noun + " records are being read from the cluster."
+		if why := cluster.CauseWords(e.status.Cause); why != "" {
+			message = "The " + e.kind.noun + " records cannot be read now: " + why + "."
 		}
+		return &resource.ResourceOperationError{Err: cause, Code: "UNAVAILABLE", Title: "Being read", Message: message}
+	default:
+		message := "The " + e.kind.noun + " records could not be read from the cluster."
+		if why := cluster.CauseWords(e.status.Cause); why != "" {
+			message = "The " + e.kind.noun + " records could not be read: " + why + "."
+		}
+		return &resource.ResourceOperationError{Err: cause, Code: "UNAVAILABLE", Title: "Could not be read", Message: message}
+	}
+}
+
+// wrongClusterError: the hosts of a connection now reach another cluster. The session reads nothing more and serves no
+// data, so that the data of one cluster is never shown as another's.
+type wrongClusterError struct {
+	expected, actual string
+	// pinned: the connection's file names the fsid; otherwise it was learned when the connection first started.
+	pinned bool
+}
+
+func (e *wrongClusterError) Error() string {
+	return "the hosts reach the cluster " + e.actual + ", not " + e.expected
+}
+
+func (e *wrongClusterError) public() *resource.ResourceOperationError {
+	advice := "Check the hosts of the connection. If the cluster was rebuilt on purpose, restart the plugin so that the connection learns the new fsid."
+	if e.pinned {
+		advice = "Check the hosts of the connection. If the cluster was rebuilt on purpose, change the fsid of the connection in its file, then start it again."
+	}
+	return &resource.ResourceOperationError{
+		Err: e, Code: "CONFLICT", Title: "Another cluster",
+		Message:     "The hosts of this connection now reach the cluster " + e.actual + ", not " + e.expected + ". The connection reads nothing more and shows no data of either cluster.",
+		Suggestions: []string{advice},
 	}
 }
 
@@ -65,23 +115,29 @@ func (classifier) ClassifyError(err error) error {
 		return err
 	}
 	var part *partError
+	var wrong *wrongClusterError
+	var refused *analysis.RefusedError
 	var transport *TransportUnavailableError
 	var unsupported *connections.UnsupportedError
 	var mismatch *cluster.FSIDMismatchError
 	var release *cluster.ReleaseError
+	var command *cephcmd.Error
 	switch {
+	case errors.As(err, &command) && command.Kind != cephcmd.KindCanceled:
+		return commandError(err)
 	case errors.As(err, &part):
 		return part.public(err)
+	case errors.As(err, &wrong):
+		return wrong.public()
+	case errors.As(err, &refused):
+		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not computed for this pool",
+			Message: "The cluster was read, but the placement engine cannot compute pool " + refused.Pool + ": " + refused.Reason + "."}
 	case errors.As(err, &transport):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "No transport", Message: transport.Error()}
 	case errors.As(err, &unsupported):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not supported", Message: unsupported.Error()}
 	case errors.As(err, &mismatch):
-		return &resource.ResourceOperationError{
-			Err: err, Code: "CONFLICT", Title: "Another cluster",
-			Message:     "The hosts of this connection now reach the cluster " + mismatch.Actual + ", not " + mismatch.Expected + ".",
-			Suggestions: []string{"Check the hosts of the connection. If the cluster was rebuilt, restart the plugin so that the connection learns the new fsid."},
-		}
+		return (&wrongClusterError{expected: mismatch.Expected, actual: mismatch.Actual}).public()
 	case errors.As(err, &release):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Release too old", Message: "This cluster runs Ceph " + release.Release.String() + ". The plugin supports " + cephcmd.OldestSupported.String() + " and later."}
 	case errors.Is(err, errSessionClosed):
@@ -91,11 +147,17 @@ func (classifier) ClassifyError(err error) error {
 	case errors.Is(err, context.Canceled):
 		return err
 	}
+	return commandError(err)
+}
+
+// commandError maps the failure of a ceph command.
+func commandError(err error) error {
 	switch cephcmd.KindOf(err) {
 	case cephcmd.KindDenied:
 		return &resource.ResourceOperationError{Err: err, Code: "FORBIDDEN", Title: "Not permitted", Message: "The cluster refused the credentials of this connection."}
 	case cephcmd.KindUnavailable:
-		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Cluster unavailable", Message: "The cluster has no quorum or did not answer in time."}
+		// Not wrapped: the cause is a time limit of the command, which a host would take for the end of its own call.
+		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "The monitors did not answer in time: the cluster has no quorum, or its monitors are not reachable from its hosts."}
 	case cephcmd.KindTransport:
 		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Connection lost", Message: "The connection to the hosts of the cluster failed."}
 	case cephcmd.KindUnsupported:

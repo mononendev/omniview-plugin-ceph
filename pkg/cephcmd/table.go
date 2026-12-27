@@ -59,9 +59,13 @@ const (
 // Spec describes one entry of the table.
 type Spec struct {
 	Name Name
-	// Prefix is the fixed words of the command. The cephx capability
-	// `allow command "<prefix joined by spaces>"` permits it.
+	// Prefix is the command as Ceph's command table names it. The cephx
+	// capability `allow command "<prefix joined by spaces>"` of Service
+	// permits it.
 	Prefix []string
+	// Args are fixed arguments that follow the prefix ("detail",
+	// "pgs_brief"); cephx does not match them.
+	Args []string
 	// Params documents the typed parameters that follow the prefix.
 	Params     []string
 	Service    Service
@@ -71,6 +75,26 @@ type Spec struct {
 	// Sensitive: the output holds configuration values or similar data that
 	// stays off until the connection opts in.
 	Sensitive bool
+}
+
+// Capabilities returns the cephx capability strings of a user that may run
+// exactly the table: the mon and the mgr section.
+func Capabilities() (mon, mgr string) {
+	var m, g []string
+	for _, s := range table {
+		entry := `allow command "` + s.CapabilityPrefix() + `"`
+		switch s.Service {
+		case ServiceMon:
+			if !slices.Contains(m, entry) {
+				m = append(m, entry)
+			}
+		case ServiceMgr:
+			if !slices.Contains(g, entry) {
+				g = append(g, entry)
+			}
+		}
+	}
+	return strings.Join(m, ", "), strings.Join(g, ", ")
 }
 
 // CapabilityPrefix is the prefix as cephx `allow command` matches it.
@@ -94,15 +118,15 @@ const (
 
 var table = []Spec{
 	{Name: CmdStatus, Prefix: []string{"status"}, Service: ServiceMon, MaxBytes: 4 * mib, Timeout: 20 * time.Second},
-	{Name: CmdHealthDetail, Prefix: []string{"health", "detail"}, Service: ServiceMon, MaxBytes: 4 * mib, Timeout: 20 * time.Second},
+	{Name: CmdHealthDetail, Prefix: []string{"health"}, Args: []string{"detail"}, Service: ServiceMon, MaxBytes: 4 * mib, Timeout: 20 * time.Second},
 	{Name: CmdOSDDump, Prefix: []string{"osd", "dump"}, Service: ServiceMon, MaxBytes: 32 * mib, Timeout: 60 * time.Second},
 	{Name: CmdOSDCrushDump, Prefix: []string{"osd", "crush", "dump"}, Service: ServiceMon, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdOSDTree, Prefix: []string{"osd", "tree"}, Params: []string{"epoch (optional, uint32 > 0)"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
-	{Name: CmdOSDDFTree, Prefix: []string{"osd", "df", "tree"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
-	{Name: CmdPGDumpBrief, Prefix: []string{"pg", "dump", "pgs_brief"}, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
+	{Name: CmdOSDDFTree, Prefix: []string{"osd", "df"}, Args: []string{"tree"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
+	{Name: CmdPGDumpBrief, Prefix: []string{"pg", "dump"}, Args: []string{"pgs_brief"}, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
 	{Name: CmdPGLs, Prefix: []string{"pg", "ls"}, Params: []string{"states (1..8 of PGState, problem states only)", "limit (rows kept, 1..10000)"}, Service: ServiceMgr, MaxBytes: 32 * mib, Timeout: 60 * time.Second},
-	{Name: CmdPoolLsDetail, Prefix: []string{"osd", "pool", "ls", "detail"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
-	{Name: CmdDFDetail, Prefix: []string{"df", "detail"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
+	{Name: CmdPoolLsDetail, Prefix: []string{"osd", "pool", "ls"}, Args: []string{"detail"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
+	{Name: CmdDFDetail, Prefix: []string{"df"}, Args: []string{"detail"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
 	{Name: CmdPoolStats, Prefix: []string{"osd", "pool", "stats"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
 	{Name: CmdECProfileLs, Prefix: []string{"osd", "erasure-code-profile", "ls"}, Service: ServiceMon, MaxBytes: 1 * mib, Timeout: 20 * time.Second},
 	{Name: CmdECProfileGet, Prefix: []string{"osd", "erasure-code-profile", "get"}, Params: []string{"name (from ls; [A-Za-z0-9][A-Za-z0-9_.-]{0,127})"}, Service: ServiceMon, MaxBytes: 1 * mib, Timeout: 20 * time.Second},
@@ -134,6 +158,7 @@ func Table() []Spec {
 	out := make([]Spec, len(table))
 	for i, s := range table {
 		s.Prefix = slices.Clone(s.Prefix)
+		s.Args = slices.Clone(s.Args)
 		s.Params = slices.Clone(s.Params)
 		out[i] = s
 	}
@@ -145,6 +170,7 @@ func Lookup(n Name) (Spec, bool) {
 	for _, s := range table {
 		if s.Name == n {
 			s.Prefix = slices.Clone(s.Prefix)
+			s.Args = slices.Clone(s.Args)
 			s.Params = slices.Clone(s.Params)
 			return s, true
 		}
@@ -192,8 +218,9 @@ func (c Command[T]) Spec() Spec { s, _ := Lookup(c.spec.Name); return s }
 
 // Argv returns prefix, typed parameters and "--format json".
 func (c Command[T]) Argv() []string {
-	out := make([]string, 0, len(c.spec.Prefix)+len(c.args)+2)
+	out := make([]string, 0, len(c.spec.Prefix)+len(c.spec.Args)+len(c.args)+2)
 	out = append(out, c.spec.Prefix...)
+	out = append(out, c.spec.Args...)
 	out = append(out, c.args...)
 	return append(out, "--format", "json")
 }

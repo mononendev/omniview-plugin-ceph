@@ -3,7 +3,6 @@ package analysis
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -240,24 +239,35 @@ type OSDShare struct {
 
 // PoolPlacement is where the copies or chunks of a pool are now.
 type PoolPlacement struct {
-	Pool int64  `json:"pool"`
-	Name string `json:"name"`
-	PGs  int    `json:"pgs"`
+	Data cluster.Freshness `json:"data"`
+	Pool int64             `json:"pool"`
+	Name string            `json:"name"`
+	PGs  int               `json:"pgs"`
 	// Source is "cluster" (the managers report every PG) or "computed" (the
 	// engine; Reliability qualifies it).
 	Source      string      `json:"source"`
 	Reliability Reliability `json:"reliability"`
-	OSDs        []OSDShare  `json:"osds"` // by id
+	OSDs        []OSDShare  `json:"osds"` // by id, at most maxPoolPlacementOSDs after NextAfter of the request
+	// TotalOSDs is the number of OSDs that hold the pool.
+	TotalOSDs int `json:"total_osds"`
+	// Truncated: more OSDs follow; ask again with after = NextAfter.
+	Truncated bool   `json:"truncated"`
+	NextAfter *int32 `json:"next_after,omitempty"`
 }
 
-// PlacePool counts the PGs of a pool on each OSD.
-func PlacePool(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, pool string) (*PoolPlacement, error) {
+// maxPoolPlacementOSDs bounds the OSDs of one PoolPlacement answer (about
+// 35 bytes each in JSON); a variable for tests.
+var maxPoolPlacementOSDs = 2000
+
+// PlacePool counts the PGs of a pool on each OSD. It gives the OSDs with an
+// id above after (all for a negative after), at most maxPoolPlacementOSDs.
+func PlacePool(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, pool string, after int32) (*PoolPlacement, error) {
 	i := slices.IndexFunc(snap.Pools, func(p cluster.Pool) bool { return p.Name == pool })
 	if i < 0 {
 		return nil, ErrNoPool
 	}
 	p := snap.Pools[i]
-	out := &PoolPlacement{Pool: p.ID, Name: p.Name, Source: "cluster", Reliability: Unverified, OSDs: []OSDShare{}}
+	out := &PoolPlacement{Data: snap.Freshness(placementParts...), Pool: p.ID, Name: p.Name, Source: "cluster", Reliability: Unverified, OSDs: []OSDShare{}}
 	if check != nil {
 		out.Reliability = check.Reliability
 	}
@@ -296,7 +306,7 @@ func PlacePool(ctx context.Context, snap *cluster.Snapshot, check *PlacementChec
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, errors.New("analysis: " + errReason(err))
+			return nil, &RefusedError{Pool: p.Name, Reason: errReason(err)}
 		}
 		for n := range pm.PGCount() {
 			m, err := pm.PG(n)
@@ -306,9 +316,18 @@ func PlacePool(ctx context.Context, snap *cluster.Snapshot, check *PlacementChec
 			count(m.Acting, m.ActingPrimary)
 		}
 	}
+	out.TotalOSDs = len(byOSD)
 	for _, s := range byOSD {
-		out.OSDs = append(out.OSDs, *s)
+		if s.OSD > after {
+			out.OSDs = append(out.OSDs, *s)
+		}
 	}
 	slices.SortFunc(out.OSDs, func(a, b OSDShare) int { return cmp.Compare(a.OSD, b.OSD) })
+	if len(out.OSDs) > maxPoolPlacementOSDs {
+		out.OSDs = out.OSDs[:maxPoolPlacementOSDs]
+		out.Truncated = true
+		last := out.OSDs[len(out.OSDs)-1].OSD
+		out.NextAfter = &last
+	}
 	return out, nil
 }

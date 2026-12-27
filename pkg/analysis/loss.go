@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
 )
@@ -72,15 +73,20 @@ type PoolLoss struct {
 	PGsLoseAvailability int `json:"pgs_lose_availability"`
 	// PGsLoseData have too few copies or chunks left to read the data. After an outage the data is back with the OSDs;
 	// when the disks are lost it is gone.
-	PGsLoseData        int         `json:"pgs_lose_data"`
-	AlreadyUnavailable int         `json:"already_unavailable"`
-	AlreadyNoData      int         `json:"already_no_data"`
-	Examples           []string    `json:"examples"` // PGs with the worst effect, at most MaxExamples
-	Reliability        Reliability `json:"reliability"`
+	PGsLoseData        int `json:"pgs_lose_data"`
+	AlreadyUnavailable int `json:"already_unavailable"`
+	AlreadyNoData      int `json:"already_no_data"`
+	// UncertainAllLost are PGs that are not known to be clean and whose every acting member is lost: they are not in
+	// the counts above, and they can lose their data, or their I/O stops.
+	UncertainAllLost int         `json:"uncertain_all_lost"`
+	Examples         []string    `json:"examples"` // PGs with the worst effect, at most MaxExamples
+	Reliability      Reliability `json:"reliability"`
 	Doubt
-	Approximate bool          `json:"approximate"`
-	Err         string        `json:"error,omitempty"` // the engine refuses the pool
-	Recovery    *PoolRecovery `json:"recovery,omitempty"`
+	Approximate bool `json:"approximate"`
+	// ApproximateReason says why.
+	ApproximateReason string        `json:"approximate_reason,omitempty"`
+	Err               string        `json:"error,omitempty"` // the engine refuses the pool
+	Recovery          *PoolRecovery `json:"recovery,omitempty"`
 }
 
 // PoolRecovery is a pool after Ceph rebuilt what it can.
@@ -124,19 +130,34 @@ type LossRecovery struct {
 	Notes        []string  `json:"notes"` // why it is approximate, at most MaxExamples
 	// Missing says why the state after recovery, or the fill of the OSDs, is unknown.
 	Missing string `json:"missing,omitempty"`
+	// MarkOut says whether Ceph marks the lost OSDs out by itself. The state above is the one after every lost OSD
+	// is out; until then Ceph rebuilds nothing of the OSDs that stay in.
+	MarkOut MarkOut `json:"mark_out"`
+}
+
+// MarkOut says how many of the lost OSDs Ceph marks out by itself, after mon_osd_down_out_interval, and why not the
+// others. Someone then marks them out with `ceph osd out`.
+type MarkOut struct {
+	In        int `json:"in"`        // lost OSDs that are in now
+	Automatic int `json:"automatic"` // of which Ceph marks out by itself
+	// Reasons say why Ceph does not mark the others out.
+	Reasons []string `json:"reasons"`
+	// Assumed are monitor options taken at their default value, because the stored configuration is not shown.
+	Assumed []string `json:"assumed"`
 }
 
 // LossReport is the result of SimulateLoss.
 type LossReport struct {
-	FSID    string          `json:"fsid"`
-	Seq     uint64          `json:"seq"`
-	Mode    LossMode        `json:"mode"`
-	Check   *PlacementCheck `json:"check"`
-	Targets []LossTarget    `json:"targets"`
-	OSDs    int             `json:"osds"`         // distinct OSDs lost
-	Down    int             `json:"already_down"` // of which are down now
-	Verdict Verdict         `json:"verdict"`      // the worst of the pools
-	Pools   []PoolLoss      `json:"pools"`
+	Data    cluster.Freshness `json:"data"`
+	FSID    string            `json:"fsid"`
+	Seq     uint64            `json:"seq"`
+	Mode    LossMode          `json:"mode"`
+	Check   *PlacementCheck   `json:"check"`
+	Targets []LossTarget      `json:"targets"`
+	OSDs    int               `json:"osds"`         // distinct OSDs lost
+	Down    int               `json:"already_down"` // of which are down now
+	Verdict Verdict           `json:"verdict"`      // the worst of the pools
+	Pools   []PoolLoss        `json:"pools"`
 	// Recovery is present only when the disks are lost.
 	Recovery *LossRecovery `json:"recovery,omitempty"`
 }
@@ -230,7 +251,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	if err != nil {
 		return nil, err
 	}
-	out := &LossReport{FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
+	out := &LossReport{Data: snap.Freshness(capacityParts...), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
 		Verdict: Survives, Pools: []PoolLoss{}}
 	reliability := Unverified
 	if check != nil {
@@ -267,11 +288,22 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			row.Verdict, row.Err = "", errReason(err)
+			// Unknown is never safe.
+			row.Verdict, row.Err = Uncertain, errReason(err)
+			if verdictRank[row.Verdict] > verdictRank[out.Verdict] {
+				out.Verdict = row.Verdict
+			}
 			out.Pools = append(out.Pools, row)
 			continue
 		}
-		row.PGs, row.Doubt, row.Approximate = pr.PGs, doubtOf(pr), pr.Approximate || pr.AssumedReweightPGs > 0
+		row.PGs, row.Doubt = pr.PGs, doubtOf(pr)
+		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.Uncertain, protect.PGStates, gone); err != nil {
+			return nil, err
+		}
+		if row.ApproximateReason, err = approximateWhy(ctx, ps, pr); err != nil {
+			return nil, err
+		}
+		row.Approximate = row.ApproximateReason != ""
 		row.AlreadyUnavailable, row.AlreadyNoData = len(pr.AlreadyUnavailable), len(pr.AlreadyNoCopyReachable)
 		stopped := make([]bool, pr.PGs)
 		mark := func(pgs []placement.PGID) {
@@ -332,8 +364,52 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 			after.note(fmt.Sprintf("%d placement groups are not known to be clean: each OSD of their acting set is counted as if it held a complete copy", uncertain))
 		}
 		out.Recovery = after.report(snap)
+		out.Recovery.MarkOut = markOut(snap, gone)
 	}
 	return out, nil
+}
+
+// uncertainAllLost counts the uncertain PGs whose acting set, as the cluster reports it or else as the engine computes
+// it, has members and only lost ones.
+func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, uncertain []placement.PGUncertainty,
+	states map[placement.PGID]placement.PGStatus, gone map[int32]bool) (int, error) {
+	if len(uncertain) == 0 {
+		return 0, nil
+	}
+	var pm *placement.PoolMapping
+	n := 0
+	for _, u := range uncertain {
+		st, reported := states[u.PG]
+		acting := st.Acting
+		if !reported {
+			if pm == nil {
+				var err error
+				if pm, err = ps.MapPool(ctx, pool); err != nil {
+					if ctx.Err() != nil {
+						return 0, ctx.Err()
+					}
+					return 0, nil // the pool was mapped for Protects; a refusal here leaves the count at what is known
+				}
+			}
+			m, err := pm.PG(u.PG.PS)
+			if err != nil {
+				return 0, err
+			}
+			acting = m.Acting
+		}
+		members, kept := 0, false
+		for _, o := range acting {
+			if o == cephcmd.NoOSD {
+				continue
+			}
+			members++
+			kept = kept || !gone[o]
+		}
+		if members > 0 && !kept {
+			n++
+		}
+	}
+	return n, nil
 }
 
 var verdictRank = map[Verdict]int{Survives: 0, Uncertain: 1, IOStops: 2, DataLost: 3}
@@ -397,7 +473,7 @@ func recoverFrom(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 			changes = append(changes, placement.MarkDown(o.ID), placement.MarkOut(o.ID))
 		}
 	}
-	d, err := ps.Derive(changes...)
+	d, err := ps.Derive(ctx, changes...)
 	if err != nil {
 		a.err = errReason(err)
 		return a, nil
@@ -423,6 +499,9 @@ func recoverFrom(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 			}
 			a.note(fmt.Sprintf("pool %s is left out: %s", p.Name, errReason(err)))
 			continue
+		}
+		if then.AssumedReweightPGs() > 0 {
+			a.note(fmt.Sprintf("pool %s: %s", p.Name, assumedWhy(then)))
 		}
 		rp, err := a.addPool(p, now, then)
 		if err != nil {

@@ -21,7 +21,7 @@ const SHOWN = 2;
 function Action({ action, open }: { readonly action: NextAction; readonly open: boolean }) {
   const severity = action.muted ? ({ label: 'Muted', role: 'stopped' } as const) : SEVERITY[action.severity];
   const evidence = action.evidence.map(readable);
-  const more = [evidence.length > SHOWN ? `${evidence.length - SHOWN} more facts` : undefined, counted(action.commands.length, 'command')].filter((part) => part !== undefined).join(', ');
+  const more = [evidence.length > SHOWN ? `${counted(evidence.length - SHOWN, 'more fact')}` : undefined, counted(action.commands.length, 'command')].filter((part) => part !== undefined).join(', ');
   return (
     <li className={styles.action}>
       <div className={styles.actionHead}>

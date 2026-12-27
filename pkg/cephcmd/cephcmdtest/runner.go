@@ -25,22 +25,24 @@ func Resolve(argv []string) (cephcmd.Spec, []string, error) {
 	}
 	body := argv[:len(argv)-2]
 	var best cephcmd.Spec
+	var bestWords []string
 	for _, s := range cephcmd.Table() {
-		if len(s.Prefix) <= len(body) && slices.Equal(s.Prefix, body[:len(s.Prefix)]) && len(s.Prefix) > len(best.Prefix) {
-			best = s
+		words := append(slices.Clone(s.Prefix), s.Args...)
+		if len(words) <= len(body) && slices.Equal(words, body[:len(words)]) && len(words) > len(bestWords) {
+			best, bestWords = s, words
 		}
 	}
 	if best.Name == "" {
 		return cephcmd.Spec{}, nil, fmt.Errorf("cephcmdtest: argv %q is not in the table", strings.Join(body, " "))
 	}
-	return best, body[len(best.Prefix):], nil
+	return best, body[len(bestWords):], nil
 }
 
 // FileName is the fixture file of a command: the prefix joined by "_",
 // plus the profile name for `osd erasure-code-profile get`. Other
 // parameters do not change the file.
 func FileName(spec cephcmd.Spec, params []string) string {
-	name := strings.Join(spec.Prefix, "_")
+	name := strings.ReplaceAll(string(spec.Name), " ", "_")
 	if spec.Name == cephcmd.CmdECProfileGet && len(params) == 1 {
 		name += "." + params[0]
 	}
@@ -112,6 +114,13 @@ func NewMemRunner(files map[string][]byte) *Runner {
 		r.files[k] = v
 	}
 	return r
+}
+
+// SetHook replaces Hook while commands may run.
+func (r *Runner) SetHook(h Hook) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Hook = h
 }
 
 // Set replaces the content of a fixture file.

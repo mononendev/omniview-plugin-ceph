@@ -1,11 +1,14 @@
 package analysis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
@@ -280,7 +283,7 @@ func TestLocatePGGivesTheObjectsPG(t *testing.T) {
 func TestPlacePoolCountsTheClustersPGs(t *testing.T) {
 	r := buildCluster(t, designCase(), designPools(), designRules())
 	snap := snapshotOf(t, r, designFSID)
-	reported, err := PlacePool(context.Background(), snap, nil, "vm-ssd")
+	reported, err := PlacePool(context.Background(), snap, nil, "vm-ssd", -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +301,7 @@ func TestPlacePoolCountsTheClustersPGs(t *testing.T) {
 		t.Errorf("%d primaries", primaries)
 	}
 	r.Set("pg_dump_pgs_brief.json", []byte("{"))
-	computed, err := PlacePool(context.Background(), snapshotOf(t, r, designFSID), nil, "vm-ssd")
+	computed, err := PlacePool(context.Background(), snapshotOf(t, r, designFSID), nil, "vm-ssd", -1)
 	if err != nil || computed.Source != "computed" || !slices.Equal(computed.OSDs, reported.OSDs) {
 		t.Errorf("without PG data: %+v %v", computed, err)
 	}
@@ -424,5 +427,160 @@ func TestUncertainIsNeverSafe(t *testing.T) {
 				t.Errorf("%s: recovery %+v", name, loss.Recovery)
 			}
 		}
+	}
+}
+
+// TestPoolPlacementPages: a pool on more OSDs than one answer holds is given
+// in pages, with the total and where the next page starts.
+func TestPoolPlacementPages(t *testing.T) {
+	saved := maxPoolPlacementOSDs
+	maxPoolPlacementOSDs = 3
+	defer func() { maxPoolPlacementOSDs = saved }()
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	var all []OSDShare
+	after := int32(-1)
+	for range 10 {
+		page, err := PlacePool(context.Background(), snap, nil, "vm-hdd", after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.TotalOSDs != 8 || len(page.OSDs) > 3 {
+			t.Fatalf("page %+v", page)
+		}
+		all = append(all, page.OSDs...)
+		if page.NextAfter == nil {
+			if page.Truncated {
+				t.Fatal("last page truncated")
+			}
+			break
+		}
+		if !page.Truncated {
+			t.Fatal("a page with a next page is not marked truncated")
+		}
+		after = *page.NextAfter
+	}
+	if len(all) != 8 || all[0].OSD != 0 || all[7].OSD != 9 {
+		t.Fatalf("pages %+v", all)
+	}
+}
+
+// TestRefusedPoolIsNeverSafe: a pool that the engine refuses ranks at least
+// as uncertain, in the simulator and in the survival report.
+func TestRefusedPoolIsNeverSafe(t *testing.T) {
+	pools := append(designPools(), map[string]any{"pool": 3, "pool_name": "ec", "type": 3, "size": 6, "min_size": 4, "crush_rule": 0,
+		"pg_num": 8, "erasure_code_profile": "missing"})
+	snap := snapshotOf(t, buildCluster(t, designCase(), pools, designRules()), designFSID)
+	for _, mode := range []LossMode{LossOutage, LossPermanent} {
+		loss := simulate(t, snap, LossRequest{Mode: mode, OSDs: []int32{0}})
+		ec := poolLoss(t, loss, "ec")
+		if ec.Err == "" || ec.Verdict != Uncertain {
+			t.Errorf("%s: refused pool %+v", mode, ec)
+		}
+		if verdictRank[loss.Verdict] < verdictRank[Uncertain] {
+			t.Errorf("%s: report verdict %s with a refused pool", mode, loss.Verdict)
+		}
+	}
+	rep, err := Survival(context.Background(), snap, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range rep.Pools {
+		if p.Name != "ec" {
+			continue
+		}
+		if len(p.Protections) == 0 {
+			t.Fatalf("refused pool has no levels: %+v", p)
+		}
+		for _, pr := range p.Protections {
+			if pr.Err == "" || pr.Verdict != Uncertain {
+				t.Errorf("level %s of a refused pool: %+v", pr.Name, pr)
+			}
+		}
+	}
+}
+
+// TestUncertainPGsThatLoseEverything: PGs that are not known clean and whose
+// every acting member is lost are counted.
+func TestUncertainPGsThatLoseEverything(t *testing.T) {
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	var brief struct {
+		Stats []struct {
+			PGID   string  `json:"pgid"`
+			Acting []int32 `json:"acting"`
+		} `json:"pg_stats"`
+	}
+	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
+		t.Fatal(err)
+	}
+	hostB := map[int32]bool{6: true, 7: true, 8: true, 9: true}
+	want := 0
+	for _, pg := range brief.Stats {
+		if pg.PGID[:2] == "1." && !slices.ContainsFunc(pg.Acting, func(o int32) bool { return !hostB[o] }) {
+			want++
+		}
+	}
+	if want == 0 {
+		t.Fatal("the case has no PG on hostB alone")
+	}
+	r.Set("pg_dump_pgs_brief.json", bytes.ReplaceAll(r.File("pg_dump_pgs_brief.json"), []byte("active+clean"), []byte("active+recovering")))
+	snap := snapshotOf(t, r, designFSID)
+	for _, mode := range []LossMode{LossOutage, LossPermanent} {
+		hdd := poolLoss(t, simulate(t, snap, LossRequest{Mode: mode, Buckets: []string{"hostB"}}), "vm-hdd")
+		if hdd.Verdict != Uncertain || hdd.UncertainAllLost != want {
+			t.Errorf("%s: %d uncertain PGs lose every acting member, want %d (%+v)", mode, hdd.UncertainAllLost, want, hdd)
+		}
+	}
+}
+
+// TestCephMarksOutByItself: the permanent mode says when Ceph does not mark
+// the lost OSDs out by itself, so that nothing is rebuilt until someone does.
+func TestCephMarksOutByItself(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	markOut := func(s *cluster.Snapshot, req LossRequest) MarkOut {
+		t.Helper()
+		req.Mode = LossPermanent
+		return simulate(t, s, req).Recovery.MarkOut
+	}
+	has := func(m MarkOut, words string) bool {
+		return slices.ContainsFunc(m.Reasons, func(r string) bool { return strings.Contains(r, words) })
+	}
+	if m := markOut(snap, LossRequest{OSDs: []int32{0}}); m.In != 1 || m.Automatic != 1 || len(m.Reasons) != 0 || len(m.Assumed) == 0 {
+		t.Errorf("one OSD: %+v", m)
+	}
+	// Two hosts: the loss of one leaves fewer than 75 % in after three marks.
+	if m := markOut(snap, LossRequest{Buckets: []string{"hostB"}}); m.In != 4 || m.Automatic != 3 || !has(m, "mon_osd_min_in_ratio") {
+		t.Errorf("one host of two: %+v", m)
+	}
+	noout := *snap
+	noout.Flags = []string{"noout"}
+	if m := markOut(&noout, LossRequest{OSDs: []int32{0}}); m.Automatic != 0 || !has(m, "noout") {
+		t.Errorf("noout: %+v", m)
+	}
+	one := *snap
+	one.OSDs = slices.Clone(snap.OSDs)
+	one.OSDs[0].NoOut = true
+	if m := markOut(&one, LossRequest{OSDs: []int32{0, 1}}); m.Automatic != 1 || !has(m, "osd.0") {
+		t.Errorf("noout on osd.0: %+v", m)
+	}
+	// With the configuration shown, its values count.
+	configured := func(name, value string) *cluster.Snapshot {
+		c := *snap
+		c.Sensitive = true
+		c.Parts = maps.Clone(snap.Parts)
+		c.Parts[cluster.PartConfig] = cluster.Status{State: cluster.StateOK, DataAt: snap.Time}
+		c.Config = []cluster.ConfigOption{{Section: "mon", Name: name, Value: value}}
+		return &c
+	}
+	if m := markOut(configured("mon_osd_min_in_ratio", "0.3"), LossRequest{Buckets: []string{"hostB"}}); m.Automatic != 4 || len(m.Reasons) != 0 || len(m.Assumed) != 0 {
+		t.Errorf("ratio 0.3: %+v", m)
+	}
+	if m := markOut(configured("mon_osd_down_out_subtree_limit", "host"), LossRequest{Buckets: []string{"hostB"}}); m.Automatic != 0 || !has(m, "hostB") {
+		t.Errorf("subtree limit host: %+v", m)
+	}
+	if m := markOut(configured("mon_osd_down_out_subtree_limit", "host"), LossRequest{OSDs: []int32{6}}); m.Automatic != 1 {
+		t.Errorf("one OSD of a host: %+v", m)
+	}
+	if m := markOut(configured("mon_osd_down_out_interval", "0"), LossRequest{OSDs: []int32{0}}); m.Automatic != 0 || !has(m, "mon_osd_down_out_interval") {
+		t.Errorf("interval 0: %+v", m)
 	}
 }

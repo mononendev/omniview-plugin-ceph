@@ -13,7 +13,7 @@ type State = { readonly label: string; readonly role: 'healthy' | 'error' | 'att
 const monState = (mon: MonBody): State => (mon.in_quorum === undefined ? { label: 'Quorum not reported', role: 'info' } : mon.in_quorum ? { label: 'In quorum', role: 'healthy' } : { label: 'Out of quorum', role: 'error' });
 
 export const MONITORS: KindDefinition<MonBody> = {
-  type: MONITOR_TYPE, part: 'mons', listPage: 'list-monitor', detailPage: 'detail-monitor', nouns: { one: 'Monitor', other: 'Monitors' }, icon: 'eye', identity: 'id', name: (mon) => mon.name,
+  type: MONITOR_TYPE, listPage: 'list-monitor', detailPage: 'detail-monitor', nouns: { one: 'Monitor', other: 'Monitors' }, icon: 'eye', identity: 'id', name: (mon) => mon.name,
   columns: [
     { id: 'name', header: 'Name', fit: 'id', cell: (row) => ({ kind: 'ref', text: row.body.name, to: { page: 'detail-monitor', params: { id: row.id } } }), sort: (row) => row.body.name },
     { id: 'quorum', header: 'Quorum', fit: 'fixed', width: 180, cell: (row) => status(monState(row.body).label, monState(row.body).role), sort: (row) => (row.body.in_quorum === false ? 0 : 1), numeric: true },
@@ -29,7 +29,7 @@ export const MONITORS: KindDefinition<MonBody> = {
 const mgrState = (mgr: MgrBody): State => (mgr.active ? { label: 'Active', role: 'healthy' } : { label: 'Standby', role: 'stopped' });
 
 export const MANAGERS: KindDefinition<MgrBody> = {
-  type: MANAGER_TYPE, part: 'mgrs', listPage: 'list-manager', detailPage: 'detail-manager', nouns: { one: 'Manager', other: 'Managers' }, icon: 'server-cog', identity: 'id', name: (mgr) => mgr.name,
+  type: MANAGER_TYPE, listPage: 'list-manager', detailPage: 'detail-manager', nouns: { one: 'Manager', other: 'Managers' }, icon: 'server-cog', identity: 'id', name: (mgr) => mgr.name,
   columns: [
     { id: 'name', header: 'Name', fit: 'id', cell: (row) => ({ kind: 'ref', text: row.body.name, to: { page: 'detail-manager', params: { id: row.id } } }), sort: (row) => row.body.name },
     { id: 'state', header: 'State', fit: 'flex', cell: (row) => status(mgrState(row.body).label, mgrState(row.body).role), sort: (row) => (row.body.active ? 0 : 1), numeric: true },
@@ -43,7 +43,7 @@ export const MANAGERS: KindDefinition<MgrBody> = {
 const mdsState = (mds: MDSBody): State => (mds.rank < 0 ? { label: 'Standby', role: 'stopped' } : mds.state === 'up:active' ? { label: 'Active', role: 'healthy' } : { label: mds.state, role: 'attention' });
 
 export const METADATA_SERVERS: KindDefinition<MDSBody> = {
-  type: MDS_TYPE, part: 'fs', listPage: 'list-mds', detailPage: 'detail-mds', nouns: { one: 'Metadata server', other: 'Metadata servers' }, icon: 'folder-tree', identity: 'id', name: (mds) => mds.name,
+  type: MDS_TYPE, listPage: 'list-mds', detailPage: 'detail-mds', nouns: { one: 'Metadata server', other: 'Metadata servers' }, icon: 'folder-tree', identity: 'id', name: (mds) => mds.name,
   columns: [
     { id: 'name', header: 'Name', fit: 'id', cell: (row) => ({ kind: 'ref', text: row.body.name, to: { page: 'detail-mds', params: { id: row.id } } }), sort: (row) => row.body.name },
     { id: 'state', header: 'State', fit: 'fixed', width: 160, cell: (row) => status(mdsState(row.body).label, mdsState(row.body).role), sort: (row) => row.body.state },
@@ -75,7 +75,7 @@ const poolTag = (id: number, more: FilesystemMore) => {
 };
 
 export const FILESYSTEMS: KindDefinition<FilesystemBody, FilesystemMore> = {
-  type: FILESYSTEM_TYPE, part: 'fs', listPage: 'list-filesystem', detailPage: 'detail-filesystem', nouns: { one: 'File system', other: 'File systems' }, icon: 'folder', identity: 'id', name: (fs) => fs.name,
+  type: FILESYSTEM_TYPE, listPage: 'list-filesystem', detailPage: 'detail-filesystem', nouns: { one: 'File system', other: 'File systems' }, icon: 'folder', identity: 'id', name: (fs) => fs.name,
   columns: [
     { id: 'name', header: 'Name', fit: 'id', cell: (row) => ({ kind: 'ref', text: row.body.name, to: { page: 'detail-filesystem', params: { id: row.id } } }), sort: (row) => row.body.name },
     { id: 'state', header: 'State', fit: 'fixed', width: 200, cell: (row) => status(fsState(row.body).label, fsState(row.body).role) },

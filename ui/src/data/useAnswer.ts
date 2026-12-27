@@ -1,7 +1,12 @@
 import { jsonToValue, useBinding, valueToJSON, type ReadBinding } from '@omniviewdev/runtime/ui/v2';
 import { useMemo } from 'react';
 
+import { clusterOf } from '../ceph';
+import { CLUSTER_TYPE } from '../ids';
+import { partOf } from '../model/freshness';
 import type { CephConnection } from './connection';
+import { useAgain } from './useAgain';
+import { useRecords } from './useRecords';
 
 /** What a page knows of the answer of one read action. */
 export type Answer<T> = {
@@ -34,11 +39,13 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
     },
     [refresh],
   );
+  useAgain(result.state.error?.code === 'UNAVAILABLE', partOf(clusterOf(useRecords(connection, CLUSTER_TYPE).records[0]?.record.body), 'osdmap'), retry);
   const data = useMemo(() => (result.data === undefined ? undefined : (valueToJSON(result.data) as T)), [result.data]);
   if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry };
   if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry };
   if (binding === undefined) return { data: undefined, state: 'loading', code: undefined, message: undefined, retry };
   const { phase, error } = result.state;
+  if (error?.code === 'CONFLICT') return { data: undefined, state: 'failed', code: error.code, message: error.message, retry };
   if (phase === 'ready') return { data, state: 'ready', code: undefined, message: undefined, retry };
   if (phase === 'idle' || phase === 'loading') return { data, state: data === undefined ? 'loading' : 'ready', code: undefined, message: undefined, retry };
   return { data, state: 'failed', code: error?.code, message: error?.message ?? 'The answer could not be read.', retry };

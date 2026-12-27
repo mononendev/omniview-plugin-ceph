@@ -17,7 +17,7 @@ func TestDeriveOSDChanges(t *testing.T) {
 	before, _ := s.MapPool(context.Background(), 1)
 	b0, _ := before.PG(0)
 	victim := b0.Up[0]
-	d, err := s.Derive(MarkDown(victim), MarkOut(victim))
+	d, err := s.Derive(context.Background(), MarkDown(victim), MarkOut(victim))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,20 +40,20 @@ func TestDeriveOSDChanges(t *testing.T) {
 		t.Fatal("parent results changed")
 	}
 	// down only: raw keeps it, up drops it
-	dd, _ := s.Derive(MarkDown(victim))
+	dd, _ := s.Derive(context.Background(), MarkDown(victim))
 	m, _ := dd.MapPG(context.Background(), PGID{1, 0})
 	if !slices.Contains(m.Raw, victim) || slices.Contains(m.Up, victim) {
 		t.Fatalf("down: %v", m)
 	}
 	// errors
-	if _, err := s.Derive(MarkOut(9999)); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Derive(context.Background(), MarkOut(9999)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing osd: %v", err)
 	}
-	if _, err := s.Derive(SetReweight(1, 1.5)); err == nil {
+	if _, err := s.Derive(context.Background(), SetReweight(1, 1.5)); err == nil {
 		t.Fatal("reweight 1.5 accepted")
 	}
 	// chained derive keeps the full description
-	d2, _ := d.Derive(SetPrimaryAffinity(3, 0.5))
+	d2, _ := d.Derive(context.Background(), SetPrimaryAffinity(3, 0.5))
 	if !strings.HasSuffix(d2.Key().Changes, "; osd.3 primary-affinity 0.5") || !strings.HasPrefix(d2.Key().Changes, d.Key().Changes) {
 		t.Fatalf("chained key %q", d2.Key().Changes)
 	}
@@ -66,7 +66,7 @@ func TestDerivePoolChangesShareCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	d, err := s.Derive(SetPoolRule(1, 2), SetPoolSize(3, 2, 1))
+	d, err := s.Derive(context.Background(), SetPoolRule(1, 2), SetPoolSize(3, 2, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,14 +97,14 @@ func TestDerivePoolChangesShareCache(t *testing.T) {
 	if c.Total.ShardsMoved != 0 {
 		t.Fatalf("shrinking size moved %d shards", c.Total.ShardsMoved)
 	}
-	if _, err := s.Derive(SetPoolRule(1, 999)); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Derive(context.Background(), SetPoolRule(1, 999)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing rule: %v", err)
 	}
-	if _, err := s.Derive(SetPoolSize(1, 2, 3)); err == nil {
+	if _, err := s.Derive(context.Background(), SetPoolSize(1, 2, 3)); err == nil {
 		t.Fatal("min_size > size accepted")
 	}
 	// growing size moves shards and nothing is below size afterwards (enough hosts)
-	g, _ := s.Derive(SetPoolSize(1, 4, 2))
+	g, _ := s.Derive(context.Background(), SetPoolSize(1, 4, 2))
 	c, _ = Compare(context.Background(), s, g, CompareOptions{Pools: []int64{1}})
 	if c.Total.ShardsMoved < int(c.Total.PGs) {
 		t.Fatalf("size 3->4 moved %d shards for %d PGs", c.Total.ShardsMoved, c.Total.PGs)
@@ -115,7 +115,7 @@ func TestDeriveCrushEdits(t *testing.T) {
 	s := healthy(t)
 	// SetCrushWeight 0: device never selected, ancestors updated, exact
 	// (proven by the upmap_cleanup crush_weight vectors).
-	d, err := s.Derive(SetCrushWeight(5, 0))
+	d, err := s.Derive(context.Background(), SetCrushWeight(5, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestDeriveCrushEdits(t *testing.T) {
 
 	// MoveBucket: move a host to another rack; shadows follow.
 	host, rack := findMove(t, s.crush)
-	mv, err := s.Derive(MoveBucket(host, rack))
+	mv, err := s.Derive(context.Background(), MoveBucket(host, rack))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,14 +188,14 @@ func TestDeriveCrushEdits(t *testing.T) {
 	}
 	for _, r := range s.crush.buckets {
 		if r != nil && !isShadow(r) && r.id != host && inSubtree(s.crush, r.id, host) {
-			if _, err := s.Derive(MoveBucket(r.id, host)); err == nil {
+			if _, err := s.Derive(context.Background(), MoveBucket(r.id, host)); err == nil {
 				t.Fatalf("moving %s into its own descendant accepted", r.name)
 			}
 		}
 	}
 
 	// ReplaceCrushMap with the same map: nothing moves, exact.
-	same, err := s.Derive(ReplaceCrushMap(loadCrushMap(t, "osdmaps/shelves_healthy.crush_dump.json")))
+	same, err := s.Derive(context.Background(), ReplaceCrushMap(loadCrushMap(t, "osdmaps/shelves_healthy.crush_dump.json")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestDeriveCrushEdits(t *testing.T) {
 
 	// choose_args maps refuse CRUSH edits.
 	args := loadScenario(t, "shelves_args", "shelves_args.osd_dump.json", Options{})
-	_, err = args.Derive(SetCrushWeight(1, 2))
+	_, err = args.Derive(context.Background(), SetCrushWeight(1, 2))
 	var ue *UnsupportedError
 	if !errors.As(err, &ue) || ue.Reason != ReasonUnverifiedEdit {
 		t.Fatalf("choose_args edit: %v", err)
@@ -241,7 +241,7 @@ func TestCompareMovesAndBytes(t *testing.T) {
 	for _, o := range osds {
 		changes = append(changes, MarkDown(o))
 	}
-	down, _ := s.Derive(changes...)
+	down, _ := s.Derive(context.Background(), changes...)
 	sizes := map[PGID]uint64{}
 	for ps := range uint32(128) {
 		sizes[PGID{1, ps}] = 1000
@@ -267,7 +267,7 @@ func TestCompareMovesAndBytes(t *testing.T) {
 	for _, o := range osds {
 		changes = append(changes, MarkOut(o))
 	}
-	out, _ := s.Derive(changes...)
+	out, _ := s.Derive(context.Background(), changes...)
 	c, err = Compare(context.Background(), s, out, CompareOptions{ShardBytes: sizes, Pools: []int64{1}})
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +288,7 @@ func TestCompareMovesAndBytes(t *testing.T) {
 		}
 	}
 	// different clusters are refused
-	other, _ := s.Derive()
+	other, _ := s.Derive(context.Background())
 	other.key.FSID = "other"
 	if _, err := Compare(context.Background(), s, other, CompareOptions{}); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("different fsid: %v", err)

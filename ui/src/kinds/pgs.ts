@@ -106,7 +106,7 @@ export function pgDetail(pg: PGBody, more: PGMore, osds: ReadonlyMap<number, OSD
 }
 
 export const PGS: KindDefinition<PGBody, PGMore> = {
-  type: PG_TYPE, part: 'pgs', listPage: 'list-pg', detailPage: PG_PAGE, nouns: { one: 'Placement group', other: 'PGs with problems' }, icon: 'boxes', identity: 'id', name: (pg) => pg.id,
+  type: PG_TYPE, listPage: 'list-pg', detailPage: PG_PAGE, nouns: { one: 'Placement group', other: 'PGs with problems' }, icon: 'boxes', identity: 'id', name: (pg) => pg.id,
   columns, defaultSort: { column: 'state', direction: 'ascending' },
   quickFilters: {
     label: 'Placement groups',

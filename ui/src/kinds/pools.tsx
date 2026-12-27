@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 
-import { counted, formatBytes, formatCount, formatPercent, rateWords, type PoolBody, type PoolSurvival, type Ratios, type RuleBody, type Survival } from '../ceph';
+import { counted, formatBytes, formatCount, formatPercent, rateWords, type ClusterBody, type PoolBody, type PoolSurvival, type Ratios, type RuleBody, type Survival } from '../ceph';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { bodiesOf, useRecords } from '../data/useRecords';
@@ -14,7 +14,7 @@ import { absent, bytes, known, pairs, ratio, status, text } from './cells';
 import type { KindColumn, KindDefinition, KindDetail, Row } from './definition';
 
 /** What the page joins to a pool: what it survives, its rule and the warnings that follow. */
-export type PoolMore = { readonly survival: PoolSurvival | undefined; readonly rule: RuleBody | undefined; readonly warnings: readonly PoolWarning[]; readonly answer: Answer<Survival>; readonly ratios: Ratios | undefined };
+export type PoolMore = { readonly survival: PoolSurvival | undefined; readonly rule: RuleBody | undefined; readonly warnings: readonly PoolWarning[]; readonly answer: Answer<Survival>; readonly cluster: ClusterBody | undefined; readonly ratios: Ratios | undefined };
 type PoolRow = Row<PoolBody, PoolMore>;
 
 function usePoolMore(connection: CephConnection): (body: PoolBody) => PoolMore {
@@ -30,9 +30,9 @@ function usePoolMore(connection: CephConnection): (body: PoolBody) => PoolMore {
     return (body) => {
       const survival = byPool.get(body.id);
       const rule = byRule.get(body.crush_rule);
-      return { survival, rule, ratios, answer: held, warnings: poolWarnings(body, survival, rule, ratios) };
+      return { survival, rule, ratios, cluster, answer: held, warnings: poolWarnings(body, survival, rule, ratios) };
     };
-  }, [data, state, code, message, retry, rules, ratios]);
+  }, [data, state, code, message, retry, rules, ratios, cluster]);
 }
 
 const domainText = (row: PoolRow): string => (row.more.rule === undefined ? '' : domainsOf(row.more.rule).filter((domain, i, all) => domain !== all[i - 1]).map(levelName).join(', then '));
@@ -110,12 +110,12 @@ export function poolDetail(pool: PoolBody, more: PoolMore): KindDetail {
       { kind: 'tags', id: 'flags', title: 'Applications and flags', items: [...pool.applications.map((name) => ({ key: 'application', value: name })), ...pool.flags.map((name) => ({ key: name }))], placement: 'aside' },
     ],
     counts: { protection: more.warnings.filter((warning) => warning.severity === 'warning').length },
-    tabs: { protection: { kind: 'custom', content: <PoolProtection pool={pool} rule={more.rule} survival={more.survival} answer={more.answer} warnings={more.warnings} /> } },
+    tabs: { protection: { kind: 'custom', content: <PoolProtection pool={pool} rule={more.rule} survival={more.survival} answer={more.answer} cluster={more.cluster} warnings={more.warnings} /> } },
   };
 }
 
 export const POOLS: KindDefinition<PoolBody, PoolMore> = {
-  type: POOL_TYPE, part: 'osdmap', listPage: 'list-pool', detailPage: POOL_PAGE, nouns: { one: 'Pool', other: 'Pools' }, icon: 'layers', identity: 'name', name: (pool) => pool.name,
+  type: POOL_TYPE, listPage: 'list-pool', detailPage: POOL_PAGE, nouns: { one: 'Pool', other: 'Pools' }, icon: 'layers', identity: 'name', name: (pool) => pool.name,
   columns, defaultSort: { column: 'protection', direction: 'ascending' },
   quickFilters: {
     label: 'Pools',

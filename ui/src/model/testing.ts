@@ -20,6 +20,6 @@ export const survival = (protections: readonly Protection[], over: Partial<PoolS
 export const pool = (over: Partial<PoolBody> = {}): PoolBody => ({ id: 1, name: 'vm', type: 'replicated', size: 3, min_size: 2, pg_num: 32, pgp_num: 32, crush_rule: 0, applications: ['rbd'], flags: [], ...over });
 
 export const loss = (over: Partial<PoolLoss> = {}): PoolLoss => ({
-  pool: 1, name: 'vm', type: 'replicated', size: 3, min_size: 2, verdict: 'survives', pgs: 32, pgs_affected: 0, pgs_continue: 32, pgs_lose_availability: 0, pgs_lose_data: 0, already_unavailable: 0, already_no_data: 0, uncertain: 0,
+  pool: 1, name: 'vm', type: 'replicated', size: 3, min_size: 2, verdict: 'survives', pgs: 32, pgs_affected: 0, pgs_continue: 32, pgs_lose_availability: 0, pgs_lose_data: 0, already_unavailable: 0, already_no_data: 0, uncertain: 0, uncertain_all_lost: 0,
   examples: [], reliability: 'verified', approximate: false, ...over,
 });

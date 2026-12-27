@@ -13,16 +13,28 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
 )
 
+// The parts each answer reads; its Data says how current they are.
+var (
+	reportParts      = []cluster.Part{cluster.PartStatus, cluster.PartHealth, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage, cluster.PartBalancer, cluster.PartCrashes}
+	placementParts   = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs}
+	capacityParts    = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage}
+	explanationParts = []cluster.Part{cluster.PartStatus, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartMetadata}
+)
+
 // Report is every analysis of one snapshot.
 type Report struct {
-	FSID     string          `json:"fsid"`
-	Seq      uint64          `json:"seq"` // snapshot sequence
-	Check    *PlacementCheck `json:"check"`
-	Survival *SurvivalReport `json:"survival"`
-	Capacity *CapacityReport `json:"capacity"`
-	Balance  *BalanceReport  `json:"balance"`
-	PGs      *PGReport       `json:"pgs"`
-	Actions  []Action        `json:"actions"`
+	// Data says how current the snapshot parts behind the report are.
+	Data     cluster.Freshness `json:"data"`
+	FSID     string            `json:"fsid"`
+	Seq      uint64            `json:"seq"` // snapshot sequence
+	Check    *PlacementCheck   `json:"check"`
+	Survival *SurvivalReport   `json:"survival"`
+	Capacity *CapacityReport   `json:"capacity"`
+	Balance  *BalanceReport    `json:"balance"`
+	PGs      *PGReport         `json:"pgs"`
+	Actions  []Action          `json:"actions"`
+
+	leftovers []placement.LeftoverUpmap // exceptions of the OSD map for OSDs that do not exist
 }
 
 // Analyze runs every analysis on a snapshot. The placement check runs once
@@ -32,7 +44,7 @@ func Analyze(ctx context.Context, snap *cluster.Snapshot, opts Options) (*Report
 	if err != nil {
 		return nil, err
 	}
-	rep := &Report{FSID: snap.FSID, Seq: snap.Seq, Check: check}
+	rep := &Report{FSID: snap.FSID, Seq: snap.Seq, Check: check, Data: snap.Freshness(reportParts...)}
 	if rep.Survival, err = survival(ctx, snap, opts, check); err != nil {
 		return nil, err
 	}
@@ -41,6 +53,12 @@ func Analyze(ctx context.Context, snap *cluster.Snapshot, opts Options) (*Report
 	}
 	rep.Balance = Balance(snap)
 	rep.PGs = PGCauses(ctx, snap)
+	if ps := snap.Placement(); ps != nil {
+		// A pool that the engine refuses can fail this list, which is only advice.
+		if rep.leftovers, err = ps.LeftoverUpmaps(ctx); err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
 	rep.Actions = NextActions(snap, rep)
 	return rep, nil
 }
@@ -55,7 +73,8 @@ type OSDPool struct {
 
 // OSDExplanation explains one OSD.
 type OSDExplanation struct {
-	OSD cluster.OSD `json:"osd"`
+	Data cluster.Freshness `json:"data"`
+	OSD  cluster.OSD       `json:"osd"`
 	// Location is the CRUSH path from the bucket that holds the OSD (a host,
 	// or a shelf in it) to the root.
 	Location []string `json:"location"`
@@ -85,7 +104,7 @@ func ExplainOSD(ctx context.Context, snap *cluster.Snapshot, rep *Report, id int
 	if !ok {
 		return nil, fmt.Errorf("%w: osd.%d", ErrNoOSD, id)
 	}
-	out := &OSDExplanation{OSD: *o, Location: []string{}, Findings: []OSDFinding{}, Pools: []OSDPool{},
+	out := &OSDExplanation{Data: snap.Freshness(explanationParts...), OSD: *o, Location: []string{}, Findings: []OSDFinding{}, Pools: []OSDPool{},
 		Problems: []PGCause{}, Actions: []Action{}, Devices: []cluster.Device{}, Why: whyOSD(snap, o), Config: osdConfig(snap, o)}
 	for _, d := range snap.Devices {
 		if slices.Contains(d.Daemons, osdName(id)) {
@@ -190,9 +209,10 @@ type Copy struct {
 // Location is where an object is stored. It does not repeat the object
 // name.
 type Location struct {
-	Pool     int64  `json:"pool"`
-	PoolName string `json:"pool_name"`
-	PG       string `json:"pg"`
+	Data     cluster.Freshness `json:"data"`
+	Pool     int64             `json:"pool"`
+	PoolName string            `json:"pool_name"`
+	PG       string            `json:"pg"`
 	// Crush is what the CRUSH rule chooses, before exceptions of the OSD map
 	// (upmap) and before OSDs that are down are left out.
 	Crush       []Copy      `json:"crush"`
@@ -202,6 +222,21 @@ type Location struct {
 	Reliability Reliability `json:"reliability"`
 	// ClusterState is the PG's state in pgs_brief, "" when unknown.
 	ClusterState string `json:"cluster_state,omitempty"`
+	// Assumed are OSDs that the cluster does not have, but on whose reweight
+	// this placement depends. It is taken as 0.
+	Assumed []int32 `json:"assumed"`
+}
+
+// RefusedError: the placement engine cannot compute a pool (an MSR rule, a
+// legacy bucket algorithm, ...). The cluster was read; only this answer is
+// not available.
+type RefusedError struct {
+	Pool   string
+	Reason string
+}
+
+func (e *RefusedError) Error() string {
+	return "analysis: the placement engine cannot compute pool " + e.Pool + ": " + e.Reason
 }
 
 // ErrNoPool is returned for a pool name the snapshot does not know, ErrNoPG
@@ -229,7 +264,7 @@ func LocateObject(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("analysis: " + errReason(err))
+		return nil, &RefusedError{Pool: snap.Pools[i].Name, Reason: errReason(err)}
 	}
 	return location(snap, check, snap.Pools[i], m), nil
 }
@@ -256,13 +291,18 @@ func LocatePG(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck
 	case errors.Is(err, placement.ErrNotFound):
 		return nil, ErrNoPG
 	case err != nil:
-		return nil, errors.New("analysis: " + errReason(err))
+		return nil, &RefusedError{Pool: snap.Pools[i].Name, Reason: errReason(err)}
 	}
 	return location(snap, check, snap.Pools[i], m), nil
 }
 
 func location(snap *cluster.Snapshot, check *PlacementCheck, p cluster.Pool, m placement.Mapping) *Location {
-	out := &Location{Pool: p.ID, PoolName: p.Name, PG: m.PG.String(), Epoch: snap.Placement().Key().Epoch, Reliability: Unverified}
+	out := &Location{Data: snap.Freshness(placementParts...), Pool: p.ID, PoolName: p.Name, PG: m.PG.String(), Epoch: snap.Placement().Key().Epoch, Reliability: Unverified, Assumed: []int32{}}
+	for _, a := range m.Assumed {
+		if !slices.Contains(out.Assumed, a.OSD) {
+			out.Assumed = append(out.Assumed, a.OSD)
+		}
+	}
 	if check != nil {
 		out.Reliability = check.Reliability
 	}

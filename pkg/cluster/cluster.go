@@ -1,22 +1,32 @@
 // Package cluster keeps a refreshed, typed view of one Ceph cluster, read
 // through a cephcmd.Runner with the fixed command table.
 //
-// Refresh is driven by change: `status` is read on every cycle; the big maps
-// are read only when the OSD map epoch, CRUSH version, PG state counts or
-// another version in `status` changed, or when their (longer) interval
-// elapsed. The OSD dump, CRUSH dump and OSD tree are read so that they belong
-// to one epoch, or the part is marked stale and retried. A failed read keeps
-// the last good data with its age.
+// Two lanes read a cluster. The status lane reads `status` every Interval and
+// publishes a snapshot as soon as it has it; nothing else can delay it. The
+// parts lane reads every other part, one command at a time, and publishes a
+// snapshot after each part. At most two commands run at once for a cluster,
+// and only one of them is not `status`: the big reads are expensive for the
+// monitors and the manager. Nothing fans out to OSDs.
 //
-// One command runs at a time for each cluster: the commands are served by
-// the same monitors and manager, the big ones are expensive there, and the
-// exec transport may be a single session. Nothing fans out to OSDs.
+// Parts are read by change: the big maps only when the OSD map epoch, CRUSH
+// version, PG state counts or another version in `status` changed, or when
+// their (longer) interval elapsed, and never sooner than a gap after their
+// last read (30 s, longer after a slow or big read). A part whose read failed
+// waits with exponential backoff. The OSD dump, CRUSH dump and OSD tree are
+// read so that they belong to one epoch.
+//
+// A failed read keeps the last good data with its read time. When `status`
+// fails (connection lost, no quorum) or another cluster answers, every part
+// is stale with that cause; without an active manager the manager's commands
+// are not run and their parts say so. Snapshot.Freshness gives the oldest
+// read time of the parts an answer uses.
 package cluster
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -47,9 +57,11 @@ type Options struct {
 	Placement placement.Options
 }
 
+// minInterval is the shortest status cadence (a variable for tests).
+var minInterval = 2 * time.Second
+
 const (
 	defaultInterval      = 10 * time.Second
-	minInterval          = 2 * time.Second
 	defaultUsageInterval = 30 * time.Second
 	defaultSlowInterval  = 5 * time.Minute
 	// maxMapAttempts bounds the reads of a consistent OSD map part.
@@ -128,14 +140,21 @@ func Probe(ctx context.Context, r cephcmd.Runner) (ProbeResult, error) {
 // Cluster is the refreshed view of one cluster. Its methods are safe for
 // concurrent use. The caller owns the Runner: Close does not close it.
 type Cluster struct {
-	r    cephcmd.Runner
-	opts Options
-	now  func() time.Time
+	r      cephcmd.Runner
+	opts   Options
+	now    func() time.Time
+	jitter func(time.Duration) time.Duration
 
-	mu     sync.Mutex // one refresh or command at a time
+	mu     sync.Mutex // guards st, subs and publishing; never held during a command
 	st     *state
 	latest atomic.Pointer[Snapshot]
+	subs   map[chan *Snapshot]struct{}
 
+	statusLane sync.Mutex // the status command
+	partsLane  sync.Mutex // every other command, one at a time
+
+	loops     sync.Once
+	kick      chan struct{} // status lane to parts lane: status was read
 	done      chan struct{}
 	closeOnce sync.Once
 	// stop ends commands in flight when the cluster is closed.
@@ -153,7 +172,8 @@ func Open(ctx context.Context, r cephcmd.Runner, opts Options) (*Cluster, error)
 	if err := opts.normalize(); err != nil {
 		return nil, err
 	}
-	c := &Cluster{r: r, opts: opts, now: time.Now, done: make(chan struct{})}
+	c := &Cluster{r: r, opts: opts, now: time.Now, jitter: jitter, done: make(chan struct{}), kick: make(chan struct{}, 1),
+		subs: map[chan *Snapshot]struct{}{}}
 	c.stop, c.stopFunc = context.WithCancel(context.Background())
 	c.st = newState()
 	p, err := Probe(ctx, r)
@@ -170,19 +190,35 @@ func Open(ctx context.Context, r cephcmd.Runner, opts Options) (*Cluster, error)
 	return c, nil
 }
 
+// jitter lengthens a delay by 0 to 20 %, so that the clusters of one plugin
+// and the parts of one cluster do not fall into step. It never shortens a
+// delay: the gaps and cadences are lower bounds.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return d + time.Duration(rand.Float64()*0.2*float64(d))
+}
+
 // FSID returns the cluster identity.
 func (c *Cluster) FSID() string { return c.opts.ExpectedFSID }
 
-// Close stops Watch loops and cancels the command in flight. It does not
-// close the Runner. It returns when no command of this cluster runs.
+// Close stops the lanes and Watch, and cancels the commands in flight. It
+// does not close the Runner. It returns when no command of this cluster runs.
 func (c *Cluster) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.done)
 		c.stopFunc()
 	})
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	waitIdle(&c.statusLane)
+	waitIdle(&c.partsLane)
 	return nil
+}
+
+// waitIdle returns when no command runs in the lane.
+func waitIdle(lane *sync.Mutex) {
+	lane.Lock()
+	defer lane.Unlock()
 }
 
 func (c *Cluster) closed() bool {
@@ -198,23 +234,33 @@ func (c *Cluster) closed() bool {
 // first refresh.
 func (c *Cluster) Latest() *Snapshot { return c.latest.Load() }
 
-// Snapshot runs one refresh cycle and returns the new snapshot. Failures of
-// parts are in Snapshot.Parts and Snapshot.Conn; the error is non-nil only
-// when ctx ends, after Close, or when the cluster's fsid changed
-// (*FSIDMismatchError, with the snapshot marking ConnMismatch and keeping
-// the earlier data).
-func (c *Cluster) Snapshot(ctx context.Context) (*Snapshot, error) {
-	if err := c.lock(ctx); err != nil {
-		return nil, err
-	}
-	defer c.mu.Unlock()
-	ctx, cancel := c.bind(ctx)
-	defer cancel()
-	s, err := c.refreshLocked(ctx)
+// halted returns the error that ended the cluster for good: Close, or
+// another cluster answering.
+func (c *Cluster) halted() error {
 	if c.closed() {
-		return s, ErrClosed
+		return ErrClosed
 	}
-	return s, err
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.st.wrong != nil {
+		return c.st.wrong
+	}
+	return nil
+}
+
+// Snapshot reads `status`, then the parts that are due, and returns the
+// newest snapshot. Failures of parts are in Snapshot.Parts and
+// Snapshot.Conn; the error is non-nil only when ctx ends, after Close, or
+// when another cluster answers (*FSIDMismatchError: the snapshot marks
+// ConnMismatch, every part is stale, and no command runs again).
+func (c *Cluster) Snapshot(ctx context.Context) (*Snapshot, error) {
+	if err := c.readStatus(ctx); err != nil {
+		return c.latest.Load(), err
+	}
+	if err := c.readParts(ctx); err != nil {
+		return c.latest.Load(), err
+	}
+	return c.latest.Load(), nil
 }
 
 // bind returns ctx that also ends when the cluster is closed.
@@ -227,15 +273,15 @@ func (c *Cluster) bind(ctx context.Context) (context.Context, context.CancelFunc
 	}
 }
 
-// lock takes the cluster lock unless ctx ends or the cluster is closed.
-func (c *Cluster) lock(ctx context.Context) error {
+// acquire takes a lane unless ctx ends or the cluster is closed.
+func (c *Cluster) acquire(ctx context.Context, lane *sync.Mutex) error {
 	for {
 		if c.closed() {
 			return ErrClosed
 		}
-		if c.mu.TryLock() {
+		if lane.TryLock() {
 			if c.closed() {
-				c.mu.Unlock()
+				lane.Unlock()
 				return ErrClosed
 			}
 			return nil
@@ -245,83 +291,125 @@ func (c *Cluster) lock(ctx context.Context) error {
 			return ctx.Err()
 		case <-c.done:
 			return ErrClosed
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
 }
 
-// Watch refreshes every Options.Interval and sends each new snapshot. The
-// first value is sent after the first refresh. A slow receiver gets the
-// newest snapshot (older unsent ones are dropped). The channel is closed
-// when ctx ends or Close is called; it is not closed when the connection
-// is lost: Snapshot.Conn reports that, and refreshes continue. Several
-// watchers share refreshes: a watcher does not refresh when the latest
-// snapshot is younger than the interval.
+// Watch sends each new snapshot: one after every `status` and one after
+// every part read. The first value is the newest snapshot, when there is
+// one. A slow receiver gets the newest snapshot (older unsent ones are
+// dropped). The channel is closed when ctx ends or Close is called; it is
+// not closed when the connection is lost or another cluster answers:
+// Snapshot.Conn reports that. The first Watch starts the lanes, which run
+// until Close.
 func (c *Cluster) Watch(ctx context.Context) <-chan *Snapshot {
+	in := make(chan *Snapshot, 1)
 	out := make(chan *Snapshot, 1)
+	c.mu.Lock()
+	c.subs[in] = struct{}{}
+	if s := c.latest.Load(); s != nil {
+		in <- s
+	}
+	c.mu.Unlock()
+	c.loops.Do(func() {
+		go c.statusLoop()
+		go c.partsLoop()
+	})
 	go func() {
 		defer close(out)
-		send := func(s *Snapshot) {
-			if s == nil {
-				return
-			}
-			select {
-			case <-out:
-			default:
-			}
-			out <- s
-		}
-		var sent uint64
+		defer func() {
+			c.mu.Lock()
+			delete(c.subs, in)
+			c.mu.Unlock()
+		}()
 		for {
-			s := c.latest.Load()
-			if s == nil || c.now().Sub(s.Time) >= c.opts.Interval {
-				if err := c.lock(ctx); err != nil {
-					return
-				}
-				s = c.latest.Load()
-				if s == nil || c.now().Sub(s.Time) >= c.opts.Interval {
-					rctx, cancel := c.bind(ctx)
-					s, _ = c.refreshLocked(rctx)
-					cancel()
-				}
-				c.mu.Unlock()
-			}
-			if s != nil && s.Seq != sent {
-				sent = s.Seq
-				send(s)
-			}
-			wait := c.opts.Interval
-			if s != nil {
-				wait = c.opts.Interval - c.now().Sub(s.Time)
-				if wait < 50*time.Millisecond {
-					wait = 50 * time.Millisecond
-				}
-			}
-			t := time.NewTimer(wait)
 			select {
+			case s := <-in:
+				select {
+				case <-out:
+				default:
+				}
+				out <- s
 			case <-ctx.Done():
-				t.Stop()
 				return
 			case <-c.done:
-				t.Stop()
 				return
-			case <-t.C:
 			}
 		}
 	}()
 	return out
 }
 
-// run executes one on-demand command under the cluster lock.
-func runLocked[T any](ctx context.Context, c *Cluster, cmd cephcmd.Command[T]) (T, error) {
+// statusLoop reads status every Interval and wakes the parts lane.
+func (c *Cluster) statusLoop() {
+	for {
+		start := time.Now()
+		err := c.readStatus(c.stop)
+		if err != nil && c.halted() != nil {
+			return
+		}
+		select {
+		case c.kick <- struct{}{}:
+		default:
+		}
+		wait := max(c.opts.Interval-time.Since(start), c.opts.Interval/4)
+		t := time.NewTimer(c.jitter(wait))
+		select {
+		case <-c.done:
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// partsLoop reads the parts that are due after each status read.
+func (c *Cluster) partsLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-c.kick:
+		}
+		if err := c.readParts(c.stop); err != nil && c.halted() != nil {
+			return
+		}
+	}
+}
+
+// publish assembles a snapshot from the state and sends it to the watchers.
+// c.mu must be held.
+func (c *Cluster) publish(now time.Time) *Snapshot {
+	c.st.seq++
+	snap := c.assemble(now)
+	c.latest.Store(snap)
+	for ch := range c.subs {
+		select {
+		case <-ch:
+		default:
+		}
+		ch <- snap
+	}
+	return snap
+}
+
+// runParts executes one on-demand command in the parts lane.
+func runParts[T any](ctx context.Context, c *Cluster, cmd cephcmd.Command[T]) (T, error) {
 	var z T
-	if err := c.lock(ctx); err != nil {
+	if err := c.halted(); err != nil {
 		return z, err
 	}
-	defer c.mu.Unlock()
+	if err := c.acquire(ctx, &c.partsLane); err != nil {
+		return z, err
+	}
+	defer c.partsLane.Unlock()
 	ctx, cancel := c.bind(ctx)
 	defer cancel()
-	v, _, err := cephcmd.Run(ctx, c.r, c.st.release(), cmd)
+	c.mu.Lock()
+	rel := c.st.release()
+	c.mu.Unlock()
+	v, _, err := cephcmd.Run(ctx, c.r, rel, cmd)
 	if err != nil && c.closed() {
 		return z, ErrClosed
 	}
@@ -335,7 +423,7 @@ func (c *Cluster) OKToStop(ctx context.Context, ids []int32, max int) (*cephcmd.
 	if err != nil {
 		return nil, err
 	}
-	return runLocked(ctx, c, cmd)
+	return runParts(ctx, c, cmd)
 }
 
 // SafeToDestroy asks the cluster whether the OSDs can be destroyed without
@@ -345,7 +433,7 @@ func (c *Cluster) SafeToDestroy(ctx context.Context, ids []int32) (*cephcmd.Safe
 	if err != nil {
 		return nil, err
 	}
-	return runLocked(ctx, c, cmd)
+	return runParts(ctx, c, cmd)
 }
 
 // PGsInState lists PGs in any of the states (problem states only), at most
@@ -355,7 +443,7 @@ func (c *Cluster) PGsInState(ctx context.Context, states []cephcmd.PGState, limi
 	if err != nil {
 		return nil, err
 	}
-	return runLocked(ctx, c, cmd)
+	return runParts(ctx, c, cmd)
 }
 
 // partCommands names the commands of each part.
@@ -378,6 +466,17 @@ var partCommands = map[Part][]cephcmd.Name{
 	PartVersions:  {cephcmd.CmdVersions},
 	PartDevices:   {cephcmd.CmdDeviceLs},
 	PartCrashes:   {cephcmd.CmdCrashLs},
+}
+
+// managerPart reports whether every command of the part is served by the
+// manager, so that the part cannot be read without an active one.
+func managerPart(p Part) bool {
+	for _, n := range partCommands[p] {
+		if spec, ok := cephcmd.Lookup(n); !ok || spec.Service != cephcmd.ServiceMgr {
+			return false
+		}
+	}
+	return len(partCommands[p]) > 0
 }
 
 // PartCommands returns the commands that fill a part.

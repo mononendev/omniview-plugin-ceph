@@ -89,8 +89,9 @@ type provider struct {
 	sessions *registry
 
 	mu      sync.RWMutex
-	fsids   map[string]string // fsid of each started connection
-	learned sync.Map          // connection id -> fsid it answered with, to refuse another one later
+	fsids   map[string]string   // fsid of each started connection
+	owners  map[string]*session // the session that set fsids[id]
+	learned sync.Map            // connection id -> fsid it answered with, to refuse another one later
 }
 
 var (
@@ -100,7 +101,7 @@ var (
 )
 
 func newProvider(files func() (connections.Files, error), opts Options) (*provider, error) {
-	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), fsids: map[string]string{}}
+	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), fsids: map[string]string{}, owners: map[string]*session{}}
 	if p.dial == nil {
 		p.dial = NoTransport
 	}
@@ -172,6 +173,10 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Interval: refreshInterval})
 	if err != nil {
 		_ = runner.Close()
+		var mismatch *cluster.FSIDMismatchError
+		if errors.As(err, &mismatch) {
+			err = &wrongClusterError{expected: mismatch.Expected, actual: mismatch.Actual, pinned: spec.FSID != ""}
+		}
 		return nil, classifier{}.ClassifyError(err)
 	}
 	p.learned.Store(conn.ID, fsid)
@@ -185,31 +190,47 @@ func (p *provider) destroyClient(ctx context.Context, s *session) error {
 	return nil
 }
 
-// onStart waits for the first snapshot: a connection that cannot read its cluster at all does not start.
+// onStart waits for the first snapshot, which comes right after the first `status`: the parts arrive in later
+// snapshots. A connection whose monitors do not answer does not start.
 func (p *provider) onStart(ctx context.Context, conn types.Connection, s *session) error {
 	snap, _, err := s.next(ctx, 0)
 	if err != nil {
 		return classifier{}.ClassifyError(err)
 	}
-	if snap.Conn.State != cluster.ConnOK {
+	if _, err := s.newest(); err != nil {
+		return classifier{}.ClassifyError(err)
+	}
+	switch snap.Conn.State {
+	case cluster.ConnOK:
+	case cluster.ConnNoQuorum:
+		return &resource.ResourceOperationError{
+			Code: "CONNECTION_ERROR", Title: "No quorum",
+			Message: "The hosts of the cluster answer, but its monitors did not answer `ceph status` in time: the cluster has no quorum, or the monitors are not reachable from these hosts.",
+		}
+	default:
 		return &resource.ResourceOperationError{
 			Code: "CONNECTION_ERROR", Title: "Cluster not reachable",
-			Message: "The first read of the cluster failed: the connection to its hosts is " + string(snap.Conn.State) + ".",
+			Message: "The first read of the cluster failed: the connection to its hosts is lost.",
 		}
 	}
 	p.mu.Lock()
-	p.fsids[conn.ID] = s.cluster.FSID()
-	p.mu.Unlock()
+	p.fsids[conn.ID], p.owners[conn.ID] = s.cluster.FSID(), s
 	p.sessions.set(conn.ID, s)
+	p.mu.Unlock()
 	cephLog().Infow(ctx, "ceph connected", "connection_id", conn.ID, "release", snap.Release.Name)
 	return nil
 }
 
+// forget drops what the session s of connection id registered. A late stop of an older session of the same
+// connection leaves the entries of a newer one alone.
 func (p *provider) forget(id string, s *session) {
-	p.sessions.remove(id, s)
 	p.mu.Lock()
-	delete(p.fsids, id)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	p.sessions.remove(id, s)
+	if p.owners[id] == s {
+		delete(p.fsids, id)
+		delete(p.owners, id)
+	}
 }
 
 func checkConnection(_ context.Context, conn types.Connection, s *session) (types.ConnectionStatus, error) {
@@ -220,8 +241,10 @@ func checkConnection(_ context.Context, conn types.Connection, s *session) (type
 		status.Status, status.Error, status.Details = types.ConnectionStatusPending, "Not read yet", "The cluster has not been read yet."
 	case snap.Conn.State == cluster.ConnLost:
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "The hosts of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."
+	case snap.Conn.State == cluster.ConnNoQuorum:
+		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No quorum", "The monitors of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": no quorum, or not reachable from its hosts."
 	case snap.Conn.State == cluster.ConnMismatch:
-		status.Status, status.Error, status.Details = types.ConnectionStatusError, "Another cluster", "The hosts of this connection now reach a cluster with another fsid."
+		status.Status, status.Error, status.Details = types.ConnectionStatusError, "Another cluster", "The hosts of this connection now reach the cluster "+snap.Conn.ActualFSID+", not "+snap.FSID+". The connection reads nothing more."
 	default:
 		status.Status, status.Details = types.ConnectionStatusConnected, "Connected to a Ceph "+snap.Release.Name+" cluster"
 	}

@@ -2,11 +2,13 @@ import { Button, CellView, DataTable, EmptyState, ListRows, Meter, Notice, PageH
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { PART_LABEL, PART_ROLE, counted, formatBytes, formatCount, formatPercent, partName, partWords, rateWords, unreadParts, type ClusterBody, type NextActions, type PartBody, type Ratios } from '../ceph';
+import { NO_VALUE, PART_LABEL, PART_ROLE, counted, formatBytes, formatCount, formatPercent, partName, partWords, rateWords, timeWords, unreadParts, type AnswerData, type ClusterBody, type NextActions, type PartBody, type Ratios } from '../ceph';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { ACTIONS, OVERVIEW_PAGE } from '../ids';
+import { ageOf, partOf, pendingParts, PLACEMENT_PARTS, type Trouble } from '../model/freshness';
 import { ActionList } from '../parts/ActionList';
+import { Aged, Banner } from '../parts/Banner';
 import styles from '../parts/parts.module.css';
 import { Answered } from '../parts/Shared';
 import { PLUGIN_NAME, TILE } from '../plugin';
@@ -16,20 +18,15 @@ const TITLE = 'Overview';
 /** The next actions that are shown before a person asks for the rest. */
 const FIRST_ACTIONS = 5;
 
-/** The words of the notice over a cluster the backend cannot reach: what is shown is the last it read. */
-export function connectionWords(cluster: ClusterBody): string | undefined {
-  switch (cluster.connection.state) {
-    case 'lost':
-      return `The hosts of this cluster have not answered${cluster.connection.since === undefined ? '' : ` since ${new Date(cluster.connection.since).toLocaleString()}`}. What is shown is what was read before.`;
-    case 'mismatch':
-      return 'The hosts of this connection now reach another cluster. Nothing from it is shown.';
-    default:
-      return undefined;
-  }
-}
+/** The time of the health that is shown, when it is not that of now. */
+const oldHealth = (cluster: ClusterBody): string | undefined => {
+  const status = partOf(cluster, 'status');
+  return cluster.connection.state === 'ok' && status?.state === 'ok' ? undefined : (timeWords(status?.data_at) ?? 'an unknown time');
+};
 
-/** The health of the cluster as its header says it. A health that was not read has no state: it is not "OK". */
+/** The health of the cluster as its header says it. A health that was not read, or that is old, is not "Healthy". */
 export function healthState(cluster: ClusterBody): PageHeaderState {
+  if (cluster.health !== undefined && oldHealth(cluster) !== undefined) return { label: 'Health not known now', role: 'attention' };
   switch (cluster.health?.status) {
     case 'HEALTH_OK':
       return { label: 'Healthy', role: 'healthy' };
@@ -46,31 +43,40 @@ export function healthState(cluster: ClusterBody): PageHeaderState {
 export function healthLine(cluster: ClusterBody, found = 0): string {
   const checks = cluster.health?.checks;
   if (checks === undefined) return 'The health of the cluster was not read.';
+  const at = oldHealth(cluster);
+  const when = at === undefined ? '' : `At ${at}: `;
+  const waiting = pendingParts(cluster).length === 0 ? '' : ' Parts of the cluster are still being read.';
   const raised = checks.filter((check) => !check.muted);
   const muted = checks.length - raised.length;
   const tail = muted === 0 ? '' : ` ${counted(muted, 'check')} ${muted === 1 ? 'is' : 'are'} muted.`;
   // A cluster that Ceph calls healthy can still lose data with one host: the line says so, because the state beside it does not.
-  if (raised.length === 0) return `Ceph raises no health check${found === 0 ? '' : `, but the analysis found ${counted(found, 'risk')}`}.${tail}`;
+  if (raised.length === 0) return `${when}Ceph ${at === undefined ? 'raises' : 'raised'} no health check${found === 0 ? '' : `, but the analysis found ${counted(found, 'risk')}`}.${tail}${waiting}`;
   const order = [...raised].sort((a, b) => Number(b.severity === 'HEALTH_ERR') - Number(a.severity === 'HEALTH_ERR'));
   const first = order.slice(0, 3).map((check) => check.message);
-  return `${first.join('; ')}${order.length > 3 ? `; and ${order.length - 3} more` : ''}.${tail}`;
+  return `${when}${first.join('; ')}${order.length > 3 ? `; and ${order.length - 3} more` : ''}.${tail}${waiting}`;
 }
 
-const countItems = (cluster: ClusterBody): readonly StatItem[] => {
+/** What stands for a count whose part has no data: that it is on its way, or why it is not there. */
+const noCount = (cluster: ClusterBody, part: string): string => {
+  const state = partOf(cluster, part)?.state;
+  return state === undefined || state === 'ok' || state === 'stale' ? 'Not reported' : NO_VALUE[state];
+};
+
+export const countItems = (cluster: ClusterBody): readonly StatItem[] => {
   const { osds, pools, problem_pgs: problems, mons, mgrs } = cluster.counts;
   return [
-    osds === undefined ? { label: 'OSDs up', value: 'Not read' } : { label: 'OSDs up', value: `${osds.up} / ${osds.total}`, ...(osds.up < osds.total ? { tone: 'error' as const, note: `${osds.total - osds.up} down` } : {}) },
-    osds === undefined ? { label: 'OSDs in', value: 'Not read' } : { label: 'OSDs in', value: `${osds.in} / ${osds.total}`, ...(osds.in < osds.total ? { tone: 'warning' as const, note: `${osds.total - osds.in} out` } : {}) },
+    osds === undefined ? { label: 'OSDs up', value: noCount(cluster, 'osdmap') } : { label: 'OSDs up', value: `${osds.up} / ${osds.total}`, ...(osds.up < osds.total ? { tone: 'error' as const, note: `${osds.total - osds.up} down` } : {}) },
+    osds === undefined ? { label: 'OSDs in', value: noCount(cluster, 'osdmap') } : { label: 'OSDs in', value: `${osds.in} / ${osds.total}`, ...(osds.in < osds.total ? { tone: 'warning' as const, note: `${osds.total - osds.in} out` } : {}) },
     problems === undefined
-      ? { label: 'PGs with problems', value: 'Not read' }
-      : { label: 'PGs with problems', value: formatCount(problems.total), ...(problems.total > 0 ? { tone: 'warning' as const } : {}) },
-    { label: 'Pools', value: pools ?? 'Not read' },
+      ? { label: 'PGs with problems', value: noCount(cluster, 'pgs') }
+      : { label: 'PGs with problems', value: formatCount(problems.total), ...(problems.total > 0 ? { tone: 'warning' as const } : {}), ...(problems.truncated ? { note: 'The list holds only the first of them' } : {}) },
+    { label: 'Pools', value: pools ?? noCount(cluster, 'osdmap') },
     mons === undefined
-      ? { label: 'Monitors in quorum', value: 'Not read' }
+      ? { label: 'Monitors in quorum', value: noCount(cluster, 'mons') }
       : mons.in_quorum === undefined
         ? { label: 'Monitors', value: mons.total, note: 'Quorum not reported' }
         : { label: 'Monitors in quorum', value: `${mons.in_quorum} / ${mons.total}`, ...(mons.in_quorum < mons.total ? { tone: 'warning' as const } : {}) },
-    { label: 'Managers', value: mgrs ?? 'Not read' },
+    { label: 'Managers', value: mgrs ?? noCount(cluster, 'mgrs'), ...(cluster.manager?.state === 'none' ? { tone: 'error' as const, note: 'None is active' } : {}) },
   ];
 };
 
@@ -120,12 +126,12 @@ function Capacity({ cluster }: { readonly cluster: ClusterBody }) {
   );
 }
 
-function Recovery({ cluster }: { readonly cluster: ClusterBody }) {
+function Recovery({ cluster, trouble }: { readonly cluster: ClusterBody; readonly trouble: Trouble | undefined }) {
   const { recovery } = cluster;
   if (recovery === undefined) return <p className={styles.prose}>The recovery state was not read.</p>;
   const { degraded_ratio: degraded, misplaced_ratio: misplaced, unfound_objects: unfound, events, rates } = recovery;
   const still = (degraded ?? 0) === 0 && (misplaced ?? 0) === 0 && (unfound ?? 0) === 0 && events.length === 0;
-  if (still) return <div className={styles.pad}><Status role="healthy">No data is moving and nothing is missing</Status></div>;
+  if (still) return <div className={styles.pad}>{trouble === undefined ? <Status role="healthy">No data is moving and nothing is missing</Status> : <Status role="info">No data was moving and nothing was missing, by old data</Status>}</div>;
   return (
     <div className={styles.pad}>
       <StatStrip
@@ -157,6 +163,16 @@ const partColumns: ReadonlyArray<DataTableColumn<PartBody>> = [
   { id: 'why', header: 'What it means', fit: 'flex', cell: (part) => (part.state === 'ok' ? <CellView cell={{ kind: 'none', reason: 'Nothing to say' }} /> : <CellView cell={{ kind: 'text', text: partWords(part), tip: partWords(part) }} />) },
 ];
 
+/** How many of the parts are fresh, with those that are still on their way apart from the others. */
+export function partsLine(cluster: ClusterBody): string {
+  const waiting = pendingParts(cluster).length;
+  const others = unreadParts(cluster).length - waiting;
+  const all = cluster.parts.length;
+  if (waiting + others === 0) return `All ${all} parts are fresh`;
+  const line = [...(waiting === 0 ? [] : [`${waiting} of ${all} parts are not read yet`]), ...(others === 0 ? [] : [waiting === 0 ? `${others} of ${all} parts are not fresh` : `${others} are not fresh`])];
+  return line.join(', ');
+}
+
 function Parts({ cluster }: { readonly cluster: ClusterBody }) {
   const unread = unreadParts(cluster);
   const [all, setAll] = useState(false);
@@ -164,7 +180,7 @@ function Parts({ cluster }: { readonly cluster: ClusterBody }) {
   return (
     <SectionCard
       title="What was read"
-      meta={unread.length === 0 ? `All ${cluster.parts.length} parts are fresh` : `${unread.length} of ${cluster.parts.length} parts are not fresh`}
+      meta={partsLine(cluster)}
       actions={<Button size="row" variant="ghost" onClick={() => setAll((now) => !now)} aria-expanded={all}>{all ? 'Show less' : 'Show every part'}</Button>}
     >
       {rows.length === 0 ? null : <DataTable label="Parts of the cluster" rows={rows} getRowKey={(part) => part.part} columns={partColumns} maxHeight={480} />}
@@ -172,10 +188,20 @@ function Parts({ cluster }: { readonly cluster: ClusterBody }) {
   );
 }
 
+/** What stands under "Next actions" when there is none: good only when everything that they are made from is there and current. */
+export function noActions(cluster: ClusterBody, trouble: Trouble | undefined, data: AnswerData | undefined): { readonly label: string; readonly role: 'healthy' | 'info' } {
+  if (trouble !== undefined || data?.connection.state !== undefined && data.connection.state !== 'ok') return { label: `Nothing needed an action when the data was read${timeWords(data?.oldest_at) === undefined ? '' : `, at ${timeWords(data?.oldest_at)} or later`}. What is needed now is not known`, role: 'info' };
+  const waiting = pendingParts(cluster).length;
+  if (waiting > 0) return { label: `Nothing so far: ${counted(waiting, 'part')} of the cluster ${waiting === 1 ? 'is' : 'are'} not read yet`, role: 'info' };
+  const missing = unreadParts(cluster).filter((part) => part.state !== 'unsupported');
+  if (missing.length > 0) return { label: `Nothing in what was read needs an action. Not in it: ${missing.map((part) => partName(part.part)).join(', ')}`, role: 'info' };
+  return { label: 'Nothing needs an action', role: 'healthy' };
+}
+
 function Overview({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route } = context;
   const read = useCluster(plugin, route.connection);
-  const { cluster, connection } = read;
+  const { cluster, connection, trouble } = read;
   const next = useAnswer<NextActions>(connection, ACTIONS.nextActions, {});
   const [every, setEvery] = useState(false);
   const urgent = useMemo(() => (next.data?.actions ?? []).filter((action) => !action.muted), [next.data]);
@@ -184,16 +210,15 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
 
   let body;
   if (read.failure !== undefined) {
-    body = <EmptyState icon="octagon-x" title="The cluster could not be read" hint={read.failure} action={{ label: 'Retry', onSelect: read.retry }} />;
+    body = trouble === undefined ? <EmptyState icon="octagon-x" title="The cluster could not be read" hint={read.failure} action={{ label: 'Retry', onSelect: read.retry }} /> : <Stack gap={12}><Banner trouble={trouble} /><EmptyState icon="octagon-x" title="Nothing is shown" action={{ label: 'Retry', onSelect: read.retry }} /></Stack>;
   } else if (cluster === undefined) {
     body = <EmptyState icon="loader" title="Reading the cluster" />;
   } else {
-    const lost = connectionWords(cluster);
     const shown = every ? [...urgent, ...muted] : urgent.slice(0, FIRST_ACTIONS);
     const hidden = urgent.length + muted.length - shown.length;
     body = (
       <Stack gap={12}>
-        {lost === undefined ? null : <Notice tone="warning">{lost}</Notice>}
+        <Banner trouble={trouble} />
         <StatStrip label="Cluster" items={countItems(cluster)} />
         <SectionCard
           title="Next actions"
@@ -201,14 +226,14 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
           meta="Commands are text to copy; nothing here changes the cluster"
           actions={hidden > 0 || every ? <Button size="row" variant="ghost" onClick={() => setEvery((now) => !now)} aria-expanded={every}>{every ? 'Show fewer' : `Show ${hidden} more`}</Button> : undefined}
         >
-          <Answered answer={next} what="Next actions">
-            {() => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role="healthy">Nothing needs an action</Status></div> : <ActionList label="Next actions" actions={shown} />)}
+          <Answered answer={next} cluster={cluster} aged={false} what="Next actions">
+            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{ageOf(data.data, cluster, PLACEMENT_PARTS) === undefined ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} /></>)}
           </Answered>
         </SectionCard>
         <SectionGrid
           sections={[
             { id: 'capacity', content: <SectionCard title="Capacity"><Capacity cluster={cluster} /></SectionCard> },
-            { id: 'recovery', content: <SectionCard title="Recovery"><Recovery cluster={cluster} /></SectionCard> },
+            { id: 'recovery', content: <SectionCard title="Recovery"><Recovery cluster={cluster} trouble={trouble} /></SectionCard> },
             { id: 'io', content: <SectionCard title="Client I/O"><div className={styles.pad}><StatStrip label="Client I/O" columns={2} items={ioItems(cluster)} /></div></SectionCard> },
             {
               id: 'pgs',

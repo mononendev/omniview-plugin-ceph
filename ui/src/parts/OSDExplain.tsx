@@ -1,7 +1,8 @@
 import { SectionCard, Stack } from '@omniviewdev/kit';
 
-import { formatPercent, type OSDExplanation } from '../ceph';
+import { formatPercent, type ClusterBody, type OSDExplanation } from '../ceph';
 import type { Answer } from '../data/useAnswer';
+import { ageOf } from '../model/freshness';
 import { ActionList } from './ActionList';
 import { ReasonList, sentence, type ReasonItem } from './ReasonList';
 import { Answered } from './Shared';
@@ -46,16 +47,21 @@ const WELL: ReasonItem = {
   id: 'well', state: { label: 'Well', role: 'healthy' }, title: 'Nothing that was read shows a problem', text: 'It is up and in, not near full, and no health check names it. This release does not read the latency of single OSDs, so a slow disk shows only when Ceph raises a check.', evidence: [],
 };
 
+const NOT_KNOWN: ReasonItem = { id: 'unknown', state: { label: 'Not known', role: 'info' }, title: 'No problem was found, but the data is old or not complete', evidence: [] };
+
+/** The parts that an explanation is made from. */
+const EXPLAINED_BY = ['status', 'health', 'osdmap', 'usage', 'pgs', 'devices', 'crashes'] as const;
+
 /** Why an OSD is in its state, and what to do about it. */
-export function OSDExplain({ name, answer }: { readonly name: string; readonly answer: Answer<OSDExplanation> }) {
+export function OSDExplain({ name, answer, cluster }: { readonly name: string; readonly answer: Answer<OSDExplanation>; readonly cluster: ClusterBody | undefined }) {
   return (
-    <Answered answer={answer} what="The explanation" notFound="This cluster has no such OSD.">
+    <Answered answer={answer} cluster={cluster} what="The explanation" notFound="This cluster has no such OSD.">
       {(data) => {
         const reasons = reasonsOf(data);
         return (
           <Stack gap={12}>
             <SectionCard title="Why it is in this state" {...(reasons.length === 0 ? {} : { count: reasons.length })}>
-              <ReasonList label={`Why ${name} is in this state`} items={reasons.length === 0 ? [WELL] : reasons} />
+              <ReasonList label={`Why ${name} is in this state`} items={reasons.length > 0 ? reasons : [ageOf(data.data, cluster, EXPLAINED_BY) === undefined ? WELL : NOT_KNOWN]} />
             </SectionCard>
             <SectionCard title="Next actions" count={data.actions.length} meta="Commands are text to copy; nothing here changes the cluster">
               {data.actions.length === 0 ? <div className={styles.pad}>No next action names this OSD.</div> : <ActionList label={`Next actions for ${name}`} actions={data.actions} />}

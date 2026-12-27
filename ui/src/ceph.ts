@@ -1,7 +1,16 @@
 import type { StatusRole } from '@omniviewdev/kit';
 
 /** The state of a part of the cluster that the backend reads on its own (`cluster.State`). */
-export type PartState = 'ok' | 'denied' | 'unsupported' | 'stale' | 'failed';
+export type PartState =
+  | 'ok'
+  /** Never asked for so far, which is no failure. With a cause it cannot be asked for now. */
+  | 'pending'
+  /** Asked for, and there is no data. */
+  | 'failed'
+  /** The last read did not succeed: the data is that of `data_at`. */
+  | 'stale'
+  | 'denied'
+  | 'unsupported';
 
 export type PartBody = {
   readonly part: string;
@@ -13,6 +22,20 @@ export type PartBody = {
   /** The commands of the part, as the fixed table names them. */
   readonly commands: readonly string[];
 };
+
+/** Whether the cluster answers. `since` is there for every state but `ok`. */
+export type ClusterConnection = { readonly state: 'ok' | 'lost' | 'mismatch' | 'no_quorum'; readonly since?: string };
+
+/** From which data an answer was computed. */
+export type AnswerData = {
+  /** The time of the snapshot, and the oldest time at which a part of it that the answer uses was read. */
+  readonly at: string;
+  readonly oldest_at?: string;
+  readonly connection: ClusterConnection;
+  /** A part that the answer uses is not fresh, or the cluster does not answer. */
+  readonly stale: boolean;
+};
+type Dated = { readonly data?: AnswerData };
 
 export type HealthCheck = {
   readonly code: string;
@@ -39,7 +62,9 @@ export type ClassCapacity = { readonly class: string; readonly total_bytes?: num
 export type ClusterBody = {
   readonly fsid: string;
   readonly release: { readonly major: number; readonly name: string; readonly mixed: boolean };
-  readonly connection: { readonly state: 'ok' | 'lost' | 'mismatch'; readonly since?: string };
+  readonly time?: string;
+  readonly connection: ClusterConnection;
+  readonly manager?: { readonly state: 'ok' | 'none' | 'unknown'; readonly since?: string };
   readonly flags: readonly string[];
   readonly ratios?: Ratios;
   readonly health?: { readonly status: string; readonly checks: readonly HealthCheck[] };
@@ -198,7 +223,7 @@ export type NextAction = {
   readonly muted: boolean;
   readonly truncated: boolean;
 };
-export type NextActions = { readonly actions: readonly NextAction[] };
+export type NextActions = Dated & { readonly actions: readonly NextAction[] };
 
 /** `uncertain`: no placement group of which the state is sure is hurt, but there are others. */
 export type Verdict = 'survives' | 'uncertain' | 'io_stops' | 'data_lost';
@@ -209,7 +234,8 @@ export type Protection = {
   readonly groups: number;
   readonly min_distinct_groups: number;
   readonly spread: ReadonlyArray<{ readonly groups: number; readonly pgs: number }>;
-  readonly verdict: Verdict | '';
+  /** Also `uncertain` when `error` says why nothing was computed. */
+  readonly verdict: Verdict;
   readonly worst_group?: string;
   readonly pgs: number;
   readonly pgs_lose_availability: number;
@@ -223,6 +249,7 @@ export type Protection = {
   /** Why it cannot be told whether I/O goes on. */
   readonly availability_error?: string;
   readonly approximate: boolean;
+  readonly approximate_reason?: string;
   readonly error?: string;
 };
 
@@ -238,11 +265,11 @@ export type PoolSurvival = {
   readonly error?: string;
   readonly protections: readonly Protection[];
 };
-export type Survival = { readonly check: PlacementCheck; readonly pools: readonly PoolSurvival[] };
+export type Survival = Dated & { readonly check: PlacementCheck; readonly pools: readonly PoolSurvival[] };
 
 export type Reason = { readonly code: string; readonly text: string; readonly evidence: readonly string[] };
 
-export type OSDExplanation = {
+export type OSDExplanation = Dated & {
   readonly osd: OSDBody;
   readonly location: readonly string[];
   readonly state: string;
@@ -271,7 +298,7 @@ export type OSDExplanation = {
 };
 
 export type Copy = { readonly position: number; readonly osd: number; readonly host?: string; readonly path: readonly string[]; readonly primary: boolean };
-export type Location = {
+export type Location = Dated & {
   readonly pool: number;
   readonly pool_name: string;
   readonly pg: string;
@@ -281,15 +308,20 @@ export type Location = {
   readonly epoch: number;
   readonly reliability: Reliability;
   readonly cluster_state?: string;
+  /** OSDs that the cluster does not have, but on whose reweight the placement depends. */
+  readonly assumed: readonly number[];
 };
 
-export type PoolPlacement = {
+export type PoolPlacement = Dated & {
   readonly pool: number;
   readonly name: string;
   readonly pgs: number;
   readonly source: 'cluster' | 'computed';
   readonly reliability: Reliability;
   readonly osds: ReadonlyArray<{ readonly osd: number; readonly pgs: number; readonly primary: number }>;
+  /** How many OSDs hold the pool, and that `osds` has only the first of them. */
+  readonly total_osds: number;
+  readonly truncated: boolean;
 };
 
 export type LossMode = 'outage' | 'permanent';
@@ -301,7 +333,8 @@ export type PoolLoss = {
   readonly type: string;
   readonly size: number;
   readonly min_size: number;
-  readonly verdict: Verdict | '';
+  /** Also `uncertain` when `error` says why nothing was computed. */
+  readonly verdict: Verdict;
   readonly pgs: number;
   readonly pgs_affected: number;
   readonly pgs_continue: number;
@@ -309,12 +342,15 @@ export type PoolLoss = {
   readonly pgs_lose_data: number;
   readonly already_unavailable: number;
   readonly already_no_data: number;
+  /** Of the uncertain ones, those that lose every OSD that serves them. No other count holds them. */
+  readonly uncertain_all_lost: number;
   readonly uncertain: number;
   readonly uncertain_reason?: string;
   readonly availability_error?: string;
   readonly examples: readonly string[];
   readonly reliability: Reliability;
   readonly approximate: boolean;
+  readonly approximate_reason?: string;
   readonly error?: string;
   readonly recovery?: {
     readonly pgs_short: number;
@@ -336,7 +372,7 @@ export type OSDFill = {
   readonly before_level?: FullLevel;
 };
 
-export type LossReport = {
+export type LossReport = Dated & {
   readonly mode: LossMode;
   readonly check: PlacementCheck;
   readonly osds: number;
@@ -355,6 +391,8 @@ export type LossReport = {
     readonly approximate: boolean;
     /** Why the result is approximate. */
     readonly notes: readonly string[];
+    /** The numbers here are those once every lost OSD is out. Ceph marks only `automatic` of the `in` that are in out by itself, and rebuilds nothing of the others until a person does it. */
+    readonly mark_out: { readonly in: number; readonly automatic: number; readonly reasons: readonly string[]; readonly assumed: readonly string[] };
     readonly missing?: string;
   };
 };
@@ -399,9 +437,13 @@ export function formatPercent(percent: number): string {
 export const rateWords = (value: number | undefined, unit: 'bytes' | 'ops'): string =>
   value === undefined ? 'Not reported' : unit === 'bytes' ? `${formatBytes(value)}/s` : `${formatCount(value)} ops/s`;
 
-export const PART_ROLE: Readonly<Record<PartState, StatusRole>> = { ok: 'healthy', stale: 'attention', failed: 'error', denied: 'error', unsupported: 'stopped' };
+/** Red is for what went wrong. A part that was not asked for yet, or that the cluster does not have, is neutral. */
+export const PART_ROLE: Readonly<Record<PartState, StatusRole>> = { ok: 'healthy', pending: 'stopped', stale: 'attention', failed: 'error', denied: 'error', unsupported: 'stopped' };
 
-export const PART_LABEL: Readonly<Record<PartState, string>> = { ok: 'Read', stale: 'Stale', failed: 'Not read', denied: 'Denied', unsupported: 'Not offered' };
+export const PART_LABEL: Readonly<Record<PartState, string>> = { ok: 'Read', pending: 'Not read yet', stale: 'Old', failed: 'Failed', denied: 'Denied', unsupported: 'Not offered' };
+
+/** What stands in the place of a value whose part has no data. "Failed" there would be read as the state of what the value counts. */
+export const NO_VALUE: Readonly<Record<Exclude<PartState, 'ok' | 'stale'>, string>> = { pending: 'Not read yet', failed: 'Not read', denied: 'Denied', unsupported: 'Not offered' };
 
 /** What a person calls a part of the cluster. A part this table does not know is called by its id. */
 const PART_NAMES: Readonly<Record<string, string>> = {
@@ -430,14 +472,30 @@ export const partName = (part: string): string => PART_NAMES[part] ?? part;
 /** The parts that are not fresh, in the order the backend lists them. */
 export const unreadParts = (cluster: ClusterBody): readonly PartBody[] => cluster.parts.filter((part) => part.state !== 'ok');
 
-const timeWords = (iso: string | undefined): string | undefined => {
+/** A time as a person reads it, or undefined for one that is not there. */
+export const timeWords = (iso: string | undefined): string | undefined => {
   const at = iso === undefined ? Number.NaN : Date.parse(iso);
   return Number.isNaN(at) ? undefined : new Date(at).toLocaleString();
+};
+
+/** Why the backend could not read a part (`cause`). A code this table does not know says nothing. */
+const CAUSE_WORDS: Readonly<Record<string, string>> = {
+  connection_lost: 'the connection is lost',
+  wrong_cluster: 'another cluster answers',
+  no_quorum: 'the monitors have no quorum',
+  no_active_manager: 'no manager is active',
+  not_found: 'the command was not found',
+  timeout: 'the command took too long',
+  too_large: 'the answer is too large',
+  malformed: 'the answer could not be understood',
+  inconsistent: 'the cluster changed while it was read',
 };
 
 /** Why a part is not fresh, in words: what was refused, what is missing, or when the data is from. */
 export function partWords(part: PartBody): string {
   const commands = part.commands.length === 0 ? '' : ` (${part.commands.join(', ')})`;
+  const why = CAUSE_WORDS[part.cause ?? ''];
+  const cause = why === undefined ? '' : `: ${why}`;
   switch (part.state) {
     case 'denied':
       return `The cluster refused the commands${commands}.${part.data_at === undefined ? '' : ` The data is from ${timeWords(part.data_at)}.`}`;
@@ -445,12 +503,14 @@ export function partWords(part: PartBody): string {
       return `This cluster does not offer the commands${commands}.`;
     case 'stale': {
       const at = timeWords(part.data_at);
-      return at === undefined ? 'The last read failed.' : `The last read failed. The data is from ${at}.`;
+      return `It could not be read again${cause}.${at === undefined ? '' : ` The data is from ${at}.`}`;
     }
     case 'ok':
       return part.data_at === undefined ? 'Read.' : `Read ${timeWords(part.data_at)}.`;
+    case 'pending':
+      return cause === '' ? `It is read in the first seconds of a connection${commands}.` : `It was not read yet${cause}${commands}.`;
     default:
-      return `Not read yet${commands}.`;
+      return `It could not be read${cause}${commands}.`;
   }
 }
 
@@ -462,6 +522,8 @@ export function absentWords(body: Observed, part: string): string {
       return `Denied: the credentials may not read ${partName(part).toLowerCase()}`;
     case 'unsupported':
       return `Not offered: this cluster has no ${partName(part).toLowerCase()} data`;
+    case 'pending':
+      return `Not read yet: ${partName(part).toLowerCase()}`;
     case 'failed':
       return `Not read: ${partName(part).toLowerCase()} could not be read`;
     default:
@@ -472,7 +534,7 @@ export function absentWords(body: Observed, part: string): string {
 /** The one word that stands for a value that is absent, so that denied, not offered and not read are told apart at a glance. Undefined: the part was read and the cluster did not report the value. */
 export function absentWord(body: Observed | undefined, part: string): string | undefined {
   const state = body?.unread?.find((candidate) => candidate.part === part)?.state;
-  return state === undefined || state === 'ok' || state === 'stale' ? undefined : PART_LABEL[state];
+  return state === undefined || state === 'ok' || state === 'stale' ? undefined : NO_VALUE[state];
 }
 
 /** The value of a part that is no longer renewed. */

@@ -50,7 +50,9 @@ type kind struct {
 	part  cluster.Part
 	build func(*cluster.Snapshot) ([]entry, error)
 	// find reads one record that the list may not hold; nil means the list is all there is.
-	find          func(*cluster.Snapshot, string) (entry, bool, error)
+	find func(*cluster.Snapshot, string) (entry, bool, error)
+	// cut says that the list of the snapshot is cut: the real number of records and why; nil when it never is.
+	cut           func(*cluster.Snapshot) (total int, reason string, cut bool)
 	keys          []link.KeyField
 	relationships []resource.RelationshipDescriptor
 	presentation  *resource.TypePresentation
@@ -176,7 +178,7 @@ var kinds = []*kind{
 	{
 		typ: typePG, display: "Placement Group", plural: "Placement Groups", noun: "placement group", shortNames: []string{"pg"},
 		description: "A placement group that is not exactly active+clean. Any placement group is found by its id.",
-		part:        cluster.PartPGs, build: buildPGs, find: findPG,
+		part:        cluster.PartPGs, build: buildPGs, find: findPG, cut: cutPGs,
 		relationships: []resource.RelationshipDescriptor{relationship(resource.RelMemberOf, typePool, "is in pool", "has placement group", "many-to-one", "refs", "pool")},
 		presentation: &resource.TypePresentation{
 			Columns: []resource.ColumnHint{

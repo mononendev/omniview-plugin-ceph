@@ -54,8 +54,27 @@ const (
 	// StateStale: the last read failed or was inconsistent; the data is the
 	// last good one, of age Time - DataAt.
 	StateStale State = "stale"
-	// StateFailed: no good read so far.
+	// StateFailed: attempted, no good read so far.
 	StateFailed State = "failed"
+	// StatePending: not attempted yet. Cause is set when a read cannot be
+	// attempted now (the connection is lost, no active manager).
+	StatePending State = "pending"
+)
+
+// Causes of a part that is not ok. They are stable codes.
+const (
+	CauseConnectionLost = "connection_lost"
+	CauseWrongCluster   = "wrong_cluster"
+	CauseNoQuorum       = "no_quorum"
+	CauseNoManager      = "no_active_manager"
+	CauseDenied         = "denied"
+	CauseUnsupported    = "unsupported"
+	CauseNotFound       = "not_found"
+	CauseTimeout        = "timeout"
+	CauseTooLarge       = "too_large"
+	CauseMalformed      = "malformed"
+	CauseInconsistent   = "inconsistent"
+	CauseFailed         = "failed"
 )
 
 // Status is the state of one part.
@@ -65,8 +84,7 @@ type Status struct {
 	DataAt time.Time `json:"data_at,omitzero"`
 	// CheckedAt is the last attempt.
 	CheckedAt time.Time `json:"checked_at,omitzero"`
-	// Cause is the kind of the last failure ("denied", "unavailable",
-	// "malformed", "inconsistent", ...); empty when State is ok.
+	// Cause is one of the Cause codes; empty when State is ok.
 	Cause string `json:"cause,omitempty"`
 	// Detail is a bounded message without secrets or command output.
 	Detail string `json:"detail,omitempty"`
@@ -81,19 +99,86 @@ func (p Status) HasData() bool { return !p.DataAt.IsZero() }
 type ConnState string
 
 const (
-	ConnOK   ConnState = "ok"
+	ConnOK ConnState = "ok"
+	// ConnLost: the runner cannot reach the hosts.
 	ConnLost ConnState = "lost"
+	// ConnNoQuorum: the hosts answer, the monitors do not (no quorum, or
+	// not within the time limit of `status`).
+	ConnNoQuorum ConnState = "no_quorum"
 	// ConnMismatch: the runner now reaches a cluster with another fsid; no
-	// data from it is used.
+	// data from it is used, and the cluster reads nothing again.
 	ConnMismatch ConnState = "mismatch"
 )
+
+// causeOfConn is the part cause for a connection that is not ok.
+func causeOfConn(s ConnState) string {
+	switch s {
+	case ConnLost:
+		return CauseConnectionLost
+	case ConnNoQuorum:
+		return CauseNoQuorum
+	case ConnMismatch:
+		return CauseWrongCluster
+	}
+	return ""
+}
 
 // Connection describes the runner at the time of the snapshot.
 type Connection struct {
 	State ConnState `json:"state"`
-	// Since is the time of the first failure while lost.
+	// Since is when the connection left the ok state; zero when ok.
 	Since  time.Time `json:"since,omitzero"`
 	Detail string    `json:"detail,omitempty"`
+	// ActualFSID is the fsid of the cluster that answered (mismatch only).
+	ActualFSID string `json:"actual_fsid,omitempty"`
+}
+
+// ManagerState says whether a manager is active.
+type ManagerState string
+
+const (
+	ManagerOK ManagerState = "ok"
+	// ManagerNone: status says that no manager is active; the manager
+	// commands are not run.
+	ManagerNone ManagerState = "none"
+	// ManagerUnknown: status was not read or does not say.
+	ManagerUnknown ManagerState = "unknown"
+)
+
+// Manager is the state of the active manager.
+type Manager struct {
+	State ManagerState `json:"state"`
+	Since time.Time    `json:"since,omitzero"` // when it was first seen missing
+}
+
+// Freshness says how current the data of an answer is.
+type Freshness struct {
+	// At is the time of the snapshot.
+	At time.Time `json:"at"`
+	// OldestAt is the oldest read time of the parts used; nil when none of
+	// them has data.
+	OldestAt *time.Time `json:"oldest_at,omitempty"`
+	// Connection is the connection at the time of the snapshot.
+	Connection Connection `json:"connection"`
+	// Stale: a part used is not ok, or the connection is not ok.
+	Stale bool `json:"stale"`
+}
+
+// Freshness says how current the given parts of the snapshot are. It is
+// the one rule for records, actions and metrics.
+func (s *Snapshot) Freshness(parts ...Part) Freshness {
+	f := Freshness{At: s.Time, Connection: s.Conn, Stale: s.Conn.State != ConnOK}
+	for _, p := range parts {
+		st := s.Parts[p]
+		if st.State != StateOK {
+			f.Stale = true
+		}
+		if st.HasData() && (f.OldestAt == nil || st.DataAt.Before(*f.OldestAt)) {
+			at := st.DataAt
+			f.OldestAt = &at
+		}
+	}
+	return f
 }
 
 // ReleaseInfo is the Ceph release of the cluster.
@@ -117,6 +202,7 @@ type Snapshot struct {
 	Seq       uint64          `json:"seq"` // increases with every new snapshot of a Cluster
 	Release   ReleaseInfo     `json:"release"`
 	Conn      Connection      `json:"conn"`
+	Manager   Manager         `json:"manager"`
 	Parts     map[Part]Status `json:"parts"`
 	Sensitive bool            `json:"sensitive"` // values of the opt-in data are present
 
@@ -285,14 +371,17 @@ type Host struct {
 // OSD is one OSD. Pointers are nil when the part that fills them has no
 // data or Ceph did not report the value.
 type OSD struct {
-	ID              int32    `json:"id"` // key
-	Name            string   `json:"name"`
-	Host            string   `json:"host,omitempty"` // CRUSH host, "" when not under a host
-	Class           string   `json:"class,omitempty"`
-	Exists          bool     `json:"exists"`
-	Up              bool     `json:"up"`
-	In              bool     `json:"in"`
-	Destroyed       bool     `json:"destroyed"`
+	ID        int32  `json:"id"` // key
+	Name      string `json:"name"`
+	Host      string `json:"host,omitempty"` // CRUSH host, "" when not under a host
+	Class     string `json:"class,omitempty"`
+	Exists    bool   `json:"exists"`
+	Up        bool   `json:"up"`
+	In        bool   `json:"in"`
+	Destroyed bool   `json:"destroyed"`
+	// NoOut: Ceph does not mark the OSD out while it is down, because of a noout flag on the OSD, on its device class
+	// or on a CRUSH bucket above it. The cluster-wide flag is in Snapshot.Flags.
+	NoOut           bool     `json:"noout,omitempty"`
 	CrushWeight     *float64 `json:"crush_weight,omitempty"` // TiB-based
 	Reweight        *float64 `json:"reweight,omitempty"`     // 0..1
 	PrimaryAffinity *float64 `json:"primary_affinity,omitempty"`
@@ -484,4 +573,31 @@ type Crash struct {
 	Timestamp string `json:"timestamp"`
 	Entity    string `json:"entity"`
 	Archived  bool   `json:"archived"`
+}
+
+// CauseWords says a cause in words for a person; "" for no cause.
+func CauseWords(cause string) string {
+	switch cause {
+	case CauseConnectionLost:
+		return "the connection to the hosts of the cluster is lost"
+	case CauseNoQuorum:
+		return "the monitors do not answer (no quorum, or not reachable)"
+	case CauseWrongCluster:
+		return "the hosts now reach another cluster"
+	case CauseNoManager:
+		return "no manager is active"
+	case CauseTimeout:
+		return "the command timed out"
+	case CauseTooLarge:
+		return "the answer is larger than the plugin reads"
+	case CauseMalformed:
+		return "the answer could not be decoded"
+	case CauseInconsistent:
+		return "the maps changed while they were read"
+	case CauseNotFound:
+		return "the cluster has no such object"
+	case CauseFailed:
+		return "the command failed"
+	}
+	return ""
 }

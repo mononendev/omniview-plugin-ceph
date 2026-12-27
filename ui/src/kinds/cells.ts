@@ -16,14 +16,14 @@ export function absent(body: Body, part: string): Cell {
   return word === undefined ? { kind: 'none', reason: absentWords(body, part) } : { kind: 'text', text: word, tip: absentWords(body, part) };
 }
 
-const kept = (value: string, body: Body, part: string): Cell => ({ kind: 'text', text: value, ...(isStale(body, part) ? { tip: `Stale: ${partName(part).toLowerCase()} could not be read again` } : {}) });
+const kept = (value: string, body: Body, part: string): Cell => ({ kind: 'text', text: value, ...(isStale(body, part) ? { tip: `Old: ${partName(part).toLowerCase()} could not be read again` } : {}) });
 
 /** A size that a part of the cluster fills, or why it is absent. */
 export const bytes = (value: number | undefined, body: Body, part: string): Cell => (value === undefined ? absent(body, part) : kept(formatBytes(value), body, part));
 export const known = (value: string | number | undefined, body: Body, part: string): Cell => (value === undefined || value === '' ? absent(body, part) : kept(String(value), body, part));
-/** A share that a part fills. One that is stale says so beside its number. */
+/** A share that a part fills. One that is old is told in words: a bar would show it as the use of now. */
 export const ratio = (value: number | undefined, label: string, body: Body, part: string, thresholds: RatioCell['thresholds']): Cell =>
-  value === undefined ? absent(body, part) : { kind: 'ratio', value, label, ...(isStale(body, part) ? { text: `${formatPercent(100 * value)} stale` } : {}), ...(thresholds === undefined ? {} : { thresholds }) };
+  value === undefined ? absent(body, part) : isStale(body, part) ? kept(`${formatPercent(100 * value)}, old`, body, part) : { kind: 'ratio', value, label, ...(thresholds === undefined ? {} : { thresholds }) };
 
 /** Name and value pairs as a section, without the pairs whose cell is undefined. */
 export function pairs(id: string, title: string, rows: ReadonlyArray<readonly [label: string, cell: Cell | undefined, wide?: boolean]>, more: Partial<Pick<DetailKvSection, 'placement' | 'columns' | 'labelWidth'>> = {}): DetailKvSection {

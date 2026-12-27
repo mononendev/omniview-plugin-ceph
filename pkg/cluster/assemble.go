@@ -10,6 +10,34 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 )
 
+// effective is the state of a part as a snapshot shows it. The one rule: a
+// part whose data cannot be current says so. When the connection is not ok,
+// every part that is not denied or unsupported takes the connection's cause,
+// and a part with data is stale. Without an active manager, the same holds
+// for the manager's parts.
+func effective(p Part, v Status, st *state) Status {
+	v.Commands = slices.Clone(v.Commands)
+	cause := causeOfConn(st.conn.State)
+	if cause == "" && managerPart(p) && !st.manager() {
+		cause = CauseNoManager
+	}
+	if cause == "" || v.State == StateDenied || v.State == StateUnsupported {
+		return v
+	}
+	v.Cause = cause
+	if cause != CauseNoManager {
+		v.Detail = st.conn.Detail
+	} else {
+		v.Detail = "status says that no manager is active"
+	}
+	if v.HasData() {
+		v.State = StateStale
+	} else if v.State == StateOK {
+		v.State = StateFailed
+	}
+	return v
+}
+
 // assemble builds an immutable snapshot from the state. Every value is
 // copied or freshly built, except decoded reports that the state replaces
 // (never mutates) on the next read.
@@ -20,9 +48,14 @@ func (c *Cluster) assemble(now time.Time) *Snapshot {
 		Parts: make(map[Part]Status, len(st.parts)),
 	}
 	for p, ps := range st.parts {
-		v := ps.Status
-		v.Commands = slices.Clone(v.Commands)
-		s.Parts[p] = v
+		s.Parts[p] = effective(p, ps.Status, st)
+	}
+	s.Manager = Manager{State: ManagerUnknown}
+	if st.status != nil && st.status.MgrMap != nil {
+		s.Manager.State = ManagerOK
+		if !st.status.MgrMap.Available {
+			s.Manager = Manager{State: ManagerNone, Since: st.mgrSince}
+		}
 	}
 	s.Release = releaseInfo(st)
 
@@ -198,6 +231,7 @@ func assembleMaps(s *Snapshot, st *state) {
 		x := get(o.ID)
 		x.Exists, x.Up, x.In = true, o.Up, o.In
 		x.Destroyed = slices.Contains(o.State, "destroyed")
+		x.NoOut = slices.Contains(o.State, "noout")
 		w, pa := o.Weight, o.PrimaryAffinity
 		x.Reweight, x.PrimaryAffinity = &w, &pa
 	}
@@ -266,6 +300,9 @@ func assembleMaps(s *Snapshot, st *state) {
 				break
 			}
 		}
+	}
+	if st.crush != nil {
+		markNoOut(osds, st.crush, od)
 	}
 	s.OSDs = make([]OSD, 0, len(osds))
 	for _, x := range osds {
@@ -379,6 +416,51 @@ func maps(m map[string]string) map[string]string {
 
 // devicesBelow returns the devices of a bucket and of the buckets under it, sorted: a host can hold its OSDs in
 // buckets of its own, such as shelves.
+// markNoOut sets OSD.NoOut for the group flags of the OSD map as Ceph applies them (OSDMap::is_noout): noout on the
+// device class of the OSD, or on a bucket of its location, which follows the first bucket that holds each item.
+func markNoOut(osds map[int32]*OSD, cd *cephcmd.CrushDump, od *cephcmd.OSDDumpReport) {
+	nodes := map[string]bool{}
+	for name, flags := range od.CrushNodeFlags {
+		if slices.Contains(flags, "noout") {
+			nodes[name] = true
+		}
+	}
+	classes := map[string]bool{}
+	for name, flags := range od.DeviceClassFlags {
+		if slices.Contains(flags, "noout") {
+			classes[name] = true
+		}
+	}
+	if len(nodes) == 0 && len(classes) == 0 {
+		return
+	}
+	parent, name := map[int32]int32{}, map[int32]string{}
+	buckets := slices.Clone(cd.Buckets)
+	slices.SortFunc(buckets, func(a, b cephcmd.CrushBucket) int { return int(b.ID) - int(a.ID) }) // bucket index order
+	for _, b := range buckets {
+		if b.Shadow {
+			continue
+		}
+		name[b.ID] = b.Name
+		for _, it := range b.Items {
+			if _, ok := parent[it.ID]; !ok {
+				parent[it.ID] = b.ID
+			}
+		}
+	}
+	for id, x := range osds {
+		if classes[x.Class] {
+			x.NoOut = true
+			continue
+		}
+		seen := map[int32]bool{}
+		for p, ok := parent[id]; ok && !seen[p] && !x.NoOut; p, ok = parent[p] {
+			seen[p] = true
+			x.NoOut = nodes[name[p]]
+		}
+	}
+}
+
 func devicesBelow(buckets map[int32]*cephcmd.CrushBucket, id int32) []int32 {
 	out := []int32{}
 	seen := map[int32]bool{id: true}

@@ -2,7 +2,10 @@ package placement
 
 import (
 	"context"
+	"errors"
 	"math"
+	"slices"
+	"sync/atomic"
 )
 
 // work is the per-goroutine state of the CRUSH interpreter (SPEC.md 8–12).
@@ -13,8 +16,17 @@ type work struct {
 	args map[int32]*bucketArgs // active choose_args, nil if none
 
 	rw        []uint32 // reweight per OSD id (16.16)
-	rwUnknown []bool   // nil, or true where rw is assumed (non-existent OSD, no osd tree)
-	assumedRW bool     // an assumed reweight influenced the current result
+	rwUnknown []bool   // nil, or true where rw is assumed (non-existent OSD not in the osd tree)
+	// pgDraws counts the straw2 item evaluations since the caller reset it
+	// (once per PG); maxPGDraws (0: none) aborts with errPGDraws.
+	pgDraws    int64
+	maxPGDraws int64
+	// pgReads lists the assumed reweights read while computing one PG.
+	pgReads []AssumedRead
+	// alt makes every assumed reweight read as 1.0 instead of 0, to test
+	// whether a result depends on the assumption.
+	alt    bool
+	altOut pgOut
 
 	// per-rule run state (tunables copies)
 	tries, leafTries   int
@@ -45,6 +57,31 @@ func (w *work) ensureBufs(n int) {
 		w.bufs[i] = make([]int32, n)
 	}
 	w.resultMaxAllocated = n
+}
+
+// Work limits (SPEC has none; they bound hostile or degenerate maps, for
+// example an erasure-coded rule with thousands of tries and too few failure
+// domains). One draw is one item evaluated by straw2.
+const (
+	defaultMaxDrawsPerPG   = 1 << 20 // about 0.1 s of CRUSH work
+	defaultMaxDrawsPerCall = 1 << 29 // about a minute of CRUSH work on one core
+)
+
+// errPGDraws aborts a PG whose CRUSH work exceeds the per-PG limit; callers
+// turn it into an *UnsupportedError naming the pool and PG.
+var errPGDraws = errors.New("placement: CRUSH work limit per PG exceeded")
+
+// drawBudget is the draw limit of one call (MapPool, Derive), shared by its
+// workers.
+type drawBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+// charge adds the draws of one PG; it reports false once the call's limit is
+// exceeded.
+func (b *drawBudget) charge(n int64) bool {
+	return b == nil || b.used.Add(n) <= b.limit
 }
 
 func (w *work) checkCtx() {
@@ -195,6 +232,10 @@ func (w *work) run(r *rule, x uint32, resultMax int, out []int32) []int32 {
 // straw2 selects one item of b (SPEC.md 6.1). p is the choose_args position.
 func (w *work) straw2(b *bucket, x, r uint32, p int) int32 {
 	w.checkCtx()
+	w.pgDraws += int64(len(b.items))
+	if w.maxPGDraws > 0 && w.pgDraws > w.maxPGDraws {
+		panic(errAbort{errPGDraws})
+	}
 	items := b.items
 	weights := b.weights
 	ids := b.items
@@ -256,7 +297,10 @@ func (w *work) isOut(o int32, x uint32) bool {
 		return true
 	}
 	if w.rwUnknown != nil && w.rwUnknown[o] {
-		w.assumedRW = true
+		w.noteAssumed(o, PathCRUSH)
+		if w.alt {
+			return false
+		}
 	}
 	wt := w.rw[o]
 	if wt >= 0x10000 {
@@ -457,6 +501,7 @@ func (m *CrushMap) DoRule(ctx context.Context, ruleID int64, x uint32, resultMax
 		return RuleResult{}, err
 	}
 	w := newWork(m, &ln.all)
+	w.maxPGDraws = defaultMaxDrawsPerPG
 	if reweights == nil {
 		reweights = make([]uint32, m.maxDevices)
 		for i := range reweights {
@@ -470,6 +515,11 @@ func (m *CrushMap) DoRule(ctx context.Context, ruleID int64, x uint32, resultMax
 		res.Approximate = set.approximate
 	}
 	items, err := w.doRule(ctx, r, x, resultMax, make([]int32, 0, resultMax))
+	if errors.Is(err, errPGDraws) {
+		e := unsupported(ReasonLimit, "rule %d for x %d needs more than %d CRUSH draws", ruleID, x, defaultMaxDrawsPerPG)
+		e.Rule = ruleID
+		return RuleResult{}, e
+	}
 	if err != nil {
 		return RuleResult{}, err
 	}
@@ -510,4 +560,13 @@ func truncDiv(n, d int64) int64 {
 		}
 	}
 	return q
+}
+
+// noteAssumed records that the decision being made reads the assumed
+// reweight of OSD o.
+func (w *work) noteAssumed(o int32, path AssumedPath) {
+	r := AssumedRead{OSD: o, Path: path}
+	if !slices.Contains(w.pgReads, r) {
+		w.pgReads = append(w.pgReads, r)
+	}
 }

@@ -817,6 +817,101 @@ def hand_cases(env):
 
 
 # ---------------------------------------------------------------------------------------------
+# rules that can pick the same OSD twice:
+#   take rack A; chooseleaf firstn 1 type host; emit; take <root containing A>; chooseleaf firstn -1 type host; emit
+# ---------------------------------------------------------------------------------------------
+DUP_RULE_ID = 8
+DUP_POOL = 5
+
+
+def dup_rule(rack):
+    return rule_text(DUP_RULE_ID, "dup_rule", "replicated",
+                     [f"take {rack}", "chooseleaf firstn 1 type host", "emit", "take default", "chooseleaf firstn -1 type host", "emit"])
+
+
+def dup_entries(raw_by_pg, host_of, nosd, dup_pgs):
+    """Four entries on four PGs whose raw set repeats an OSD a (raw is [a, a, b] or [a, b, a]):
+    (a) b -> t, t on a host not used by the PG: the repeated OSD stays twice in the list;
+    (b) b -> s, s the sibling of a on a's host: a second OSD on the repeated OSD's host;
+    (c) a -> t: replaces only the FIRST copy of the repeated OSD (pairs act on the first match);
+    (d) a -> t1 and a -> t2 (t1, t2 on different hosts): the second pair finds the second copy, both copies are replaced."""
+    out = {}
+    for kind, pg in zip("abcd", dup_pgs):
+        raw = raw_by_pg[pg]
+        a = [o for o in raw if raw.count(o) > 1][0]
+        b = [o for o in raw if o != a][0]
+        used = {host_of[o] for o in raw}
+        others = [o for o in range(nosd) if host_of[o] not in used]
+        sib = [o for o in range(nosd) if host_of[o] == host_of[a] and o != a and o not in raw]
+        if kind == "a":
+            out[pg] = [(b, others[0])]
+        elif kind == "b" and sib:
+            out[pg] = [(b, sib[0])]
+        elif kind == "c":
+            out[pg] = [(a, others[0])]
+        elif kind == "d":
+            second = [o for o in others if host_of[o] != host_of[others[0]]]
+            if second:
+                out[pg] = [(a, others[0]), (a, second[0])]
+    return out
+
+
+def find_dup_pgs(raw_by_pg, n=3):
+    return [pg for pg, r in sorted(raw_by_pg.items()) if len([x for x in r if x != NONE]) != len(set(r))][:n]
+
+
+def dup_hand_cases(env):
+    t = hand_topo()
+    t.extra_rules = [dup_rule("rack0")]
+    cb = {r: compile_crush(r, env, t.render(), "handdup") for r in REL}
+    pools = hand_pools() + [pool_dict(DUP_POOL, "dup", REP, 3, DUP_RULE_ID, 64)]
+    host_of = {o: o // 2 for o in range(12)}
+    probe = build_osdmap("tentacle", env, "handdup.probe", cb["tentacle"], 12, pools)
+    raw = {(DUP_POOL, ps): v["raw"] for ps, v in C.osdmap_pgs("tentacle", probe, DUP_POOL).items()}
+    dups = find_dup_pgs(raw, 4)
+    assert len(dups) == 4, dups
+    items = dup_entries(raw, host_of, 12, dups)
+    E = dict(pg_upmap={}, pg_upmap_items=items, pg_upmap_primaries={})
+    tgt = items[dups[0]][0][1]  # target of entry a
+    out = []
+    def case(cid, desc, change):
+        out.append(run_scenario(env, "hand_" + cid, "hand", desc, cb, 12, pools, E, change))
+    base = ("rule 'take rack0; chooseleaf firstn 1 type host; emit; take default; chooseleaf firstn -1 type host; emit' (pool 5, size 3) repeats an OSD in the raw set; "
+            "entries: (a) the non-repeated third member moved to another host (the repeated OSD stays twice), (b) the third member moved to the sibling of the repeated OSD (same host), "
+            "(c) one pair replacing the repeated OSD (only its first copy), (d) two pairs replacing both copies (the first copy is the rack-A pick: leaving rack A fails the take-subtree test). ")
+    case("dup_01_nochange", base + "No change.", ch_out(()))
+    case("dup_02_mark_out", base + f"osd.{tgt} (target of entry a) marked out.", ch_out((tgt,)))
+    rep_osd = [o for o in raw[dups[3]] if raw[dups[3]].count(o) > 1][0]
+    case("dup_03_crush_weight", base + f"crush weight of osd.{rep_osd} (the repeated OSD of entry d) set to 0.", ch_crushtool("--reweight-item", f"osd.{rep_osd}", "0"))
+    return out
+
+
+def dup_cluster_case(env, seed, change_kind):
+    topo = make_topo(seed, classes=False)
+    topo.extra_rules = [dup_rule(topo.racks[0]["name"])]
+    pools = cluster_pools(topo) + [pool_dict(DUP_POOL, "dup", REP, 3, DUP_RULE_ID, 64)]
+    nosd = topo.max_osd
+    cb = {r: compile_crush(r, env, topo.render(), f"cd{seed}") for r in REL}
+    tables = balanced_tables(env, f"cd{seed}.{change_kind}", cb["tentacle"], nosd, pools, primaries=False)
+    host_of = {o: h["id"] for h in topo.hosts() for o, _ in h["osds"]}
+    probe = build_osdmap("tentacle", env, f"cd{seed}.probe", cb["tentacle"], nosd, pools)
+    raw = {(DUP_POOL, ps): v["raw"] for ps, v in C.osdmap_pgs("tentacle", probe, DUP_POOL).items()}
+    dups = find_dup_pgs(raw, 4)
+    assert len(dups) == 4, (seed, dups)
+    items = dup_entries(raw, host_of, nosd, dups)
+    for pg in [k for k in tables["pg_upmap_items"] if k[0] == DUP_POOL]:
+        del tables["pg_upmap_items"][pg]       # the repeated-OSD entries below replace whatever the balancer did on this pool
+    tables["pg_upmap_items"].update(items)
+    first_target = items[dups[0]][0][1]
+    c_osd = [o for o in raw[dups[3]] if raw[dups[3]].count(o) > 1][0]
+    if change_kind == "out":
+        change, desc = ch_out((first_target,)), f"osd.{first_target} (target of the repeated-OSD entry a) marked out"
+    else:
+        change, desc = ch_crushtool("--reweight-item", f"osd.{c_osd}", "0"), f"crush weight of osd.{c_osd} (repeated OSD of entry d) set to 0"
+    return run_scenario(env, f"dup_{seed:02d}_{change_kind}", "dup", "repeated OSD rule (see SPEC 18.4); " + desc, cb, nosd, pools, tables, change)
+
+
+# ---------------------------------------------------------------------------------------------
 # effects of crush edits (answers to: what do reweight / move do to ancestors, shadow trees, weight sets)
 # ---------------------------------------------------------------------------------------------
 def bucket_view(d):
@@ -889,7 +984,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("outdir")
     ap.add_argument("--workdir", default="/tmp/ceph/w_upmap")
-    ap.add_argument("--part", default="all", choices=["clusters", "hand", "effects", "index", "all"])
+    ap.add_argument("--part", default="all", choices=["clusters", "hand", "dup", "effects", "index", "all"])
     ap.add_argument("--only", default=None, help="substring filter on case ids (debugging)")
     a = ap.parse_args()
     env = Env(a.workdir)
@@ -924,6 +1019,17 @@ def main():
             sz = dump(os.path.join(a.outdir, "hand", doc["id"] + ".json"), doc)
             index.append(dict(id=doc["id"], kind="hand", bytes=sz, entries_before=doc["upmap_entries_before"], commands=len(doc["cleanup_commands"])))
             print(doc["id"], sz, "entries", doc["upmap_entries_before"], "cmds", doc["cleanup_commands"], flush=True)
+    if a.part in ("dup", "all"):
+        docs = [(os.path.join("hand", d["id"] + ".json"), d, "hand") for d in dup_hand_cases(env)]
+        for seed in (1, 2):
+            for ck in ("out", "crush_weight"):
+                docs.append((None, dup_cluster_case(env, seed, ck), "dup"))
+        for rel_path, doc, k in docs:
+            doc["tool_versions"] = versions
+            rp = rel_path or os.path.join("clusters", "dup", doc["id"] + ".json")
+            sz = dump(os.path.join(a.outdir, rp), doc)
+            index.append(dict(id=doc["id"], kind=k if k == "hand" else "dup", bytes=sz, entries_before=doc["upmap_entries_before"], commands=len(doc["cleanup_commands"])))
+            print(doc["id"], sz, doc["cleanup_commands"], flush=True)
     if a.part in ("effects", "all"):
         eff = summarize_effects(effects(env))
         eff["tool_versions"] = versions

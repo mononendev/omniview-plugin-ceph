@@ -35,8 +35,6 @@ export type KindDetail = {
 /** What a resource type is to the plugin: its words, its columns and its page. The one list page and the one detail page draw every type from it. */
 export type KindDefinition<TBody extends { readonly unread?: readonly Unread[] }, TMore = undefined> = {
   readonly type: string;
-  /** The part of the cluster that gives the type its records: why there is no list when it was not read. */
-  readonly part: string;
   readonly listPage: string;
   readonly detailPage: string;
   readonly nouns: { readonly one: string; readonly other: string };

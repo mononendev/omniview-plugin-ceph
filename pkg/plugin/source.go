@@ -70,8 +70,12 @@ func (k *kind) record(ref resource.ResourceReference, e entry) (resource.Record,
 	return resource.Record{Reference: ref, Body: body, Representation: nativeRepresentation(), Coverage: resource.Coverage{Kind: "complete"}}, nil
 }
 
+// newest returns the newest snapshot. A session whose hosts reach another cluster is over: it serves nothing.
 func (s *session) newest() (*cluster.Snapshot, error) {
 	snap, _ := s.current()
+	if snap != nil && snap.Conn.State == cluster.ConnMismatch {
+		return nil, &wrongClusterError{expected: snap.FSID, actual: snap.Conn.ActualFSID, pinned: s.spec.FSID != ""}
+	}
 	if snap == nil {
 		return nil, errSessionClosed
 	}
@@ -165,6 +169,10 @@ func (k *kind) enumerate(_ context.Context, s *session, req resource.EnumerateRe
 		Records: records, Count: resource.Count{Kind: "exact", Value: &total},
 		Coverage: resource.Coverage{Kind: "complete"}, Consistency: "bestEffort",
 	}
+	if real, reason, cut := k.cutOf(snap); cut && ids == nil {
+		total = strconv.Itoa(real)
+		page.Coverage = resource.Coverage{Kind: "partial", Reason: reason}
+	}
 	if end < len(entries) && end > start {
 		next := entries[end-1].ID
 		page.NextCursor = &next
@@ -195,6 +203,9 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 			return err
 		}
 		version = v
+		if _, err := s.newest(); err != nil {
+			return err // another cluster answers: the watch ends
+		}
 		current, err := k.visible(s, snap, ids, point)
 		if err != nil {
 			if first {
@@ -225,10 +236,7 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 			if err := emit.Snapshot(ctx, observations); err != nil {
 				return err
 			}
-			coverage := resource.SourceCoverage{
-				Enumeration: resource.EnumerationExhausted, Consistency: resource.ConsistencyBestEffort,
-				Limitations: []string{"the cluster is read at an interval; states between two reads are not observed"},
-			}
+			coverage := k.sourceCoverage(snap, ids)
 			if err := emit.EndSnapshot(ctx, coverage, resource.ContinuityBestEffort); err != nil {
 				return err
 			}
@@ -242,13 +250,39 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 			}
 			if len(changes) > 0 {
 				sort.SliceStable(changes, func(i, j int) bool { return changeID(changes[i]) < changeID(changes[j]) })
-				if err := emit.Changes(ctx, changes, nil); err != nil {
+				var coverage *resource.SourceCoverage
+				if _, _, cut := k.cutOf(snap); cut && ids == nil {
+					c := k.sourceCoverage(snap, ids)
+					coverage = &c
+				}
+				if err := emit.Changes(ctx, changes, coverage); err != nil {
 					return err
 				}
 			}
 		}
 		seen = next
 	}
+}
+
+// cutOf says whether the list of the kind in the snapshot is cut.
+func (k *kind) cutOf(snap *cluster.Snapshot) (int, string, bool) {
+	if k.cut == nil {
+		return 0, "", false
+	}
+	return k.cut(snap)
+}
+
+// sourceCoverage is the coverage of a watch: exhausted, or partial when the list is cut.
+func (k *kind) sourceCoverage(snap *cluster.Snapshot, ids *[]string) resource.SourceCoverage {
+	coverage := resource.SourceCoverage{
+		Enumeration: resource.EnumerationExhausted, Consistency: resource.ConsistencyBestEffort,
+		Limitations: []string{"the cluster is read at an interval; states between two reads are not observed"},
+	}
+	if _, reason, cut := k.cutOf(snap); cut && ids == nil {
+		coverage.Enumeration = resource.EnumerationPartial
+		coverage.Limitations = append(coverage.Limitations, reason)
+	}
+	return coverage
 }
 
 func changeID(c resource.SourceChange) string {

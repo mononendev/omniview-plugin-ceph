@@ -14,7 +14,8 @@ export function chosenOf(params: Readonly<Record<string, string | undefined>>): 
 
 /** What one pool is told by, for the loss that is simulated. */
 export function poolVerdict(pool: PoolLoss, mode: LossMode): Told {
-  if (pool.error !== undefined || pool.verdict === '') return { label: 'Not computed', role: 'info' };
+  if (pool.error !== undefined) return { label: 'Not computed', role: 'info' };
+  if (pool.verdict === 'uncertain' && pool.uncertain_all_lost > 0) return { label: mode === 'outage' ? 'I/O can stop' : 'Data can be lost', role: 'attention' };
   return pool.verdict === 'uncertain' ? { label: 'Not certain', role: 'info' } : qualified(verdictOf(pool, mode), pool.reliability, pool.approximate);
 }
 
@@ -35,6 +36,9 @@ const names = (pools: readonly PoolLoss[]): string => {
   return pools.length > 3 ? `${first} and ${pools.length - 3} more` : first;
 };
 
+/** The lost OSDs that are in and that Ceph does not mark out by itself: nothing of them is rebuilt until a person marks them out. */
+export const leftIn = (report: LossReport): number => (report.recovery === undefined ? 0 : Math.max(0, report.recovery.mark_out.in - report.recovery.mark_out.automatic));
+
 export type Headline = { readonly tone: 'success' | 'warning' | 'error' | 'info'; readonly title: string; readonly text: string };
 
 /** The result in one sentence and what it means. */
@@ -44,17 +48,28 @@ export function headline(report: LossReport): Headline {
   const lost = having('data_lost');
   const stopped = having('io_stops');
   const vague = report.pools.filter((pool) => pool.error === undefined && (pool.uncertain > 0 || pool.verdict === 'uncertain'));
-  const caveat = `${vague.length === 0 ? '' : ` It can be worse: ${names(vague)} ${vague.length === 1 ? 'has' : 'have'} placement groups that are uncertain.`}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`;
+  const bare = report.pools.filter((pool) => pool.error === undefined && pool.uncertain_all_lost > 0);
+  const naked = bare.reduce((sum, pool) => sum + pool.uncertain_all_lost, 0);
+  const more = naked === 0 ? '' : ` ${counted(naked, 'more placement group')} that ${naked === 1 ? 'is' : 'are'} not known to be complete ${naked === 1 ? 'loses' : 'lose'} every OSD that serves ${naked === 1 ? 'it' : 'them'}.`;
+  const caveat = `${more}${vague.length === 0 ? '' : ` It can be worse: ${names(vague)} ${vague.length === 1 ? 'has' : 'have'} placement groups that are uncertain.`}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`;
   if (lost.length > 0) {
     const pgs = lost.reduce((sum, pool) => sum + pool.pgs_lose_data, 0);
     return { tone: 'error', title: `Data is lost in ${counted(lost.length, 'pool')}`, text: `${counted(pgs, 'placement group')} of ${names(lost)} ${pgs === 1 ? 'keeps' : 'keep'} too few copies or chunks.${stopped.length === 0 ? '' : ` I/O also stops in ${names(stopped)} until the data is rebuilt.`}${caveat}` };
   }
   if (stopped.length > 0) {
     const pgs = stopped.reduce((sum, pool) => sum + pool.pgs_lose_availability, 0);
-    const back = report.mode === 'outage' ? 'No data is lost: I/O goes on when the OSDs are back.' : `${vague.length === 0 ? 'No data is lost' : 'No loss of data was found'}: I/O goes on when enough copies are rebuilt.`;
+    const back = report.mode === 'outage' ? 'No data is lost: I/O goes on when the OSDs are back.' : `${vague.length === 0 ? 'No data is lost' : 'No loss of data was found'}: I/O goes on when enough copies are rebuilt${leftIn(report) > 0 ? ', which does not start by itself' : ''}.`;
     return { tone: 'warning', title: `I/O stops in ${counted(stopped.length, 'pool')}`, text: `${counted(pgs, 'placement group')} of ${names(stopped)} ${pgs === 1 ? 'falls' : 'fall'} below min_size. ${back}${caveat}` };
   }
   if (unknown.length === report.pools.length && report.pools.length > 0) return { tone: 'info', title: 'No pool could be computed', text: caveat.trim() };
+  if (naked > 0) {
+    const effect = report.mode === 'outage' ? 'I/O to them can stop until the OSDs are back.' : 'If no complete copy is left on another OSD, their data is lost.';
+    const others = vague.length > bare.length ? ` More placement groups are uncertain, in ${counted(vague.length, 'pool')}: ${names(vague)}.` : '';
+    return {
+      tone: 'warning', title: `${counted(naked, 'placement group')} ${naked === 1 ? 'loses' : 'lose'} every OSD that serves ${naked === 1 ? 'it' : 'them'}`,
+      text: `They are of ${names(bare)} and are not known to be complete now. ${effect}${others}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`,
+    };
+  }
   const doubtful = report.pools.filter((pool) => pool.error === undefined && (pool.reliability !== 'verified' || pool.approximate || pool.verdict === 'uncertain'));
   const known = report.pools.filter((pool) => pool.error === undefined);
   if (known.every((pool) => pool.verdict === 'uncertain' && pool.uncertain === pool.pgs)) return { tone: 'warning', title: 'It is not known what happens', text: `No placement group is known to be clean, so nothing can be said of ${names(known)}.${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}` };

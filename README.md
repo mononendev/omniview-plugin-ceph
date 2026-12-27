@@ -15,11 +15,36 @@ Releases 18 (Reef), 19 (Squid) and 20 (Tentacle) are supported.
 
 ## How it reads a cluster
 
-The plugin runs a fixed table of typed `ceph ... --format json` commands. The table holds no command that can change state; `balancer execute`, `balancer optimize`, `config-key`, `auth`, `tell` and `daemon` are left out although Ceph marks some of them as reads. A test compares the table with an explicit allowlist. Create a cephx user for it from that table (`mon 'allow command "..."'`) instead of `allow r`.
+The plugin runs a fixed table of typed `ceph ... --format json` commands. The table holds no command that can change state; `balancer execute`, `balancer optimize`, `config-key`, `auth`, `tell` and `daemon` are left out although Ceph marks some of them as reads. A test compares the table with an explicit allowlist.
+
+Create a cephx user for it from that table instead of `allow r`, which would also permit `config-key get` and `balancer execute`. cephx matches the command prefix, so `health detail` needs `health`, `osd df tree` needs `osd df`, `pg dump pgs_brief` needs `pg dump`, `osd pool ls detail` needs `osd pool ls` and `df detail` needs `df`. Monitor and manager commands are allowed separately:
+
+```sh
+ceph auth get-or-create client.omniview-ro \
+  mon 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions"' \
+  mgr 'allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "osd ok-to-stop", allow command "osd safe-to-destroy", allow command "device ls", allow command "crash ls"'
+```
+
+`cephcmd.Capabilities()` produces these two lists from the table, and a refused read names the capability it needs. These capabilities are derived from the table and the cephx prefix rule; they have not yet been tried on a running cluster.
 
 A cluster is identified by its `fsid`. The plugin states it as the link key `ceph.fsid`; hosts, pools and images state `ceph.host`, `ceph.pool` and `ceph.rbd.image`, so Omniview joins them to the records of the Proxmox VE plugin that name the same things.
 
-Absent, denied, stale and zero are different things everywhere: a part that the cluster refused is `denied`, one that the release does not have is `unsupported`, one that could not be read in time is `stale` or `failed`, and a zero is a measured zero. Object names and configuration values are off until a connection opts in.
+Absent, denied, stale and zero are different things everywhere: a part that the cluster refused is `denied`, one that the release does not have is `unsupported`, one not read yet is `pending`, one whose last read failed is `stale` (it keeps older data, with its time) or `failed` (no data), and a zero is a measured zero.
+
+**How it refreshes.** `ceph status` has its own lane and runs every 10 seconds; the first snapshot is published right after it, so a connection starts in seconds and the other parts follow one at a time. A cluster without an active manager (`mgrmap.available` false) does not get the manager commands; their parts say `no_active_manager`. When `status` fails, the connection is `lost` (the hosts do not answer) or `no_quorum` (the monitors do not answer), and every part becomes `stale` with the time of its data and that cause; no prediction is then `verified`. A cluster that answers with another fsid ends the session: reads fail with `CONFLICT` and no data of either cluster is shown.
+
+## Load on the cluster
+
+Besides `status`, a part is read at most once every 30 seconds, longer after a slow or large read (up to 10 minutes). A failed read waits 30 seconds, then twice as long each time, up to 5 minutes; a denied or unsupported one waits 5 minutes. The reads are spread by up to 20 % so that connections do not read in step. In the worst case, a cluster whose maps change every few seconds:
+
+| Reads | Commands per minute |
+| --- | --- |
+| `status` | 6 |
+| 16 other parts, at most 2 reads each | 32 |
+| OSD map: up to 3 attempts of 3 commands while it changes | 18 |
+| **Worst case** (`cluster.WorstCaseCommandsPerMinute`) | **56** |
+
+`osd ok-to-stop`, `osd safe-to-destroy` and `pg ls` run only when a page or an action asks for them. At most one large read runs at a time for each connection. Object names and configuration values are off until a connection opts in.
 
 ## Connections
 
@@ -79,7 +104,7 @@ Every type states the fsid as its environment (`ceph.fsid.v1`, strong and exclus
 
 A key is written only when the SDK's kind accepts the value: a host bucket named by a fully qualified name has no `ceph.host`. Relationships: OSD is a member of its host, a pool uses its CRUSH rule, a bucket is a member of its parent, a PG is a member of its pool, a metadata server is a member of its file system, a file system uses its pools.
 
-**Absent, denied, stale and zero.** A member that the cluster did not report is absent, never zero. A kind whose part has no data has no list: the read says `FORBIDDEN` with the command that was refused, `UNSUPPORTED` for a command the release or an unloaded module lacks, or `UNAVAILABLE` for a part that was not read yet. A part that failed after it had data keeps that data, and the `unread` member of each record names the parts that are not fresh, with the time of their data. The cluster record also holds the state of every part and of the connection (`ok`, `lost` or `mismatch`).
+**Absent, denied, stale and zero.** A member that the cluster did not report is absent, never zero. A kind whose part has no data has no list: the read says `FORBIDDEN` with the command that was refused, `UNSUPPORTED` for a command the release or an unloaded module lacks, or `UNAVAILABLE` for a part that was not read yet. A part that failed after it had data keeps that data, and the `unread` member of each record names the parts that are not fresh, with the time of their data. The cluster record also holds the time of the snapshot, the state of every part with its cause (`connection_lost`, `no_quorum`, `wrong_cluster`, `no_active_manager`, `denied`, `unsupported`, `not_found`, `timeout`, `too_large`, `malformed`, `inconsistent`, `failed`), the connection (`ok`, `lost`, `no_quorum` or `mismatch`, since when) and the manager (`ok`, `none` or `unknown`). The placement group list holds at most the first problem PGs; when it is cut, its count is the real total and its coverage is partial.
 
 ## Metrics
 
@@ -87,17 +112,17 @@ Finite metrics of the newest snapshot, with the time the cluster was read, in th
 
 ## Read actions
 
-Connection actions that a window and an agent both run. They change nothing, and the commands they suggest are text. An answer larger than 512 KiB is refused with the way to narrow it.
+Connection actions that a window and an agent both run. They change nothing, and the commands they suggest are text. Every answer holds `data`: the snapshot time, the oldest read time of the parts it used, the connection state and whether any of them is stale. An answer larger than 512 KiB is refused.
 
 | Agent tool | Action | Parameters |
 | --- | --- | --- |
 | `ceph_survival` | `survival` | `pool` (optional): what survives the loss of a failure domain, for each pool, and how far to trust it |
 | `ceph_next_actions` | `next-actions` | none: what to do next, most urgent first |
 | `ceph_explain_osd` | `explain-osd` | `osd` (required): why it is down, out, slow or full, CRUSH path, devices, pools, problem PGs, and its stored configuration (values only with `sensitive: true`) |
-| `ceph_simulate_loss` | `simulate-loss` | `mode` (required): `outage` or `permanent`; `osds`, `buckets` or `groups` (sets of OSDs that fail together, such as a shelf): the effect on each pool, and for `permanent` what recovery moves and fills. One simulation runs at a time for each connection |
+| `ceph_simulate_loss` | `simulate-loss` | `mode` (required): `outage` or `permanent`; `osds`, `buckets` or `groups` (sets of OSDs that fail together, such as a shelf): the effect on each pool, and for `permanent` what recovery moves and fills, and whether Ceph marks the lost OSDs out by itself (not with `noout`, when a whole subtree of `mon_osd_down_out_subtree_limit` or larger is down, or below `mon_osd_min_in_ratio`). A pool the engine cannot compute is `uncertain`, never safe. One simulation runs at a time for each connection |
 | `ceph_locate_pg` | `locate-pg` | `pg` (required): the OSDs of a placement group and how CRUSH chose them |
-| `ceph_pool_placement` | `pool-placement` | `pool` (required): how many placement groups of the pool each OSD holds |
-| `ceph_locate_object` | `locate-object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged |
+| `ceph_pool_placement` | `pool-placement` | `pool` (required), `after`: how many placement groups of the pool each OSD holds, 2,000 OSDs per answer; `next_after` starts the next page |
+| `ceph_locate_object` | `locate-object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged. A pool that the placement engine cannot compute is `UNSUPPORTED` with the reason |
 
 ## Development
 

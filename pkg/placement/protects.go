@@ -71,6 +71,9 @@ type PGStatus struct {
 	// Acting is the acting set the cluster reports; nil when not known. When
 	// set, a PG whose computed acting set differs is reported uncertain.
 	Acting []int32
+	// Up is the up set the cluster reports; nil when not known. Only
+	// ConfirmAssumedReweights reads it.
+	Up []int32
 }
 
 // ProtectOptions configure Protects.

@@ -53,11 +53,12 @@ func TestTableMatchesAllowlist(t *testing.T) {
 			t.Errorf("duplicate entry %q", s.Name)
 		}
 		seen[s.Name] = true
-		got = append(got, s.CapabilityPrefix())
-		if string(s.Name) != s.CapabilityPrefix() {
-			t.Errorf("name %q differs from prefix %q", s.Name, s.CapabilityPrefix())
+		words := append(slices.Clone(s.Prefix), s.Args...)
+		got = append(got, string(s.Name))
+		if string(s.Name) != strings.Join(words, " ") {
+			t.Errorf("name %q differs from prefix and arguments %q", s.Name, words)
 		}
-		for _, w := range s.Prefix {
+		for _, w := range words {
 			if slices.Contains(forbidden, w) {
 				t.Errorf("%q contains forbidden word %q", s.Name, w)
 			}
@@ -116,13 +117,14 @@ func TestArgvShape(t *testing.T) {
 		covered[c.Name()] = true
 		argv := c.Argv()
 		s := c.Spec()
-		if !slices.Equal(argv[:len(s.Prefix)], s.Prefix) {
+		fixed := append(slices.Clone(s.Prefix), s.Args...)
+		if !slices.Equal(argv[:len(fixed)], fixed) {
 			t.Errorf("%s: argv %v does not start with the prefix", c.Name(), argv)
 		}
 		if n := len(argv); n < 2 || argv[n-2] != "--format" || argv[n-1] != "json" {
 			t.Errorf("%s: argv %v does not end with --format json", c.Name(), argv)
 		}
-		for i, a := range argv[len(s.Prefix) : len(argv)-2] {
+		for i, a := range argv[len(fixed) : len(argv)-2] {
 			if a == "" || strings.ContainsAny(a, " \t\n\"'`$;|&<>()\\") {
 				t.Errorf("%s: parameter %d %q is not a plain token", c.Name(), i, a)
 			}
@@ -168,5 +170,46 @@ func TestConstructorsRejectBadParameters(t *testing.T) {
 	}
 	if _, err := OSDSafeToDestroy(make([]int32, MaxQueryOSDs+1)); err == nil {
 		t.Error("OSDSafeToDestroy accepted too many ids")
+	}
+}
+
+// TestCapabilityPrefixes: cephx `allow command` matches the command prefix
+// only; arguments such as "detail" or "pgs_brief" are not part of it. Each
+// entry names its real prefix and the daemon that serves it.
+func TestCapabilityPrefixes(t *testing.T) {
+	want := map[Name]struct {
+		prefix  string
+		service Service
+	}{
+		CmdStatus: {"status", ServiceMon}, CmdHealthDetail: {"health", ServiceMon}, CmdOSDDump: {"osd dump", ServiceMon},
+		CmdOSDCrushDump: {"osd crush dump", ServiceMon}, CmdOSDTree: {"osd tree", ServiceMon}, CmdOSDDFTree: {"osd df", ServiceMgr},
+		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPGLs: {"pg ls", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
+		CmdDFDetail: {"df", ServiceMgr}, CmdPoolStats: {"osd pool stats", ServiceMgr},
+		CmdECProfileLs: {"osd erasure-code-profile ls", ServiceMon}, CmdECProfileGet: {"osd erasure-code-profile get", ServiceMon},
+		CmdAutoscaleStatus: {"osd pool autoscale-status", ServiceMgr}, CmdBalancerStatus: {"balancer status", ServiceMgr},
+		CmdProgress: {"progress json", ServiceMgr}, CmdConfigDump: {"config dump", ServiceMon}, CmdOSDMetadata: {"osd metadata", ServiceMon},
+		CmdMonDump: {"mon dump", ServiceMon}, CmdMgrDump: {"mgr dump", ServiceMon}, CmdFSDump: {"fs dump", ServiceMon},
+		CmdVersions: {"versions", ServiceMon}, CmdOSDOKToStop: {"osd ok-to-stop", ServiceMgr}, CmdOSDSafeToDestroy: {"osd safe-to-destroy", ServiceMgr},
+		CmdDeviceLs: {"device ls", ServiceMgr}, CmdCrashLs: {"crash ls", ServiceMgr},
+	}
+	for _, s := range Table() {
+		w, ok := want[s.Name]
+		if !ok {
+			t.Errorf("%s: no expectation", s.Name)
+			continue
+		}
+		if s.CapabilityPrefix() != w.prefix || s.Service != w.service {
+			t.Errorf("%s: prefix %q service %s, want %q %s", s.Name, s.CapabilityPrefix(), s.Service, w.prefix, w.service)
+		}
+	}
+	if got := strings.Join(DFDetail().Argv(), " "); got != "df detail --format json" {
+		t.Errorf("df detail argv %q", got)
+	}
+	mon, mgr := Capabilities()
+	if !strings.Contains(mon, `allow command "health"`) || strings.Contains(mon, `"health detail"`) || strings.Contains(mon, `"pg dump"`) {
+		t.Errorf("mon caps %s", mon)
+	}
+	if !strings.Contains(mgr, `allow command "pg dump"`) || !strings.Contains(mgr, `allow command "osd df"`) || strings.Contains(mgr, `"status"`) {
+		t.Errorf("mgr caps %s", mgr)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -110,12 +109,11 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ cephcmd.Limits) (
 	if f.down {
 		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
 	}
-	var name cephcmd.Name
-	for _, spec := range cephcmd.Table() {
-		if slices.Equal(argv[:min(len(argv), len(spec.Prefix))], spec.Prefix) && len(spec.Prefix) > len(name) {
-			name = spec.Name
-		}
+	spec, _, err := cephcmdtest.Resolve(argv)
+	if err != nil {
+		return cephcmd.Output{}, err
 	}
+	name := spec.Name
 	f.calls[name]++
 	switch {
 	case f.deny[name]:
@@ -350,4 +348,11 @@ func sdkMetricQuery(id, typ string, metrics ...string) sdkmetric.ResourceMetrics
 		Targets:   []sdkmetric.ResourceMetricTarget{{Token: "t", Reference: reference(resource.ReadTarget{Provider: providerID, Authority: "a", Type: typ}, id)}},
 		MetricIDs: metrics, Shape: shapeCurrent,
 	}
+}
+
+// waitAllRead waits until the started connection has tried every part once.
+func (h *harness) waitAllRead(t *testing.T, id string) {
+	t.Helper()
+	s, _ := h.sessionOf(t, id)
+	waitFor(t, s, allRead)
 }

@@ -6,7 +6,7 @@ description: Read-only view of any Ceph cluster - Proxmox VE, cephadm, Rook or m
 repository: github.com/mononendev/omniview-plugin-ceph
 website: ceph.io
 category: cloud
-license: Apache-2.0
+license: Apache-2.0 AND LGPL-2.1-only
 author:
     name: Alex Mononen
     email: alex@mononen.dev

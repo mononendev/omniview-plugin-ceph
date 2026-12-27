@@ -14,6 +14,11 @@ export const MANAGER_TYPE = 'ceph::v1::Manager';
 export const MDS_TYPE = 'ceph::v1::MetadataServer';
 export const FILESYSTEM_TYPE = 'ceph::v1::Filesystem';
 
+/** The part of the cluster that gives each type its records: why there is no list while it is not read. */
+export const PART_OF_TYPE: Readonly<Record<string, string>> = {
+  [HOST_TYPE]: 'osdmap', [OSD_TYPE]: 'osdmap', [POOL_TYPE]: 'osdmap', [BUCKET_TYPE]: 'osdmap', [RULE_TYPE]: 'osdmap', [PG_TYPE]: 'pgs', [MONITOR_TYPE]: 'mons', [MANAGER_TYPE]: 'mgrs', [MDS_TYPE]: 'fs', [FILESYSTEM_TYPE]: 'fs',
+};
+
 export const OVERVIEW_PAGE = 'overview';
 export const CRUSH_PAGE = 'crush';
 export const SIMULATE_PAGE = 'simulate';

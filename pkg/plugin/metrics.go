@@ -209,8 +209,16 @@ func partResult(st cluster.Status) (status, message string) {
 		return statusDenied, "The cluster refused the commands that read this value."
 	case cluster.StateUnsupported:
 		return statusUnsupported, "This cluster does not offer the commands that read this value."
+	case cluster.StatePending:
+		if why := cluster.CauseWords(st.Cause); why != "" {
+			return statusFailed, "This value cannot be read now: " + why + "."
+		}
+		return statusFailed, "This value is being read from the cluster."
 	default:
-		return statusFailed, "This value has not been read from the cluster."
+		if why := cluster.CauseWords(st.Cause); why != "" {
+			return statusFailed, "This value could not be read: " + why + "."
+		}
+		return statusFailed, "This value could not be read from the cluster."
 	}
 }
 
@@ -245,7 +253,10 @@ func metricResults(snap *cluster.Snapshot, q sdkmetric.ResourceMetricsQuery) *sd
 				at := st.DataAt
 				result.Status, result.Value, result.ObservedAt = statusOK, value, &at
 				if st.State != cluster.StateOK {
-					result.Message = "The last read of this value failed; this is the one before."
+					result.Message = "This value is not current; it was read at the time given."
+					if why := cluster.CauseWords(st.Cause); why != "" {
+						result.Message = "This value is not current (" + why + "); it was read at the time given."
+					}
 				}
 			}
 			resp.Results = append(resp.Results, result)
@@ -272,9 +283,9 @@ func registerMetrics(plugin *sdk.Plugin, sessions *registry) error {
 			if !ok {
 				return nil, resource.NewError("UNAVAILABLE", "The connection is not started.")
 			}
-			snap, _ := s.current()
-			if snap == nil {
-				return nil, resource.NewError("UNAVAILABLE", "The cluster has not been read yet.")
+			snap, err := s.newest()
+			if err != nil {
+				return nil, classifier{}.ClassifyError(err)
 			}
 			return metricResults(snap, q), pc.Context.Err()
 		},

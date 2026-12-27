@@ -128,6 +128,7 @@ export function PlacementPath({ location, object, pool, rule, model }: Placement
             ))}
           </ul>
           {location.acting.length === 0 ? <Status role="error">No OSD holds it</Status> : null}
+          {location.assumed.length === 0 ? null : <Status role="info">{`Not certain: it depends on ${location.assumed.map((osd) => `osd.${osd}`).join(', ')}, which the OSD map names but the cluster does not have`}</Status>}
           <span className={styles.muted}>{doubt === undefined ? 'Verified: computed, and equal to what the cluster reports for every placement group.' : `Computed. ${doubt}.`}</span>
         </div>
       </li>

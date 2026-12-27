@@ -28,6 +28,7 @@ func TestFullDataThroughTheSDKTransport(t *testing.T) {
 	if _, err := h.client.StartConnection(ctx, "full"); err != nil {
 		t.Fatal(err)
 	}
+	h.waitAllRead(t, "full")
 	pinned, _ := h.pinned(ctx, t, "full")
 
 	pools, err := h.list(pinned, t, "full", typePool)

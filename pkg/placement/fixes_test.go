@@ -95,7 +95,7 @@ search:
 			continue
 		}
 		for _, out := range m.Raw[1:] {
-			d, _ := base.Derive(MarkOut(out))
+			d, _ := base.Derive(context.Background(), MarkOut(out))
 			after, _ := d.MapPG(context.Background(), PGID{1, ps})
 			for to := int32(0); to < 10; to++ {
 				if slices.ContainsFunc(m.Raw, func(o int32) bool { return hostOf(o) == hostOf(to) }) {
@@ -121,7 +121,7 @@ search:
 	if !slices.Contains(before.Up, found.to) {
 		t.Fatalf("item not applied before the change: %v", before)
 	}
-	d, err := s.Derive(MarkOut(found.out))
+	d, err := s.Derive(context.Background(), MarkOut(found.out))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ search:
 		t.Fatal("parent table modified")
 	}
 	// Down is not examined by the cleanup: the entry stays.
-	down, _ := s.Derive(MarkDown(found.out))
+	down, _ := s.Derive(context.Background(), MarkDown(found.out))
 	if _, ok := down.upmapItems[PGID{1, found.ps}]; !ok || len(down.Approximations()) != 0 {
 		t.Fatal("MarkDown removed the upmap entry")
 	}
@@ -162,12 +162,12 @@ func TestUpmapCleanupBalanced(t *testing.T) {
 		{MarkOut(0)}, {MarkOut(13), MarkOut(22)}, {SetReweight(5, 0)}, {SetCrushWeight(7, 0)},
 		{SetPoolSize(1, 2, 0)}, {MoveBucket(host, mustRack(t, s, host))}, {MarkDown(4)},
 	} {
-		d, err := s.Derive(changes...)
+		d, err := s.Derive(context.Background(), changes...)
 		if err != nil {
 			t.Fatal(err)
 		}
 		again := *d
-		changed, err := again.cleanUpmaps()
+		changed, err := again.cleanUpmaps(context.Background())
 		if err != nil || len(changed) != 0 {
 			t.Fatalf("%s: second cleanup changed %v (%v)", d.Key().Changes, changed, err)
 		}
@@ -208,27 +208,27 @@ func TestMarkInRestoresOldWeight(t *testing.T) {
 		}
 	}
 	s := snapshotOf(t, crush, osd, tree)
-	d, _ := s.Derive(MarkIn(3))
+	d, _ := s.Derive(context.Background(), MarkIn(3))
 	if info, _ := d.OSD(3); info.Reweight != 0x8000 {
 		t.Fatalf("osd.3 in: reweight %#x, want 0x8000", info.Reweight)
 	}
 	// without a saved weight: 1.0
-	d, _ = s.Derive(MarkIn(3), MarkOut(3), MarkIn(3))
+	d, _ = s.Derive(context.Background(), MarkIn(3), MarkOut(3), MarkIn(3))
 	if info, _ := d.OSD(3); info.Reweight != 0x8000 {
 		t.Fatalf("out/in round trip: %#x", info.Reweight)
 	}
-	d, _ = s.Derive(SetReweight(1, 0.25), MarkOut(1), MarkIn(1))
+	d, _ = s.Derive(context.Background(), SetReweight(1, 0.25), MarkOut(1), MarkIn(1))
 	if info, _ := d.OSD(1); info.Reweight != 0x4000 {
 		t.Fatalf("osd.1 out/in: %#x, want 0x4000", info.Reweight)
 	}
-	d, _ = s.Derive(MarkOut(2), MarkIn(2))
+	d, _ = s.Derive(context.Background(), MarkOut(2), MarkIn(2))
 	if info, _ := d.OSD(2); info.Reweight != 0x10000 {
 		t.Fatalf("osd.2: %#x", info.Reweight)
 	}
 	// raw old_weight form
 	list(osd, "osd_xinfo")[3].(doc)["old_weight"] = 16384.0
 	s = snapshotOf(t, crush, osd, tree)
-	d, _ = s.Derive(MarkIn(3))
+	d, _ = s.Derive(context.Background(), MarkIn(3))
 	if info, _ := d.OSD(3); info.Reweight != 16384 {
 		t.Fatalf("raw old_weight: %#x", info.Reweight)
 	}
@@ -239,7 +239,7 @@ func TestMarkInRestoresOldWeight(t *testing.T) {
 func TestWeightConversion(t *testing.T) {
 	crush, osd, tree := synthCluster(4, 2, 32)
 	s := snapshotOf(t, crush, osd, tree)
-	d, err := s.Derive(SetReweight(1, 0.3), SetPrimaryAffinity(2, 0.3), SetCrushWeight(4, 0.3))
+	d, err := s.Derive(context.Background(), SetReweight(1, 0.3), SetPrimaryAffinity(2, 0.3), SetCrushWeight(4, 0.3))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestStretchPoolRefusesAvailability(t *testing.T) {
 			t.Fatal("availability computed for a stretch pool")
 		}
 	}
-	d, _ := s.Derive(MarkDown(0), MarkDown(1))
+	d, _ := s.Derive(context.Background(), MarkDown(0), MarkDown(1))
 	c, _ := Compare(context.Background(), s, d, CompareOptions{})
 	if !errors.As(c.Pools[0].MinSizeErr, &ue) || c.Pools[0].BelowMinSize != nil || c.Total.BelowSize == 0 {
 		t.Fatalf("compare: %+v", c.Pools[0])
@@ -506,7 +506,7 @@ func TestShardLimits(t *testing.T) {
 		t.Fatalf("per snapshot: %v", err)
 	}
 	s, _ = Load(marshal(t, crush), marshal(t, osd), marshal(t, tree), Options{MaxShardsPerSnapshot: 3100})
-	if _, err := s.Derive(SetPoolSize(1, 4, 2)); !errors.As(err, &ue) || ue.Reason != ReasonLimit {
+	if _, err := s.Derive(context.Background(), SetPoolSize(1, 4, 2)); !errors.As(err, &ue) || ue.Reason != ReasonLimit {
 		t.Fatalf("derive past the limit: %v", err)
 	}
 }
@@ -538,7 +538,7 @@ func TestCompareSourceIsActing(t *testing.T) {
 // cleanup.
 func TestDeriveRemainingApproximations(t *testing.T) {
 	s := loadScenario(t, "shelves_overrides", "shelves_overrides.osd_dump.json", Options{})
-	d, err := s.Derive(MarkDown(30))
+	d, err := s.Derive(context.Background(), MarkDown(30))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,7 +560,7 @@ func TestDeriveRemainingApproximations(t *testing.T) {
 	for _, rel := range []string{"squid", "reef"} {
 		osd["require_osd_release"] = rel
 		s := snapshotOf(t, crush, osd, tree)
-		d, err := s.Derive(MarkDown(m.Raw[2]))
+		d, err := s.Derive(context.Background(), MarkDown(m.Raw[2]))
 		if err != nil {
 			t.Fatal(err)
 		}

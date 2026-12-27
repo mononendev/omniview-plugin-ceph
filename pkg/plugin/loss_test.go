@@ -25,6 +25,7 @@ func TestPlacementActionsThroughTheSDKTransport(t *testing.T) {
 	if _, err := h.client.StartConnection(ctx, "full"); err != nil {
 		t.Fatal(err)
 	}
+	h.waitAllRead(t, "full")
 	pinned, _ := h.pinned(ctx, t, "full")
 	call := func(action string, input map[string]any) (map[string]any, error) {
 		value, err := h.client.Action(pinned, resource.ActionRequest{Route: resource.AccessRoute{Connection: "full"}, Action: action, Input: mustValue(t, input)})
@@ -140,6 +141,7 @@ func TestSimulationHasNoNull(t *testing.T) {
 	if _, err := h.client.StartConnection(ctx, "lab"); err != nil {
 		t.Fatal(err)
 	}
+	h.waitAllRead(t, "lab")
 	s, _ := h.sessionOf(t, "lab")
 	for _, mode := range []string{"outage", "permanent"} {
 		loss, err := lossRequest(mustValue(t, map[string]any{"mode": mode, "osds": []int{3}}))

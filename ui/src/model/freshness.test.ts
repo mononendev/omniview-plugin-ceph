@@ -1,0 +1,112 @@
+import { expect, test } from 'vitest';
+
+import { absentWord, PART_LABEL, PART_ROLE, partWords, timeWords, type AnswerData, type ClusterBody, type PartBody, type PartState } from '../ceph';
+import { listSummary } from '../kinds/pages';
+import { countItems, healthLine, healthState, noActions, partsLine } from '../pages/overview';
+import { ageOf, oldestOf, PLACEMENT_PARTS, troubleOf } from './freshness';
+
+const THEN = '2026-12-27T08:59:00Z';
+const BEFORE = '2026-12-27T08:45:00Z';
+const SINCE = '2026-12-27T09:00:00Z';
+const NOW = '2026-12-27T12:00:00Z';
+
+const part = (name: string, state: PartState = 'ok', over: Partial<PartBody> = {}): PartBody => ({ part: name, state, commands: [name], ...(state === 'ok' ? { data_at: NOW } : state === 'stale' ? { data_at: THEN } : {}), ...over });
+
+const cluster = (over: Partial<ClusterBody> = {}): ClusterBody => ({
+  fsid: 'f', release: { major: 19, name: 'squid', mixed: false }, connection: { state: 'ok' }, manager: { state: 'ok' }, flags: [], health: { status: 'HEALTH_OK', checks: [] },
+  counts: { osds: { total: 3, up: 3, in: 3 }, pools: 1, problem_pgs: { total: 0, truncated: false }, mons: { total: 3, in_quorum: 3 }, mgrs: 2 }, parts: ['status', 'osdmap', 'pgs', 'usage'].map((name) => part(name)), ...over,
+});
+const old = ['status', 'osdmap', 'pgs', 'usage'].map((name) => part(name, 'stale'));
+const lost = cluster({ connection: { state: 'lost', since: SINCE }, parts: old });
+const noQuorum = cluster({ connection: { state: 'no_quorum', since: SINCE }, parts: old });
+const noManager = cluster({ manager: { state: 'none', since: SINCE }, parts: [part('status'), part('osdmap'), part('pgs', 'stale', { cause: 'no_active_manager' }), part('usage', 'stale', { data_at: BEFORE })] });
+const starting = cluster({ counts: {}, parts: [part('status'), part('osdmap', 'pending'), part('pgs', 'pending'), part('usage', 'pending'), part('mons', 'pending'), part('mgrs', 'pending')] });
+
+const fresh: AnswerData = { at: NOW, oldest_at: NOW, connection: { state: 'ok' }, stale: false };
+const stale: AnswerData = { at: THEN, oldest_at: BEFORE, connection: { state: 'lost', since: SINCE }, stale: true };
+
+test('each way to lose the cluster says what is old, since when and why', () => {
+  expect(troubleOf(cluster())).toBeUndefined();
+  expect(troubleOf(starting)).toBeUndefined();
+  expect(troubleOf(lost)).toMatchObject({ kind: 'lost', title: 'The connection is lost', since: SINCE, partly: false });
+  expect(troubleOf(noQuorum)).toMatchObject({ kind: 'no_quorum', tone: 'error', title: 'The monitors do not answer', since: SINCE });
+  for (const trouble of [troubleOf(lost), troubleOf(noQuorum)]) {
+    expect(trouble!.text).toContain(`since ${timeWords(SINCE)}`);
+    expect(trouble!.text).toContain(`from ${timeWords(THEN)} or before`);
+  }
+  expect(troubleOf(noManager)).toMatchObject({ kind: 'no_manager', since: SINCE, partly: true });
+  expect(troubleOf(noManager)!.text).toContain(`from ${timeWords(BEFORE)} or later`);
+  expect(troubleOf(cluster({ connection: { state: 'mismatch', since: SINCE } }))).toMatchObject({ kind: 'mismatch', tone: 'error', title: 'Another cluster answers' });
+  // The status alone is old, for another reason such as a timeout.
+  expect(troubleOf(cluster({ parts: [part('status', 'stale', { cause: 'timeout' }), part('osdmap')] }))).toMatchObject({ kind: 'old' });
+});
+
+test('the header never calls old data healthy', () => {
+  expect(healthState(cluster()).label).toBe('Healthy');
+  for (const body of [lost, noQuorum, cluster({ parts: [part('status', 'stale')] }), cluster({ connection: { state: 'mismatch' } })]) {
+    expect(healthState(body)).toEqual({ label: 'Health not known now', role: 'attention' });
+    expect(healthLine(body)).toMatch(/^At .*: Ceph raised no health check/);
+  }
+  expect(healthState(cluster({ health: undefined }))).toEqual({ label: 'Health not read', role: 'info' });
+});
+
+test('"Nothing needs an action" is said only from data that is all there and current', () => {
+  expect(noActions(cluster(), undefined, fresh)).toEqual({ label: 'Nothing needs an action', role: 'healthy' });
+  for (const body of [lost, noQuorum, noManager]) expect(noActions(body, troubleOf(body), stale)).toMatchObject({ role: 'info', label: expect.not.stringContaining('Nothing needs an action') });
+  // The answer can be older than the record of the cluster.
+  expect(noActions(cluster(), undefined, stale).role).toBe('info');
+  expect(noActions(starting, undefined, fresh)).toEqual({ label: 'Nothing so far: 5 parts of the cluster are not read yet', role: 'info' });
+  expect(noActions(cluster({ parts: [part('status'), part('pgs', 'denied')] }), undefined, fresh)).toEqual({ label: 'Nothing in what was read needs an action. Not in it: Placement groups', role: 'info' });
+  expect(noActions(cluster({ parts: [part('status'), part('progress', 'unsupported')] }), undefined, fresh).role).toBe('healthy');
+});
+
+test('a part that was not read yet is neutral, and only what went wrong is red', () => {
+  expect(PART_ROLE.pending).toBe('stopped');
+  expect(PART_ROLE.failed).toBe('error');
+  expect(PART_LABEL.pending).not.toBe(PART_LABEL.failed);
+  expect(partWords(part('pgs', 'pending'))).not.toContain('could not');
+  expect(partWords(part('pgs', 'failed', { cause: 'timeout' }))).toContain('could not be read: the command took too long');
+  expect(partWords(part('pgs', 'stale', { cause: 'no_active_manager' }))).toContain('could not be read again: no manager is active');
+  // Without a manager its parts are never asked for: they are not on their way.
+  const blocked = cluster({ manager: { state: 'none', since: SINCE }, parts: [part('status'), part('pgs', 'pending', { cause: 'no_active_manager' })] });
+  expect(partWords(blocked.parts[1]!)).toContain('It was not read yet: no manager is active');
+  expect(partsLine(blocked)).toBe('1 of 2 parts are not fresh');
+  expect(noActions(blocked, undefined, fresh).label).toContain('Not in it: Placement groups');
+  expect(partsLine(starting)).toBe('5 of 6 parts are not read yet');
+  expect(partsLine(cluster({ parts: [part('status'), part('pgs', 'pending'), part('usage', 'failed')] }))).toBe('1 of 3 parts are not read yet, 1 are not fresh');
+});
+
+test('a count that is not there says why, and never what could be the state of what it counts', () => {
+  const values = (body: ClusterBody) => countItems(body).map((item) => item.value);
+  expect(new Set(values(starting))).toEqual(new Set(['Not read yet']));
+  const broken = cluster({ counts: {}, parts: ['osdmap', 'pgs', 'mons', 'mgrs'].map((name) => part(name, 'failed')) });
+  expect(new Set(values(broken))).toEqual(new Set(['Not read']));
+  expect(absentWord({ unread: [{ part: 'usage', state: 'pending' }] }, 'usage')).toBe('Not read yet');
+});
+
+test('a manager that is there but not active is not counted as well', () => {
+  expect(countItems(noManager).find((item) => item.label === 'Managers')).toMatchObject({ value: 2, note: 'None is active', tone: 'error' });
+  expect(countItems(cluster()).find((item) => item.label === 'Managers')).not.toHaveProperty('note');
+});
+
+test('an answer is old when what it was computed from is old, and only then', () => {
+  expect(ageOf(fresh, cluster(), PLACEMENT_PARTS)).toBeUndefined();
+  expect(ageOf(undefined, lost, PLACEMENT_PARTS)).toBeUndefined();
+  expect(ageOf(stale, lost, PLACEMENT_PARTS)).toMatchObject({ kind: 'old', text: expect.stringContaining(timeWords(BEFORE)!) });
+  expect(ageOf({ ...stale, connection: { state: 'ok' } }, noManager, PLACEMENT_PARTS)?.kind).toBe('old');
+  expect(ageOf({ ...fresh, stale: true }, starting, PLACEMENT_PARTS)).toMatchObject({ kind: 'incomplete' });
+  // A denied part makes an answer less sure, not old.
+  expect(ageOf({ ...fresh, stale: true }, cluster({ parts: [part('osdmap'), part('pgs', 'denied')] }), PLACEMENT_PARTS)).toBeUndefined();
+});
+
+test('a list says over its rows that it is old, or that it is cut', () => {
+  expect(listSummary(undefined, undefined, undefined)).toBeUndefined();
+  const unread = [{ part: 'osdmap', state: 'stale' as const, data_at: THEN }, { part: 'usage', state: 'stale' as const, data_at: BEFORE }];
+  expect(oldestOf(unread)).toBe(BEFORE);
+  expect(listSummary(troubleOf(lost), { unread }, undefined)!.stats).toMatchObject([{ value: 'Connection lost', note: `Since ${timeWords(SINCE)}` }, { value: timeWords(BEFORE) }]);
+  // The monitors report this list: a manager that is away does not make it old.
+  expect(listSummary(troubleOf(noManager), {}, undefined)!.stats).toMatchObject([{ value: 'No active manager' }, { value: 'Is current' }]);
+  expect(listSummary(undefined, {}, { total: 4812, listed: 2000 })!.stats).toMatchObject([{ value: '2,000 of 4,812' }]);
+  // One part is old while the cluster answers.
+  expect(listSummary(undefined, { unread }, undefined)!.stats).toMatchObject([{ value: 'OSD map and CRUSH map', note: `From ${timeWords(BEFORE)} or later` }]);
+});

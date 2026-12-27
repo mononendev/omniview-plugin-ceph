@@ -3,12 +3,16 @@ package analysis
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
@@ -176,5 +180,98 @@ func TestScale1000(t *testing.T) {
 	}
 	if retained > 512<<20 {
 		t.Fatalf("retained %d MiB", retained>>20)
+	}
+}
+
+// TestStaleDataIsNeverVerified: after the connection is lost, every answer
+// says how old its data is, and no prediction is verified.
+func TestStaleDataIsNeverVerified(t *testing.T) {
+	r, err := cephcmdtest.NewRunner(filepath.Join("..", "cephcmd", "testdata", "fixtures", "squid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := cluster.Open(context.Background(), r, cluster.Options{ExpectedFSID: fixtureFSID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Analyze(context.Background(), fresh, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Check.Reliability != Verified || rep.Data.Stale || rep.Survival.Data.Stale {
+		t.Fatalf("fresh: %+v %+v", rep.Check, rep.Data)
+	}
+	r.Hook = func(context.Context, cephcmd.Spec, []string, int) (cephcmd.Output, error, bool) {
+		return cephcmd.Output{}, fmt.Errorf("ssh: %w", cephcmd.ErrTransport), true
+	}
+	lost, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err = Analyze(context.Background(), lost, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Check.Reliability != Unverified || rep.Check.Reason != "the OSD map is not current: the connection to the hosts of the cluster is lost" {
+		t.Errorf("check %+v", rep.Check)
+	}
+	for _, p := range rep.Survival.Pools {
+		if p.Reliability == Verified {
+			t.Errorf("pool %s verified from stale data", p.Name)
+		}
+	}
+	for what, d := range map[string]cluster.Freshness{"report": rep.Data, "survival": rep.Survival.Data, "capacity": rep.Capacity.Data} {
+		if !d.Stale || d.Connection.State != cluster.ConnLost || d.OldestAt == nil || d.OldestAt.After(fresh.Parts[cluster.PartOSDMap].DataAt) {
+			t.Errorf("%s data %+v", what, d)
+		}
+	}
+	loc, err := LocatePG(context.Background(), lost, rep.Check, "1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loc.Data.Stale || loc.Reliability == Verified {
+		t.Errorf("location %+v", loc)
+	}
+}
+
+// TestWordsWithoutData: while the OSD map is not read and no manager is
+// active, the texts say so in words and count nothing that was not read.
+func TestWordsWithoutData(t *testing.T) {
+	snap := *fixtureSnapshot(t, "squid")
+	snap.Parts = maps.Clone(snap.Parts)
+	snap.Parts[cluster.PartOSDMap] = cluster.Status{State: cluster.StatePending}
+	snap.Parts[cluster.PartPGs] = cluster.Status{State: cluster.StatePending, Cause: cluster.CauseNoManager}
+	snap.OSDs, snap.Pools, snap.Hosts = nil, nil, nil
+	check, err := CheckPlacement(context.Background(), &snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check.Reason != "the OSD map was not read yet" {
+		t.Errorf("reason %q", check.Reason)
+	}
+	snap.Parts[cluster.PartOSDMap] = fixtureSnapshot(t, "squid").Parts[cluster.PartOSDMap]
+	if check, _ = CheckPlacement(context.Background(), &snap); check.Reason != "the placement groups cannot be read now: no manager is active" {
+		t.Errorf("reason %q", check.Reason)
+	}
+	snap.Parts[cluster.PartOSDMap] = cluster.Status{State: cluster.StatePending}
+	rep, err := Analyze(context.Background(), &snap, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range rep.Actions {
+		if a.ID == "OSD_DOWN" {
+			found = true
+			if strings.HasPrefix(a.Reason, "0 ") {
+				t.Errorf("OSD_DOWN without an OSD map: %q", a.Reason)
+			}
+		}
+	}
+	if !found {
+		t.Error("no OSD_DOWN action")
 	}
 }

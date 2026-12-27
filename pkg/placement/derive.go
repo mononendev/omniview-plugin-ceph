@@ -1,7 +1,7 @@
 package placement
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -27,7 +27,18 @@ type deriver struct {
 // Derive returns a new snapshot with the changes applied in order. The
 // receiver is not modified and no JSON is decoded again. Cached results of
 // pools that a change cannot affect are shared.
-func (s *Snapshot) Derive(changes ...Change) (*Snapshot, error) {
+//
+// One Derive call is one map epoch: all its changes are applied, then the
+// monitor's upmap cleanup (SPEC.md 18) runs once, as when Ceph applies them
+// in one incremental (for example `ceph osd out 1 2 3`, or the monitor
+// marking every eligible down OSD out in one tick). Administrator commands
+// run one after another are separate epochs, each cleaned, and can give a
+// different result: model them with one Derive per command,
+// s.Derive(ctx, a) and then .Derive(ctx, b).
+//
+// The cleanup's CRUSH work is bounded by Options.MaxDrawsPerPG and
+// MaxDrawsPerCall (refused with ReasonLimit) and stops when ctx ends.
+func (s *Snapshot) Derive(ctx context.Context, changes ...Change) (*Snapshot, error) {
 	n := *s
 	n.approx = append([]string(nil), s.approx...)
 	n.approxPool = s.approxPool
@@ -51,15 +62,14 @@ func (s *Snapshot) Derive(changes ...Change) (*Snapshot, error) {
 	if len(changes) > 0 {
 		// The monitor cleans the upmap tables in the epoch of every change
 		// (SPEC.md 18.1).
-		cleaned, err := n.cleanUpmaps()
-		assumed := errors.Is(err, errAssumedInCleanup)
-		if err != nil && !assumed {
+		cleaned, err := n.cleanUpmaps(ctx)
+		if err != nil {
 			return nil, err
 		}
 		for id := range cleaned {
 			d.pools[id] = true
 		}
-		n.approxPool = n.cleanupApproximations(assumed)
+		n.approxPool = n.cleanupApproximations()
 		for id, why := range s.approxPool {
 			if _, ok := n.approxPool[id]; !ok {
 				n.approxPool[id] = why
@@ -312,7 +322,9 @@ func (c replaceCrush) apply(d *deriver) error {
 
 // ReplaceCrushMap replaces the whole CRUSH map, for example with the dump
 // of a map edited and compiled by crushtool. This is the exact way to preview
-// CRUSH edits.
+// CRUSH edits. The map was validated by ParseCrushMap; the CRUSH work it
+// causes (upmap cleanup, mapping) runs in Derive and MapPool, which take the
+// context and enforce the work limits.
 func ReplaceCrushMap(m *CrushMap) Change { return replaceCrush{m: m} }
 
 func (d *deriver) crushForEdit() (*CrushMap, error) {

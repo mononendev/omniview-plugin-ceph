@@ -49,8 +49,14 @@ func loadCleanupCases(t *testing.T) []cleanupCase {
 	}
 	hand, _ := filepath.Glob(filepath.Join(vectorDir, "upmap_cleanup", "hand", "*.json"))
 	files = append(files, hand...)
-	if len(files) != 79 {
-		t.Fatalf("%d cleanup vectors, want 79", len(files))
+	var index struct {
+		Cases []struct {
+			ID string `json:"id"`
+		} `json:"cases"`
+	}
+	loadJSON(t, "upmap_cleanup/index.json", &index)
+	if len(files) != len(index.Cases) || len(files) < 86 {
+		t.Fatalf("%d cleanup vectors, index lists %d", len(files), len(index.Cases))
 	}
 	var out []cleanupCase
 	for _, f := range files {
@@ -169,12 +175,12 @@ func TestUpmapCleanupVectors(t *testing.T) {
 			}
 			checkPoolHashes(t, "after_cleanup (official tables)", want, c.States.AfterCleanup.cleanupState)
 			n := *s
-			if _, err := n.cleanUpmaps(); err != nil {
+			if _, err := n.cleanUpmaps(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			sameTables(t, "cleanup", &n, want)
 			again := n
-			if _, err := again.cleanUpmaps(); err != nil {
+			if _, err := again.cleanUpmaps(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			sameTables(t, "second pass", &again, &n)
@@ -201,7 +207,7 @@ func TestUpmapCleanupDeriveVectors(t *testing.T) {
 				t.Fatal(err)
 			}
 			changes := changesBetween(t, c.Kind, s, after)
-			d, err := s.Derive(changes...)
+			d, err := s.Derive(context.Background(), changes...)
 			if err != nil {
 				t.Fatalf("%s: %v", c.Description, err)
 			}
@@ -210,7 +216,7 @@ func TestUpmapCleanupDeriveVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if c.Kind == "crush_weight" || c.Kind == "bucket_move" {
+			if c.Kind == "crush_weight" || c.Kind == "bucket_move" || c.Kind == "dup" {
 				sameBuckets(t, d.crush, want.crush)
 			}
 			for _, p := range want.Pools() {
@@ -239,6 +245,13 @@ func TestUpmapCleanupDeriveVectors(t *testing.T) {
 func changesBetween(t *testing.T, kind string, a, b *Snapshot) []Change {
 	t.Helper()
 	var out []Change
+	if kind == "dup" { // osd out or crush weight change on the repeated-OSD rule
+		if !slices.Equal(a.rw, b.rw) {
+			kind = "out"
+		} else {
+			kind = "crush_weight"
+		}
+	}
 	switch kind {
 	case "out", "in":
 		for o := range a.rw {

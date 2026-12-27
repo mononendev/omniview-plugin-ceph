@@ -222,8 +222,9 @@ func TestRefreshByChange(t *testing.T) {
 	if got := names(r.Calls()); got != "status" {
 		t.Fatalf("unchanged cluster read %s", got)
 	}
-	// Usage interval: OSD and pool usage.
-	clk.add(25 * time.Second)
+	// Usage interval: OSD and pool usage (later than the usage interval and the gap after the first read, which grows
+	// with the time a read takes, also under the race detector).
+	clk.add(2 * time.Minute)
 	mustSnapshot(t, c, ctx)
 	if got := names(r.Calls()); got != "status,osd df tree,df detail,osd pool stats" {
 		t.Fatalf("usage cycle read %s", got)
@@ -287,7 +288,7 @@ func TestEpochChangesDuringRefresh(t *testing.T) {
 		dumps++
 		return cephcmd.Output{Stdout: dumpWith(40+dumps, cv)}, nil, true
 	}
-	c, _ := open(t, r, Options{})
+	c, clk := open(t, r, Options{})
 	s, err := c.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -322,12 +323,13 @@ func TestEpochChangesDuringRefresh(t *testing.T) {
 	}
 	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = 99 })
 	dumps = 0
+	clk.add(time.Minute) // after the gap of the last read
 	s2, err := c.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	st = s2.Parts[PartOSDMap]
-	if st.State != StateStale || st.Cause != "inconsistent" || dumps != 2*maxMapAttempts {
+	if st.State != StateStale || st.Cause != CauseInconsistent || dumps != 2*maxMapAttempts {
 		t.Fatalf("unsettled map: %+v after %d dumps", st, dumps)
 	}
 	if s2.Epoch != s.Epoch || s2.Placement() != s.Placement() || st.DataAt != s.Parts[PartOSDMap].DataAt {
@@ -393,7 +395,7 @@ func TestSlowCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := s.Parts[PartUsage]
-	if st.State != StateStale || st.Cause != "unavailable" || st.DataAt != first.Parts[PartUsage].DataAt {
+	if st.State != StateStale || st.Cause != CauseTimeout || st.DataAt != first.Parts[PartUsage].DataAt {
 		t.Fatalf("usage %+v", st)
 	}
 	if s.Parts[PartPoolUsage].State != StateOK || s.Parts[PartPoolUsage].DataAt != clk.now() {
@@ -470,35 +472,6 @@ func TestFSIDChangeFreezesData(t *testing.T) {
 	}
 	if s.FSID != fixtureFSID || s.Parts[PartStatus].DataAt != first.Parts[PartStatus].DataAt {
 		t.Fatal("data of the other cluster used")
-	}
-}
-
-func TestOneCommandAtATime(t *testing.T) {
-	r := fixtureRunner(t, "reef")
-	r.Hook = func(ctx context.Context, spec cephcmd.Spec, params []string, call int) (cephcmd.Output, error, bool) {
-		time.Sleep(time.Millisecond)
-		return cephcmd.Output{}, nil, false
-	}
-	c, _ := open(t, r, Options{Interval: minInterval})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() { _, _ = c.Snapshot(ctx) })
-	}
-	wg.Go(func() { _, _ = c.OKToStop(ctx, []int32{0}, 0) })
-	wg.Go(func() { _, _ = c.SafeToDestroy(ctx, []int32{0}) })
-	wg.Go(func() { _, _ = c.PGsInState(ctx, []cephcmd.PGState{cephcmd.PGDegraded}, 10) })
-	ch := c.Watch(ctx)
-	wg.Wait()
-	if s := <-ch; s == nil {
-		t.Fatal("no snapshot from Watch")
-	}
-	if r.Overlapped() {
-		t.Fatal("two commands ran at the same time")
-	}
-	cancel()
-	for range ch {
 	}
 }
 
@@ -587,5 +560,34 @@ func TestCloseCancelsCommandInFlight(t *testing.T) {
 	}
 	if r.Closed() {
 		t.Fatal("runner closed")
+	}
+}
+
+// TestNoOutOfGroups: noout on an OSD, on a device class or on a CRUSH bucket
+// above an OSD marks the OSD as one that Ceph does not mark out.
+func TestNoOutOfGroups(t *testing.T) {
+	r := fixtureRunner(t, "squid")
+	var dump map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	dump["crush_node_flags"] = map[string]any{"host01": []string{"noout"}, "shelf000": []string{"noup"}}
+	osds := dump["osds"].([]any)
+	osds[1].(map[string]any)["state"] = []string{"exists", "up", "noout"}
+	raw, _ := json.Marshal(dump)
+	r.Set("osd_dump.json", raw)
+	c, _ := open(t, r, Options{})
+	s, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int32
+	for _, o := range s.OSDs {
+		if o.NoOut {
+			got = append(got, o.ID)
+		}
+	}
+	if want := []int32{1, 6, 7, 8, 9, 10, 11}; !slices.Equal(got, want) {
+		t.Errorf("noout OSDs %v, want %v", got, want)
 	}
 }

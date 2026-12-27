@@ -26,7 +26,7 @@ export function qualified(told: Told, reliability: Reliability, approximate: boo
 }
 
 /** The loss of the disks of the worst group of a level. */
-export const lossWords = (level: Protection, reliability: Reliability): Told => (level.error === undefined && level.verdict !== '' && level.verdict !== 'uncertain' ? qualified(verdictWords(level), reliability, level.approximate) : verdictWords(level));
+export const lossWords = (level: Protection, reliability: Reliability): Told => (level.error === undefined && level.verdict !== 'uncertain' ? qualified(verdictWords(level), reliability, level.approximate) : verdictWords(level));
 
 function verdictWords(level: Protection): Told {
   if (level.error !== undefined) return { label: 'Unknown', role: 'info' };
@@ -61,6 +61,9 @@ export function uncertainWords({ uncertain, uncertain_reason: reason, availabili
   return `${counted(uncertain, 'placement group')} ${uncertain === 1 ? 'is' : 'are'} not known to be complete${reason === undefined ? '' : ` (${reason})`}, so what ${uncertain === 1 ? 'it survives' : 'they survive'} is not certain`;
 }
 
+/** Where the copies are, as a sentence, or nothing when no placement group is known to be clean. */
+export const spreadSentence = (level: Protection): string => (level.spread.length === 0 ? '' : `Each placement group is on ${spreadWords(level)}. `);
+
 /** The worst case of a level in one sentence. */
 export function worstWords(level: Protection, erasure: boolean): string {
   if (level.error !== undefined) return level.error;
@@ -68,7 +71,7 @@ export function worstWords(level: Protection, erasure: boolean): string {
   if (level.verdict === 'data_lost') return `${counted(level.pgs_lose_data, 'placement group')} of ${formatCount(level.pgs)} ${level.pgs_lose_data === 1 ? 'keeps' : 'keep'} ${held} on ${level.worst_group}`;
   if (level.verdict === 'io_stops') return `${counted(level.pgs_lose_availability, 'placement group')} of ${formatCount(level.pgs)} ${level.pgs_lose_availability === 1 ? 'falls' : 'fall'} below min_size without ${level.worst_group}`;
   if (level.verdict === 'uncertain') return level.availability_error === undefined ? `${counted(level.uncertain, 'placement group')} of ${formatCount(level.pgs)} ${level.uncertain === 1 ? 'is' : 'are'} not known to be complete` : uncertainWords(level);
-  return `No single ${levelName(level.name)} is needed`;
+  return `No single ${levelName(level.name)} is needed${level.approximate_reason === undefined ? '' : `, but this is approximate: ${level.approximate_reason}`}`;
 }
 
 export type ProtectionSummary = { readonly label: string; readonly role: StatusRole; readonly tip: string };
@@ -87,6 +90,7 @@ export function protectionSummary(pool: PoolSurvival | undefined): ProtectionSum
     ...(best === undefined ? [] : [`I/O continues without any one ${levelName(best.name)}`]),
     ...(vague === undefined ? [] : [uncertainWords(vague)]),
     ...(bad === undefined ? [] : [`The disks of one ${levelName(bad.name)} lost: ${verdictWords(bad).label.toLowerCase()}`]),
+    ...(best?.approximate_reason === undefined ? [] : [`Approximate: ${best.approximate_reason}`]),
     ...(doubt === undefined ? [] : [doubt]),
   ];
   let told: Told;
