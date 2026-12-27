@@ -158,7 +158,17 @@ type harness struct {
 	provider *provider
 }
 
-func newHarness(t *testing.T) *harness {
+// harnessOptions let a test replace the cluster file and reach the cluster over SSH instead of the fake runners.
+type harnessOptions struct {
+	// Ceph is the text of the plugin's own cluster file; empty keeps the default.
+	Ceph string
+	// SSH reaches the clusters through the real SSH transport.
+	SSH bool
+}
+
+func newHarness(t *testing.T) *harness { return newHarnessOpts(t, harnessOptions{}) }
+
+func newHarnessOpts(t *testing.T, opts harnessOptions) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
@@ -176,8 +186,12 @@ func newHarness(t *testing.T) *harness {
 	}
 	cephFile := filepath.Join(dir, ".config", "omniview-ceph", "clusters.yaml")
 	pveFile := filepath.Join(dir, ".config", "omniview-proxmox", "clusters.yaml")
+	cephText := "clusters:\n  - {id: lab, name: Lab, hosts: [ceph1.lan], run: {mode: cephadm}}\n  - {id: kube, run: {mode: rook, rook: {context: prod}}}\n  - {id: full, name: Full, hosts: [ceph2.lan], run: {mode: plain}}\n"
+	if opts.Ceph != "" {
+		cephText = opts.Ceph
+	}
 	for path, text := range map[string]string{
-		cephFile: "clusters:\n  - {id: lab, name: Lab, hosts: [ceph1.lan], run: {mode: cephadm}}\n  - {id: kube, run: {mode: rook, rook: {context: prod}}}\n  - {id: full, name: Full, hosts: [ceph2.lan], run: {mode: plain}}\n",
+		cephFile: cephText,
 		pveFile:  "clusters:\n  - {id: home, name: Home, url: 'https://pve1.lan:8006', token_id: 'root@pam!x', token_secret: SECRET}\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -212,7 +226,11 @@ func newHarness(t *testing.T) *harness {
 		}
 		return h.runners[spec.ID], nil
 	}
-	if h.provider, err = register(plugin, Options{Dial: dial}); err != nil {
+	options := Options{Dial: dial}
+	if opts.SSH {
+		options.Dial = nil
+	}
+	if h.provider, err = register(plugin, options); err != nil {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer(resourceplugin.ServerOptions()...)
@@ -346,10 +364,6 @@ func bodyOfObservation(t *testing.T, o resource.SourceObservation) map[string]an
 		t.Fatal(err)
 	}
 	return native.(map[string]any)
-}
-
-func connectionsSpec(id string) connections.Spec {
-	return connections.Spec{ID: id, Hosts: []string{"h"}, Run: connections.Run{Mode: connections.RunPlain}}
 }
 
 func sdkMetricQuery(id, typ string, metrics ...string) sdkmetric.ResourceMetricsQuery {

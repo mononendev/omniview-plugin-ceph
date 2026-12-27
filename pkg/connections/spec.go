@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"github.com/omniviewdev/systems-broker/pkg/sshsection"
 )
 
 // RunMode is how the ceph command runs on a host.
@@ -27,15 +29,6 @@ const (
 	// RunRook runs it in the toolbox deployment of a Rook cluster.
 	RunRook RunMode = "rook"
 )
-
-// SSH says how a host is reached. A zero field means that the SSH configuration of the person decides.
-type SSH struct {
-	User string
-	Port int
-	// IdentityFile is the path of a private key. It is read from the file when a connection starts and never put into
-	// connection data.
-	IdentityFile string
-}
 
 // Rook says where the toolbox of a Rook cluster is.
 type Rook struct {
@@ -67,14 +60,42 @@ type Spec struct {
 	Sensitive bool
 	// Hosts are the hosts to reach, in the order to try them. A Rook cluster has none.
 	Hosts []string
-	SSH   SSH
-	Run   Run
+	// File is the base name of the file the cluster was read from, for messages.
+	File string
+	// SSH is the cluster's ssh section, decoded strictly by the shared package. Nil: the cluster has none, and the plugin
+	// contacts nothing.
+	SSH *sshsection.Section
+	// SSHProblem is why the section was refused, with the line; then SSH is nil.
+	SSHProblem string
+	Run        Run
 }
 
 // UnsupportedError says that a cluster is described well but this release cannot run it.
 type UnsupportedError struct{ Reason string }
 
 func (e *UnsupportedError) Error() string { return e.Reason }
+
+// NotConfiguredError says that a cluster has no usable ssh section: nothing is contacted until it has one.
+type NotConfiguredError struct {
+	File   string
+	Reason string
+}
+
+func (e *NotConfiguredError) Error() string {
+	if e.Reason != "" {
+		return "The ssh section of this cluster in " + e.File + " is not valid, so nothing is contacted: " + e.Reason + "."
+	}
+	return "This cluster has no ssh section in " + e.File + ", so the plugin opens no SSH connection and contacts nothing. " +
+		"Add `ssh:` with at least `user:` to the cluster's entry (see the README for an example) and connect again."
+}
+
+// Reachable returns a *NotConfiguredError when the cluster has no valid ssh section.
+func (s Spec) Reachable() error {
+	if s.SSH == nil {
+		return &NotConfiguredError{File: s.File, Reason: s.SSHProblem}
+	}
+	return nil
+}
 
 // Runnable returns an *UnsupportedError for what this release cannot run, and nil for the rest.
 func (s Spec) Runnable() error {
@@ -184,17 +205,4 @@ func validToken(s string) bool {
 		}
 	}
 	return true
-}
-
-func (s SSH) validate() error {
-	if s.User != "" && !validToken(s.User) {
-		return errors.New("ssh.user is not a user name")
-	}
-	if s.Port < 0 || s.Port > 65535 {
-		return errors.New("ssh.port must be between 1 and 65535")
-	}
-	if hasControl(s.IdentityFile) || len(s.IdentityFile) > 4096 {
-		return errors.New("ssh.identity_file is not a path")
-	}
-	return nil
 }

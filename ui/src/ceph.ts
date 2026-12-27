@@ -19,6 +19,8 @@ export type PartBody = {
   readonly data_at?: string;
   readonly cause?: string;
   readonly detail?: string;
+  /** Set by the page and never by the backend: the part waits too long for its new data (`useLateParts`). */
+  readonly late?: true;
   /** The commands of the part, as the fixed table names them. */
   readonly commands: readonly string[];
 };
@@ -34,6 +36,8 @@ export type AnswerData = {
   readonly connection: ClusterConnection;
   /** A part that the answer uses is not fresh, or the cluster does not answer. */
   readonly stale: boolean;
+  /** Set by the page and never by the backend: the answer waits too long for being computed anew. */
+  readonly late?: true;
 };
 type Dated = { readonly data?: AnswerData };
 
@@ -89,10 +93,12 @@ export type ClusterBody = {
     readonly mgrs?: number;
   };
   readonly parts: readonly PartBody[];
+  /** Set by the page and never by the backend: the cluster has kept changing for some minutes, so there is always newer data on its way. */
+  readonly restless?: true;
 };
 
 /** A part that fills a record and is not fresh. */
-export type Unread = { readonly part: string; readonly state: PartState; readonly data_at?: string; readonly cause?: string };
+export type Unread = { readonly part: string; readonly state: PartState; readonly data_at?: string; readonly cause?: string; readonly late?: true };
 type Observed = { readonly unread?: readonly Unread[] };
 
 export type OSDBody = Observed & {
@@ -443,12 +449,12 @@ export const PART_ROLE: Readonly<Record<PartState, StatusRole>> = { ok: 'healthy
 
 export const PART_LABEL: Readonly<Record<PartState, string>> = { ok: 'Read', pending: 'Not read yet', stale: 'Old', failed: 'Failed', denied: 'Denied', unsupported: 'Not offered' };
 
-type PartNote = Pick<Unread, 'state' | 'cause'>;
+type PartNote = Pick<Unread, 'state' | 'cause' | 'late'>;
 
 /**
- * A part whose data is about to be read again: the cluster has a newer version, or the connection or the manager has just come back. It happens with every change of the OSD map, so the pages say it quietly and never as something wrong.
+ * A part whose data is about to be read again: the cluster has a newer version, or the connection or the manager has just come back. It happens with every change of the OSD map, so the pages say it quietly and never as something wrong. A part that waits too long is old like any other.
  */
-export const isUpdating = (note: PartNote): boolean => note.state === 'stale' && (note.cause === 'changed' || note.cause === 'interrupted');
+export const isUpdating = (note: PartNote): boolean => note.state === 'stale' && note.late !== true && (note.cause === 'changed' || note.cause === 'interrupted');
 
 export const partRole = (note: PartNote): StatusRole => (isUpdating(note) ? 'info' : PART_ROLE[note.state]);
 export const partLabel = (note: PartNote): string => (isUpdating(note) ? 'Updating' : PART_LABEL[note.state]);
@@ -502,6 +508,12 @@ const CAUSE_WORDS: Readonly<Record<string, string>> = {
   inconsistent: 'the cluster changed while it was read',
 };
 
+/** Why data that should have been renewed is still old. */
+export const LATE_WORDS: Readonly<Record<string, string>> = {
+  changed: 'The cluster has a newer version, and it was not read yet',
+  interrupted: 'The connection or the manager was interrupted, and the data was not read again since',
+};
+
 /** Why a part is not fresh, in words: what was refused, what is missing, or when the data is from. */
 export function partWords(part: PartBody): string {
   const commands = part.commands.length === 0 ? '' : ` (${part.commands.join(', ')})`;
@@ -515,6 +527,7 @@ export function partWords(part: PartBody): string {
     case 'stale': {
       const at = timeWords(part.data_at);
       if (isUpdating(part)) return `${part.cause === 'changed' ? 'The cluster has a newer version' : 'It was read before the connection or the manager was interrupted'}, and it is read again in a moment.${at === undefined ? '' : ` The data is from ${at}.`}`;
+      if (part.late === true) return `${LATE_WORDS[part.cause ?? ''] ?? 'It was not read again'}.${at === undefined ? '' : ` The data is from ${at}.`}`;
       return `It could not be read again${cause}.${at === undefined ? '' : ` The data is from ${at}.`}`;
     }
     case 'ok':
@@ -549,8 +562,13 @@ export function absentWord(body: Observed | undefined, part: string): string | u
   return state === undefined || state === 'ok' || state === 'stale' ? undefined : NO_VALUE[state];
 }
 
-/** The value of a part that is no longer renewed. */
-export const isStale = (body: Observed | undefined, part: string): boolean => body?.unread?.some((note) => note.part === part && note.state === 'stale' && !isUpdating(note)) === true;
+/** The value of a part that is no longer renewed, also because its commands are refused by now. */
+export const isStale = (body: Observed | undefined, part: string): boolean =>
+  body?.unread?.some((note) => note.part === part && (note.state === 'stale' || note.data_at !== undefined) && note.state !== 'ok' && !isUpdating(note)) === true;
+
+/** A state from old data: it is not told as good, and says that it is old. */
+export const agedState = <T extends { readonly label: string; readonly role: StatusRole }>(state: T, old: boolean): T =>
+  !old || state.label.endsWith(' (old)') ? state : { ...state, label: `${state.label.replace(/ \((?:unconfirmed|unreliable)\)$/, '')} (old)`, role: state.role === 'healthy' ? 'info' : state.role };
 
 /** The one short line over a list whose records hold parts that are not fresh, at most 40 characters. */
 export function freshnessCue(body: Observed | undefined): string | undefined {

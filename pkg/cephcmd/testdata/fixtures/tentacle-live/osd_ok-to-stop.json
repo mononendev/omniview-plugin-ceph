@@ -1,0 +1,1 @@
+{"num_not_ok_pgs":0,"num_ok_pgs":9,"ok_become_degraded":["1.0","2.7","2.a","2.b","2.d","2.17","2.18","2.1c","2.1d"],"ok_to_stop":true,"osds":[0]}

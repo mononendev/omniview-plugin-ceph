@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
 
-import type { FilesystemBody, MDSBody, MgrBody, MonBody, PoolBody } from '../ceph';
+import { agedState, isStale, type FilesystemBody, type MDSBody, type MgrBody, type MonBody, type PoolBody } from '../ceph';
 import type { CephConnection } from '../data/connection';
-import { bodiesOf, useRecords } from '../data/useRecords';
+import { useRecords } from '../data/useRecords';
 import { FILESYSTEM_TYPE, MANAGER_TYPE, MDS_TYPE, MONITOR_TYPE, POOL_TYPE } from '../ids';
 import { poolLink } from '../links';
 import { mono, pairs, status, text } from './cells';
@@ -10,7 +10,7 @@ import { nothingMore, type KindDefinition } from './definition';
 
 type State = { readonly label: string; readonly role: 'healthy' | 'error' | 'attention' | 'stopped' | 'info' };
 
-const monState = (mon: MonBody): State => (mon.in_quorum === undefined ? { label: 'Quorum not reported', role: 'info' } : mon.in_quorum ? { label: 'In quorum', role: 'healthy' } : { label: 'Out of quorum', role: 'error' });
+const monState = (mon: MonBody): State => agedState<State>(mon.in_quorum === undefined ? { label: 'Quorum not reported', role: 'info' } : mon.in_quorum ? { label: 'In quorum', role: 'healthy' } : { label: 'Out of quorum', role: 'error' }, isStale(mon, 'mons'));
 
 export const MONITORS: KindDefinition<MonBody> = {
   type: MONITOR_TYPE, listPage: 'list-monitor', detailPage: 'detail-monitor', nouns: { one: 'Monitor', other: 'Monitors' }, icon: 'eye', identity: 'id', name: (mon) => mon.name,
@@ -26,7 +26,7 @@ export const MONITORS: KindDefinition<MonBody> = {
     useMemo(() => (mon === undefined ? undefined : { state: monState(mon), sections: [pairs('monitor', 'Monitor', [['Quorum', status(monState(mon).label, monState(mon).role)], ['Rank', text(mon.rank)], ['Addresses', mono(mon.addrs.join(', '), 'The cluster did not report it')], ['What it does', text('The monitors keep the maps of the cluster. More than half of them must be in quorum, or no client can work.')]])] }), [mon]),
 };
 
-const mgrState = (mgr: MgrBody): State => (mgr.active ? { label: 'Active', role: 'healthy' } : { label: 'Standby', role: 'stopped' });
+const mgrState = (mgr: MgrBody): State => agedState<State>(mgr.active ? { label: 'Active', role: 'healthy' } : { label: 'Standby', role: 'stopped' }, isStale(mgr, 'mgrs'));
 
 export const MANAGERS: KindDefinition<MgrBody> = {
   type: MANAGER_TYPE, listPage: 'list-manager', detailPage: 'detail-manager', nouns: { one: 'Manager', other: 'Managers' }, icon: 'server-cog', identity: 'id', name: (mgr) => mgr.name,
@@ -40,7 +40,7 @@ export const MANAGERS: KindDefinition<MgrBody> = {
     useMemo(() => (mgr === undefined ? undefined : { state: mgrState(mgr), sections: [pairs('manager', 'Manager', [['State', status(mgrState(mgr).label, mgrState(mgr).role)], ['What it does', text(mgr.active ? 'It collects the statistics and runs the modules, such as the balancer and the autoscaler.' : 'It takes over when the active manager fails.')]])] }), [mgr]),
 };
 
-const mdsState = (mds: MDSBody): State => (mds.rank < 0 ? { label: 'Standby', role: 'stopped' } : mds.state === 'up:active' ? { label: 'Active', role: 'healthy' } : { label: mds.state, role: 'attention' });
+const mdsState = (mds: MDSBody): State => agedState<State>(mds.rank < 0 ? { label: 'Standby', role: 'stopped' } : mds.state === 'up:active' ? { label: 'Active', role: 'healthy' } : { label: mds.state, role: 'attention' }, isStale(mds, 'fs'));
 
 export const METADATA_SERVERS: KindDefinition<MDSBody> = {
   type: MDS_TYPE, listPage: 'list-mds', detailPage: 'detail-mds', nouns: { one: 'Metadata server', other: 'Metadata servers' }, icon: 'folder-tree', identity: 'id', name: (mds) => mds.name,
@@ -59,16 +59,16 @@ export const METADATA_SERVERS: KindDefinition<MDSBody> = {
 export type FilesystemMore = { readonly pool: (id: number) => string | undefined };
 
 function useFilesystemMore(connection: CephConnection): (body: FilesystemBody) => FilesystemMore {
-  const pools = useRecords(connection, POOL_TYPE).records;
+  const pools = useRecords<PoolBody>(connection, POOL_TYPE).bodies;
   return useMemo(() => {
-    const names = new Map(bodiesOf<PoolBody>(pools).map((pool) => [pool.id, pool.name]));
+    const names = new Map(pools.map((pool) => [pool.id, pool.name]));
     const more = { pool: (id: number) => names.get(id) };
     return () => more;
   }, [pools]);
 }
 
 const fsState = (fs: FilesystemBody): State =>
-  fs.damaged.length > 0 ? { label: `Rank ${fs.damaged.join(', ')} damaged`, role: 'error' } : fs.failed.length > 0 ? { label: `Rank ${fs.failed.join(', ')} has no server`, role: 'error' } : { label: 'Every rank is served', role: 'healthy' };
+  agedState<State>(fs.damaged.length > 0 ? { label: `Rank ${fs.damaged.join(', ')} damaged`, role: 'error' } : fs.failed.length > 0 ? { label: `Rank ${fs.failed.join(', ')} has no server`, role: 'error' } : { label: 'Every rank is served', role: 'healthy' }, isStale(fs, 'fs'));
 const poolTag = (id: number, more: FilesystemMore) => {
   const name = more.pool(id);
   return name === undefined ? { text: `pool ${id}` } : { text: name, to: poolLink(name) };

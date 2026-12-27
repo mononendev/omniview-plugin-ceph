@@ -1,0 +1,85 @@
+// Package sshrunner runs the ceph commands of the plugin on a node of the cluster over SSH.
+//
+// Access keeps the one SSH connection of each node through the shared sshaccess manager, with host-key approval and the
+// failures in the shared words. Runner is the cephcmd.Runner on top of it: one lease for the life of a connection, the
+// nodes of the cluster in order with failover, the limits and the end of the remote command.
+package sshrunner
+
+import (
+	"context"
+	"log/slog"
+
+	logging "github.com/omniviewdev/plugin-sdk/log"
+
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+)
+
+// Access is the SSH of one cluster: the manager, and the nodes that may run ceph, in the order they are tried.
+type Access struct {
+	*sshaccess.Manager
+	Spec  connections.Spec
+	Nodes []connections.Node
+}
+
+// Texts are the plugin's words in the manager's messages.
+func Texts(spec connections.Spec) sshaccess.Texts {
+	return sshaccess.Texts{
+		ConfigFile: spec.File,
+		Compare:    "the node's own console or a local login on it",
+		Approve:    "Approve it from the connection's Overview: SSH host key.",
+	}
+}
+
+// NewAccess builds the access of a cluster whose spec has an ssh section. It connects to nothing until a lease is
+// acquired. The manager's records go to the plugin's log under ceph.ssh.
+func NewAccess(spec connections.Spec) (*Access, error) {
+	if err := spec.Reachable(); err != nil {
+		return nil, err
+	}
+	log := logging.Default().Named("ceph.ssh").With(logging.String("cluster_id", spec.ID))
+	nodes := spec.Nodes()
+	m, err := sshaccess.NewManager(&sshaccess.Config{
+		Section: spec.SSH, Resolver: resolver{spec: spec, nodes: nodes}, Texts: Texts(spec), Log: slog.New(&logHandler{log: log}),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Access{Manager: m, Spec: spec, Nodes: nodes}, nil
+}
+
+// NodeNames are the names of the nodes, in the order they are tried.
+func (a *Access) NodeNames() []string {
+	names := make([]string, len(a.Nodes))
+	for i, n := range a.Nodes {
+		names[i] = n.Name
+	}
+	return names
+}
+
+// resolver gives the address of each node from the hosts of the cluster. The list is complete: a name that is no node
+// of the cluster is refused, never dialled.
+type resolver struct {
+	spec  connections.Spec
+	nodes []connections.Node
+}
+
+func (r resolver) Directory(ctx context.Context) (sshaccess.Directory, error) {
+	if err := ctx.Err(); err != nil {
+		return sshaccess.Directory{}, err
+	}
+	dir := sshaccess.Directory{
+		Nodes:    make(map[string]sshaccess.Address, len(r.nodes)),
+		Complete: true,
+		Unlisted: "This node is not one of the hosts of the cluster in " + r.spec.File + ", so the plugin does not connect to it.",
+	}
+	for _, n := range r.nodes {
+		if n.Host == "" {
+			dir.Nodes[n.Name] = sshaccess.Address{Note: n.Name + " has no entry in hosts; its address comes from ssh.nodes."}
+			continue
+		}
+		dir.Nodes[n.Name] = sshaccess.Address{Host: n.Host, Source: "hosts", Detail: "the hosts list of the cluster in " + r.spec.File}
+	}
+	return dir, nil
+}

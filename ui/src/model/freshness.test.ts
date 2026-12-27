@@ -1,9 +1,10 @@
 import { expect, test } from 'vitest';
 
-import { absentWord, freshnessCue, partLabel, partRole, PART_LABEL, PART_ROLE, partWords, timeWords, type AnswerData, type ClusterBody, type PartBody, type PartState } from '../ceph';
+import { absentWord, freshnessCue, isStale, partLabel, partRole, PART_LABEL, PART_ROLE, partWords, timeWords, type AnswerData, type ClusterBody, type PartBody, type PartState } from '../ceph';
 import { listSummary } from '../kinds/pages';
+import { osdState } from './crush';
 import { countItems, healthLine, healthState, noActions, partsLine } from '../pages/overview';
-import { ageOf, isSettled, oldestOf, PLACEMENT_PARTS, readKey, troubleOf, withHeld, withHeldDoubt } from './freshness';
+import { ageOf, isSettled, oldestOf, PLACEMENT_PARTS, readKey, troubleOf, withHeld, withHeldDoubt, withLate } from './freshness';
 
 const THEN = '2026-12-27T08:59:00Z';
 const BEFORE = '2026-12-27T08:45:00Z';
@@ -160,4 +161,45 @@ test('a held mark keeps the new numbers and never calls them verified', () => {
   expect(marked.parts.map(partLabel)).toEqual(['Read', 'Updating', 'Read', 'Read']);
   // What is really wrong is not covered by the held mark.
   expect(withHeld(cluster({ parts: [part('osdmap', 'denied')] }), ['osdmap']).parts[0]!.state).toBe('denied');
+});
+
+test('data that waits too long for its renewal says its time and why, and its raw states are old', () => {
+  for (const [cause, why] of [['changed', 'has a newer version'], ['interrupted', 'was interrupted']] as const) {
+    const waiting = part('osdmap', 'stale', { cause });
+    const body = cluster({ parts: withLate([part('status'), waiting, part('pgs')], ['osdmap']) });
+    const late = body.parts[1]!;
+    expect([partLabel(late), partRole(late)]).toEqual(['Old', 'attention']);
+    expect(partWords(late)).toContain(why);
+    expect(partWords(late)).toContain(timeWords(THEN));
+    const trouble = troubleOf(body)!;
+    expect(trouble).toMatchObject({ kind: 'late', tone: 'warning', partly: true });
+    for (const words of [why, timeWords(THEN)!, 'OSD map and CRUSH map']) expect(trouble.text).toContain(words);
+    const age = ageOf({ ...fresh, oldest_at: THEN, stale: true }, body, PLACEMENT_PARTS)!;
+    expect(age.kind).toBe('old');
+    expect(age.text).toContain(why);
+    expect(age.text).toContain(timeWords(THEN));
+    expect(noActions(body, trouble, { ...fresh, stale: true }).label).toContain('is not known');
+    const osd = { up: true, in: true, exists: true, destroyed: false };
+    expect(osdState({ ...osd, unread: [waiting] })).toEqual({ label: 'up, in', role: 'healthy' });
+    expect(osdState({ ...osd, unread: withLate([waiting], ['osdmap']) })).toEqual({ label: 'up, in (old)', role: 'info' });
+    expect(osdState({ ...osd, up: false, unread: withLate([waiting], ['osdmap']) })).toEqual({ label: 'down, in (old)', role: 'error' });
+    // Another part that is late says nothing of the state.
+    expect(osdState({ ...osd, unread: withLate([part('usage', 'stale', { cause })], ['usage']) }).label).toBe('up, in');
+  }
+  expect(isStale({ unread: [part('osdmap', 'denied', { data_at: THEN })] }, 'osdmap')).toBe(true);
+  expect(isStale({ unread: [part('osdmap', 'denied')] }, 'osdmap')).toBe(false);
+});
+
+test('a cluster that keeps changing says so with the time, and its data is not called old', () => {
+  const body = cluster({ restless: true, parts: [part('status'), part('osdmap', 'stale', { cause: 'changed' }), part('pgs')] });
+  const age = ageOf({ ...fresh, oldest_at: THEN, stale: true }, body, PLACEMENT_PARTS)!;
+  expect(age.kind).toBe('updating');
+  expect(age.text).toContain('keeps changing');
+  expect(age.text).toContain(timeWords(THEN));
+  expect(partsLine(body)).toContain('keeps changing');
+  expect(troubleOf(body)).toBeUndefined();
+});
+
+test('an answer that is not computed again although the cluster is current is old', () => {
+  expect(ageOf({ ...fresh, stale: true, late: true }, cluster(), PLACEMENT_PARTS)).toMatchObject({ kind: 'old', text: expect.stringContaining('not again since') });
 });

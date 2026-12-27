@@ -6,7 +6,7 @@ import { counted, formatBytes, formatPercent, type Location, type PoolBody, type
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useCrush } from '../data/useCrush';
-import { bodiesOf, useRecords } from '../data/useRecords';
+import { useRecords } from '../data/useRecords';
 import { ACTIONS, CRUSH_PAGE, POOL_TYPE } from '../ids';
 import { osdLink, poolLink, simulateLink } from '../links';
 import { distinctOf, domainsOf, fullLevel, LEVEL_WORDS, noUseWord, osdState, reachOf, startOpen, stepWords, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
@@ -128,8 +128,8 @@ function CrushPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { params } = route;
   const { cluster, connection, trouble } = useCluster(plugin, route.connection);
   const crush = useCrush(connection);
-  const poolRecords = useRecords(connection, POOL_TYPE).records;
-  const pools = useMemo(() => [...bodiesOf<PoolBody>(poolRecords)].sort((a, b) => a.name.localeCompare(b.name)), [poolRecords]);
+  const poolBodies = useRecords<PoolBody>(connection, POOL_TYPE).bodies;
+  const pools = useMemo(() => [...poolBodies].sort((a, b) => a.name.localeCompare(b.name)), [poolBodies]);
   const [view, setView] = useState<'tree' | 'map'>('tree');
   const [measure, setMeasure] = useState<Measure>('capacity');
   const [query, setQuery] = useState('');

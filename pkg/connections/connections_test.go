@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
+	"github.com/omniviewdev/systems-broker/pkg/sshsection"
 )
 
 const fsid = "6d8c3a1e-0b6f-4a8e-9a53-1f2f4c0d7b11"
@@ -34,7 +35,9 @@ clusters:
     ssh:
       user: root
       port: 2222
-      identity_file: ~/.ssh/pve
+      identity_files: [~/.ssh/pve]
+      nodes:
+        pve2: {address: 10.0.0.2}
   - id: plain
     url: https://10.1.2.3:8006
     token_id: a@pve!b
@@ -62,7 +65,7 @@ func TestProxmoxFileKeepsIDAndHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.Hosts[0] != "pve1.lan" || spec.SSH != (SSH{User: "root", Port: 2222, IdentityFile: "~/.ssh/pve"}) || spec.Run.Mode != RunPlain {
+	if spec.Hosts[0] != "pve1.lan" || spec.SSH == nil || spec.SSH.User != "root" || spec.SSH.Port != 2222 || spec.SSH.IdentityFiles[0] != "~/.ssh/pve" || spec.Run.Mode != RunPlain {
 		t.Fatalf("spec: %+v", spec)
 	}
 }
@@ -106,7 +109,7 @@ clusters:
     name: Lab
     fsid: ` + fsid + `
     hosts: [ceph1.lan, 10.0.0.2]
-    ssh: {user: root, port: 22, identity_file: ~/.ssh/ceph}
+    ssh: {user: root, port: 22, identity_files: [~/.ssh/ceph]}
     run: {mode: cephadm, user: omniview-ro}
   - id: manual
     hosts: [ceph9.lan]
@@ -145,7 +148,7 @@ func TestCephFileDirectClusters(t *testing.T) {
 		t.Errorf("an unpinned cluster states no key and no target: %+v %q", manual.Keys, manual.Target)
 	}
 	spec, err := Resolve(files, lab)
-	if err != nil || spec.Run != (Run{Mode: RunCephadm, User: "omniview-ro"}) || spec.SSH.IdentityFile != "~/.ssh/ceph" || spec.FSID != fsid {
+	if err != nil || spec.Run != (Run{Mode: RunCephadm, User: "omniview-ro"}) || spec.SSH.IdentityFiles[0] != "~/.ssh/ceph" || spec.FSID != fsid {
 		t.Fatalf("spec %+v: %v", spec, err)
 	}
 	if err := spec.Runnable(); err != nil {
@@ -181,7 +184,6 @@ func TestCephFileRefusals(t *testing.T) {
 		"rook with hosts":      "clusters:\n  - {id: a, hosts: [h], run: {mode: rook, rook: {context: c}}}\n",
 		"rook no context":      "clusters:\n  - {id: a, run: {mode: rook, rook: {}}}\n",
 		"rook section only":    "clusters:\n  - {id: a, hosts: [h], run: {rook: {context: c}}}\n",
-		"bad port":             "clusters:\n  - {id: a, hosts: [h], ssh: {port: 70000}}\n",
 		"two documents":        "clusters: []\n---\nclusters: []\n",
 		"duplicate":            "clusters:\n  - {id: a, hosts: [h]}\n  - {id: a, hosts: [h]}\n",
 	} {
@@ -221,5 +223,56 @@ func TestMissingFilesAreSkippedAndResolveReadsOnlyListedFiles(t *testing.T) {
 	}
 	if _, err := Resolve(files, connections[0]); err == nil {
 		t.Error("a cluster removed from its file must be refused")
+	}
+}
+
+func TestNodesAreNamedAndOrdered(t *testing.T) {
+	spec := Spec{Hosts: []string{"Ceph1.lan", "10.0.0.2", "ceph1.other", "-bad.lan"}, SSH: &sshsection.Section{User: "root", Nodes: map[string]sshsection.Node{"zeta": {Address: "10.0.0.9"}, "alpha": {Address: "10.0.0.8"}, "ceph1": {}}}}
+	var got []string
+	for _, n := range spec.Nodes() {
+		got = append(got, n.Name+"="+n.Host)
+	}
+	want := "ceph1=Ceph1.lan n2=10.0.0.2 n3=ceph1.other n4=-bad.lan alpha= zeta="
+	if strings.Join(got, " ") != want {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestClusterWithoutASectionIsListedAndSaysWhatIsMissing(t *testing.T) {
+	file := write(t, "clusters.yaml", "clusters:\n  - {id: a, hosts: [h]}\n")
+	files := Files{Ceph: []string{file}}
+	cs, err := Load(context.Background(), files)
+	if err != nil || len(cs) != 1 || cs[0].Labels["ssh"] != "not configured" {
+		t.Fatalf("%v %+v", err, cs)
+	}
+	spec, err := Resolve(files, cs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing *NotConfiguredError
+	if err := spec.Reachable(); !errors.As(err, &missing) || !strings.Contains(err.Error(), "clusters.yaml") || !strings.Contains(err.Error(), "contacts nothing") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestSectionIsDecodedStrictlyAndErrorsNameTheLine(t *testing.T) {
+	for name, text := range map[string]string{
+		"unknown key":   "clusters:\n  - id: a\n    hosts: [h]\n    ssh:\n      user: root\n      passwd: x\n",
+		"no user":       "clusters:\n  - id: a\n    hosts: [h]\n    ssh:\n      port: 22\n",
+		"empty section": "clusters:\n  - id: a\n    hosts: [h]\n    ssh:\n",
+		"old key":       "clusters:\n  - id: a\n    hosts: [h]\n    ssh: {user: root, identity_file: x}\n",
+	} {
+		file := write(t, "c.yaml", text)
+		files := Files{Ceph: []string{file}}
+		cs, err := Load(context.Background(), files)
+		if err != nil || len(cs) != 1 || cs[0].Labels["ssh"] != "invalid" {
+			t.Errorf("%s: an invalid section lists the cluster: %v", name, err)
+			continue
+		}
+		spec, _ := Resolve(files, cs[0])
+		err = spec.Reachable()
+		if err == nil || !strings.Contains(err.Error(), "line") || !strings.Contains(err.Error(), "c.yaml") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

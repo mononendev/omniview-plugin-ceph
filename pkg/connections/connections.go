@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
@@ -114,11 +113,14 @@ func connectionOf(l loaded) (*types.Connection, error) {
 	if len(spec.Hosts) > 0 {
 		labels["hosts"] = strings.Join(spec.Hosts, ", ")
 	}
-	if spec.SSH.User != "" {
+	switch {
+	case spec.SSH != nil:
+		labels["ssh"] = "configured"
 		labels["ssh_user"] = spec.SSH.User
-	}
-	if spec.SSH.Port != 0 {
-		labels["ssh_port"] = strconv.Itoa(spec.SSH.Port)
+	case spec.SSHProblem != "":
+		labels["ssh"] = "invalid"
+	default:
+		labels["ssh"] = "not configured"
 	}
 	if spec.Run.User != "" {
 		labels["cephx_user"] = spec.Run.User

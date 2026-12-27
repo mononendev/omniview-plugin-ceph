@@ -3,7 +3,7 @@ import { useMemo } from 'react';
 import { counted, formatBytes, formatCount, formatPercent, rateWords, type ClusterBody, type PoolBody, type PoolSurvival, type Ratios, type RuleBody, type Survival } from '../ceph';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
-import { bodiesOf, useRecords } from '../data/useRecords';
+import { useRecords } from '../data/useRecords';
 import type { CephConnection } from '../data/connection';
 import { ACTIONS, POOL_PAGE, POOL_TYPE, RULE_TYPE } from '../ids';
 import { crushLink, poolLink } from '../links';
@@ -19,13 +19,13 @@ type PoolRow = Row<PoolBody, PoolMore>;
 
 function usePoolMore(connection: CephConnection): (body: PoolBody) => PoolMore {
   const answer = useAnswer<Survival>(connection, ACTIONS.survival, {});
-  const rules = useRecords(connection, RULE_TYPE).records;
+  const rules = useRecords<RuleBody>(connection, RULE_TYPE).bodies;
   const { cluster } = useCluster(connection.plugin, connection.connection);
   const ratios = cluster?.ratios;
   const { data, state, code, message, retry } = answer;
   return useMemo(() => {
     const byPool = new Map((data?.pools ?? []).map((pool) => [pool.pool, pool]));
-    const byRule = new Map(bodiesOf<RuleBody>(rules).map((rule) => [rule.id, rule]));
+    const byRule = new Map(rules.map((rule) => [rule.id, rule]));
     const held = { data, state, code, message, retry };
     return (body) => {
       const survival = byPool.get(body.id);

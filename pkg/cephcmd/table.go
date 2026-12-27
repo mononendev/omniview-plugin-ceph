@@ -78,7 +78,11 @@ type Spec struct {
 }
 
 // Capabilities returns the cephx capability strings of a user that may run
-// exactly the table: the mon and the mgr section.
+// exactly the table: the mon and the mgr section. The mon section ends with
+// `allow service mon r`, the read of the monitors' own maps: a user with only
+// named commands cannot subscribe to them, and every manager command then
+// waits for ever. It grants neither `config-key`, `auth` nor any command that
+// changes state.
 func Capabilities() (mon, mgr string) {
 	var m, g []string
 	for _, s := range table {
@@ -94,6 +98,7 @@ func Capabilities() (mon, mgr string) {
 			}
 		}
 	}
+	m = append(m, "allow service mon r")
 	return strings.Join(m, ", "), strings.Join(g, ", ")
 }
 

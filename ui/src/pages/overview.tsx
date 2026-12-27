@@ -170,7 +170,7 @@ export function partsLine(cluster: ClusterBody): string {
   const others = unreadParts(cluster).length - waiting - renewed;
   const all = cluster.parts.length;
   const verb = (count: number): string => (count === 1 ? 'is' : 'are');
-  if (waiting + others === 0) return renewed === 0 ? `All ${all} parts are fresh` : `${renewed} of ${all} parts ${verb(renewed)} being updated, the others are fresh`;
+  if (waiting + others === 0) return renewed === 0 ? `All ${all} parts are fresh` : `${renewed} of ${all} parts ${verb(renewed)} being updated, the others are fresh${cluster.restless === true ? ': the cluster keeps changing' : ''}`;
   const line = [...(waiting === 0 ? [] : [`${waiting} of ${all} parts ${verb(waiting)} not read yet`]), ...(others === 0 ? [] : [`${others}${waiting === 0 ? ` of ${all} parts` : ''} ${verb(others)} not fresh`])];
   return line.join(', ');
 }
@@ -218,6 +218,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
     body = <EmptyState icon="loader" title="Reading the cluster" />;
   } else {
     const shown = every ? [...urgent, ...muted] : urgent.slice(0, FIRST_ACTIONS);
+    const age = ageOf(next.data?.data, cluster, PLACEMENT_PARTS);
     const hidden = urgent.length + muted.length - shown.length;
     body = (
       <Stack gap={12}>
@@ -226,11 +227,11 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
         <SectionCard
           title="Next actions"
           count={next.data === undefined ? undefined : urgent.length}
-          meta={ageOf(next.data?.data, cluster, PLACEMENT_PARTS)?.kind === 'updating' ? 'Updating: newer data is on its way' : 'Commands are text to copy; nothing here changes the cluster'}
+          meta={age?.kind === 'updating' ? `${age.label}: ${age.text}` : 'Commands are text to copy; nothing here changes the cluster'}
           actions={hidden > 0 || every ? <Button size="row" variant="ghost" onClick={() => setEvery((now) => !now)} aria-expanded={every}>{every ? 'Show fewer' : `Show ${hidden} more`}</Button> : undefined}
         >
           <Answered answer={next} cluster={cluster} aged={false} what="Next actions">
-            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{isSettled(ageOf(data.data, cluster, PLACEMENT_PARTS)) ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} /></>)}
+            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{isSettled(age) ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} /></>)}
           </Answered>
         </SectionCard>
         <SectionGrid

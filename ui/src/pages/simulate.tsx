@@ -2,7 +2,7 @@ import { Button, CellView, Chip, DataTable, EmptyState, Link, Meter, Notice, Pag
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { counted, formatBytes, formatCount, formatPercent, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
+import { agedState, counted, formatBytes, formatCount, formatPercent, isStale, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useCrush } from '../data/useCrush';
@@ -37,14 +37,14 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
   { id: 'place', header: 'In', fit: 'flex', cell: ({ node }) => node.path[node.path.length - 1] ?? '', sortKey: ({ node }) => node.path[node.path.length - 1], text: ({ node }) => node.path[node.path.length - 1] ?? '' },
   { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: ({ node }) => (node.osd === undefined ? node.osds.length : (node.osd.class ?? '')), sortKey: ({ node }) => (node.osd === undefined ? node.osds.length : undefined), sortKind: 'number' },
   {
-    id: 'state', header: 'State', fit: 'fixed', width: 152,
+    id: 'state', header: 'State', fit: 'fixed', width: 188,
     cell: ({ node }) => {
       if (node.osd !== undefined) {
         const state = osdState(node.osd);
         return <CellView cell={{ kind: 'status', ...state }} />;
       }
       const down = node.osds.filter((osd) => osd.exists && !osd.up).length;
-      return <CellView cell={down === 0 ? { kind: 'status', label: 'all up', role: 'healthy' } : { kind: 'status', label: `${down} down`, role: 'error' }} />;
+      return <CellView cell={{ kind: 'status', ...agedState({ label: down === 0 ? 'all up' : `${down} down`, role: down === 0 ? 'healthy' : 'error' }, node.osds.some((osd) => isStale(osd, 'osdmap'))) }} />;
     },
   },
   {

@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/omniviewdev/systems-broker/pkg/sshsection"
+	"go.yaml.in/yaml/v3"
 )
 
 // maxFileBytes bounds a file that is read: a list of clusters is small, and the plugin never reads what is not.
@@ -23,10 +24,9 @@ const maxFileBytes = 1 << 20
 //	    fsid: 6d8c3a1e-...            # optional: the fsid the cluster must answer with
 //	    sensitive: false              # optional: show the values of the stored configuration (secret options stay hidden)
 //	    hosts: [ceph1.lan, ceph2.lan] # required unless run.mode is rook: hosts to reach, in the order to try them
-//	    ssh:                          # optional: how the hosts are reached; the SSH configuration decides what is missing
-//	      user: root
-//	      port: 22
-//	      identity_file: ~/.ssh/id_ed25519
+//	    ssh:                          # how the hosts are reached; without it the cluster is listed and nothing is contacted
+//	      user: root                  # required. The same section as in the Proxmox VE plugin's file (strict; see the README)
+//	      host_keys: {ceph1: ["ssh-ed25519 AAAA..."]}
 //	    run:                          # optional: how the ceph command runs on a host
 //	      mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook (the toolbox deployment)
 //	      user: omniview-ro           # the cephx user of plain and cephadm; client.admin when absent
@@ -48,17 +48,11 @@ type ClusterEntry struct {
 	Name string `yaml:"name"`
 	FSID string `yaml:"fsid"`
 	// Sensitive is the opt-in to configuration values.
-	Sensitive bool      `yaml:"sensitive"`
-	Hosts     []string  `yaml:"hosts"`
-	SSH       *SSHEntry `yaml:"ssh"`
-	Run       *RunEntry `yaml:"run"`
-}
-
-// SSHEntry is the ssh section of a cluster.
-type SSHEntry struct {
-	User         string `yaml:"user"`
-	Port         int    `yaml:"port"`
-	IdentityFile string `yaml:"identity_file"`
+	Sensitive bool     `yaml:"sensitive"`
+	Hosts     []string `yaml:"hosts"`
+	// SSH is kept as a node: the shared package decodes it, strictly, with its own errors.
+	SSH yaml.Node `yaml:"ssh"`
+	Run *RunEntry `yaml:"run"`
 }
 
 // RunEntry is the run section of a cluster.
@@ -124,7 +118,7 @@ func parseClusterFile(raw []byte, path string) ([]Spec, error) {
 	specs := make([]Spec, 0, len(file.Clusters))
 	seen := make(map[string]struct{}, len(file.Clusters))
 	for i, entry := range file.Clusters {
-		spec, err := entry.spec()
+		spec, err := entry.spec(path, i)
 		if err != nil {
 			return nil, fmt.Errorf("%s: clusters[%d]: %w", path, i, err)
 		}
@@ -137,7 +131,7 @@ func parseClusterFile(raw []byte, path string) ([]Spec, error) {
 	return specs, nil
 }
 
-func (e ClusterEntry) spec() (Spec, error) {
+func (e ClusterEntry) spec(path string, index int) (Spec, error) {
 	if err := validateID(e.ID); err != nil {
 		return Spec{}, err
 	}
@@ -155,12 +149,8 @@ func (e ClusterEntry) spec() (Spec, error) {
 		}
 		spec.FSID = fsid
 	}
-	if e.SSH != nil {
-		spec.SSH = SSH{User: e.SSH.User, Port: e.SSH.Port, IdentityFile: e.SSH.IdentityFile}
-		if err := spec.SSH.validate(); err != nil {
-			return Spec{}, fmt.Errorf("cluster %q: %w", e.ID, err)
-		}
-	}
+	spec.File = filepath.Base(path)
+	spec.SSH, spec.SSHProblem = decodeSSH(&e.SSH, path, index)
 	if e.Run != nil {
 		run, err := e.Run.run()
 		if err != nil {
@@ -170,7 +160,7 @@ func (e ClusterEntry) spec() (Spec, error) {
 	}
 	switch spec.Run.Mode {
 	case RunRook:
-		if len(e.Hosts) != 0 || e.SSH != nil {
+		if len(e.Hosts) != 0 || e.SSH.Kind != 0 {
 			return Spec{}, fmt.Errorf("cluster %q: a rook cluster is reached through its kubeconfig context, so it has no hosts and no ssh section", e.ID)
 		}
 	default:
@@ -223,4 +213,17 @@ func (r RunEntry) run() (Run, error) {
 		run.Rook = &Rook{Context: rook.Context, Namespace: rook.Namespace, Deployment: rook.Deployment}
 	}
 	return run, nil
+}
+
+// decodeSSH reads the ssh section of the cluster at index of file. A cluster without one has none, and one that the
+// shared package refuses has the reason, with the line, which names no value of the file.
+func decodeSSH(node *yaml.Node, path string, index int) (*sshsection.Section, string) {
+	if node.Kind == 0 {
+		return nil, ""
+	}
+	section, err := sshsection.Decode(node)
+	if err != nil {
+		return nil, fmt.Sprintf("%s: clusters[%d]: %v", filepath.Base(path), index, err)
+	}
+	return section, ""
 }

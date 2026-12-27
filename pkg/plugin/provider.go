@@ -16,8 +16,10 @@ import (
 	"github.com/omniviewdev/plugin-sdk/pkg/types"
 	"github.com/omniviewdev/plugin-sdk/settings"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner"
 )
 
 func cephLog() logging.Logger { return logging.Default().Named("ceph") }
@@ -51,7 +53,7 @@ func Settings() []settings.Setting {
 
 // Options are what the host process gives the plugin.
 type Options struct {
-	// Dial reaches the hosts of a cluster. Nil is NoTransport.
+	// Dial replaces the SSH transport: tests give it a fake runner. Nil reaches the hosts over SSH.
 	Dial Dialer
 }
 
@@ -87,6 +89,7 @@ type provider struct {
 	files    func() (connections.Files, error)
 	dial     Dialer
 	sessions *registry
+	accesses *accesses
 
 	mu      sync.RWMutex
 	fsids   map[string]string   // fsid of each started connection
@@ -101,10 +104,7 @@ var (
 )
 
 func newProvider(files func() (connections.Files, error), opts Options) (*provider, error) {
-	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), fsids: map[string]string{}, owners: map[string]*session{}}
-	if p.dial == nil {
-		p.dial = NoTransport
-	}
+	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), accesses: newAccesses(), fsids: map[string]string{}, owners: map[string]*session{}}
 	registrations := make([]resource.Registration[session], len(kinds))
 	for i, k := range kinds {
 		registrations[i] = k.registration()
@@ -113,6 +113,7 @@ func newProvider(files func() (connections.Files, error), opts Options) (*provid
 		Catalog:            p.catalog,
 		Registrations:      registrations,
 		ConnectionActions:  p.connectionActions(),
+		PluginActions:      p.pluginActions(),
 		ConnectionMetadata: p.connectionMetadata,
 		ErrorClassifier:    classifier{},
 		Lifecycle: &resource.Lifecycle[session]{
@@ -152,9 +153,20 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 	if err := spec.Runnable(); err != nil {
 		return nil, classifier{}.ClassifyError(err)
 	}
-	runner, err := p.dial(ctx, spec)
+	var (
+		runner cephcmd.Runner
+		acc    *sshrunner.Access
+	)
+	if p.dial != nil {
+		runner, err = p.dial(ctx, spec)
+	} else if err = spec.Reachable(); err == nil {
+		runner, acc, err = p.sshDial(ctx, spec)
+	}
 	if err != nil {
 		return nil, classifier{}.ClassifyError(err)
+	}
+	if setter, ok := runner.(interface{ SetFSID(string) }); ok && spec.FSID != "" {
+		setter.SetFSID(spec.FSID)
 	}
 	fsid := spec.FSID
 	if fsid == "" {
@@ -166,13 +178,17 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 		probe, err := cluster.Probe(ctx, runner)
 		if err != nil {
 			_ = runner.Close()
-			return nil, classifier{}.ClassifyError(err)
+			return nil, classifier{}.ClassifyError(startFailure(spec, runner, err))
 		}
 		fsid = probe.FSID
+		if setter, ok := runner.(interface{ SetFSID(string) }); ok {
+			setter.SetFSID(fsid)
+		}
 	}
 	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Interval: refreshInterval})
 	if err != nil {
 		_ = runner.Close()
+		err = startFailure(spec, runner, err)
 		var mismatch *cluster.FSIDMismatchError
 		if errors.As(err, &mismatch) {
 			err = &wrongClusterError{expected: mismatch.Expected, actual: mismatch.Actual, pinned: spec.FSID != ""}
@@ -180,12 +196,17 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 		return nil, classifier{}.ClassifyError(err)
 	}
 	p.learned.Store(conn.ID, fsid)
-	return newSession(spec, runner, c), nil
+	return newSession(spec, runner, acc, c), nil
 }
 
 func (p *provider) destroyClient(ctx context.Context, s *session) error {
 	if err := s.close(); err != nil {
 		cephLog().Warnw(ctx, "closing a cluster connection failed")
+	}
+	// The SSH of a connection that started ends with it. One that failed to start keeps its access: a host key that
+	// was offered can still be approved.
+	if s.acc != nil && s.started.Load() {
+		p.accesses.drop(s.spec.ID, s.acc)
 	}
 	return nil
 }
@@ -227,6 +248,7 @@ func (p *provider) onStart(ctx context.Context, conn types.Connection, s *sessio
 	p.fsids[conn.ID], p.owners[conn.ID] = s.cluster.FSID(), s
 	p.sessions.set(conn.ID, s)
 	p.mu.Unlock()
+	s.started.Store(true)
 	cephLog().Infow(ctx, "ceph connected", "connection_id", conn.ID, "release", snap.Release.Name)
 	return nil
 }
@@ -250,7 +272,7 @@ func checkConnection(_ context.Context, conn types.Connection, s *session) (type
 	case snap == nil:
 		status.Status, status.Error, status.Details = types.ConnectionStatusPending, "Not read yet", "The cluster has not been read yet."
 	case snap.Conn.State == cluster.ConnLost:
-		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "The hosts of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."
+		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "The hosts of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."+transportWords(s)
 	case snap.Conn.State == cluster.ConnNoQuorum:
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No quorum", "The monitors of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": no quorum, or not reachable from its hosts."
 	case snap.Conn.State == cluster.ConnMismatch:
@@ -269,6 +291,9 @@ func (p *provider) connectionMetadata(_ context.Context, _ types.Connection, s *
 	}
 	now := time.Now().UTC()
 	update.Set[FactFSID] = resource.ConnectionMetadataObservation{State: "success", Value: s.cluster.FSID(), ObservedAt: now}
+	if info := transportOf(s); info != nil && info.Node != "" {
+		update.Set[FactNode] = resource.ConnectionMetadataObservation{State: "success", Value: info.Node, ObservedAt: now}
+	}
 	if snap, _ := s.current(); snap != nil && snap.Release.Major != 0 {
 		update.Set[FactRelease] = resource.ConnectionMetadataObservation{State: "success", Value: snap.Release.Name, ObservedAt: now}
 	}
@@ -282,6 +307,8 @@ var refreshInterval time.Duration
 const (
 	FactFSID    = "ceph.fsid"
 	FactRelease = "ceph.release"
+	// FactNode is the node that runs ceph for the connection.
+	FactNode = "ceph.node"
 )
 
 var errNotStarted = errors.New("connection is not started")
@@ -353,4 +380,29 @@ func (p *provider) ResolveSchema(ctx context.Context, request resource.SchemaReq
 	}
 	revision := representationRev
 	return resource.SchemaBinding{State: "available", Revision: &revision, Dialect: resource.DialectJSONSchema202012, Document: document}, nil
+}
+
+// transportOf says how the connection's commands reach the cluster; nil for a runner that is not the SSH one.
+func transportOf(s *session) *sshrunner.Info {
+	r, ok := s.runner.(*sshrunner.Runner)
+	if !ok {
+		return nil
+	}
+	info := r.Info()
+	return &info
+}
+
+// transportWords is the why of a lost connection in the words of the shared SSH package, with the node.
+func transportWords(s *session) string {
+	info := transportOf(s)
+	if info == nil || info.Node == "" {
+		return ""
+	}
+	switch {
+	case info.Mismatch != nil:
+		return " Node " + info.Node + " is in another cluster."
+	case info.Failure != nil:
+		return " Node " + info.Node + ": " + info.Failure.Title + ": " + info.Failure.Message
+	}
+	return " Node " + info.Node + "."
 }

@@ -1,15 +1,15 @@
-import { isUpdating, partName, timeWords, type AnswerData, type ClusterBody, type PartBody, type PlacementCheck, type Reliability, type Unread } from '../ceph';
+import { isUpdating, LATE_WORDS, partName, timeWords, type AnswerData, type ClusterBody, type PartBody, type PlacementCheck, type Reliability, type Unread } from '../ceph';
 
 /** Why everything, or a part of everything, that the pages show is old. */
 export type Trouble = {
-  readonly kind: 'lost' | 'mismatch' | 'no_quorum' | 'no_manager' | 'old';
+  readonly kind: 'lost' | 'mismatch' | 'no_quorum' | 'no_manager' | 'late' | 'old';
   readonly tone: 'warning' | 'error';
   readonly title: string;
   readonly text: string;
   /** The title in a few words, for a header and a list. */
   readonly short: string;
   readonly since: string | undefined;
-  /** Only what a manager reports is old. */
+  /** Only some parts are old: each record says it of itself. */
   readonly partly: boolean;
 };
 
@@ -22,7 +22,7 @@ export function readKey(cluster: ClusterBody | undefined, name: string): string 
 }
 
 /** The oldest of the times at which parts that are old were read, or undefined when none is old. */
-export function oldestOf(parts: ReadonlyArray<Pick<Unread, 'state' | 'data_at' | 'cause'>>): string | undefined {
+export function oldestOf(parts: ReadonlyArray<Pick<Unread, 'state' | 'data_at' | 'cause' | 'late'>>): string | undefined {
   const times = parts.flatMap((part) => (part.state === 'stale' && !isUpdating(part) && part.data_at !== undefined ? [part.data_at] : []));
   return times.length === 0 ? undefined : times.reduce((a, b) => (Date.parse(b) < Date.parse(a) ? b : a));
 }
@@ -38,7 +38,19 @@ export const MISMATCH: Trouble = {
   text: 'The hosts of this connection now reach a cluster with another fsid, so nothing is shown. Check the hosts and the fsid of the connection.',
 };
 
-/** Why the data of a cluster is old, or undefined while the cluster answers. */
+/** Parts whose new data does not come although the cluster answers: which, from when, and why. */
+function lateTrouble(cluster: ClusterBody): Trouble | undefined {
+  const late = cluster.parts.filter((part) => part.late === true && part.state === 'stale');
+  if (late.length === 0) return undefined;
+  const names = late.slice(0, 4).map((part) => partName(part.part)).join(', ');
+  const causes = [...new Set(late.map((part) => part.cause ?? ''))].flatMap((cause) => (LATE_WORDS[cause] === undefined ? [] : [`${LATE_WORDS[cause]}.`]));
+  return {
+    kind: 'late', tone: 'warning', title: late.some((part) => part.cause === 'interrupted') ? 'Not read again after an interruption' : 'Newer data is not read yet', short: 'Old data', since: undefined, partly: true,
+    text: `${causes.join(' ')} From ${timeWords(oldestOf(late)) ?? 'an unknown time'} or later: ${names}${late.length > 4 ? ` and ${late.length - 4} more` : ''}.`,
+  };
+}
+
+/** Why the data of a cluster is old, or undefined while the cluster answers and its data is renewed. */
 export function troubleOf(cluster: ClusterBody): Trouble | undefined {
   const { state, since } = cluster.connection;
   const status = partOf(cluster, 'status');
@@ -63,11 +75,14 @@ export function troubleOf(cluster: ClusterBody): Trouble | undefined {
       text: `The monitors answer: the health checks and the maps are current. A manager reports the states of the placement groups, the use and the I/O, and none has run${sinceWords(cluster.manager.since)}.${at === undefined ? '' : ` That data is from ${at} or later.`}`,
     };
   }
-  return undefined;
+  return lateTrouble(cluster);
 }
 
 /** A part that is on its way: it was never asked for so far, and nothing prevents it. */
 export const isWaiting = (part: Pick<PartBody, 'state' | 'cause'> | undefined): boolean => part?.state === 'pending' && (part.cause ?? '') === '';
+
+/** Parts or notes of them, with the mark of those that wait too long. */
+export const withLate = <T extends { readonly part: string }>(notes: readonly T[], names: readonly string[]): readonly T[] => (notes.some((note) => names.includes(note.part)) ? notes.map((note) => (names.includes(note.part) ? { ...note, late: true } : note)) : notes);
 
 /** A cluster of which the named parts are told as being renewed although they are current: their mark is held (`useHeld`). The data is the new one. */
 export const withHeld = (cluster: ClusterBody, names: readonly string[]): ClusterBody => {
@@ -98,13 +113,16 @@ export function ageOf(data: AnswerData | undefined, cluster: ClusterBody | undef
   if (data === undefined || !data.stale) return undefined;
   const used = parts.flatMap((part) => partOf(cluster, part) ?? []);
   const at = timeWords(data.oldest_at);
+  const from = `computed from data${at === undefined ? ' that was not read again' : ` that was read at ${at} or later`}`;
   if (data.connection.state !== 'ok' || used.some((part) => part.state === 'stale' && !isUpdating(part))) {
-    return { kind: 'old', label: 'Old result', text: `computed from data${at === undefined ? ' that was not read again' : ` that was read at ${at} or later`}. It can be wrong now.` };
+    const why = LATE_WORDS[used.find((part) => part.late === true)?.cause ?? ''];
+    return { kind: 'old', label: 'Old result', text: `${from}. ${why === undefined ? '' : `${why}. `}It can be wrong now.` };
   }
   const waiting = used.filter(isWaiting);
   // The record of the cluster can be ahead of the answer: every part is current again, and the answer is computed anew in a moment.
   if (waiting.length === 0 && used.length > 0 && used.every((part) => part.state === 'ok' || isUpdating(part))) {
-    return { kind: 'updating', label: 'Updating', text: 'newer data is on its way.' };
+    if (data.late === true) return { kind: 'old', label: 'Old result', text: `${from}, and not again since. It can be wrong now.` };
+    return { kind: 'updating', label: 'Updating', text: cluster?.restless === true ? `the cluster keeps changing. This is ${from}.` : 'newer data is on its way.' };
   }
   return waiting.length === 0 ? undefined : { kind: 'incomplete', label: 'Not complete', text: `${waiting.map((part) => partName(part.part)).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} not read yet.` };
 }

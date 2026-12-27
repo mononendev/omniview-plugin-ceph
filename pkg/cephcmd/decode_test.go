@@ -263,3 +263,36 @@ func TestPythonModuleNumbers(t *testing.T) {
 		}
 	}
 }
+
+// TestRealTentacleShapes: shapes seen on a real Tentacle cluster.
+func TestRealTentacleShapes(t *testing.T) {
+	// pg ls with no matching PG leaves pg_stats out.
+	c, err := cephcmd.PGLsByState([]cephcmd.PGState{cephcmd.PGDegraded}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Decode([]byte(`{"pg_ready":true}`))
+	if err != nil || r.Total != 0 || len(r.PGs) != 0 || r.Truncated || r.Ready == nil || !*r.Ready {
+		t.Errorf("empty pg ls: %+v %v", r, err)
+	}
+	// pg dump pgs_brief always has pg_stats: without it the answer is malformed.
+	if _, err := cephcmd.PGDumpBrief().Decode([]byte(`{"pg_ready":true}`)); !errors.Is(err, cephcmd.ErrMalformed) {
+		t.Errorf("pgs_brief without pg_stats: %v", err)
+	}
+	// osd pool ls detail names the pool id pool_id.
+	pools, err := cephcmd.PoolLsDetail().Decode([]byte(`[{"pool_id":3,"pool_name":"rbd","type":1,"size":3,"min_size":2,"crush_rule":0,` +
+		`"pg_num":32,"pg_placement_num":32,"flags_names":"hashpspool","erasure_code_profile":"","application_metadata":{"rbd":{}}}]`))
+	if err != nil || len(pools) != 1 || pools[0].ID != 3 || pools[0].Name != "rbd" {
+		t.Errorf("pool ls detail: %+v %v", pools, err)
+	}
+}
+
+// TestLiveTentacleDecodes: every command decodes the answers recorded on a
+// real Tentacle cluster.
+func TestLiveTentacleDecodes(t *testing.T) {
+	for _, c := range commands(t) {
+		if _, err := c.DecodeAny(fixture(t, "tentacle-live", fileOf(t, c))); err != nil {
+			t.Errorf("%s: %v", c.Name(), err)
+		}
+	}
+}

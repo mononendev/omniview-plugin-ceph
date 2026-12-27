@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // pveFile is what is read of the cluster file of the Proxmox VE plugin. The file holds an API token, and no field of it
@@ -20,11 +21,8 @@ type pveCluster struct {
 	ID   string `yaml:"id"`
 	Name string `yaml:"name"`
 	URL  string `yaml:"url"`
-	SSH  *struct {
-		User         string `yaml:"user"`
-		Port         int    `yaml:"port"`
-		IdentityFile string `yaml:"identity_file"`
-	} `yaml:"ssh"`
+	// SSH is kept as a node: the shared package decodes it, with the same strictness as the Proxmox VE plugin.
+	SSH yaml.Node `yaml:"ssh"`
 }
 
 var yamlLine = regexp.MustCompile(`line (\d+)`)
@@ -43,7 +41,7 @@ func parsePVEFile(raw []byte, path string) ([]Spec, error) {
 	specs := make([]Spec, 0, len(file.Clusters))
 	seen := make(map[string]struct{}, len(file.Clusters))
 	for i, c := range file.Clusters {
-		spec, err := c.spec()
+		spec, err := c.spec(path, i)
 		if err != nil {
 			return nil, fmt.Errorf("%s: clusters[%d]: %w", path, i, err)
 		}
@@ -56,7 +54,7 @@ func parsePVEFile(raw []byte, path string) ([]Spec, error) {
 	return specs, nil
 }
 
-func (c pveCluster) spec() (Spec, error) {
+func (c pveCluster) spec(path string, index int) (Spec, error) {
 	if c.ID == "" {
 		return Spec{}, errors.New("id is required")
 	}
@@ -78,11 +76,7 @@ func (c pveCluster) spec() (Spec, error) {
 	if spec.Name == "" {
 		spec.Name = spec.ID
 	}
-	if c.SSH != nil {
-		spec.SSH = SSH{User: c.SSH.User, Port: c.SSH.Port, IdentityFile: c.SSH.IdentityFile}
-		if err := spec.SSH.validate(); err != nil {
-			return Spec{}, fmt.Errorf("cluster %q: %w", c.ID, err)
-		}
-	}
+	spec.File = filepath.Base(path)
+	spec.SSH, spec.SSHProblem = decodeSSH(&c.SSH, path, index)
 	return spec, nil
 }

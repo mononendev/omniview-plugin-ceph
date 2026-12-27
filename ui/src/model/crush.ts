@@ -1,6 +1,6 @@
 import type { StatusRole } from '@omniviewdev/kit';
 
-import { absentWord, type BucketBody, type FullLevel, type OSDBody, type Ratios, type RuleBody } from '../ceph';
+import { absentWord, agedState, isStale, type BucketBody, type FullLevel, type OSDBody, type Ratios, type RuleBody } from '../ceph';
 
 /** One row of the CRUSH hierarchy: a bucket with everything below it, or an OSD. */
 export type CrushNode = {
@@ -133,13 +133,21 @@ export function fullLevel(percent: number | undefined, ratios: Ratios | undefine
 
 export const LEVEL_WORDS: Readonly<Record<FullLevel, string>> = { nearfull: 'near full', backfillfull: 'too full to receive data', full: 'full' };
 
-/** What an OSD is doing, in words and as a role. `up, in` is the only healthy state. */
-export function osdState(osd: Pick<OSDBody, 'up' | 'in' | 'exists' | 'destroyed'>): { readonly label: string; readonly role: StatusRole } {
+type OSDFlags = Pick<OSDBody, 'up' | 'in' | 'exists' | 'destroyed'>;
+
+function flagsState(osd: OSDFlags): { readonly label: string; readonly role: StatusRole } {
   if (osd.destroyed) return { label: 'destroyed', role: 'stopped' };
   if (!osd.exists) return { label: 'not in the OSD map', role: 'stopped' };
   if (osd.up) return osd.in ? { label: 'up, in', role: 'healthy' } : { label: 'up, out', role: 'attention' };
   return osd.in ? { label: 'down, in', role: 'error' } : { label: 'down, out', role: 'error' };
 }
+
+/** What an OSD is doing, in words and as a role. `up, in` is the only healthy state, and only from an OSD map that is not old. */
+export const osdState = (osd: OSDFlags & Pick<OSDBody, 'unread'>): { readonly label: string; readonly role: StatusRole } => agedState(flagsState(osd), isStale(osd, 'osdmap'));
+
+const STATE_ORDER = ['down, in', 'down, out', 'up, out', 'destroyed', 'not in the OSD map', 'up, in'];
+/** The place of the state in a list: what needs a person first. */
+export const osdStateOrder = (osd: OSDFlags): number => STATE_ORDER.indexOf(flagsState(osd).label);
 
 export const osdIsWell = (osd: OSDBody): boolean => osd.exists && osd.up && osd.in && !osd.destroyed;
 

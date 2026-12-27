@@ -3,17 +3,17 @@ import type { ContextV1, DetailPageV1, DetailPageViewV1, DetailSection, DetailSt
 import { resourceVisualKey, typeVisualKey, type HostRecord } from '@omniviewdev/runtime/ui/v2';
 import { useMemo } from 'react';
 
-import { formatCount, freshnessCue, isUpdating, partName, partWords, timeWords, type ClusterBody, type Unread } from '../ceph';
+import { agedState, formatCount, freshnessCue, isUpdating, partName, partWords, timeWords, type ClusterBody, type Unread } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useCluster } from '../data/useCluster';
 import { useRecords } from '../data/useRecords';
-import { PART_OF_TYPE, PG_TYPE, PROVIDER } from '../ids';
-import { oldestOf, type Trouble } from '../model/freshness';
+import { PART_OF_TYPE, PG_TYPE, POOL_TYPE, PROVIDER } from '../ids';
+import { oldestOf, partOf, type Trouble } from '../model/freshness';
 import { Banner } from '../parts/Banner';
 import styles from '../parts/parts.module.css';
 import { PLUGIN_NAME, TILE } from '../plugin';
 import { freshnessSection, pairs, status, text } from './cells';
-import type { KindColumn, KindDefinition, KindDetail, Row } from './definition';
+import type { KindColumn, KindDefinition, Row } from './definition';
 
 // The one list page and the one detail page of the plugin. The host draws them from the definition of a type; nothing here knows which type it is given.
 
@@ -61,7 +61,7 @@ export function missingPart(cluster: ClusterBody | undefined, part: string): str
 }
 
 /** The quiet word while the part behind a type is being renewed. It is told from the cluster, whose marks do not flicker. */
-const renewCue = (cluster: ClusterBody | undefined, type: string): string | undefined => (cluster?.parts.some((part) => part.part === PART_OF_TYPE[type] && isUpdating(part)) === true ? 'Updating' : undefined);
+const renewCue = (cluster: ClusterBody | undefined, type: string): string | undefined => (cluster?.parts.some((part) => part.part === PART_OF_TYPE[type] && isUpdating(part)) !== true ? undefined : cluster.restless !== true ? 'Updating' : `Updating, data from ${new Date(partOf(cluster, PART_OF_TYPE[type]!)?.data_at ?? cluster.data_as_of ?? Date.now()).toLocaleTimeString()}`);
 
 /**
  * What stands over the rows of a list: that the data is old, since when and why, and that the list is cut. The host draws a list and has no other place for it than the figures under the header, so it is said as figures.
@@ -73,16 +73,13 @@ export function listSummary(trouble: Trouble | undefined, body: Observed | undef
     const since = timeWords(trouble.since);
     stats.push({ label: 'This cluster', value: trouble.short, tone: trouble.tone, note: since === undefined ? trouble.title : `Since ${since}` });
     if (oldest !== undefined) stats.push({ label: 'This list is old, from', value: timeWords(oldest), note: 'or later' });
-    else if (trouble.partly) stats.push({ label: 'This list', value: 'Is current', note: 'The monitors report it' });
+    else if (trouble.partly) stats.push({ label: 'This list', value: 'Is current', note: trouble.kind === 'no_manager' ? 'The monitors report it' : 'Other data is old' });
   }
   const first = body?.unread?.find((note) => note.state === 'stale' && !isUpdating(note));
   if (trouble === undefined && first !== undefined) stats.push({ label: 'Old data in this list', value: partName(first.part), tone: 'warning', note: `From ${timeWords(oldestOf(body?.unread ?? [])) ?? 'an unknown time'} or later` });
   if (cut !== undefined) stats.push({ label: 'Listed', value: `${formatCount(cut.listed)} of ${formatCount(cut.total)}`, tone: 'warning', note: 'Filters and counts cover only what is listed' });
   return stats.length === 0 ? undefined : { stats, columns: stats.length > 2 ? 3 : 2 };
 }
-
-/** The state of an object from old data. It is not told as good, and says that it is old. */
-const agedState = (state: NonNullable<KindDetail['state']>): NonNullable<KindDetail['state']> => ({ label: `${state.label.replace(/ \((?:unconfirmed|unreliable)\)$/, '')} (old)`, role: state.role === 'healthy' ? 'info' : state.role });
 
 /** The banner as a section, for the tabs that the host draws. Its text is a value, because the host cuts the text of a list to one line. */
 const troubleSection = (trouble: Trouble): DetailSection => ({
@@ -103,17 +100,14 @@ function underBanner(content: DetailTabContent, trouble: Trouble): DetailTabCont
 
 const paramsOf = <TBody extends Observed, TMore>(kind: KindDefinition<TBody, TMore>, row: Row<TBody, TMore>): Readonly<Record<string, string>> => (kind.identity === 'name' ? { name: kind.name(row.body) } : { id: row.id });
 
-const rowOf = <TBody, TMore>(record: HostRecord, more: (body: TBody) => TMore): Row<TBody, TMore> => {
-  const body = record.record.body as unknown as TBody;
-  return { key: record.key, id: record.record.reference.address.id, body, record, more: more(body) };
-};
+const rowOf = <TBody, TMore>(record: HostRecord, body: TBody, more: (body: TBody) => TMore): Row<TBody, TMore> => ({ key: record.key, id: record.record.reference.address.id, body, record, more: more(body) });
 
 function useKindList<TBody extends Observed, TMore>(kind: KindDefinition<TBody, TMore>, context: ContextV1): ListPageViewV1<Row<TBody, TMore>> {
   const { cluster, connection, trouble } = useCluster(context.plugin, context.route.connection);
-  const read = useRecords(connection, kind.type);
+  const read = useRecords<TBody>(connection, kind.type);
   const more = kind.useMore(connection);
-  const { records } = read;
-  const rows = useMemo(() => records.map((record) => rowOf(record, more)), [records, more]);
+  const { records, bodies } = read;
+  const rows = useMemo(() => records.map((record, i) => rowOf(record, bodies[i]!, more)), [records, bodies, more]);
   const missing = rows.length === 0 ? missingPart(cluster, PART_OF_TYPE[kind.type] ?? '') : undefined;
   const problems = kind.type === PG_TYPE ? cluster?.counts.problem_pgs : undefined;
   const cue = problems?.truncated === true ? `First ${rows.length} of ${problems.total}` : (freshnessCue(rows[0]?.body) ?? renewCue(cluster, kind.type));
@@ -152,31 +146,32 @@ export function listPage<TBody extends Observed, TMore>(kind: KindDefinition<TBo
 function useKindDetail<TBody extends Observed, TMore>(kind: KindDefinition<TBody, TMore>, context: ContextV1): DetailPageViewV1 {
   const { params } = context.route;
   const { cluster, connection, trouble } = useCluster(context.plugin, context.route.connection);
-  const read = useRecords(connection, kind.type);
+  const read = useRecords<TBody>(connection, kind.type);
   const more = kind.useMore(connection);
-  const { records } = read;
+  const { records, bodies } = read;
   // The palette knows only the id of an object; a page of the plugin knows its name.
   const wanted = params.id ?? params.name ?? '';
   const byId = params.id !== undefined || kind.identity === 'id';
   const row = useMemo(() => {
-    const record = records.find((candidate) => (byId ? candidate.record.reference.address.id === wanted : kind.name(candidate.record.body as unknown as TBody) === wanted));
-    return record === undefined ? undefined : rowOf(record, more);
-  }, [records, byId, wanted, kind, more]);
+    const i = records.findIndex((candidate, at) => (byId ? candidate.record.reference.address.id === wanted : kind.name(bodies[at]!) === wanted));
+    return i < 0 ? undefined : rowOf(records[i]!, bodies[i]!, more);
+  }, [records, bodies, byId, wanted, kind, more]);
   const detail = kind.useDetail(connection, row?.body, row?.more);
 
   const view = useMemo<DetailView | undefined>(() => {
     if (row === undefined || detail === undefined) return undefined;
     // A manager that is away makes only some records old, and each says it of itself.
-    const old = trouble !== undefined && (!trouble.partly || (row.body.unread ?? []).some((note) => note.state === 'stale' && !isUpdating(note)));
+    // The states of the other types come from their own record, which says itself that it is old.
+    const old = trouble !== undefined && (!trouble.partly || (kind.type === POOL_TYPE && (row.body.unread ?? []).some((note) => note.state === 'stale' && !isUpdating(note))));
     const tabs: Record<string, DetailTabContent> = {
       overview: { kind: 'overview', sections: [...freshnessSection(row.body), ...detail.sections] },
       ...detail.tabs,
-      json: { kind: 'custom', fill: true, content: <CodeEditor uri={`ceph://${kind.detailPage}/${encodeURIComponent(row.id)}.json`} language="json" value={JSON.stringify(row.body, null, 2)} readOnly accessibleLabel={`${kind.nouns.one} ${kind.name(row.body)} as JSON`} /> },
+      json: { kind: 'custom', fill: true, content: <CodeEditor uri={`ceph://${kind.detailPage}/${encodeURIComponent(row.id)}.json`} language="json" value={JSON.stringify(row.record.record.body, null, 2)} readOnly accessibleLabel={`${kind.nouns.one} ${kind.name(row.body)} as JSON`} /> },
     };
     return {
       visual: resourceVisualKey(row.record.addressKey),
       extensionScopeKey: row.key,
-      ...(detail.state === undefined ? {} : { state: old ? agedState(detail.state) : detail.state }),
+      ...(detail.state === undefined ? {} : { state: agedState(detail.state, old) }),
       facts: [...(trouble === undefined ? [] : [trouble.short]), ...(detail.facts ?? [])].slice(0, 4).map((fact) => ({ text: fact })),
       ...(detail.counts === undefined ? {} : { counts: detail.counts }),
       tabs: trouble === undefined ? tabs : Object.fromEntries(Object.entries(tabs).map(([id, content]) => [id, underBanner(content, trouble)])),

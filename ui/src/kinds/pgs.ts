@@ -2,9 +2,9 @@ import type { Cell } from '@omniviewdev/kit';
 import type { DetailListRow } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo } from 'react';
 
-import { NO_OSD, type OSDBody, type PGBody, type PoolBody } from '../ceph';
+import { agedState, isStale, NO_OSD, type OSDBody, type PGBody, type PoolBody } from '../ceph';
 import type { CephConnection } from '../data/connection';
-import { bodiesOf, useRecords } from '../data/useRecords';
+import { useRecords } from '../data/useRecords';
 import { OSD_TYPE, PG_PAGE, PG_TYPE, POOL_TYPE } from '../ids';
 import { crushLink, osdLink, poolLink } from '../links';
 import { osdState } from '../model/crush';
@@ -54,13 +54,15 @@ export function pgRole(state: string): 'error' | 'attention' | 'healthy' {
   return has('degraded', 'undersized', 'remapped', 'backfilling', 'backfill_wait', 'backfill_toofull', 'recovering', 'recovery_wait', 'recovery_toofull', 'laggy', 'wait') || !words.has('clean') ? 'attention' : 'healthy';
 }
 
+const pgState = (pg: PGBody) => agedState({ label: pg.state.replaceAll('+', ' + '), role: pgRole(pg.state) }, isStale(pg, 'pgs'));
+
 const ROLE_ORDER = { error: 0, attention: 1, healthy: 2 } as const;
 const setCell = (osds: readonly number[]): Cell => (osds.length === 0 ? { kind: 'none', reason: 'No OSD' } : { kind: 'tags', items: osds.map((osd) => (osd === NO_OSD ? { text: 'none', tone: 'error' as const } : { text: String(osd), to: osdLink(osd) })) });
 const missing = (row: PGRow): number | undefined => (row.more.pool === undefined ? undefined : row.more.pool.size - row.body.acting.filter((osd) => osd !== NO_OSD).length);
 
 const columns: ReadonlyArray<KindColumn<PGRow>> = [
   { id: 'id', header: 'ID', fit: 'id', cell: (row) => ({ kind: 'ref', text: row.id, to: { page: PG_PAGE, params: { id: row.id } } }), sort: (row) => row.id },
-  { id: 'state', header: 'State', fit: 'flex', cell: (row) => status(row.body.state.replaceAll('+', ' + '), pgRole(row.body.state)), sort: (row) => ROLE_ORDER[pgRole(row.body.state)], numeric: true },
+  { id: 'state', header: 'State', fit: 'flex', cell: (row) => status(pgState(row.body).label, pgState(row.body).role), sort: (row) => ROLE_ORDER[pgRole(row.body.state)], numeric: true },
   { id: 'pool', header: 'Pool', fit: 'flex', cell: (row) => (row.more.pool === undefined ? text(row.body.pool) : { kind: 'ref', text: row.more.pool.name, to: poolLink(row.more.pool.name) }), sort: (row) => row.more.pool?.name },
   { id: 'missing', header: 'Copies missing', fit: 'fixed', width: 116, align: 'end', cell: (row) => text(missing(row), 'The pool was not read'), sort: missing, numeric: true },
   { id: 'acting', header: 'Served by', fit: 'fixed', width: 200, cell: (row) => setCell(row.body.acting) },
@@ -68,9 +70,9 @@ const columns: ReadonlyArray<KindColumn<PGRow>> = [
 ];
 
 function usePGMore(connection: CephConnection): (body: PGBody) => PGMore {
-  const pools = useRecords(connection, POOL_TYPE).records;
+  const pools = useRecords<PoolBody>(connection, POOL_TYPE).bodies;
   return useMemo(() => {
-    const byId = new Map(bodiesOf<PoolBody>(pools).map((pool) => [pool.id, pool]));
+    const byId = new Map(pools.map((pool) => [pool.id, pool]));
     return (body) => ({ pool: byId.get(body.pool) });
   }, [pools]);
 }
@@ -90,7 +92,7 @@ export function pgDetail(pg: PGBody, more: PGMore, osds: ReadonlyMap<number, OSD
   const { pool } = more;
   const moved = pg.up.length !== pg.acting.length || pg.up.some((osd, i) => osd !== pg.acting[i]);
   return {
-    state: { label: pg.state.replaceAll('+', ' + '), role: pgRole(pg.state) },
+    state: pgState(pg),
     ...(pool === undefined ? {} : { facts: [`pool ${pool.name}`] }),
     sections: [
       { kind: 'list', id: 'state', title: 'What the state says', placement: 'main', rows: pg.state.split('+').map((word) => ({ id: word, title: { kind: 'text', text: word }, detail: STATE_WORDS[word] ?? 'A state this plugin does not know.' })) },
@@ -119,7 +121,7 @@ export const PGS: KindDefinition<PGBody, PGMore> = {
   },
   useMore: usePGMore,
   useDetail: (connection, body, more) => {
-    const { records } = useRecords(connection, OSD_TYPE);
-    return useMemo(() => (body === undefined || more === undefined ? undefined : pgDetail(body, more, new Map(bodiesOf<OSDBody>(records).map((osd) => [osd.id, osd])))), [body, more, records]);
+    const { bodies } = useRecords<OSDBody>(connection, OSD_TYPE);
+    return useMemo(() => (body === undefined || more === undefined ? undefined : pgDetail(body, more, new Map(bodies.map((osd) => [osd.id, osd])))), [body, more, bodies]);
   },
 };

@@ -413,11 +413,11 @@ func TestQuietClusterRecordIsStable(t *testing.T) {
 		cluster.PartOSDMap: {State: cluster.StateOK, DataAt: later.Time, CheckedAt: later.Time},
 		cluster.PartPGs:    {State: cluster.StateFailed, CheckedAt: later.Time, Cause: cluster.CauseTimeout},
 	}
-	a, err := buildCluster(snap)
+	a, err := buildCluster(snap, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := buildCluster(&later)
+	b, err := buildCluster(&later, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

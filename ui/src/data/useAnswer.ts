@@ -6,11 +6,13 @@ import { CLUSTER_TYPE } from '../ids';
 import { readKey, withHeldDoubt } from '../model/freshness';
 import type { CephConnection } from './connection';
 import { useAgain } from './useAgain';
+import { useDue, type Wait } from './useDue';
 import { useHeld } from './useHeld';
 import { useRecords } from './useRecords';
 
 const STALE: readonly string[] = ['stale'];
 const NOTHING: readonly string[] = [];
+const NO_WAITS: readonly Wait[] = [];
 
 /** What a page knows of the answer of one read action. */
 export type Answer<T> = {
@@ -45,9 +47,11 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
   );
   useAgain(result.state.error?.code === 'UNAVAILABLE', readKey(clusterOf(useRecords(connection, CLUSTER_TYPE).records[0]?.record.body), 'osdmap'), retry);
   const answer = useMemo(() => (result.data === undefined ? undefined : (valueToJSON(result.data) as T)), [result.data]);
-  const stale = (answer as { readonly data?: AnswerData } | undefined)?.data?.stale === true;
+  const told = (answer as { readonly data?: AnswerData } | undefined)?.data;
+  const stale = told?.stale === true;
+  const late = useDue(stale ? [{ id: 'answer', from: told.at, ms: 0 }] : NO_WAITS).length > 0;
   const held = useHeld(stale ? STALE : NOTHING, `${id ?? ''} ${action} ${input ?? ''}`).length > 0;
-  const data = useMemo(() => (answer !== undefined && held ? withHeldDoubt(answer) : answer), [answer, held]);
+  const data = useMemo(() => (answer === undefined || !held ? answer : late ? { ...answer, data: { ...told, late } } : withHeldDoubt(answer)), [answer, told, held, late]);
   if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry };
   if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry };
   if (binding === undefined) return { data: undefined, state: 'loading', code: undefined, message: undefined, retry };

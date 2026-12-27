@@ -19,24 +19,38 @@ import (
 type entryCache struct {
 	mu   sync.Mutex
 	seqs map[string]uint64
+	keys map[string]string
 	byID map[string][]entry
 }
 
-func (c *entryCache) get(k *kind, snap *cluster.Snapshot) ([]entry, error) {
+func (c *entryCache) get(k *kind, snap *cluster.Snapshot, s *session) ([]entry, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seqs == nil {
-		c.seqs, c.byID = map[string]uint64{}, map[string][]entry{}
+		c.seqs, c.keys, c.byID = map[string]uint64{}, map[string]string{}, map[string][]entry{}
 	}
-	if seq, ok := c.seqs[k.typ]; ok && seq == snap.Seq {
+	// The cluster record also says how the commands reach the cluster, which changes without a new snapshot.
+	var tr *transportBody
+	key := ""
+	if k.typ == typeCluster {
+		tr = s.transportBody()
+		key = tr.key()
+	}
+	if seq, ok := c.seqs[k.typ]; ok && seq == snap.Seq && c.keys[k.typ] == key {
 		return c.byID[k.typ], nil
 	}
-	entries, err := k.build(snap)
+	var entries []entry
+	var err error
+	if k.typ == typeCluster {
+		entries, err = buildCluster(snap, tr)
+	} else {
+		entries, err = k.build(snap)
+	}
 	if err != nil {
 		return nil, err
 	}
 	slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.ID, b.ID) })
-	c.seqs[k.typ], c.byID[k.typ] = snap.Seq, entries
+	c.seqs[k.typ], c.keys[k.typ], c.byID[k.typ] = snap.Seq, key, entries
 	return entries, nil
 }
 
@@ -53,7 +67,7 @@ func (k *kind) entries(s *session, snap *cluster.Snapshot) ([]entry, error) {
 	if err := k.readable(snap); err != nil {
 		return nil, err
 	}
-	return s.entries.get(k, snap)
+	return s.entries.get(k, snap, s)
 }
 
 func reference(target resource.ReadTarget, id string) resource.ResourceReference {
@@ -103,7 +117,7 @@ func (k *kind) get(_ context.Context, s *session, req resource.GetRequest) (reso
 
 // lookup finds one record: in the list, or where the kind says it may also be.
 func (k *kind) lookup(s *session, snap *cluster.Snapshot, id string) (entry, bool, error) {
-	entries, err := s.entries.get(k, snap)
+	entries, err := s.entries.get(k, snap, s)
 	if err != nil {
 		return entry{}, false, err
 	}
@@ -305,7 +319,7 @@ func (k *kind) visible(s *session, snap *cluster.Snapshot, ids *[]string, point 
 		}
 		return []entry{e}, nil
 	}
-	entries, err := s.entries.get(k, snap)
+	entries, err := s.entries.get(k, snap, s)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,361 @@
+//go:build !windows
+
+// Package sshdtest is an SSH server in the process of a test that runs the command it is asked for with the local sh,
+// against a fake `ceph`: the real remote script and quoting, a cluster that the test controls. It is for tests only.
+package sshdtest
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/omniviewdev/systems-broker/pkg/sshsection"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+)
+
+// Node is an SSH server in this process that serves one account and runs the command it is asked for with the
+// local sh, against a fake `ceph`: the real remote script, the real quoting, a controllable cluster. It has no
+// terminal, so a hangup is what the server does when the client closes the session while the command runs: it signals
+// the process group, which is what sshd does when the pty goes away.
+type Node struct {
+	t      *testing.T
+	ln     net.Listener
+	Port   int
+	signer ssh.Signer
+	dir    string
+	client ssh.PublicKey
+
+	Conns   atomic.Int64
+	Started atomic.Int64
+	Hangups atomic.Int64
+	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
+	DropAfter atomic.Int64
+
+	mu     sync.Mutex
+	active map[net.Conn]bool
+}
+
+func Status(fsid string) string {
+	return `{"fsid":"` + fsid + `","health":{"status":"HEALTH_OK","checks":{}},"election_epoch":3,"quorum":[0],"quorum_names":["a"],` +
+		`"monmap":{"epoch":1,"num_mons":1,"min_mon_release_name":"squid"},` +
+		`"osdmap":{"epoch":5,"num_osds":0,"num_up_osds":0,"num_in_osds":0,"num_remapped_pgs":0},` +
+		`"pgmap":{"pgs_by_state":[],"num_pgs":0,"num_pools":0,"num_objects":0,"data_bytes":0,"bytes_used":0,"bytes_avail":0,"bytes_total":0}}`
+}
+
+const fakeCeph = `#!/bin/sh
+echo "$$" > "$FAKE/pid"
+echo "$@" >> "$FAKE/calls"
+if [ -f "$FAKE/sleep" ]; then sleep "$(cat "$FAKE/sleep")"; fi
+if [ -f "$FAKE/big" ]; then head -c "$(cat "$FAKE/big")" /dev/zero | tr '\0' 'x'; exit 0; fi
+if [ -f "$FAKE/fail" ]; then echo "Error EACCES: access denied" >&2; exit 13; fi
+case " $* " in
+  *" status "*) f=status ;;
+  *" osd dump "*) f=osd_dump ;;
+  *" osd crush dump "*) f=osd_crush_dump ;;
+  *" osd tree "*) f=osd_tree ;;
+  *) f= ;;
+esac
+if [ -n "$f" ] && [ -f "$FAKE/$f.json" ]; then cat "$FAKE/$f.json"; else echo '{}'; fi
+`
+
+func NewNode(t *testing.T, fsid string, client ssh.PublicKey) *Node {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "ceph"), []byte(fakeCeph), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(Status(fsid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{t: t, ln: ln, Port: ln.Addr().(*net.TCPAddr).Port, signer: signer, dir: dir, client: client, active: map[net.Conn]bool{}}
+	go n.accept()
+	t.Cleanup(n.Stop)
+	return n
+}
+
+func (n *Node) Set(name, value string) {
+	n.t.Helper()
+	if err := os.WriteFile(filepath.Join(n.dir, name), []byte(value), 0o644); err != nil {
+		n.t.Fatal(err)
+	}
+}
+
+func (n *Node) Unset(name string) { _ = os.Remove(filepath.Join(n.dir, name)) }
+
+func (n *Node) Calls() []string {
+	raw, _ := os.ReadFile(filepath.Join(n.dir, "calls"))
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+// pid is the process id of the last fake ceph; 0 when none ran.
+func (n *Node) PID() int {
+	raw, err := os.ReadFile(filepath.Join(n.dir, "pid"))
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	return pid
+}
+
+func Alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+
+func (n *Node) PubLine() string {
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(n.signer.PublicKey())))
+}
+
+// stop closes the listener and every connection.
+func (n *Node) Stop() {
+	_ = n.ln.Close()
+	n.mu.Lock()
+	for c := range n.active {
+		_ = c.Close()
+	}
+	n.mu.Unlock()
+}
+
+func (n *Node) accept() {
+	for {
+		c, err := n.ln.Accept()
+		if err != nil {
+			return
+		}
+		n.Conns.Add(1)
+		n.mu.Lock()
+		n.active[c] = true
+		n.mu.Unlock()
+		go n.serve(c)
+	}
+}
+
+// OpenConns is the number of SSH connections that are still open.
+func (n *Node) OpenConns() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.active)
+}
+
+func (n *Node) serve(c net.Conn) {
+	defer func() {
+		n.mu.Lock()
+		delete(n.active, c)
+		n.mu.Unlock()
+	}()
+	config := &ssh.ServerConfig{PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if string(key.Marshal()) == string(n.client.Marshal()) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unknown key")
+	}}
+	config.AddHostKey(n.signer)
+	conn, chans, reqs, err := ssh.NewServerConn(c, config)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	go ssh.DiscardRequests(reqs)
+	for newChannel := range chans {
+		if newChannel.ChannelType() != "session" {
+			_ = newChannel.Reject(ssh.UnknownChannelType, "no")
+			continue
+		}
+		ch, requests, err := newChannel.Accept()
+		if err != nil {
+			return
+		}
+		go n.session(c, ch, requests)
+	}
+}
+
+// countingWriter drops the connection after DropAfter bytes.
+type countingWriter struct {
+	w    io.Writer
+	n    *Node
+	conn net.Conn
+	sent int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	k, err := c.w.Write(p)
+	c.sent += int64(k)
+	if limit := c.n.DropAfter.Load(); limit > 0 && c.sent >= limit {
+		_ = c.conn.Close()
+	}
+	return k, err
+}
+
+func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Request) {
+	defer func() { _ = ch.Close() }()
+	for req := range requests {
+		switch req.Type {
+		case "pty-req", "env", "window-change":
+			_ = req.Reply(true, nil)
+		case "exec":
+			var payload struct{ Command string }
+			if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			_ = req.Reply(true, nil)
+			n.Started.Add(1)
+			go n.exec(conn, ch, payload.Command)
+		default:
+			_ = req.Reply(false, nil)
+		}
+	}
+}
+
+func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Env = []string{"PATH=" + filepath.Join(n.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + n.dir, "HOME=" + n.dir}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	w := &countingWriter{w: ch, n: n, conn: conn}
+	cmd.Stdout, cmd.Stderr = w, w
+	if err := cmd.Start(); err != nil {
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{127}))
+		_ = ch.Close()
+		return
+	}
+	var finished atomic.Bool
+	go func() {
+		// The client closing the channel while the command runs is the hangup.
+		_, _ = io.Copy(io.Discard, ch)
+		if !finished.Load() {
+			n.Hangups.Add(1)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+		}
+	}()
+	err := cmd.Wait()
+	finished.Store(true)
+	status := uint32(0)
+	if exit, ok := err.(*exec.ExitError); ok {
+		status = uint32(exit.ExitCode())
+		if status > 255 {
+			status = 255
+		}
+	}
+	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{status}))
+	_ = ch.Close()
+}
+
+// Cluster is the client side of a test: a key, the files of the ssh section, and the nodes.
+type Cluster struct {
+	t     *testing.T
+	key   ssh.Signer
+	Nodes []*Node
+	// Pins replaces the pinned key of a node, by node name: a line of an authorized_keys file.
+	Pins map[string]string
+	// Extra is added to the ssh section as written.
+	Extra string
+	Hosts []string
+	// Unpinned leaves the keys of the nodes out of host_keys: they are unknown until approved.
+	Unpinned bool
+	Dir      string
+}
+
+func NewCluster(t *testing.T) *Cluster {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "ssh")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(private, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "id_ed25519"), pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "known_hosts"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &Cluster{t: t, key: signer, Pins: map[string]string{}, Dir: dir}
+}
+
+// add starts a node named name (a host name "<name>.test") of the cluster with the given fsid.
+func (c *Cluster) Add(name, fsid string) *Node {
+	n := NewNode(c.t, fsid, c.key.PublicKey())
+	c.Nodes = append(c.Nodes, n)
+	c.Hosts = append(c.Hosts, name+".test")
+	return n
+}
+
+// Spec is the cluster as the plugin reads it from a file.
+func (c *Cluster) Spec(mode connections.RunMode) connections.Spec {
+	c.t.Helper()
+	text := c.SectionYAML()
+	section, err := sshsection.Parse([]byte(text))
+	if err != nil {
+		c.t.Fatalf("%v\n%s", err, text)
+	}
+	return connections.Spec{ID: "lab", File: "clusters.yaml", Hosts: c.Hosts, SSH: section, Run: connections.Run{Mode: mode}}
+}
+
+// SectionYAML is the ssh section of the cluster, as a cluster file holds it (without the key `ssh:`).
+func (c *Cluster) SectionYAML() string {
+	var nodes, pins strings.Builder
+	for i, n := range c.Nodes {
+		name := strings.TrimSuffix(c.Hosts[i], ".test")
+		fmt.Fprintf(&nodes, "  %s: {address: 127.0.0.1, port: %d}\n", name, n.Port)
+		line := n.PubLine()
+		if pin, ok := c.Pins[name]; ok {
+			line = pin
+		}
+		fmt.Fprintf(&pins, "  %s: [\"%s\"]\n", name, line)
+	}
+	text := fmt.Sprintf("user: tester\nagent: false\nidentity_files: [%s]\nssh_config: %s\nknown_hosts_files: [%s]\n%s",
+		filepath.Join(c.Dir, "id_ed25519"), filepath.Join(c.Dir, "config"), filepath.Join(c.Dir, "known_hosts"), c.Extra)
+	if !c.Unpinned {
+		text += "host_keys:\n" + pins.String()
+	}
+	return text + "nodes:\n" + nodes.String()
+}
+
+// ClientKey is the public key the nodes accept.
+func (c *Cluster) ClientKey() ssh.PublicKey { return c.key.PublicKey() }

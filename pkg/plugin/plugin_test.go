@@ -272,14 +272,6 @@ func TestDeniedStatusRefusesTheStart(t *testing.T) {
 	}
 }
 
-func TestNoTransportSaysSo(t *testing.T) {
-	_, err := NoTransport(context.Background(), connectionsSpec("lab"))
-	public := (classifier{}).ClassifyError(err)
-	if code := codeOf(public); code != "UNSUPPORTED" || !contains(public.Error(), "SSH") {
-		t.Fatalf("%v", public)
-	}
-}
-
 func TestAClusterLostAtTheFirstReadDoesNotStart(t *testing.T) {
 	h := newHarness(t)
 	// Probe, and the probe that Open makes, read `status`; every call after them fails: the first refresh finds nothing.

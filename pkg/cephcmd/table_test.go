@@ -206,7 +206,10 @@ func TestCapabilityPrefixes(t *testing.T) {
 		t.Errorf("df detail argv %q", got)
 	}
 	mon, mgr := Capabilities()
-	if !strings.Contains(mon, `allow command "health"`) || strings.Contains(mon, `"health detail"`) || strings.Contains(mon, `"pg dump"`) {
+	// A user with only commands cannot subscribe to the monitors' maps, and every manager command then hangs (seen on
+	// Tentacle): `allow service mon r` is part of the mon caps. It is not `allow r`.
+	if !strings.Contains(mon, `allow command "health"`) || strings.Contains(mon, `"health detail"`) || strings.Contains(mon, `"pg dump"`) ||
+		!strings.HasSuffix(mon, `, allow service mon r`) || strings.Contains(mon, "allow r") {
 		t.Errorf("mon caps %s", mon)
 	}
 	if !strings.Contains(mgr, `allow command "pg dump"`) || !strings.Contains(mgr, `allow command "osd df"`) || strings.Contains(mgr, `"status"`) {

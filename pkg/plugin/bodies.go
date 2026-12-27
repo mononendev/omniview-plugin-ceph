@@ -152,6 +152,8 @@ type clusterBody struct {
 	PlacementError string               `json:"placement_error,omitempty"`
 	Sensitive      bool                 `json:"sensitive"`
 	Keys           clusterKeys          `json:"keys"`
+	// Transport says which node runs ceph and why it cannot, when the commands go over SSH. Absent for other transports.
+	Transport *transportBody `json:"transport,omitempty"`
 }
 
 func nonNil[T any](s []T) []T {
@@ -163,11 +165,11 @@ func nonNil[T any](s []T) []T {
 
 func hasData(s *cluster.Snapshot, p cluster.Part) bool { return s.Parts[p].HasData() }
 
-func buildCluster(s *cluster.Snapshot) ([]entry, error) {
+func buildCluster(s *cluster.Snapshot, tr *transportBody) ([]entry, error) {
 	body := clusterBody{
 		FSID: s.FSID, DataAsOf: s.Time.UTC().Truncate(time.Minute), Release: s.Release, Connection: s.Conn, Manager: s.Manager, Flags: nonNil(s.Flags), Ratios: s.Ratios, Health: s.Health,
 		Capacity: s.Capacity, IO: s.IO, Recovery: s.Recovery, PGStates: nonNil(s.PGStates), Balancer: s.Balancer,
-		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Keys: clusterKeys{FSID: s.FSID},
+		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Keys: clusterKeys{FSID: s.FSID}, Transport: tr,
 	}
 	if hasData(s, cluster.PartOSDMap) {
 		c := osdCounts{}
@@ -547,4 +549,50 @@ func buildFilesystems(s *cluster.Snapshot) ([]entry, error) {
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// transportFailure is the words of a node that cannot be used, as the shared SSH package writes them.
+type transportFailure struct {
+	Class      string `json:"class"`
+	Title      string `json:"title"`
+	Message    string `json:"message"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// transportBody says how the commands reach the cluster: the node that runs ceph, and why a node cannot be used.
+type transportBody struct {
+	Node string `json:"node"`
+	// State is "connected", "failed" or "lost".
+	State   string            `json:"state"`
+	Since   time.Time         `json:"since"`
+	Failure *transportFailure `json:"failure,omitempty"`
+	// WrongCluster is the fsid that the node reached, when it is not the connection's.
+	WrongCluster string `json:"wrong_cluster,omitempty"`
+}
+
+func (t *transportBody) key() string {
+	if t == nil {
+		return ""
+	}
+	failure := ""
+	if t.Failure != nil {
+		failure = t.Failure.Class + t.Failure.Message
+	}
+	return t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster
+}
+
+// transportBody is the transport of the session, nil when its runner is not the SSH one or has not tried a node.
+func (s *session) transportBody() *transportBody {
+	info := transportOf(s)
+	if info == nil || info.Node == "" || info.State == "" {
+		return nil
+	}
+	body := &transportBody{Node: info.Node, State: info.State, Since: info.Since.UTC().Truncate(time.Second)}
+	if f := info.Failure; f != nil {
+		body.Failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message, Suggestion: f.Suggestion}
+	}
+	if info.Mismatch != nil {
+		body.WrongCluster = info.Mismatch.Actual
+	}
+	return body
 }

@@ -600,3 +600,21 @@ func TestNoOutOfGroups(t *testing.T) {
 		t.Errorf("noout OSDs %v, want %v", got, want)
 	}
 }
+
+// TestLiveTentacleSnapshot: a snapshot of the answers recorded on a real
+// Tentacle cluster has every part and its placement.
+func TestLiveTentacleSnapshot(t *testing.T) {
+	c, _ := open(t, fixtureRunner(t, "tentacle-live"), Options{})
+	s := mustSnapshot(t, c, context.Background())
+	for _, p := range Parts() {
+		if st := s.Parts[p]; st.State != StateOK {
+			t.Errorf("part %s: %+v", p, st)
+		}
+	}
+	if s.Release.Name != "tentacle" || !s.Release.Tested || len(s.OSDs) != 3 || s.Placement() == nil {
+		t.Errorf("release %+v, %d OSDs, placement %q", s.Release, len(s.OSDs), s.PlacementError)
+	}
+	if !slices.ContainsFunc(s.Pools, func(p Pool) bool { return p.Name == "sbpool" }) {
+		t.Errorf("pools %+v", s.Pools)
+	}
+}

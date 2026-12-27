@@ -8,7 +8,7 @@ import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { ACTIONS, OSD_PAGE, OSD_TYPE } from '../ids';
 import { crushLink, osdLink, pgLink, poolLink, simulateLink } from '../links';
-import { fullLevel, osdState } from '../model/crush';
+import { fullLevel, osdState, osdStateOrder } from '../model/crush';
 import { OSDExplain } from '../parts/OSDExplain';
 import { answerWords } from '../parts/Shared';
 import { absent, bytes, known, mono, pairs, ratio, status, text, yesNo } from './cells';
@@ -28,7 +28,6 @@ function useOSDMore(connection: CephConnection): (body: OSDBody) => OSDMore {
 
 const NO_DAEMON = 'No daemon has this id';
 
-const STATE_ORDER = ['down, in', 'down, out', 'up, out', 'destroyed', 'not in the OSD map', 'up, in'];
 const osdCell = (osd: OSDBody) => {
   const state = osdState(osd);
   return status(state.label, state.role);
@@ -38,7 +37,7 @@ const size = (kib: number | undefined, osd: OSDBody) => bytes(kib === undefined 
 
 const columns: ReadonlyArray<KindColumn<OSDRow>> = [
   { id: 'name', header: 'Name', fit: 'id', cell: (row) => ({ kind: 'ref', text: row.body.name, to: osdLink(row.body.id) }), sort: (row) => row.body.id, numeric: true },
-  { id: 'state', header: 'State', fit: 'fixed', width: 148, cell: (row) => osdCell(row.body), sort: (row) => STATE_ORDER.indexOf(osdState(row.body).label), numeric: true },
+  { id: 'state', header: 'State', fit: 'fixed', width: 188, cell: (row) => osdCell(row.body), sort: (row) => osdStateOrder(row.body), numeric: true },
   { id: 'host', header: 'Host', fit: 'flex', cell: (row) => (row.body.host === undefined ? { kind: 'none', reason: 'No host bucket holds it' } : { kind: 'ref', text: row.body.host, to: crushLink({ select: row.body.host }) }), sort: (row) => row.body.host },
   { id: 'class', header: 'Class', fit: 'fixed', width: 64, cell: (row) => text(row.body.class, 'No device class is set'), sort: (row) => row.body.class },
   {

@@ -83,7 +83,7 @@ var kinds = []*kind{
 	{
 		typ: typeCluster, display: "Cluster", plural: "Clusters", noun: "cluster", shortNames: []string{"ceph"},
 		description: "The Ceph cluster: its health, capacity, throughput, recovery and the state of every part that is read.",
-		part:        cluster.PartStatus, build: buildCluster,
+		part:        cluster.PartStatus, build: func(s *cluster.Snapshot) ([]entry, error) { return buildCluster(s, nil) },
 		keys: []link.KeyField{{Kind: link.KindCephFSID, Path: "keys.fsid"}},
 		presentation: &resource.TypePresentation{
 			Columns: []resource.ColumnHint{

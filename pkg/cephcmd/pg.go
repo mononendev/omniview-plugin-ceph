@@ -139,8 +139,9 @@ func (j *pgBriefJSON) decode(p string) (PGBrief, error) {
 	return out, nil
 }
 
-// pgStatsEnvelope accepts {"pg_ready":..,"pg_stats":[...]} and a bare array.
-func pgStatsEnvelope(b []byte) (rows json.RawMessage, ready *bool, path string, err error) {
+// pgStatsEnvelope accepts {"pg_ready":..,"pg_stats":[...]} and a bare array. absentIsEmpty: an answer without pg_stats
+// lists no PG (pg ls with no PG in the states leaves it out); else it is malformed.
+func pgStatsEnvelope(b []byte, absentIsEmpty bool) (rows json.RawMessage, ready *bool, path string, err error) {
 	t := bytes.TrimSpace(b)
 	if len(t) > 0 && t[0] == '[' {
 		return t, nil, "", nil
@@ -153,13 +154,16 @@ func pgStatsEnvelope(b []byte) (rows json.RawMessage, ready *bool, path string, 
 		return nil, nil, "", err
 	}
 	if isNull(env.Stats) {
+		if absentIsEmpty && env.Ready != nil {
+			return json.RawMessage("[]"), boolp(env.Ready), "pg_stats", nil
+		}
 		return nil, nil, "", perr("pg_stats", "missing")
 	}
 	return env.Stats, boolp(env.Ready), "pg_stats", nil
 }
 
 func decodePGBrief(b []byte) (*PGBriefReport, error) {
-	rows, ready, path, err := pgStatsEnvelope(b)
+	rows, ready, path, err := pgStatsEnvelope(b, false)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +236,7 @@ func str(p *string) string {
 }
 
 func decodePGList(b []byte, limit int) (*PGListReport, error) {
-	rows, ready, path, err := pgStatsEnvelope(b)
+	rows, ready, path, err := pgStatsEnvelope(b, true)
 	if err != nil {
 		return nil, err
 	}

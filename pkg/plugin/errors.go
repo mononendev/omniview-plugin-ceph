@@ -3,8 +3,10 @@ package plugin
 import (
 	"context"
 	"errors"
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner"
 )
 
 // partError says why a kind has no list: the part that gives it records has no data. The state of the part decides the
@@ -144,7 +147,41 @@ func (e *wrongClusterError) public() *resource.ResourceOperationError {
 // values that a person never meant to share.
 type classifier struct{}
 
-func (classifier) ClassifyError(err error) error {
+// ClassifyError words err for the host. Only the code and the message cross the wire (Title and Suggestions never do),
+// so the advice is folded into the message.
+func (c classifier) ClassifyError(err error) error {
+	out := c.classify(err)
+	var op *resource.ResourceOperationError
+	if errors.As(out, &op) && len(op.Suggestions) > 0 {
+		folded := *op
+		folded.Message = foldAdvice(op.Message, op.Suggestions)
+		folded.Suggestions = nil
+		return &folded
+	}
+	return out
+}
+
+// maxMessage is what the wire carries of a message (plugin.MaxErrorMessageBytes is 2048).
+const maxMessage = 2000
+
+// foldAdvice appends the advice to the message and cuts the whole at a rune boundary: a message that is too long is
+// dropped whole by the transport.
+func foldAdvice(message string, advice []string) string {
+	text := message
+	for _, a := range advice {
+		text += " " + a
+	}
+	if len(text) <= maxMessage {
+		return text
+	}
+	cut := maxMessage - 3
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
+}
+
+func (classifier) classify(err error) error {
 	var operation *resource.ResourceOperationError
 	if errors.As(err, &operation) {
 		return err
@@ -153,12 +190,23 @@ func (classifier) ClassifyError(err error) error {
 	var wrong *wrongClusterError
 	var refused *analysis.RefusedError
 	var unread *analysis.UnreadError
-	var transport *TransportUnavailableError
+	var ssh *sshaccess.Error
+	var notConfigured *connections.NotConfiguredError
+	var nodeCluster *sshrunner.ClusterMismatchError
+	var keyring *accessError
 	var unsupported *connections.UnsupportedError
 	var mismatch *cluster.FSIDMismatchError
 	var release *cluster.ReleaseError
 	var command *cephcmd.Error
 	switch {
+	case errors.As(err, &keyring):
+		return keyring.public()
+	case errors.As(err, &ssh):
+		return sshFailure(ssh)
+	case errors.As(err, &notConfigured):
+		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "SSH not configured", Message: notConfigured.Error()}
+	case errors.As(err, &nodeCluster):
+		return (&wrongClusterError{expected: nodeCluster.Expected, actual: nodeCluster.Actual, pinned: true}).public()
 	case errors.As(err, &command) && command.Kind != cephcmd.KindCanceled:
 		return commandError(err)
 	case errors.As(err, &part):
@@ -170,8 +218,6 @@ func (classifier) ClassifyError(err error) error {
 	case errors.As(err, &refused):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not computed for this pool",
 			Message: "The cluster was read, but the placement engine cannot compute pool " + refused.Pool + ": " + refused.Reason + "."}
-	case errors.As(err, &transport):
-		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "No transport", Message: transport.Error()}
 	case errors.As(err, &unsupported):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not supported", Message: unsupported.Error()}
 	case errors.As(err, &mismatch):
@@ -208,4 +254,62 @@ func commandError(err error) error {
 
 func notFound(k *kind, id string) error {
 	return &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "No " + k.noun + " with ID " + id + " exists in this cluster."}
+}
+
+// accessError: ceph ran on the node and could not be used by the SSH account: the cluster refused it, or the program is
+// not there. The words say what the account needs, because a user other than root rarely has it.
+type accessError struct {
+	cause   error
+	node    string
+	sshUser string
+	cephx   string // the cephx user, without "client."
+	missing bool   // ceph is not installed or not on the PATH of the account
+	cephadm bool
+}
+
+func (e *accessError) Error() string { return e.cause.Error() }
+func (e *accessError) Unwrap() error { return e.cause }
+
+func (e *accessError) public() *resource.ResourceOperationError {
+	out := &resource.ResourceOperationError{Err: e.cause, Code: "FORBIDDEN", Title: "ceph refused the SSH account"}
+	if e.missing {
+		out.Code, out.Title = "UNSUPPORTED", "ceph not found on the node"
+		out.Message = "Node " + e.node + " has no `ceph` command that the SSH user " + e.sshUser + " can run (it is not installed, or not on the PATH of a non-interactive login)."
+		if e.cephadm {
+			out.Message = "Node " + e.node + " has no `cephadm` command that the SSH user " + e.sshUser + " can run."
+		}
+		out.Suggestions = []string{"Install ceph-common (or cephadm) on the node, or make the cluster's `hosts` name a node that has it."}
+		return out
+	}
+	out.Message = "ceph ran on node " + e.node + " as the SSH user " + e.sshUser + " and was refused, or could not read its configuration or keyring."
+	if e.sshUser != "root" {
+		out.Message += " Only root can read the keyring of client.admin: a user that is not root needs a read-only cephx user of its own, a keyring it can read and a ceph.conf it can read (on Proxmox VE /etc/pve/ceph.conf is root's)."
+	}
+	out.Suggestions = []string{
+		"Create the user with the commands of the plugin's table only (README: An SSH account that is not root; never `allow r`), give " + e.sshUser + " read access to its keyring only, and set `run: {user: <id>}` in the cluster's entry. The plugin never reads or shows a keyring.",
+	}
+	return out
+}
+
+// startFailure adds to the failure of the first command what a person needs when the account cannot use ceph.
+func startFailure(spec connections.Spec, runner cephcmd.Runner, err error) error {
+	var command *cephcmd.Error
+	if !errors.As(err, &command) {
+		return err
+	}
+	node := ""
+	if r, ok := runner.(*sshrunner.Runner); ok {
+		node = r.Info().Node
+	}
+	user := ""
+	if spec.SSH != nil {
+		user = spec.SSH.NodeUser(node)
+	}
+	switch {
+	case command.Kind == cephcmd.KindDenied:
+		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, cephadm: spec.Run.Mode == connections.RunCephadm}
+	case command.ExitCode == 127:
+		return &accessError{cause: err, node: node, sshUser: user, missing: true, cephadm: spec.Run.Mode == connections.RunCephadm}
+	}
+	return err
 }

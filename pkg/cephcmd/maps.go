@@ -187,7 +187,7 @@ func decodeOSDDump(b []byte) (*OSDDumpReport, error) {
 	if isNull(d.Pools) {
 		return nil, perr("pools", "missing")
 	}
-	if out.Pools, err = decodePools(d.Pools, "pools"); err != nil {
+	if out.Pools, err = decodePools(d.Pools, "pools", "pool"); err != nil {
 		return nil, err
 	}
 	if isNull(d.OSDs) {
@@ -243,7 +243,9 @@ func decodeOSDDump(b []byte) (*OSDDumpReport, error) {
 }
 
 type poolJSON struct {
-	Pool            *int64                     `json:"pool"`
+	Pool *int64 `json:"pool"` // osd dump
+	// PoolID is the id in osd pool ls detail, which has no "pool".
+	PoolID          *int64                     `json:"pool_id"`
 	PoolName        *string                    `json:"pool_name"`
 	Type            *int64                     `json:"type"`
 	Size            *int                       `json:"size"`
@@ -265,16 +267,20 @@ type poolJSON struct {
 
 const maxPGNum = 1 << 22
 
-func decodePools(raw json.RawMessage, path string) ([]Pool, error) {
+// decodePools decodes the pools of osd dump (the id is "pool") or of osd pool ls detail (the id is "pool_id").
+func decodePools(raw json.RawMessage, path, idKey string) ([]Pool, error) {
 	var out []Pool
 	seen := map[int64]bool{}
 	err := eachElem(raw, path, func(i int, pj *poolJSON) error {
-		p, err := decodePool(pj, index(path, i))
+		if idKey == "pool_id" {
+			pj.Pool = pj.PoolID
+		}
+		p, err := decodePool(pj, index(path, i), idKey)
 		if err != nil {
 			return err
 		}
 		if seen[p.ID] {
-			return perr(index(path, i)+".pool", "duplicate pool id")
+			return perr(index(path, i)+"."+idKey, "duplicate pool id")
 		}
 		seen[p.ID] = true
 		out = append(out, p)
@@ -295,14 +301,14 @@ func decodePools(raw json.RawMessage, path string) ([]Pool, error) {
 	return out, nil
 }
 
-func decodePool(pj *poolJSON, p string) (Pool, error) {
+func decodePool(pj *poolJSON, p, idKey string) (Pool, error) {
 	var out Pool
 	var err error
-	if out.ID, err = need(pj.Pool, p+".pool"); err != nil {
+	if out.ID, err = need(pj.Pool, p+"."+idKey); err != nil {
 		return out, err
 	}
 	if out.ID < 0 {
-		return out, perr(p+".pool", "negative pool id")
+		return out, perr(p+"."+idKey, "negative pool id")
 	}
 	if out.Name, err = need(pj.PoolName, p+".pool_name"); err != nil {
 		return out, err
@@ -396,7 +402,7 @@ func decodePool(pj *poolJSON, p string) (Pool, error) {
 }
 
 func decodePoolList(b []byte) ([]Pool, error) {
-	pools, err := decodePools(b, "")
+	pools, err := decodePools(b, "", "pool_id")
 	if err != nil {
 		return nil, err
 	}

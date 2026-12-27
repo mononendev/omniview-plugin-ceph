@@ -21,11 +21,11 @@ Create a cephx user for it from that table instead of `allow r`, which would als
 
 ```sh
 ceph auth get-or-create client.omniview-ro \
-  mon 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions"' \
+  mon 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow service mon r' \
   mgr 'allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "osd ok-to-stop", allow command "osd safe-to-destroy", allow command "device ls", allow command "crash ls"'
 ```
 
-`cephcmd.Capabilities()` produces these two lists from the table, and a refused read names the capability it needs. These capabilities are derived from the table and the cephx prefix rule; they have not yet been tried on a running cluster.
+`cephcmd.Capabilities()` produces these two lists from the table, and a refused read names the capability it needs. `allow service mon r` lets the user subscribe to the monitors' maps; without it every manager command hangs. It is not `allow r`: it grants neither `config-key`, `auth` nor a command that changes state. On a Tentacle 20.2 cluster, a user with only the commands waited for ever on every manager command until `allow service mon r` was added.
 
 A cluster is identified by its `fsid`. The plugin states it as the link key `ceph.fsid`; hosts, pools and images state `ceph.host`, `ceph.pool` and `ceph.rbd.image`, so Omniview joins them to the records of the Proxmox VE plugin that name the same things.
 
@@ -57,9 +57,37 @@ Besides `status`, a part is read at most once every 30 seconds, longer after a s
 
 A change of a setting loads the connections again; a listed file that does not exist is skipped.
 
-**Proxmox VE file.** Only `id`, `name`, the host of `url` and an optional `ssh` section are read. A cluster gets the connection id the Proxmox VE plugin gives it, so Omniview shows one cluster. The API token of that file is never read into a value of this plugin and never used. The host of the url is the host to reach, and `ceph` runs there as it is. When both files list the same cluster, the connection that starts second finds the fsid already connected and does not start (`CONFLICT`, naming the other connection): one cluster is not read twice.
+**Both files use the same `ssh` section.** It is the shared section of the Proxmox VE plugin (`user` is required; `port`, `agent`, `identity_files`, `ssh_config`, `known_hosts_files`, `host_keys` and `nodes` with `address`, `port`, `user`, `alias`, `jump`). It is decoded strictly, by the same code: an unknown key, a duplicate or a wrong type is an error that names the line, and the old `identity_file` key is one of them. A cluster without an `ssh` section is listed and starts with a message that says exactly that; nothing is contacted. A cluster whose section is refused is listed too, and the connection says why.
 
-**Own file.** Every field that is not listed is an error.
+**Proxmox VE file.** Only `id`, `name`, the host of `url` and the `ssh` section are read. A cluster gets the connection id the Proxmox VE plugin gives it, so Omniview shows one cluster. The API token of that file is never read into a value of this plugin and never used. Minimal example, in the file of the Proxmox VE plugin (the plugin adds nothing else to it):
+
+```yaml
+clusters:
+  - id: home
+    url: https://pve1.lan:8006
+    token_id: root@pam!omniview        # not read by the Ceph plugin
+    token_secret: ...                  # not read by the Ceph plugin
+    ssh:
+      user: root
+      host_keys:
+        pve1: ["ssh-ed25519 AAAA... root@pve1"]   # or approve the key in the connection's Overview
+      nodes:
+        pve2: {address: 192.0.2.12}    # tried after pve1 when pve1 does not answer
+```
+
+When both files list the same cluster, the connection that starts second finds the fsid already connected and does not start (`CONFLICT`, naming the other connection): one cluster is not read twice.
+
+**Own file** (direct clusters: cephadm, manual packages). Every field that is not listed is an error. A minimal example:
+
+```yaml
+clusters:
+  - id: lab
+    hosts: [ceph1.lan, ceph2.lan]
+    ssh:
+      user: ceph-ro
+```
+
+All fields:
 
 ```yaml
 clusters:
@@ -67,26 +95,39 @@ clusters:
     name: Lab                     # optional
     fsid: 6d8c3a1e-0b6f-4a8e-9a53-1f2f4c0d7b11   # optional: refuse a cluster that answers with another one
     sensitive: false              # optional: show the values of the stored configuration (secret options stay hidden)
-    hosts: [ceph1.lan, ceph2.lan] # required unless run.mode is rook
-    ssh:                          # optional; the SSH configuration of the person decides what is missing
-      user: root
-      port: 22
-      identity_file: ~/.ssh/id_ed25519
+    hosts: [ceph1.lan, ceph2.lan] # required unless run.mode is rook: the nodes to run ceph on, in the order they are tried
+    ssh:                          # the shared section, see above
+      user: ceph-ro
+      identity_files: [~/.ssh/id_ed25519]
+      host_keys: {ceph1: ["ssh-ed25519 AAAA..."]}
     run:
-      mode: plain                 # plain (default), cephadm or rook
-      user: omniview-ro           # cephx user; client.admin when absent
-      cluster: ceph               # plain only
+      mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook
+      user: omniview              # cephx user, as `--id`; client.admin when absent
+      cluster: ceph               # plain only: `--cluster`
       rook:                       # rook only
         context: prod
         namespace: rook-ceph
         deployment: rook-ceph-tools
 ```
 
-Object names and configuration values are sensitive: they stay off until `sensitive: true`, which only this file can give. A connection without a pinned `fsid` learns it on its first start and refuses a different cluster afterwards. A connection carries no secret and no path of a key. `identity_file` is read from the file when a connection starts. `mode: rook` is described by the schema and refused when the connection starts: this release does not run `ceph` in a Rook toolbox.
+Object names and configuration values are sensitive: they stay off until `sensitive: true`, which only this file can give. A connection without a pinned `fsid` learns it on its first start and refuses a different cluster afterwards. A connection carries no secret and no path of a key; the files the section names are read when a connection starts. `mode: rook` is described by the schema and refused when the connection starts: this release does not run `ceph` in a Rook toolbox.
 
-## What this release does not include yet
+## How `ceph` is run over SSH
 
-The SSH transport that runs `ceph` on a host comes from the shared Systems Broker packages and is not merged. Until then a connection reports that it cannot reach its hosts. The plugin is written against `cephcmd.Runner`, so the transport needs no change in the plugin.
+- **Nodes.** The nodes are the `hosts` of the cluster in the order the file lists them (for a Proxmox VE cluster: the host of its `url`), then the nodes that only `ssh.nodes` names, by name. A host is named by its first label in lower case (`ceph1.lan` is `ceph1`); an address, or a name that is not a valid label, is named by its position, `n1`, `n2`. These names are what `ssh.nodes` and `ssh.host_keys` use, and what the dialog shows.
+- **One connection.** One SSH connection to one node is kept for the life of the connection; the refresh, the analyses and the actions share it, each command in a session of its own. The node that runs `ceph` is shown on the cluster record (`transport.node`) and in the connection facts (`ceph.node`).
+- **Failover.** When the node does not answer (network, jump host, a connection lost), the next node is tried, round the list once; the node that answers stays in use. A refused host key, a refused login, a mistake of the section and a node that is in another cluster (its `fsid` differs) are not reasons to try the next node: the person must see them. After every node failed, the next attempt waits, 1 s doubling up to 30 s.
+- **Commands.** Only the commands of the table, with typed parameters: the argument vector is checked against the table and a fixed character set, passed to `sshshell` as arguments and never as a shell string. `plain` runs `ceph [--cluster c] [--id u] <command> --format json`; `cephadm` runs `cephadm shell [--fsid f] -- ceph [--id u] ...`. The session has a terminal, so that cancel, a timeout or the output limit hang up on the node and the command ends there; output above the limit is refused while it streams, standard error is kept apart (at most 64 KiB), and the exit status is the command's.
+- **Host keys.** A key that no `known_hosts` file and no pin holds is refused and offered to a person: the connection's Overview shows the same dialog as the Proxmox VE plugin (the fingerprint, where it will be written, how to compare it on the node itself) and approves exactly the key that was offered. The three actions (`ssh-state`, `ssh-check-host-key`, `ssh-trust-host-key`) are hidden from menus and the palette and never offered to an agent. A changed, revoked or refused key is shown and never approved.
+- **An SSH account that is not root.** `ceph` needs a keyring that the account can read, and the keyring of `client.admin` is root's. Make a read-only cephx user that may run exactly the commands of the plugin (the text is generated from the table: `go run ./hack/caps <id>`; never `allow r`, which also allows `balancer execute` and the stored secrets). The monitors' caps also hold `allow service mon r`: a client that may only run named commands cannot subscribe to the monitors' maps, and every command that goes through the manager then waits for ever. The plugin never reads or shows a keyring.
+
+  ```sh
+  # on a node, as root
+  ceph auth get-or-create client.omniview mon 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow service mon r' mgr 'allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "osd ok-to-stop", allow command "osd safe-to-destroy", allow command "device ls", allow command "crash ls"' -o /etc/ceph/ceph.client.omniview.keyring
+  chgrp <ssh user> /etc/ceph/ceph.client.omniview.keyring && chmod 0640 /etc/ceph/ceph.client.omniview.keyring
+  ```
+
+  Then set `run: {user: omniview}` in the cluster's entry. On Proxmox VE two more steps are needed, because its `ceph.conf` is root's and names the keyring of every client under `/etc/pve/priv`: add `[client.omniview]` with `keyring = /etc/ceph/$cluster.$name.keyring` to `/etc/pve/ceph.conf`, and give the SSH user its own `~/.ceph/ceph.conf` with the `fsid` and `mon_host` of the cluster and the same `[client.omniview]` section. The error of a refused account says what is wrong in one message; the commands are here.
 
 ## Resource types
 
@@ -129,12 +170,14 @@ Connection actions that a window and an agent both run. They change nothing, and
 ## Development
 
 ```sh
-GOWORK=off go build ./... && GOWORK=off go vet ./... && GOWORK=off go test ./...
+# the shared SSH packages (github.com/omniviewdev/systems-broker) are in a private repository
+export GOWORK=off GOPRIVATE='github.com/omniviewdev/*'
+go build ./... && go vet ./... && go test ./...
 cd ui && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build
 hack/package.sh 0.0.0 linux_amd64        # builds, packs and verifies dist/ceph-linux_amd64.tar.gz
 ```
 
-`pkg/placement` computes CRUSH placement offline; `pkg/cephcmd`, `pkg/cluster` and `pkg/analysis` read and analyse a cluster; `pkg/connections` and `pkg/plugin` are the plugin.
+`pkg/placement` computes CRUSH placement offline; `pkg/cephcmd`, `pkg/cluster` and `pkg/analysis` read and analyse a cluster; `pkg/connections` and `pkg/plugin` are the plugin; `pkg/sshrunner` runs `ceph` over SSH (`sshrunner/sshdtest` is the in-process SSH server of the tests). `hack/sandbox` runs the transport, every command of the table and the analyses against a real cluster (see its header).
 
 ## Releases
 

@@ -297,3 +297,31 @@ func TestNoSuchNeedsTheOSDMap(t *testing.T) {
 		}
 	}
 }
+
+// TestLiveTentacleAnalysis: on the answers of a real Tentacle cluster the
+// engine agrees with every PG, and every pool is computed.
+func TestLiveTentacleAnalysis(t *testing.T) {
+	snap := fixtureSnapshot(t, "tentacle-live")
+	rep, err := Analyze(context.Background(), snap, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Check.Reliability != Verified || rep.Check.Differ != 0 || rep.Check.Compared == 0 {
+		t.Fatalf("check %+v", rep.Check)
+	}
+	for _, p := range rep.Survival.Pools {
+		for _, pr := range p.Protections {
+			if pr.Err != "" {
+				t.Errorf("pool %s, level %s: %s", p.Name, pr.Name, pr.Err)
+			}
+		}
+	}
+	host := snap.Hosts[0].Name
+	loss := simulate(t, snap, LossRequest{Mode: LossPermanent, Buckets: []string{host}})
+	for _, p := range loss.Pools {
+		if p.Err != "" {
+			t.Errorf("loss of %s, pool %s: %s", host, p.Name, p.Err)
+		}
+	}
+	t.Logf("verdict of losing %s: %s; mark out %+v", host, loss.Verdict, loss.Recovery.MarkOut)
+}

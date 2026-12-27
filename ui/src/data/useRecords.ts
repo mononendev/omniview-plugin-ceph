@@ -2,18 +2,23 @@ import { listSourceStateOf, useBinding, type HostRecord, type ResourcesBinding }
 import type { ListSource } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo } from 'react';
 
-import { clusterOf } from '../ceph';
+import { clusterOf, type Unread } from '../ceph';
 import { CLUSTER_TYPE, PART_OF_TYPE } from '../ids';
-import { isWaiting, MISMATCH, partOf, readKey } from '../model/freshness';
+import { isWaiting, MISMATCH, partOf, readKey, withLate } from '../model/freshness';
 import type { CephConnection } from './connection';
 import { useAgain } from './useAgain';
+import { useLateParts } from './useDue';
 
 /** What a page reads of one type of the connection. */
-export type RecordsRead = {
+export type RecordsRead<T = unknown> = {
   /** The type is in the cluster's catalog. False says the cluster does not serve it, which is not a failure. */
   readonly served: boolean;
   /** The records, once the binding has them. Empty before that. */
   readonly records: readonly HostRecord[];
+  /** The body of each record, as the backend builds them for the type, with the mark of the parts that wait too long. */
+  readonly bodies: readonly T[];
+  /** The names of those parts. */
+  readonly late: readonly string[];
   readonly state: ListSource<never>['state'];
   /** The backend serves nothing, because another cluster answers. */
   readonly conflict?: boolean;
@@ -24,13 +29,19 @@ export type RecordsRead = {
 };
 
 const NONE: readonly HostRecord[] = [];
+const NO_BODIES: readonly never[] = [];
 const noRefresh = async (): Promise<void> => {};
+
+function bodyOf<T>(record: HostRecord, late: readonly string[]): T {
+  const body = record.record.body as unknown as T & { readonly unread?: readonly Unread[] };
+  return late.length === 0 || body.unread === undefined ? body : { ...body, unread: withLate(body.unread, late) };
+}
 
 /**
  * Every record of one type of the connection, as a `resources` binding reads them. Nothing is read until the connection is connected and its catalog serves the type; a type the catalog lacks is `served: false` and an
  * empty, ready list, and the page says what that means for it.
  */
-export function useRecords(connection: CephConnection, type: string): RecordsRead {
+export function useRecords<T = unknown>(connection: CephConnection, type: string): RecordsRead<T> {
   const { plugin, status, types } = connection;
   const served = status === 'ready' && types?.has(type) === true;
   const connectionID = connection.connection;
@@ -45,7 +56,11 @@ export function useRecords(connection: CephConnection, type: string): RecordsRea
     () => (status === 'ready' && connectionID !== undefined && type !== CLUSTER_TYPE ? { source: 'resources', plugin, connection: connectionID, type: CLUSTER_TYPE } : undefined),
     [status, plugin, connectionID, type],
   );
-  const cluster = clusterOf(useBinding(about).data?.[0]?.record.body);
+  const beside = useBinding(about).data;
+  const cluster = clusterOf((type === CLUSTER_TYPE ? result.data : beside)?.[0]?.record.body);
+  const late = useLateParts(cluster);
+  const records = result.data ?? NONE;
+  const bodies = useMemo(() => records.map((record) => bodyOf<T>(record, late)), [records, late]);
   const part = partOf(cluster, PART_OF_TYPE[type] ?? '');
   // Another cluster answers: what is still here is not of the cluster that the page names now.
   const conflict = result.state.error?.code === 'CONFLICT';
@@ -59,22 +74,23 @@ export function useRecords(connection: CephConnection, type: string): RecordsRea
   useAgain(result.state.error?.code === 'UNAVAILABLE', readKey(cluster, PART_OF_TYPE[type] ?? ''), retry);
 
   if (status === 'failed') {
-    return { served: false, records: NONE, state: { kind: 'failed', message: connection.message, retry: connection.retry }, complete: false, refreshing: false, refresh: noRefresh };
+    return { served: false, records: NONE, bodies: NO_BODIES, late, state: { kind: 'failed', message: connection.message, retry: connection.retry }, complete: false, refreshing: false, refresh: noRefresh };
   }
   if (status === 'loading') {
-    return { served: false, records: NONE, state: { kind: 'loading' }, complete: false, refreshing: false, refresh: noRefresh };
+    return { served: false, records: NONE, bodies: NO_BODIES, late, state: { kind: 'loading' }, complete: false, refreshing: false, refresh: noRefresh };
   }
   if (!served) {
-    return { served: false, records: NONE, state: { kind: 'ready' }, complete: true, refreshing: false, refresh: noRefresh };
+    return { served: false, records: NONE, bodies: NO_BODIES, late, state: { kind: 'ready' }, complete: true, refreshing: false, refresh: noRefresh };
   }
-  if (conflict) return { served: true, records: NONE, state: { kind: 'failed', message: MISMATCH.text, retry }, conflict, complete: false, refreshing: false, refresh: noRefresh };
-  const records = result.data ?? NONE;
+  if (conflict) return { served: true, records: NONE, bodies: NO_BODIES, late, state: { kind: 'failed', message: MISMATCH.text, retry }, conflict, complete: false, refreshing: false, refresh: noRefresh };
   // The first seconds of a connection: the backend has not asked for this part yet, which is no failure. The read is asked again once the part is there.
-  if (isWaiting(part) && cluster?.connection.state === 'ok' && records.length === 0) return { served: true, records: NONE, state: { kind: 'loading' }, complete: false, refreshing: false, refresh: noRefresh };
+  if (isWaiting(part) && cluster?.connection.state === 'ok' && records.length === 0) return { served: true, records: NONE, bodies: NO_BODIES, late, state: { kind: 'loading' }, complete: false, refreshing: false, refresh: noRefresh };
   const refreshing = result.state.phase === 'loading' && records.length > 0;
   return {
     served: true,
     records,
+    bodies,
+    late,
     state: listSourceStateOf(result.state, retry),
     complete: result.state.phase === 'ready' && result.state.coverage === 'complete',
     refreshing,
@@ -87,6 +103,3 @@ export function useRecords(connection: CephConnection, type: string): RecordsRea
     },
   };
 }
-
-/** The bodies of records, as the backend builds them for the type. */
-export const bodiesOf = <T>(records: readonly HostRecord[]): readonly T[] => records.map((record) => record.record.body as unknown as T);

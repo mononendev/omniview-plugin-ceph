@@ -1,0 +1,180 @@
+//go:build !windows
+
+package plugin
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
+	"github.com/omniviewdev/plugin-sdk/pkg/types"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner/sshdtest"
+)
+
+// sshFile is a cluster file with one cluster, lab, whose nodes are the in-process SSH servers of c.
+func sshFile(c *sshdtest.Cluster, run string) string {
+	var section strings.Builder
+	for _, line := range strings.Split(strings.TrimRight(c.SectionYAML(), "\n"), "\n") {
+		section.WriteString("      " + line + "\n")
+	}
+	return "clusters:\n  - id: lab\n    name: Lab\n    hosts: [" + strings.Join(c.Hosts, ", ") + "]\n    run: {" + run + "}\n    ssh:\n" + section.String()
+}
+
+func sshAction(t *testing.T, h *harness, action string, input map[string]any) (map[string]any, error) {
+	t.Helper()
+	value, err := h.client.Action(context.Background(), resource.ActionRequest{Action: action, Input: mustValue(t, input)})
+	if err != nil {
+		return nil, err
+	}
+	native, err := resource.NativeFromValue(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return native.(map[string]any), nil
+}
+
+func TestSSHFailoverIsVisibleOnTheClusterRecord(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	first := c.Add("n1", testFSID)
+	second := c.Add("n2", testFSID)
+	first.Stop()
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: sshFile(c, "mode: plain")})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
+		t.Fatalf("%+v %v", status, err)
+	}
+	pinned, _ := h.pinned(ctx, t, "lab")
+	records, err := h.list(pinned, t, "lab", typeCluster)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("%v", err)
+	}
+	transport, _ := bodyMap(t, records[0])["transport"].(map[string]any)
+	if transport["node"] != "n2" || transport["state"] != "connected" {
+		t.Fatalf("the used node is visible: %v", transport)
+	}
+	snapshot, err := h.client.GetConnectionMetadata(ctx, "lab")
+	if err != nil || snapshot.Entries[FactNode].Value != "n2" {
+		t.Errorf("%v %+v", err, snapshot.Entries)
+	}
+	if second.Conns.Load() != 1 {
+		t.Errorf("one SSH connection for the life of the session, got %d", second.Conns.Load())
+	}
+
+	// Stop ends the SSH connection with the session.
+	if _, err := h.client.StopConnection(ctx, "lab"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for second.OpenConns() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a stopped connection leaves its SSH connection open")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, ok := h.provider.accesses.peek("lab"); ok {
+		t.Error("a stopped connection leaves its access registered")
+	}
+}
+
+func TestSSHHostKeyIsApprovedWhileTheConnectionCannotStart(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	node := c.Add("n1", testFSID)
+	c.Unpinned = true
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: sshFile(c, "mode: plain")})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.client.StartConnection(ctx, "lab")
+	if codeOf(err) != "FORBIDDEN" || !contains(err.Error(), "offered the ssh-ed25519 host key", "which is not in") {
+		t.Fatalf("%v", err)
+	}
+	state, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := state["hostKey"].(map[string]any)
+	fingerprint, _ := key["fingerprint"].(string)
+	if state["configured"] != true || state["node"] != "n1" || state["state"] != "host_key_unknown" || !strings.HasPrefix(fingerprint, "SHA256:") {
+		t.Fatalf("the offered key is shown while the start failed: %v", state)
+	}
+	if _, err := sshAction(t, h, actionSSHTrustKey, map[string]any{"connection": "lab", "fingerprint": "SHA256:wrong"}); err == nil {
+		t.Error("a fingerprint that was not offered is approved")
+	}
+	if _, err := sshAction(t, h, actionSSHTrustKey, map[string]any{"connection": "lab", "node": "n9", "fingerprint": fingerprint}); codeOf(err) != "NOT_FOUND" {
+		t.Errorf("a node that is not the connection's: %v", err)
+	}
+	if _, err := sshAction(t, h, actionSSHTrustKey, map[string]any{"connection": "lab", "fingerprint": fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
+		t.Fatalf("after approval: %+v %v", status, err)
+	}
+	if node.Conns.Load() < 2 {
+		t.Errorf("the check and the start both dialled: %d", node.Conns.Load())
+	}
+	// Never for an agent, never in a menu.
+	for _, d := range h.provider.pluginActions().Actions {
+		if d.Presentation == nil || d.Presentation.Agent == nil || *d.Presentation.Agent || d.Presentation.Palette == nil || *d.Presentation.Palette || !d.Hidden || d.Scope != sdkaction.ScopePlugin {
+			t.Errorf("%s is offered to more than people: %+v", d.ID, d.Presentation)
+		}
+	}
+}
+
+func TestSSHClusterWithoutASectionContactsNothing(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	node := c.Add("n1", testFSID)
+	text := "clusters:\n  - {id: lab, hosts: [n1.test]}\n"
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: text})
+	ctx := context.Background()
+	cs, err := h.client.LoadConnections(ctx)
+	if err != nil || len(cs) != 2 {
+		t.Fatalf("the cluster is listed: %v %d", err, len(cs))
+	}
+	_, err = h.client.StartConnection(ctx, "lab")
+	if codeOf(err) != "UNSUPPORTED" || !contains(err.Error(), "no ssh section", "clusters.yaml", "contacts nothing") {
+		t.Fatalf("%v", err)
+	}
+	state, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
+	if err != nil || state["configured"] != false {
+		t.Fatalf("%v %v", state, err)
+	}
+	if _, err := sshAction(t, h, actionSSHCheck, map[string]any{"connection": "lab"}); err != nil {
+		t.Fatal(err)
+	}
+	if node.Conns.Load() != 0 {
+		t.Error("a cluster without an ssh section was contacted")
+	}
+}
+
+func TestSSHAccountThatCannotUseCephSaysWhatItNeeds(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	node := c.Add("n1", testFSID)
+	node.Set("fail", "1")
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: sshFile(c, "mode: plain")})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.client.StartConnection(ctx, "lab")
+	if codeOf(err) != "FORBIDDEN" || !contains(err.Error(), "tester", "keyring") {
+		t.Fatalf("%v", err)
+	}
+	if strings.Contains(err.Error(), "EACCES") {
+		t.Error("what the node printed reaches the error")
+	}
+	// Only the code and the message cross the wire: the advice is in the message, and fits it.
+	if !contains(err.Error(), "run:", "README", "never reads or shows a keyring") {
+		t.Errorf("%v", err)
+	}
+	if len(foldAdvice("m", (&accessError{node: "n1", sshUser: "tester"}).public().Suggestions)) > maxMessage {
+		t.Error("the advice does not fit a message")
+	}
+}
