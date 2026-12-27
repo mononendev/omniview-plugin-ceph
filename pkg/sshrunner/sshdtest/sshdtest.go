@@ -152,6 +152,22 @@ func (n *Node) ChildPID() int {
 // the ones affected.
 func (n *Node) Vanish() { n.vanished.Store(true) }
 
+// TmpDir is the temporary directory of the commands of the node.
+func (n *Node) TmpDir() string {
+	dir := filepath.Join(n.dir, "tmp")
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// TempFiles is how many files the commands left in the temporary directory.
+func (n *Node) TempFiles() int {
+	entries, _ := os.ReadDir(n.TmpDir())
+	return len(entries)
+}
+
+// NoTempSpace makes the temporary directory refuse new files, as a full one does.
+func (n *Node) NoTempSpace() { _ = os.Chmod(n.TmpDir(), 0o500) }
+
 // NoTerminal makes the commands that start later run with no terminal at all, as on a node that gave the session no
 // pty: the shell has no job control, and no ^C or hangup exists.
 func (n *Node) NoTerminal() { n.noTTY.Store(true) }
@@ -309,7 +325,7 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 // terminal is closed, which makes the kernel send the hangup to the session leader and nobody else.
 func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
 	cmd := exec.Command("sh", "-c", command)
-	cmd.Env = []string{"PATH=" + filepath.Join(n.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + n.dir, "HOME=" + n.dir}
+	cmd.Env = []string{"PATH=" + filepath.Join(n.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + n.dir, "HOME=" + n.dir, "TMPDIR=" + n.TmpDir()}
 	if n.noTTY.Load() {
 		n.execWithoutTerminal(conn, ch, cmd)
 		return

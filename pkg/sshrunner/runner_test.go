@@ -621,3 +621,56 @@ func TestLimitOnTheNodeEndsACommandOnAShellWithoutJobControl(t *testing.T) {
 	pid, child := n.PID(), n.ChildPID()
 	waitFor(t, "the limit on the node to end the command", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
 }
+
+// No command leaves a name on the node, however it ends: the file for its standard error is unlinked before it runs.
+func TestNoTemporaryFileIsLeftBehind(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, "") // no fsid: a new connection is not checked with a command
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	dump := cephcmd.OSDDump().Argv()
+	n.Set("sleep", "60")
+	for range 3 { // cancelled by the limit of the client
+		_, _ = r.Run(context.Background(), dump, cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 300 * time.Millisecond})
+	}
+	for range 3 { // the connection goes away under a running command
+		done := make(chan struct{})
+		go func() {
+			_, _ = r.Run(context.Background(), dump, limits)
+			close(done)
+		}()
+		waitFor(t, "the command to start", func() bool { return sshdtest.Alive(n.PID()) && sshdtest.Alive(n.ChildPID()) })
+		n.DropConns()
+		<-done
+		waitFor(t, "the command to end", func() bool { return !sshdtest.Alive(n.PID()) && !sshdtest.Alive(n.ChildPID()) })
+		time.Sleep(1200 * time.Millisecond) // the wait of the runner after a failure
+	}
+	n.Unset("sleep")
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	if left := n.TempFiles(); left != 0 {
+		t.Errorf("%d temporary files left on the node", left)
+	}
+}
+
+// A node whose temporary directory takes no more files answers in words, and runs nothing.
+func TestNodeWithoutTemporarySpaceSaysSo(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.NoTempSpace()
+	before := len(n.Calls())
+	out, err := r.Run(context.Background(), statusArgv, limits)
+	if err != nil || out.ExitCode != 125 || !strings.Contains(string(out.Stderr), "temporary file") {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if len(n.Calls()) != before {
+		t.Error("ceph ran without a place for its standard error")
+	}
+}

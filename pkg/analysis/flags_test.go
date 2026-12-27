@@ -183,3 +183,14 @@ func TestDataNamesThePartsUsed(t *testing.T) {
 		t.Errorf("the simulator reads the stored configuration (mark out); data lists %v", loss.Data.Parts)
 	}
 }
+
+// TestMovedBytesAreAnEstimate: pg dump pgs_brief has no sizes, so the bytes
+// that recovery moves come from the mean placement group of each pool; the
+// result says so.
+func TestMovedBytesAreAnEstimate(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	rec := simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}).Recovery
+	if rec.BytesMove == nil || !rec.Approximate || !slices.ContainsFunc(rec.Notes, func(n string) bool { return strings.Contains(n, "mean") }) {
+		t.Errorf("recovery %+v", rec)
+	}
+}

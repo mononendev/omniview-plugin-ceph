@@ -512,3 +512,46 @@ func TestFlappingLinkKeepsTheGaps(t *testing.T) {
 		t.Errorf("osd df tree ran %d times in two minutes of a flapping link", n)
 	}
 }
+
+// TestRetriedMapReadFollowsChangesSoon: an OSD map read that needed a second
+// attempt (the CRUSH map changed meanwhile) is read again on the next change
+// after a short gap that grows with its commands, not after the full gap.
+func TestRetriedMapReadFollowsChangesSoon(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	c.jitter = func(d time.Duration) time.Duration { return d }
+	first := readAll(t, c, clk)
+	cv := 1000
+	var mu sync.Mutex
+	dumps := 0
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		if spec.Name != cephcmd.CmdOSDDump {
+			return cephcmd.Output{}, nil, false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		dumps++
+		if dumps == 2 { // the second dump of the first attempt sees another CRUSH version
+			editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["crush_version"] = cv + 1 })
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = first.Epoch + 1 })
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = first.Epoch + 1; m["crush_version"] = cv })
+	clk.add(time.Minute)
+	r.Calls()
+	if s := mustSnapshot(t, c, ctx); s.Parts[PartOSDMap].State != StateOK || s.Epoch != first.Epoch+1 {
+		t.Fatalf("retried read: %+v epoch %d", s.Parts[PartOSDMap], s.Epoch)
+	}
+	if calls := names(r.Calls()); strings.Count(calls, "osd crush dump") != 2 {
+		t.Fatalf("no retry: %s", calls)
+	}
+	// A new pool: the epoch changes again 20 s later.
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = first.Epoch + 2 })
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = first.Epoch + 2 })
+	clk.add(20 * time.Second)
+	if s := mustSnapshot(t, c, ctx); s.Epoch != first.Epoch+2 {
+		t.Errorf("20 s after a retried read the new epoch is not read: %+v", s.Parts[PartOSDMap])
+	}
+}

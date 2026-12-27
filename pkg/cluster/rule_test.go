@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -208,5 +209,14 @@ func TestNothingFalseStaysOK(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNoQuorumWordsNameBothCauses: ceph prints the same "timed out" when the
+// monitors have no quorum and when ceph hangs on the node.
+func TestNoQuorumWordsNameBothCauses(t *testing.T) {
+	w := CauseWords(CauseNoQuorum)
+	if !strings.Contains(w, "quorum") || !strings.Contains(w, "hang") {
+		t.Errorf("no quorum: %q", w)
 	}
 }

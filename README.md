@@ -1,6 +1,6 @@
 # Ceph plugin
 
-Read-only Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Rook or manual. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
+Read-only Omniview plugin for a Ceph cluster that is Proxmox VE managed, cephadm or manual; Rook is not supported in this release. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
 
 ## Pages
 
@@ -31,7 +31,7 @@ A cluster is identified by its `fsid`. The plugin states it as the link key `cep
 
 Absent, denied, stale and zero are different things everywhere: a part that the cluster refused is `denied`, one that the release does not have is `unsupported`, one not read yet is `pending`, one whose last read failed is `stale` (it keeps older data, with its time) or `failed` (no data), and a zero is a measured zero.
 
-**How it refreshes.** `ceph status` has its own lane and runs every 10 seconds; the first snapshot is published right after it, so a connection starts in seconds and the other parts follow one at a time. A cluster without an active manager (`mgrmap.available` false) does not get the manager commands; their parts say `no_active_manager`. When `status` fails, the connection is `lost` (the hosts do not answer) or `no_quorum` (the monitors do not answer), and every part becomes `stale` with the time of its data and that cause; no prediction is then `verified`. A cluster that answers with another fsid ends the session: reads fail with `CONFLICT` and no data of either cluster is shown.
+**How it refreshes.** `ceph status` has its own lane and runs every 10 seconds; the first snapshot is published right after it, so a connection starts in seconds and the other parts follow one at a time. A cluster without an active manager (`mgrmap.available` false) does not get the manager commands; their parts say `no_active_manager`. When `status` fails, every part becomes `stale` with the time of its data and the cause, and no prediction is then `verified`. The connection is `lost` when the hosts do not answer, `no_quorum` when `ceph` itself gives up waiting for the monitors (they have no quorum or are not reachable, or `ceph` hangs on the host: it prints the same `timed out` for both), and `no_answer` when the plugin's time limit ends `status` without an answer. When `status` fails for another reason (malformed, refused, too large), the hosts did answer: the connection stays `ok`, and the parts take the cause of that failure. A cluster that answers with another fsid ends the session: reads fail with `CONFLICT` and no data of either cluster is shown.
 
 ## Load on the cluster
 
@@ -41,12 +41,12 @@ Besides `status`, a part is read when `status` shows that it changed, and at mos
 | --- | --- |
 | `status` | 6 |
 | `status` after a pass, to confirm the fsid (at most 2 per pass) | 12 |
-| OSD map on change: `osd dump`, `osd crush dump`, `osd dump`, `osd tree` every 10 s | 24 |
+| OSD map on change: `osd dump`, `osd crush dump`, `osd dump`, `osd tree` every 10 s; a read that needed another attempt (the CRUSH map changed meanwhile) waits 2.5 s for each of its commands | 33 |
 | PGs and health on change, every 10 s | 12 |
 | 14 other parts, at most 2 reads each | 28 |
-| **Worst case** (`cluster.WorstCaseCommandsPerMinute`) | **82** |
+| **Worst case** (`cluster.WorstCaseCommandsPerMinute`) | **91** |
 
-No other command runs: there are no on-demand queries. At most one large read runs at a time for each connection. Object names and configuration values are off until a connection opts in.
+No other command runs: there are no on-demand queries. Each `ceph` command costs about one CPU second on the host it runs on (it starts a Python interpreter): measured on a small cluster, 11 commands a minute took 19.4 % of one core on the host, and the monitor 0.7 to 0.8 percentage points of one core more. At most one large read runs at a time for each connection. Object names and configuration values are off until a connection opts in.
 
 ## Connections
 

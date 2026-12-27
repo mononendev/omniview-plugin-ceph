@@ -615,6 +615,10 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 	if held > 0 {
 		each := float64(*p.Used) / float64(held)
 		rp.moveBytes = each * float64(moves)
+		if moves > 0 {
+			// pg dump pgs_brief has no sizes; on a real cluster the mean was 31 % too high to 18 % too low.
+			a.note("the bytes that move are estimated from the mean placement group of each pool: placement groups differ in size, so the moved bytes and the fill can be off by tens of percent")
+		}
 		for o, n := range gain {
 			if _, ok := a.used[o]; ok {
 				a.used[o] += each * float64(n)

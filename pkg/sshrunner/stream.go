@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// The remote script runs the command, keeps its standard error apart in a temporary file, and prints after the
+// The remote script runs the command, keeps its standard error apart in a temporary file that is opened and unlinked before anything runs (so that no name is left on the node whatever happens to the script), and prints after the
 // standard output a line with the nonce and the exit status, then the first bytes of the standard error. The nonce is
 // new for each run and not predictable, so the output of ceph cannot hold it.
 //
@@ -24,16 +24,17 @@ import (
 //
 // The script is fixed text. The command is passed as arguments, which sshshell quotes one by one: no shell string is
 // built from data. $1 is the nonce, $2 the limit on the node in seconds.
-const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; shift 2; e=$(mktemp) || exit 125; c=; k=; set -m 2>/dev/null; ` +
-	`trap 'rm -f "$e"' EXIT; ` +
+const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; shift 2; ` +
+	`e=$(mktemp) || { printf '\n%s 125\nno temporary file could be made on the node\n' "$n"; exit 125; }; ` +
+	`exec 3>"$e" 4<"$e"; rm -f "$e"; c=; k=; set -m 2>/dev/null; ` +
 	`sg() { kill -"$1" "-$c" 2>/dev/null || { pkill -"$1" -P "$c" 2>/dev/null; kill -"$1" "$c" 2>/dev/null; }; }; ` +
 	`end() { sg TERM; ( sleep 3; sg KILL ) </dev/null >/dev/null 2>&1 & w=$!; wait "$c" 2>/dev/null; kill "-$w" 2>/dev/null || kill "$w" 2>/dev/null; ` +
 	`[ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; sg KILL; exit 129; }; ` +
 	`trap 'k=1; [ -n "$c" ] && end' HUP INT TERM; ` +
-	`"$@" 2>"$e" </dev/null & c=$!; [ -n "$k" ] && end; ` +
+	`"$@" 2>&3 3>&- 4<&- </dev/null & c=$!; [ -n "$k" ] && end; ` +
 	`if [ "$l" -gt 0 ]; then ( i=0; while [ "$i" -lt "$l" ] && kill -0 "$$" 2>/dev/null; do sleep 1; i=$((i+1)); done; ` +
 	`sg TERM; sleep 5; sg KILL ) </dev/null >/dev/null 2>&1 & d=$!; fi; ` +
-	`wait "$c"; r=$?; [ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; printf '\n%s %d\n' "$n" "$r"; head -c 65536 "$e"`
+	`wait "$c"; r=$?; [ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; printf '\n%s %d\n' "$n" "$r"; head -c 65536 <&4`
 
 // nodeLimit is the limit the script puts on the command on the node: a little above the client's own, so that the
 // client ends the command first and the node only does it when the connection is gone.

@@ -18,8 +18,10 @@ import (
 // slow or big read, up to maxGap). When status reports a change of the OSD
 // map, the PG states or the health, those parts are read again after
 // changeFloor instead (longer after a slow or big read: the long gap stays
-// for expensive reads); an OSD map read that needed a second attempt keeps
-// the full gap. A failed read waits minGap, then twice as long each time, up
+// for expensive reads). An OSD map read that needed another attempt waits
+// mapCommandSpacing for each command it ran (2.5 s, 10 s for the usual 4),
+// so that the OSD map runs fewer than 24 commands a minute plus one read of
+// at most 10. A failed read waits minGap, then twice as long each time, up
 // to maxBackoff; a denied or unsupported one waits the slow interval. A pass
 // that read parts whose answers carry no fsid reads `status` once more for
 // the monitor parts and once for the manager parts, before their data is
@@ -27,11 +29,11 @@ import (
 //
 //	status                                                6
 //	status after a pass, at most 2 per pass              12
-//	OSD map on change: 6 reads of osd dump, crush, tree  24
+//	OSD map on change: < 24 + one read of 10 commands    33
 //	PGs and health on change: 6 reads each               12
 //	14 other parts, at most 2 reads each                 28
 //	                                                     --
-//	WorstCaseCommandsPerMinute                           82
+//	WorstCaseCommandsPerMinute                           91
 //
 // Nothing else runs: there are no on-demand queries.
 const (
@@ -47,7 +49,11 @@ const (
 	changePerDuration = 5
 	changePerMiB      = 5 * time.Second
 
-	WorstCaseCommandsPerMinute = 6 + 2*6 + 6*4 + 2*6 + 14*2
+	// mapCommandSpacing is the time an OSD map read waits on a change for
+	// each command it ran, after a read that needed another attempt.
+	mapCommandSpacing = changeFloor / 4
+
+	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 2*6 + 14*2
 )
 
 // fastOnChange are the parts read after changeFloor when status reports a
@@ -864,7 +870,9 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		prevVersion = c.st.osd.CrushVersion
 	}
 	c.mu.Unlock()
+	commands := 0
 	for attempt := 1; attempt <= maxMapAttempts; attempt++ {
+		commands++
 		dump, dumpRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDDump())
 		if err != nil {
 			return fail(err)
@@ -876,6 +884,7 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		crush, crushMap, crushErr := prevCrush, prevMap, prevErr
 		reuse := crush != nil && dump.CrushVersion != nil && prevVersion != nil && *dump.CrushVersion == *prevVersion
 		if !reuse {
+			commands += 2
 			cd, cdRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDCrushDump())
 			if err != nil {
 				return fail(err)
@@ -903,6 +912,7 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 				crushMap, crushErr = nil, err.Error()
 			}
 		}
+		commands++
 		tree, treeRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDTree(dump.Epoch))
 		if err != nil {
 			return fail(err)
@@ -930,8 +940,8 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		c.ok(p, now, time.Since(start), bytes)
 		st.parts[p].readStart, st.parts[p].readAfter = began, after
 		if attempt > 1 {
-			// A map that changed while it was read waits the full gap.
-			st.parts[p].changeAt = st.parts[p].notBefore
+			// A map that changed while it was read waits for each command it ran, within the command bound.
+			st.parts[p].changeAt = now.Add(c.jitter(max(changeGap(time.Since(start), bytes), time.Duration(commands)*mapCommandSpacing)))
 		}
 		c.publish(now)
 		return nil

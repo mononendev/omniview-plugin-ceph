@@ -253,7 +253,7 @@ func commandError(err error) error {
 		if errors.As(err, &ce) && ce.TimeLimit {
 			return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No answer", Message: "The cluster did not answer within the time limit: its monitors may have no quorum, or the link to its hosts is too slow to tell."}
 		}
-		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "The monitors did not answer: Ceph reports that the cluster has no quorum, or that its monitors are not reachable from its hosts."}
+		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "ceph waited for the monitors in vain: they have no quorum or are not reachable from the hosts, or ceph hangs on the host."}
 	case cephcmd.KindTransport:
 		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Connection lost", Message: "The connection to the hosts of the cluster failed."}
 	case cephcmd.KindUnsupported:

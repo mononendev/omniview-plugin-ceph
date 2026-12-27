@@ -608,7 +608,7 @@ func CauseWords(cause string) string {
 	case CauseNoAnswer:
 		return "the cluster's status did not come within its time limit: the monitors may have no quorum, or the link to the hosts is too slow"
 	case CauseNoQuorum:
-		return "the monitors do not answer (no quorum, or not reachable)"
+		return "ceph waited for the monitors in vain: they have no quorum or are not reachable, or ceph hangs on the host"
 	case CauseWrongCluster:
 		return "the hosts now reach another cluster"
 	case CauseNoManager:
