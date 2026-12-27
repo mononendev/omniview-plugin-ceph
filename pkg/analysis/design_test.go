@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
@@ -312,16 +315,37 @@ func TestDesignCase(t *testing.T) {
 		t.Errorf("ssd by shelf: %+v", ss)
 	}
 
-	// Next actions name both single points of failure.
-	found := map[string]bool{}
+	// Next actions: one action for each cause (rule, failure domain, host),
+	// with the recovery limits of the same host merged in.
+	byID := map[string]Action{}
 	for _, a := range rep.Actions {
-		found[a.ID] = true
+		byID[a.ID] = a
 		if len(a.Commands) == 0 {
 			t.Errorf("action %s without commands", a.ID)
 		}
+		if strings.HasPrefix(a.ID, "HOST_LOSS_RECOVERY:") || strings.HasPrefix(a.ID, "POOL_") {
+			t.Errorf("separate or per-pool action %s", a.ID)
+		}
 	}
-	if !found["POOL_HOST_SINGLE_POINT:vm-hdd"] || !found["POOL_HOST_SINGLE_POINT:vm-ssd"] {
-		t.Errorf("actions %v", found)
+	ssdAction, ok := byID["HOST_SINGLE_POINT:ssd_osd:hostA"]
+	if !ok {
+		t.Fatalf("actions %v", slices.Collect(maps.Keys(byID)))
+	}
+	wantReason := "Rule ssd_osd spreads copies over OSDs, not over hosts. The only pool that uses it, vm-ssd, exists only on host hostA."
+	if !strings.HasPrefix(ssdAction.Reason, wantReason) || !strings.Contains(ssdAction.Reason, "lost for good") ||
+		!strings.Contains(ssdAction.Reason, "A restart or a short outage of the host loses nothing") {
+		t.Errorf("reason %q", ssdAction.Reason)
+	}
+	if len(ssdAction.Evidence) != 1 || !strings.Contains(ssdAction.Evidence[0], "32 of 32 placement groups keep every copy on host hostA") ||
+		!strings.Contains(ssdAction.Evidence[0], "after the loss 32 placement groups cannot get all copies back") {
+		t.Errorf("evidence %q", ssdAction.Evidence)
+	}
+	hddFound := false
+	for id := range byID {
+		hddFound = hddFound || strings.HasPrefix(id, "HOST_SINGLE_POINT:hdd_osd:")
+	}
+	if !hddFound {
+		t.Errorf("no action for the HDD rule: %v", slices.Collect(maps.Keys(byID)))
 	}
 
 	// Capacity after the loss of hostA: the SSD pool has nowhere to go.
@@ -337,8 +361,76 @@ func TestDesignCase(t *testing.T) {
 			}
 		}
 	}
-	if !found["POOL_HOST_LOSS_RECOVERY:vm-ssd"] {
-		t.Errorf("no recovery action for the SSD pool: %v", found)
+}
+
+// TestHostLossActionsByCause: an erasure-coded pool is described by chunks,
+// not copies, and several pools of one rule on one host give one action
+// that lists them by effect.
+func TestHostLossActionsByCause(t *testing.T) {
+	var devs []dev
+	for i := range 12 {
+		h := "hostA"
+		if i >= 6 {
+			h = "hostB"
+		}
+		devs = append(devs, dev{i, h, "hdd"})
+	}
+	devs = append(devs, dev{12, "hostA", "ssd"}, dev{13, "hostA", "ssd"}, dev{14, "hostA", "ssd"})
+	rules := []map[string]any{
+		{"rule_id": 0, "rule_name": "ec_osd", "type": 3, "steps": []map[string]any{
+			{"op": "set_chooseleaf_tries", "num": 5}, {"op": "set_choose_tries", "num": 100},
+			{"op": "take", "item_name": "default~hdd"}, {"op": "choose_indep", "num": 0, "type": "osd"}, {"op": "emit"}}},
+		{"rule_id": 1, "rule_name": "ssd_replicated", "type": 1, "steps": []map[string]any{
+			{"op": "take", "item_name": "default~ssd"}, {"op": "chooseleaf_firstn", "num": 0, "type": "osd"}, {"op": "emit"}}},
+	}
+	pools := []map[string]any{
+		{"pool": 1, "pool_name": "ec82", "type": 3, "size": 10, "min_size": 9, "crush_rule": 0, "pg_num": 64, "erasure_code_profile": "ec82"},
+		{"pool": 2, "pool_name": "small", "type": 1, "size": 2, "min_size": 1, "crush_rule": 1, "pg_num": 8},
+		{"pool": 3, "pool_name": "big", "type": 1, "size": 2, "min_size": 1, "crush_rule": 1, "pg_num": 32},
+		{"pool": 4, "pool_name": "mid", "type": 1, "size": 3, "min_size": 2, "crush_rule": 1, "pg_num": 16},
+	}
+	r := buildCluster(t, devs, pools, rules)
+	var dump map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	dump["erasure_code_profiles"] = map[string]any{"ec82": map[string]any{"k": "8", "m": "2", "plugin": "jerasure", "technique": "reed_sol_van", "crush-failure-domain": "osd"}}
+	r.Set("osd_dump.json", mustJSON(dump))
+	snap := snapshotOf(t, r, designFSID)
+	rep, err := Analyze(context.Background(), snap, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ec, ssd []Action
+	for _, a := range rep.Actions {
+		switch {
+		case strings.HasPrefix(a.ID, "HOST_SINGLE_POINT:ec_osd:"):
+			ec = append(ec, a)
+		case strings.HasPrefix(a.ID, "HOST_SINGLE_POINT:ssd_replicated:"):
+			ssd = append(ssd, a)
+		case strings.HasPrefix(a.ID, "HOST_LOSS_RECOVERY:") || strings.HasPrefix(a.ID, "POOL_"):
+			t.Errorf("separate action %s: %s", a.ID, a.Title)
+		}
+	}
+	if len(ec) == 0 || len(ssd) != 1 {
+		t.Fatalf("ec %d ssd %d actions: %+v", len(ec), len(ssd), rep.Actions)
+	}
+	for _, a := range ec {
+		text := a.Reason + strings.Join(a.Evidence, "|")
+		if strings.Contains(text, "copies on") || strings.Contains(text, "every copy") || !strings.Contains(text, "more than 2 chunks on host") ||
+			!strings.Contains(text, "k=8, m=2") {
+			t.Errorf("EC text: %q", text)
+		}
+	}
+	a := ssd[0]
+	if a.ID != "HOST_SINGLE_POINT:ssd_replicated:hostA" || !strings.Contains(a.Reason, "All 3 pools that use it exist only on host hostA.") {
+		t.Errorf("grouped action %+v", a)
+	}
+	if len(a.Evidence) != 3 || !strings.HasPrefix(a.Evidence[0], "pool big:") || !strings.HasPrefix(a.Evidence[1], "pool mid:") || !strings.HasPrefix(a.Evidence[2], "pool small:") {
+		t.Errorf("pools not ordered by effect: %q", a.Evidence)
+	}
+	if !strings.Contains(a.Evidence[0], "cannot get all copies back") {
+		t.Errorf("recovery not merged: %q", a.Evidence[0])
 	}
 }
 

@@ -263,41 +263,54 @@ type AutoscaleRow struct {
 	CrushRootID          *int64
 }
 
+// autoscaleJSON is printed by the pg_autoscaler module (Python): every
+// number may be a float.
+type autoscaleJSON struct {
+	PoolID               *pyInt    `json:"pool_id"`
+	PoolName             *string   `json:"pool_name"`
+	Mode                 *string   `json:"pg_autoscale_mode"`
+	PGNumTarget          *pyInt    `json:"pg_num_target"`
+	PGNumIdeal           *pyInt    `json:"pg_num_ideal"`
+	PGNumFinal           *pyInt    `json:"pg_num_final"`
+	WouldAdjust          *flexBool `json:"would_adjust"`
+	Bias                 *float64  `json:"bias"`
+	Bulk                 *flexBool `json:"bulk"`
+	RawUsedRate          *float64  `json:"raw_used_rate"`
+	CapacityRatio        *float64  `json:"capacity_ratio"`
+	ActualCapacityRatio  *float64  `json:"actual_capacity_ratio"`
+	TargetBytes          *pyQty    `json:"target_bytes"`
+	TargetRatio          *float64  `json:"target_ratio"`
+	EffectiveTargetRatio *float64  `json:"effective_target_ratio"`
+	LogicalUsed          *pyQty    `json:"logical_used"`
+	RawUsed              *pyQty    `json:"raw_used"`
+	SubtreeCapacity      *pyQty    `json:"subtree_capacity"`
+	CrushRootID          *pyInt    `json:"crush_root_id"`
+}
+
 func decodeAutoscale(b []byte) ([]AutoscaleRow, error) {
 	out := []AutoscaleRow{}
-	err := eachElem(b, "", func(i int, r *struct {
-		PoolID               *int64    `json:"pool_id"`
-		PoolName             *string   `json:"pool_name"`
-		Mode                 *string   `json:"pg_autoscale_mode"`
-		PGNumTarget          *uint32   `json:"pg_num_target"`
-		PGNumIdeal           *uint32   `json:"pg_num_ideal"`
-		PGNumFinal           *uint32   `json:"pg_num_final"`
-		WouldAdjust          *flexBool `json:"would_adjust"`
-		Bias                 *float64  `json:"bias"`
-		Bulk                 *flexBool `json:"bulk"`
-		RawUsedRate          *float64  `json:"raw_used_rate"`
-		CapacityRatio        *float64  `json:"capacity_ratio"`
-		ActualCapacityRatio  *float64  `json:"actual_capacity_ratio"`
-		TargetBytes          *flexUint `json:"target_bytes"`
-		TargetRatio          *float64  `json:"target_ratio"`
-		EffectiveTargetRatio *float64  `json:"effective_target_ratio"`
-		LogicalUsed          *flexUint `json:"logical_used"`
-		RawUsed              *flexUint `json:"raw_used"`
-		SubtreeCapacity      *flexUint `json:"subtree_capacity"`
-		CrushRootID          *int64    `json:"crush_root_id"`
-	}) error {
+	err := eachElem(b, "", func(i int, r *autoscaleJSON) error {
 		p := index("", i)
-		row := AutoscaleRow{PGNumTarget: r.PGNumTarget, PGNumIdeal: r.PGNumIdeal, PGNumFinal: r.PGNumFinal,
-			WouldAdjust: boolp(r.WouldAdjust), Bias: r.Bias, Bulk: boolp(r.Bulk), RawUsedRate: r.RawUsedRate,
-			CapacityRatio: r.CapacityRatio, ActualCapacityRatio: r.ActualCapacityRatio, TargetBytes: u64p(r.TargetBytes),
-			TargetRatio: r.TargetRatio, EffectiveTargetRatio: r.EffectiveTargetRatio, LogicalUsed: u64p(r.LogicalUsed),
-			RawUsed: u64p(r.RawUsed), SubtreeCapacity: u64p(r.SubtreeCapacity), CrushRootID: r.CrushRootID}
-		var err error
-		if row.PoolID, err = need(r.PoolID, p+".pool_id"); err != nil {
+		row := AutoscaleRow{WouldAdjust: boolp(r.WouldAdjust), Bias: r.Bias, Bulk: boolp(r.Bulk), RawUsedRate: r.RawUsedRate,
+			CapacityRatio: r.CapacityRatio, ActualCapacityRatio: r.ActualCapacityRatio, TargetBytes: qtyp(r.TargetBytes),
+			TargetRatio: r.TargetRatio, EffectiveTargetRatio: r.EffectiveTargetRatio, LogicalUsed: qtyp(r.LogicalUsed),
+			RawUsed: qtyp(r.RawUsed), SubtreeCapacity: qtyp(r.SubtreeCapacity), CrushRootID: intp(r.CrushRootID)}
+		id, err := need(r.PoolID, p+".pool_id")
+		if err != nil {
 			return err
 		}
+		row.PoolID = int64(id)
 		if row.PoolName, err = need(r.PoolName, p+".pool_name"); err != nil {
 			return err
+		}
+		for _, f := range []struct {
+			v    *pyInt
+			dst  **uint32
+			name string
+		}{{r.PGNumTarget, &row.PGNumTarget, "pg_num_target"}, {r.PGNumIdeal, &row.PGNumIdeal, "pg_num_ideal"}, {r.PGNumFinal, &row.PGNumFinal, "pg_num_final"}} {
+			if *f.dst, err = pgCount(f.v, p+"."+f.name); err != nil {
+				return err
+			}
 		}
 		row.Mode = str(r.Mode)
 		for _, f := range []struct {

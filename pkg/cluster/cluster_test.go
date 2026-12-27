@@ -62,6 +62,15 @@ func open(t testing.TB, r cephcmd.Runner, opts Options) (*Cluster, *clock) {
 	return c, clk
 }
 
+func mustSnapshot(t testing.TB, c *Cluster, ctx context.Context) *Snapshot {
+	t.Helper()
+	s, err := c.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func names(calls []cephcmd.Name) string {
 	s := make([]string, len(calls))
 	for i, c := range calls {
@@ -211,7 +220,7 @@ func TestRefreshByChange(t *testing.T) {
 	}
 	// Usage interval: OSD and pool usage.
 	clk.add(25 * time.Second)
-	c.Snapshot(ctx)
+	mustSnapshot(t, c, ctx)
 	if got := names(r.Calls()); got != "status,osd df tree,df detail,osd pool stats" {
 		t.Fatalf("usage cycle read %s", got)
 	}
@@ -230,13 +239,13 @@ func TestRefreshByChange(t *testing.T) {
 	// Health change: health detail.
 	editJSON(t, r, "status.json", func(m map[string]any) { m["health"].(map[string]any)["status"] = "HEALTH_ERR" })
 	clk.add(time.Second)
-	c.Snapshot(ctx)
+	mustSnapshot(t, c, ctx)
 	if got := names(r.Calls()); got != "status,health detail" {
 		t.Fatalf("health change read %s", got)
 	}
 	// Slow interval: everything slow.
 	clk.add(6 * time.Minute)
-	c.Snapshot(ctx)
+	mustSnapshot(t, c, ctx)
 	got = r.Calls()
 	for _, n := range []cephcmd.Name{cephcmd.CmdOSDMetadata, cephcmd.CmdConfigDump, cephcmd.CmdVersions, cephcmd.CmdCrashLs, cephcmd.CmdDeviceLs} {
 		if !slices.Contains(got, n) {
@@ -254,7 +263,9 @@ func TestEpochChangesDuringRefresh(t *testing.T) {
 		var m map[string]any
 		d := json.NewDecoder(bytes.NewReader(base))
 		d.UseNumber()
-		d.Decode(&m)
+		if err := d.Decode(&m); err != nil {
+			t.Fatal(err)
+		}
 		m["epoch"], m["crush_version"] = epoch, cv
 		b, _ := json.Marshal(m)
 		return b
@@ -348,12 +359,12 @@ func TestDeniedAndUnsupportedParts(t *testing.T) {
 	// Denied parts are not retried on every cycle.
 	r.Calls()
 	clk.add(time.Minute)
-	c.Snapshot(context.Background())
+	mustSnapshot(t, c, context.Background())
 	if got := r.Calls(); slices.Contains(got, cephcmd.CmdConfigDump) {
 		t.Fatalf("denied part retried early: %s", names(got))
 	}
 	clk.add(5 * time.Minute)
-	c.Snapshot(context.Background())
+	mustSnapshot(t, c, context.Background())
 	if got := r.Calls(); !slices.Contains(got, cephcmd.CmdConfigDump) {
 		t.Fatalf("denied part not retried after the slow interval: %s", names(got))
 	}
@@ -411,7 +422,7 @@ func TestSlowCommands(t *testing.T) {
 func TestConnectionLostAndBack(t *testing.T) {
 	r := fixtureRunner(t, "tentacle")
 	c, clk := open(t, r, Options{})
-	c.Snapshot(context.Background())
+	mustSnapshot(t, c, context.Background())
 	r.Calls()
 	lost := true
 	r.Hook = func(ctx context.Context, spec cephcmd.Spec, params []string, call int) (cephcmd.Output, error, bool) {
@@ -469,11 +480,11 @@ func TestOneCommandAtATime(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Go(func() { c.Snapshot(ctx) })
+		wg.Go(func() { _, _ = c.Snapshot(ctx) })
 	}
-	wg.Go(func() { c.OKToStop(ctx, []int32{0}, 0) })
-	wg.Go(func() { c.SafeToDestroy(ctx, []int32{0}) })
-	wg.Go(func() { c.PGsInState(ctx, []cephcmd.PGState{cephcmd.PGDegraded}, 10) })
+	wg.Go(func() { _, _ = c.OKToStop(ctx, []int32{0}, 0) })
+	wg.Go(func() { _, _ = c.SafeToDestroy(ctx, []int32{0}) })
+	wg.Go(func() { _, _ = c.PGsInState(ctx, []cephcmd.PGState{cephcmd.PGDegraded}, 10) })
 	ch := c.Watch(ctx)
 	wg.Wait()
 	if s := <-ch; s == nil {
@@ -501,7 +512,9 @@ func TestWatchAndClose(t *testing.T) {
 	if c.Latest() != s {
 		t.Fatal("Latest differs from the watched snapshot")
 	}
-	c.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case _, ok := <-ch:
 		for ok {
@@ -557,7 +570,7 @@ func TestCloseCancelsCommandInFlight(t *testing.T) {
 	<-started
 	done := make(chan struct{})
 	go func() {
-		c.Close()
+		_ = c.Close()
 		close(done)
 	}()
 	select {

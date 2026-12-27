@@ -239,7 +239,7 @@ func decodePGList(b []byte, limit int) (*PGListReport, error) {
 	out := &PGListReport{Ready: ready}
 	err = eachElem(rows, path, func(i int, j *pgStatJSON) error {
 		p := index(path, i)
-		br, err := j.pgBriefJSON.decode(p)
+		br, err := j.decode(p)
 		if err != nil {
 			return err
 		}

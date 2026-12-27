@@ -35,19 +35,21 @@ const (
 	analysisTimeout    = 60 * time.Second
 )
 
-// reportCache holds the analysis of the newest snapshot that was asked for, so that the actions of one snapshot run the
-// analysis once. The analysis runs off the refresh path in its own goroutine, bounded by analysisTimeout and by the
-// life of the session; no lock is held while it runs, and a caller whose context ends stops waiting without stopping
-// it for the others.
+// reportCache holds the analysis of the newest snapshot, so that the actions of one snapshot run it once. Only the
+// newest snapshot of the session is analysed, and one analysis runs at a time for each connection: a caller that
+// arrives while an older snapshot is analysed waits for that run to end and then shares the run of the newest. The
+// analysis runs off the refresh path in its own goroutine, bounded by analysisTimeout and by the life of the session;
+// no lock is held while it runs, and a caller whose context ends stops waiting without stopping it for the others.
 type reportCache struct {
-	mu    sync.Mutex
+	mu    sync.Mutex // guards rep and check
+	run   sync.Mutex // held while an analysis runs
 	rep   *flight[*analysis.Report]
 	check *flight[*analysis.PlacementCheck]
 }
 
 // flight is one computation for one snapshot.
 type flight[T any] struct {
-	seq  uint64
+	snap *cluster.Snapshot
 	done chan struct{}
 	val  T
 	err  error
@@ -62,54 +64,77 @@ func (f *flight[T]) finished() bool {
 	}
 }
 
-// await returns the result of *slot for seq, starting the computation when there is none for seq or the last one
-// failed. Only the newest snapshot is kept.
-func await[T any](ctx context.Context, s *session, slot **flight[T], seq uint64, compute func(context.Context) (T, error)) (T, error) {
-	s.reports.mu.Lock()
-	f := *slot
-	if f == nil || f.seq < seq || (f.seq == seq && f.finished() && f.err != nil) {
-		f = &flight[T]{seq: seq, done: make(chan struct{})}
-		*slot = f
-		go func() {
-			cctx, cancel := context.WithTimeout(s.life, analysisTimeout)
-			defer cancel()
-			f.val, f.err = compute(cctx)
-			close(f.done)
-		}()
-	}
-	s.reports.mu.Unlock()
-	if f.seq != seq {
-		// A newer snapshot was analysed meanwhile; this caller's snapshot is
-		// older than the newest, so compute for it alone.
-		cctx, cancel := context.WithTimeout(ctx, analysisTimeout)
-		defer cancel()
-		return compute(cctx)
-	}
-	select {
-	case <-f.done:
-		return f.val, f.err
-	case <-ctx.Done():
-		var zero T
-		return zero, ctx.Err()
+// analysed returns compute's result for the newest snapshot of the session, and that snapshot.
+func analysed[T any](ctx context.Context, s *session, slot **flight[T], compute func(context.Context, *cluster.Snapshot) (T, error)) (*cluster.Snapshot, T, error) {
+	var zero T
+	for {
+		snap, err := s.newest()
+		if err != nil {
+			return nil, zero, err
+		}
+		s.reports.mu.Lock()
+		f := *slot
+		if f != nil && !f.finished() && f.snap.Seq < snap.Seq {
+			// An older snapshot is analysed or waits for its turn (and then takes the newest): wait, then look again.
+			s.reports.mu.Unlock()
+			select {
+			case <-f.done:
+				continue
+			case <-ctx.Done():
+				return nil, zero, ctx.Err()
+			}
+		}
+		if f == nil || f.snap.Seq < snap.Seq || (f.finished() && f.err != nil) {
+			f = &flight[T]{snap: snap, done: make(chan struct{})}
+			*slot = f
+			go func() {
+				defer close(f.done)
+				s.reports.run.Lock()
+				defer s.reports.run.Unlock()
+				// Snapshots that arrived while this run waited are not analysed one by one: take the newest.
+				if newest, err := s.newest(); err == nil {
+					s.reports.mu.Lock()
+					if newest.Seq > f.snap.Seq {
+						f.snap = newest
+					}
+					s.reports.mu.Unlock()
+				}
+				cctx, cancel := context.WithTimeout(s.life, analysisTimeout)
+				defer cancel()
+				f.val, f.err = compute(cctx, f.snap)
+			}()
+		}
+		s.reports.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.snap, f.val, f.err
+		case <-ctx.Done():
+			return nil, zero, ctx.Err()
+		}
 	}
 }
 
-// placementCheck is the check of the engine against the cluster for the snapshot: the whole report holds it, and a
-// question that needs only the check (where an object is) does not pay for the rest.
-func (s *session) placementCheck(ctx context.Context, snap *cluster.Snapshot) (*analysis.PlacementCheck, error) {
+// placementCheck is the check of the engine against the cluster for the newest snapshot: the whole report holds it,
+// and a question that needs only the check (where an object is) does not pay for the rest.
+func (s *session) placementCheck(ctx context.Context) (*cluster.Snapshot, *analysis.PlacementCheck, error) {
+	snap, err := s.newest()
+	if err != nil {
+		return nil, nil, err
+	}
 	s.reports.mu.Lock()
 	rep := s.reports.rep
 	s.reports.mu.Unlock()
-	if rep != nil && rep.seq == snap.Seq && rep.finished() && rep.err == nil {
-		return rep.val.Check, nil
+	if rep != nil && rep.snap.Seq == snap.Seq && rep.finished() && rep.err == nil {
+		return rep.snap, rep.val.Check, nil
 	}
-	return await(ctx, s, &s.reports.check, snap.Seq, func(ctx context.Context) (*analysis.PlacementCheck, error) {
+	return analysed(ctx, s, &s.reports.check, func(ctx context.Context, snap *cluster.Snapshot) (*analysis.PlacementCheck, error) {
 		return analysis.CheckPlacement(ctx, snap)
 	})
 }
 
-func (s *session) report(ctx context.Context, snap *cluster.Snapshot) (*analysis.Report, error) {
-	return await(ctx, s, &s.reports.rep, snap.Seq, func(ctx context.Context) (*analysis.Report, error) {
+// report is the analysis of the newest snapshot.
+func (s *session) report(ctx context.Context) (*cluster.Snapshot, *analysis.Report, error) {
+	return analysed(ctx, s, &s.reports.rep, func(ctx context.Context, snap *cluster.Snapshot) (*analysis.Report, error) {
 		return analysis.Analyze(ctx, snap, analysis.Options{})
 	})
 }
@@ -263,8 +288,7 @@ func answer(v any) (resource.Value, error) {
 }
 
 func (p *provider) runConnectionAction(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, error) {
-	snap, err := s.newest()
-	if err != nil {
+	if _, err := s.newest(); err != nil {
 		return resource.Value{}, err
 	}
 	switch req.Action {
@@ -277,7 +301,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
-		rep, err := s.report(ctx, snap)
+		_, rep, err := s.report(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -296,7 +320,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if _, err := parameters(req.Input); err != nil {
 			return resource.Value{}, err
 		}
-		rep, err := s.report(ctx, snap)
+		_, rep, err := s.report(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -310,7 +334,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
-		rep, err := s.report(ctx, snap)
+		snap, rep, err := s.report(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -339,14 +363,14 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
+		snap, check, err := s.placementCheck(ctx)
+		if err != nil {
+			return resource.Value{}, err
+		}
 		if snap.Placement() == nil {
 			return resource.Value{}, &resource.ResourceOperationError{
 				Code: "UNAVAILABLE", Title: "No placement maps", Message: "The OSD map and the CRUSH map of this cluster are not loaded, so placement cannot be computed.",
 			}
-		}
-		check, err := s.placementCheck(ctx, snap)
-		if err != nil {
-			return resource.Value{}, err
 		}
 		location, err := analysis.LocateObject(ctx, snap, check, pool, namespace, name)
 		if errors.Is(err, analysis.ErrNoPool) {
@@ -371,8 +395,7 @@ func propertyOf(t reflect.Type) sdkaction.SchemaProperty {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	switch {
-	case t == timeType:
+	if t == timeType {
 		return sdkaction.SchemaProperty{Type: sdkaction.SchemaString}
 	}
 	switch t.Kind() {

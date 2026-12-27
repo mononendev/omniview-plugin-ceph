@@ -13,6 +13,7 @@ import (
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
 // TestFullDataThroughTheSDKTransport serves the recorded fixtures of pkg/cephcmd, where every part has data, so that
@@ -131,23 +132,24 @@ func TestFullDataThroughTheSDKTransport(t *testing.T) {
 
 func containsBytes(b []byte, s string) bool { return contains(string(b), s) }
 
-// TestAnalysisDoesNotHoldCallers: one analysis runs per snapshot without a lock held; a caller whose context ends
-// leaves at once, the others get the shared result.
+// TestAnalysisDoesNotHoldCallers: one analysis runs per snapshot without the cache lock held; a caller whose context
+// ends leaves at once, the others get the shared result.
 func TestAnalysisDoesNotHoldCallers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := &session{life: ctx}
+	s := &session{life: ctx, changed: make(chan struct{})}
+	s.publish(&cluster.Snapshot{Seq: 7})
 	release := make(chan struct{})
 	var runs atomic.Int32
-	compute := func(context.Context) (*analysis.Report, error) {
+	compute := func(_ context.Context, snap *cluster.Snapshot) (*analysis.Report, error) {
 		runs.Add(1)
 		<-release
-		return &analysis.Report{Seq: 7}, nil
+		return &analysis.Report{Seq: snap.Seq}, nil
 	}
 	short, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer stop()
 	start := time.Now()
-	if _, err := await(short, s, &s.reports.rep, 7, compute); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := analysed(short, s, &s.reports.rep, compute); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("short caller: %v", err)
 	}
 	if time.Since(start) > 2*time.Second {
@@ -156,22 +158,18 @@ func TestAnalysisDoesNotHoldCallers(t *testing.T) {
 	var wg sync.WaitGroup
 	results := make([]*analysis.Report, 3)
 	for i := range results {
-		wg.Go(func() { results[i], _ = await(context.Background(), s, &s.reports.rep, 7, compute) })
+		wg.Go(func() { _, results[i], _ = analysed(context.Background(), s, &s.reports.rep, compute) })
 	}
 	time.Sleep(20 * time.Millisecond)
-	// The lock is free while the analysis runs: another snapshot's check can start.
-	checkDone := make(chan struct{})
-	go func() {
-		await(context.Background(), s, &s.reports.check, 7, func(context.Context) (*analysis.PlacementCheck, error) {
-			return &analysis.PlacementCheck{}, nil
-		})
-		close(checkDone)
-	}()
-	select {
-	case <-checkDone:
-	case <-time.After(2 * time.Second):
+	// The cache lock is free while the analysis runs.
+	free := false
+	for deadline := time.Now().Add(2 * time.Second); !free && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		free = s.reports.mu.TryLock()
+	}
+	if !free {
 		t.Fatal("the cache lock is held while an analysis runs")
 	}
+	s.reports.mu.Unlock()
 	close(release)
 	wg.Wait()
 	for _, r := range results {
@@ -182,12 +180,83 @@ func TestAnalysisDoesNotHoldCallers(t *testing.T) {
 	if n := runs.Load(); n != 1 {
 		t.Fatalf("analysis ran %d times", n)
 	}
-	// A newer snapshot starts a new analysis; a failed one is retried.
-	failing := func(context.Context) (*analysis.Report, error) { runs.Add(1); return nil, errors.New("boom") }
-	if _, err := await(context.Background(), s, &s.reports.rep, 8, failing); err == nil {
+	// A failed analysis is retried.
+	s.publish(&cluster.Snapshot{Seq: 8})
+	failing := func(context.Context, *cluster.Snapshot) (*analysis.Report, error) {
+		runs.Add(1)
+		return nil, errors.New("boom")
+	}
+	if _, _, err := analysed(context.Background(), s, &s.reports.rep, failing); err == nil {
 		t.Fatal("error lost")
 	}
-	if _, err := await(context.Background(), s, &s.reports.rep, 8, compute); err != nil || runs.Load() != 3 {
+	if _, r, err := analysed(context.Background(), s, &s.reports.rep, compute); err != nil || r.Seq != 8 || runs.Load() != 3 {
 		t.Fatalf("failed analysis not retried: %v, %d runs", err, runs.Load())
+	}
+}
+
+// TestOneAnalysisAtATimeOfTheNewestSnapshot: snapshots that arrive while an analysis runs never start analyses of
+// their own; at most one analysis (report or check) runs for a connection, and the next one is of the newest
+// snapshot.
+func TestOneAnalysisAtATimeOfTheNewestSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{life: ctx, changed: make(chan struct{})}
+	s.publish(&cluster.Snapshot{Seq: 1})
+	var running, most atomic.Int32
+	var mu sync.Mutex
+	analysedSeqs := []uint64{}
+	gate := make(chan struct{})
+	enter := func(seq uint64) {
+		n := running.Add(1)
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		mu.Lock()
+		analysedSeqs = append(analysedSeqs, seq)
+		mu.Unlock()
+		<-gate
+		running.Add(-1)
+	}
+	report := func(_ context.Context, snap *cluster.Snapshot) (*analysis.Report, error) {
+		enter(snap.Seq)
+		return &analysis.Report{Seq: snap.Seq}, nil
+	}
+	check := func(_ context.Context, snap *cluster.Snapshot) (*analysis.PlacementCheck, error) {
+		enter(snap.Seq)
+		return &analysis.PlacementCheck{Epoch: uint32(snap.Seq)}, nil
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { _, _, _ = analysed(context.Background(), s, &s.reports.rep, report) })
+	time.Sleep(20 * time.Millisecond)
+	// A check is asked for snapshot 2 while snapshot 1 is analysed: it waits for its turn.
+	s.publish(&cluster.Snapshot{Seq: 2})
+	wg.Go(func() { _, _, _ = analysed(context.Background(), s, &s.reports.check, check) })
+	time.Sleep(20 * time.Millisecond)
+	// Nine more snapshots and callers of both kinds arrive meanwhile.
+	for seq := uint64(3); seq <= 11; seq++ {
+		s.publish(&cluster.Snapshot{Seq: seq})
+		for range 2 {
+			wg.Go(func() {
+				snap, r, err := analysed(context.Background(), s, &s.reports.rep, report)
+				if err != nil || r.Seq != snap.Seq {
+					t.Errorf("report %v for snapshot %v: %v", r, snap, err)
+				}
+			})
+			wg.Go(func() { _, _, _ = analysed(context.Background(), s, &s.reports.check, check) })
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if m := most.Load(); m != 1 {
+		t.Errorf("%d analyses ran at the same time", m)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(analysedSeqs) != 3 || analysedSeqs[0] != 1 || analysedSeqs[1] != 11 || analysedSeqs[2] != 11 {
+		t.Errorf("analysed snapshots %v, want 1 then 11 for the report and 11 for the check", analysedSeqs)
 	}
 }

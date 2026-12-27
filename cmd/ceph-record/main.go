@@ -135,7 +135,7 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 		if res.err != nil {
 			status = res.err.Error()
 		}
-		fmt.Fprintf(log, "%-32s %8d bytes  %s\n", c.Name(), len(out.Stdout), status)
+		_, _ = fmt.Fprintf(log, "%-32s %8d bytes  %s\n", c.Name(), len(out.Stdout), status)
 		return res
 	}
 	var results []result
@@ -260,7 +260,7 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 		}
 	}
 	if len(meta.Errors) > 0 {
-		fmt.Fprintf(log, "%d commands failed; see record.json\n", len(meta.Errors))
+		_, _ = fmt.Fprintf(log, "%d commands failed; see record.json\n", len(meta.Errors))
 	}
 	return nil
 }

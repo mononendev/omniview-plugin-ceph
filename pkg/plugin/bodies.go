@@ -263,8 +263,8 @@ func buildHosts(s *cluster.Snapshot) ([]entry, error) {
 	out := make([]entry, 0, len(s.Hosts))
 	for _, h := range s.Hosts {
 		b := hostBody{Host: h, Keys: hostKeys{Host: keyValue(link.KindCephHost, s.FSID, h.Name)}, observedBody: observedBody{Unread: notes}}
-		b.Host.OSDs = nonNil(h.OSDs)
-		b.Host.Parents = nonNil(h.Parents)
+		b.OSDs = nonNil(h.OSDs)
+		b.Parents = nonNil(h.Parents)
 		var total, used uint64
 		complete := len(h.OSDs) > 0
 		for _, id := range h.OSDs {

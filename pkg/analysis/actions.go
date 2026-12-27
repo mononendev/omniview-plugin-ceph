@@ -25,6 +25,8 @@ type Action struct {
 	Muted    bool     `json:"muted"`
 	// Truncated: evidence or subjects were cut to MaxExamples.
 	Truncated bool `json:"truncated"`
+
+	effect int // PGs affected, orders actions of equal rank
 }
 
 func severityOf(s string) string {
@@ -135,6 +137,9 @@ func NextActions(snap *cluster.Snapshot, rep *Report) []Action {
 			ry = 100
 		}
 		if c := cmp.Compare(rx, ry); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(y.effect, x.effect); c != 0 {
 			return c
 		}
 		return strings.Compare(x.ID, y.ID)
@@ -384,53 +389,206 @@ func analysisActions(snap *cluster.Snapshot, rep *Report) []Action {
 		}
 		out = append(out, a)
 	}
-	if rep.Survival != nil {
-		for _, p := range rep.Survival.Pools {
-			for _, pr := range p.Protections {
-				if pr.Kind != "crush" || pr.Name != "host" || pr.Verdict != DataLost || p.Size < 2 {
-					continue
-				}
-				a := Action{ID: "POOL_HOST_SINGLE_POINT:" + p.Name, Severity: "warning",
-					Title:    fmt.Sprintf("Pool %s loses data if host %s fails", p.Name, pr.WorstGroup),
-					Reason:   fmt.Sprintf("%d of %d placement groups keep all copies on one host", pr.PGsLoseData, pr.PGs),
-					Evidence: []string{}, Subjects: []string{"pool:" + p.Name, "host:" + pr.WorstGroup}, Commands: []string{}}
-				b := actionBuilder{&a}
-				if p.RuleDomain != "" && p.RuleDomain != "host" {
-					b.evidence(fmt.Sprintf("rule %s spreads copies over failure domain %q, not over hosts", p.Rule, p.RuleDomain))
-				}
-				if pr.Groups < p.Size {
-					b.evidence(fmt.Sprintf("the pool's data is on %d hosts, fewer than its size %d", pr.Groups, p.Size))
-				}
-				for _, ex := range pr.Examples {
-					b.evidence("pg " + ex)
-				}
-				a.Commands = append(a.Commands, "ceph osd pool get "+p.Name+" crush_rule", "ceph osd crush rule dump "+p.Rule)
-				if p.Reliability != Verified {
-					a.Reason += " (prediction " + string(p.Reliability) + ")"
-				}
-				out = append(out, a)
+	return append(out, hostLossActions(snap, rep)...)
+}
+
+// lossPool is one pool of a host-loss action.
+type lossPool struct {
+	name        string
+	erasure     bool
+	k, m        *int
+	pgs         int
+	lose        int // PGs that lose data when the host is lost for good
+	whole       bool
+	recovery    *PoolCapacity
+	reliability Reliability
+}
+
+func (p lossPool) line(host string) string {
+	var b strings.Builder
+	b.WriteString("pool " + p.name)
+	switch {
+	case p.lose == 0:
+	case p.erasure && p.m != nil && p.k != nil:
+		fmt.Fprintf(&b, " (erasure coded, k=%d, m=%d): %d of %d placement groups keep more than %d chunks on host %s", *p.k, *p.m, p.lose, p.pgs, *p.m, host)
+	case p.erasure:
+		fmt.Fprintf(&b, " (erasure coded): %d of %d placement groups keep more chunks on host %s than the pool can lose", p.lose, p.pgs, host)
+	default:
+		fmt.Fprintf(&b, ": %d of %d placement groups keep every copy on host %s", p.lose, p.pgs, host)
+	}
+	if r := p.recovery; r != nil {
+		if r.CannotRecover > 0 {
+			fmt.Fprintf(&b, "; after the loss %d placement groups cannot get all copies back", r.CannotRecover)
+		}
+		if len(r.RecoveryBlocked) > 0 {
+			b.WriteString("; recovery would stop at " + joinIDs(r.RecoveryBlocked) + " (backfillfull)")
+		}
+	}
+	if p.reliability != Verified {
+		b.WriteString(" (prediction " + string(p.reliability) + ")")
+	}
+	return b.String()
+}
+
+func domainWords(d string) string {
+	switch d {
+	case "osd":
+		return "OSDs"
+	case "":
+		return "its choose steps"
+	}
+	return d + " buckets"
+}
+
+// hostLossActions groups pools that lose data with one host by cause: the
+// rule, its failure domain and the host. Recovery limits after that host's
+// loss are merged into the same action; pools that only have recovery
+// limits get one action for each host.
+func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
+	pools := map[string]cluster.Pool{}
+	usersOfRule := map[int64]int{}
+	for _, p := range snap.Pools {
+		pools[p.Name] = p
+		usersOfRule[p.CrushRule]++
+	}
+	recovery := map[string]*PoolCapacity{}
+	if rep.Capacity != nil {
+		for i := range rep.Capacity.Pools {
+			c := &rep.Capacity.Pools[i]
+			if c.LostHost != "" && (c.CannotRecover > 0 || len(c.RecoveryBlocked) > 0) {
+				recovery[c.Name] = c
 			}
 		}
 	}
-	if rep.Capacity != nil {
-		for _, p := range rep.Capacity.Pools {
-			if len(p.RecoveryBlocked) == 0 && p.CannotRecover == 0 {
-				continue
+	type group struct {
+		rule, domain, host string
+		ruleID             int64
+		pools              []lossPool
+	}
+	groups := map[string]*group{}
+	var order []string
+	merged := map[string]bool{}
+	if rep.Survival != nil {
+		for _, ps := range rep.Survival.Pools {
+			for _, pr := range ps.Protections {
+				if pr.Kind != "crush" || pr.Name != "host" || pr.Verdict != DataLost || ps.Size < 2 {
+					continue
+				}
+				pool := pools[ps.Name]
+				key := ps.Rule + "\x00" + ps.RuleDomain + "\x00" + pr.WorstGroup
+				g := groups[key]
+				if g == nil {
+					g = &group{rule: ps.Rule, domain: ps.RuleDomain, host: pr.WorstGroup, ruleID: pool.CrushRule}
+					groups[key] = g
+					order = append(order, key)
+				}
+				lp := lossPool{name: ps.Name, erasure: ps.Type == "erasure", k: pool.K, m: pool.M, pgs: pr.PGs, lose: pr.PGsLoseData,
+					whole: pr.Groups == 1, reliability: ps.Reliability}
+				if r := recovery[ps.Name]; r != nil && r.LostHost == pr.WorstGroup {
+					lp.recovery = r
+					merged[ps.Name] = true
+				}
+				g.pools = append(g.pools, lp)
 			}
-			a := Action{ID: "POOL_HOST_LOSS_RECOVERY:" + p.Name, Severity: "info",
-				Title:    fmt.Sprintf("Pool %s cannot fully recover if host %s fails", p.Name, p.LostHost),
-				Reason:   "recovery after the loss would stop or leave placement groups short of copies",
-				Evidence: []string{}, Subjects: []string{"pool:" + p.Name, "host:" + p.LostHost},
-				Commands: []string{"ceph osd df tree"}}
-			b := actionBuilder{&a}
-			if len(p.RecoveryBlocked) > 0 {
-				b.evidence("survivors above backfillfull after recovery: " + joinIDs(p.RecoveryBlocked))
-			}
-			if p.CannotRecover > 0 {
-				b.evidence(fmt.Sprintf("%d PGs would find fewer OSDs than the pool size", p.CannotRecover))
-			}
-			out = append(out, a)
 		}
+	}
+	effect := func(ps []lossPool) int {
+		n := 0
+		for _, p := range ps {
+			n += p.lose
+		}
+		return n
+	}
+	byEffect := func(ps []lossPool) {
+		slices.SortFunc(ps, func(a, b lossPool) int {
+			if c := cmp.Compare(b.lose, a.lose); c != 0 {
+				return c
+			}
+			return strings.Compare(a.name, b.name)
+		})
+	}
+	var out []Action
+	for _, key := range order {
+		g := groups[key]
+		byEffect(g.pools)
+		all := true
+		var names []string
+		for _, p := range g.pools {
+			all = all && p.whole
+			names = append(names, p.name)
+		}
+		var reason strings.Builder
+		rule := g.rule
+		if rule == "" {
+			rule = strconv.FormatInt(g.ruleID, 10)
+		}
+		if g.domain == "host" {
+			fmt.Fprintf(&reason, "Rule %s spreads copies over hosts, but these pools have more copies or chunks than the hosts that hold them can keep apart. ", rule)
+		} else {
+			fmt.Fprintf(&reason, "Rule %s spreads copies over %s, not over hosts. ", rule, domainWords(g.domain))
+		}
+		n, users := len(g.pools), usersOfRule[g.ruleID]
+		switch {
+		case all && n == 1 && users == 1:
+			fmt.Fprintf(&reason, "The only pool that uses it, %s, exists only on host %s. ", names[0], g.host)
+		case all && n == users:
+			fmt.Fprintf(&reason, "All %d pools that use it exist only on host %s. ", n, g.host)
+		case all:
+			fmt.Fprintf(&reason, "%d of the %d pools that use it exist only on host %s. ", n, users, g.host)
+		case n == 1:
+			fmt.Fprintf(&reason, "Pool %s keeps too much of some placement groups on host %s. ", names[0], g.host)
+		default:
+			fmt.Fprintf(&reason, "%d pools keep too much of some placement groups on host %s. ", n, g.host)
+		}
+		fmt.Fprintf(&reason, "If host %s is lost for good (its disks destroyed), those placement groups lose data. "+
+			"A restart or a short outage of the host loses nothing; I/O to them stops until it is back.", g.host)
+		title := fmt.Sprintf("Losing host %s for good loses data of %d pools", g.host, n)
+		if n == 1 {
+			title = fmt.Sprintf("Losing host %s for good loses data of pool %s", g.host, names[0])
+		}
+		a := Action{ID: "HOST_SINGLE_POINT:" + rule + ":" + g.host, Severity: "warning", Title: title, Reason: reason.String(),
+			Evidence: []string{}, Subjects: []string{}, Commands: []string{"ceph osd crush rule dump " + rule, "ceph osd tree"},
+			effect: effect(g.pools)}
+		b := actionBuilder{&a}
+		b.subject("host:" + g.host)
+		for _, p := range g.pools {
+			b.evidence(p.line(g.host))
+			b.subject("pool:" + p.name)
+		}
+		out = append(out, a)
+	}
+
+	// Recovery limits that no single-point action carries, one action per host.
+	byHost := map[string][]lossPool{}
+	var hosts []string
+	for name, r := range recovery {
+		if merged[name] {
+			continue
+		}
+		if _, ok := byHost[r.LostHost]; !ok {
+			hosts = append(hosts, r.LostHost)
+		}
+		byHost[r.LostHost] = append(byHost[r.LostHost], lossPool{name: name, recovery: r, reliability: r.Reliability,
+			lose: r.CannotRecover + len(r.RecoveryBlocked)})
+	}
+	slices.Sort(hosts)
+	for _, h := range hosts {
+		ps := byHost[h]
+		byEffect(ps)
+		title := fmt.Sprintf("%d pools cannot fully recover if host %s fails", len(ps), h)
+		if len(ps) == 1 {
+			title = fmt.Sprintf("Pool %s cannot fully recover if host %s fails", ps[0].name, h)
+		}
+		a := Action{ID: "HOST_LOSS_RECOVERY:" + h, Severity: "info", Title: title,
+			Reason: fmt.Sprintf("After host %s is lost and recovery ends, some placement groups stay short of copies or "+
+				"recovery stops at OSDs above the backfillfull ratio. No data is lost by the loss itself.", h),
+			Evidence: []string{}, Subjects: []string{"host:" + h}, Commands: []string{"ceph osd df tree"}, effect: effect(ps)}
+		b := actionBuilder{&a}
+		for _, p := range ps {
+			b.evidence(p.line(h))
+			b.subject("pool:" + p.name)
+		}
+		out = append(out, a)
 	}
 	return out
 }

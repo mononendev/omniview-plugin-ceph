@@ -116,6 +116,10 @@ func typeName(t reflect.Type) string {
 		return "value"
 	case reflect.TypeFor[flexUint](), reflect.TypeFor[uint64]():
 		return "non-negative integer"
+	case reflect.TypeFor[pyQty]():
+		return "non-negative number"
+	case reflect.TypeFor[pyInt]():
+		return "integer"
 	case reflect.TypeFor[flexBool](), reflect.TypeFor[bool]():
 		return "boolean"
 	}
@@ -290,6 +294,15 @@ func fits(v any, t reflect.Type) bool {
 			return x == "0" || x == "1"
 		}
 		return false
+	case reflect.TypeFor[pyQty](), reflect.TypeFor[pyInt]():
+		n, ok := v.(json.Number)
+		if !ok {
+			return false
+		}
+		if t == reflect.TypeFor[pyQty]() {
+			return new(pyQty).UnmarshalJSON([]byte(n)) == nil
+		}
+		return new(pyInt).UnmarshalJSON([]byte(n)) == nil
 	case reflect.TypeFor[json.RawMessage]():
 		return true
 	}
@@ -439,6 +452,73 @@ func (f *flexBool) UnmarshalJSON(b []byte) error {
 		return typeErr(b, reflect.TypeFor[bool]())
 	}
 	return nil
+}
+
+// Manager modules written in Python compute some integers as floats and
+// print them so (autoscale-status logical_used on Squid 19.2.2). pyQty
+// takes a quantity (bytes, counts): any finite non-negative number, rounded
+// to the nearest integer. pyInt takes an identifier or a PG count: an
+// integer, or a float without a fractional part.
+type (
+	pyQty uint64
+	pyInt int64
+)
+
+// maxExact is the largest float64 that still holds every integer exactly.
+const maxExact = 1 << 53
+
+func (q *pyQty) UnmarshalJSON(b []byte) error {
+	if v, err := strconv.ParseUint(string(b), 10, 64); err == nil {
+		*q = pyQty(v)
+		return nil
+	}
+	f, err := strconv.ParseFloat(string(b), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > math.MaxUint64 {
+		return typeErr(b, reflect.TypeFor[pyQty]())
+	}
+	*q = pyQty(math.Round(f))
+	return nil
+}
+
+func (q *pyInt) UnmarshalJSON(b []byte) error {
+	if v, err := strconv.ParseInt(string(b), 10, 64); err == nil {
+		*q = pyInt(v)
+		return nil
+	}
+	f, err := strconv.ParseFloat(string(b), 64)
+	if err != nil || f != math.Trunc(f) || math.Abs(f) > maxExact {
+		return typeErr(b, reflect.TypeFor[pyInt]())
+	}
+	*q = pyInt(f)
+	return nil
+}
+
+func qtyp(p *pyQty) *uint64 {
+	if p == nil {
+		return nil
+	}
+	v := uint64(*p)
+	return &v
+}
+
+func intp(p *pyInt) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := int64(*p)
+	return &v
+}
+
+// pgCount converts a PG count of a Python module.
+func pgCount(p *pyInt, path string) (*uint32, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if *p < 0 || *p > maxPGNum {
+		return nil, perr(path, "PG count out of range")
+	}
+	v := uint32(*p)
+	return &v, nil
 }
 
 func u64p(p *flexUint) *uint64 {

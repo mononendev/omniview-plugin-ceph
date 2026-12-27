@@ -234,3 +234,32 @@ func TestIsSecretOption(t *testing.T) {
 		}
 	}
 }
+
+// TestPythonModuleNumbers: manager modules written in Python print computed
+// integers as floats (seen on Squid 19.2.2: autoscale-status logical_used).
+// Quantities accept any non-negative float; ids and PG counts accept
+// integral floats only.
+func TestPythonModuleNumbers(t *testing.T) {
+	rows, err := cephcmd.AutoscaleStatus().Decode([]byte(`[{"pool_id":2.0,"pool_name":"rbd","crush_root_id":-1.0,"pg_autoscale_mode":"on",
+		"pg_num_target":32.0,"pg_num_ideal":64,"pg_num_final":32.0,"logical_used":1234567.5,"raw_used":3703702.5,
+		"target_bytes":0.0,"subtree_capacity":1.2e13,"raw_used_rate":3.0,"capacity_ratio":0.001,"would_adjust":false,"bulk":false}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rows[0]
+	if r.PoolID != 2 || *r.CrushRootID != -1 || *r.PGNumTarget != 32 || *r.LogicalUsed != 1234568 || *r.SubtreeCapacity != 12000000000000 {
+		t.Fatalf("%+v", r)
+	}
+	for _, bad := range []string{`[{"pool_id":2.5,"pool_name":"x"}]`, `[{"pool_id":2,"pool_name":"x","pg_num_target":31.5}]`,
+		`[{"pool_id":2,"pool_name":"x","logical_used":-1.0}]`, `[{"pool_id":2,"pool_name":"x","logical_used":1e400}]`} {
+		if _, err := cephcmd.AutoscaleStatus().Decode([]byte(bad)); !errors.Is(err, cephcmd.ErrMalformed) {
+			t.Errorf("accepted %s: %v", bad, err)
+		}
+	}
+	// The recorded fixtures carry such floats.
+	for _, rel := range releases {
+		if !strings.Contains(string(fixture(t, rel, "osd_pool_autoscale-status.json")), `"logical_used":`) {
+			t.Fatal("fixture lacks logical_used")
+		}
+	}
+}
