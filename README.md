@@ -35,14 +35,16 @@ Absent, denied, stale and zero are different things everywhere: a part that the 
 
 ## Load on the cluster
 
-Besides `status`, a part is read at most once every 30 seconds, longer after a slow or large read (up to 10 minutes). A failed read waits 30 seconds, then twice as long each time, up to 5 minutes; a denied or unsupported one waits 5 minutes. The reads are spread by up to 20 % so that connections do not read in step. In the worst case, a cluster whose maps change every few seconds:
+Besides `status`, a part is read at most once every 30 seconds, longer after a slow or large read (up to 10 minutes). When `status` reports a change of the OSD map, the PG states or the health, those parts are read again after 10 seconds instead, longer after a slow or large read, so that an OSD that just failed shows within seconds. A failed read waits 30 seconds, then twice as long each time, up to 5 minutes; a denied or unsupported one waits 5 minutes. The reads are spread by up to 20 % so that connections do not read in step. The monitor parts are read before the manager parts; after a manager command times out, the other manager parts wait for the next pass, which starts with the ones tried longest ago. Answers that carry no fsid are kept only after `status`, read after them, still reports the cluster's fsid. In the worst case, a cluster whose maps change every few seconds:
 
 | Reads | Commands per minute |
 | --- | --- |
 | `status` | 6 |
-| 16 other parts, at most 2 reads each | 32 |
-| OSD map: up to 3 attempts of 3 commands while it changes | 18 |
-| **Worst case** (`cluster.WorstCaseCommandsPerMinute`) | **56** |
+| `status` after a pass, to confirm the fsid (at most 2 per pass) | 12 |
+| OSD map on change: `osd dump`, `osd crush dump`, `osd dump`, `osd tree` every 10 s | 24 |
+| PGs and health on change, every 10 s | 12 |
+| 14 other parts, at most 2 reads each | 28 |
+| **Worst case** (`cluster.WorstCaseCommandsPerMinute`) | **82** |
 
 `osd ok-to-stop`, `osd safe-to-destroy` and `pg ls` run only when a page or an action asks for them. At most one large read runs at a time for each connection. Object names and configuration values are off until a connection opts in.
 
@@ -55,7 +57,7 @@ Besides `status`, a part is read at most once every 30 seconds, longer after a s
 
 A change of a setting loads the connections again; a listed file that does not exist is skipped.
 
-**Proxmox VE file.** Only `id`, `name`, the host of `url` and an optional `ssh` section are read. A cluster gets the connection id the Proxmox VE plugin gives it, so Omniview shows one cluster. The API token of that file is never read into a value of this plugin and never used. The host of the url is the host to reach, and `ceph` runs there as it is.
+**Proxmox VE file.** Only `id`, `name`, the host of `url` and an optional `ssh` section are read. A cluster gets the connection id the Proxmox VE plugin gives it, so Omniview shows one cluster. The API token of that file is never read into a value of this plugin and never used. The host of the url is the host to reach, and `ceph` runs there as it is. When both files list the same cluster, the connection that starts second finds the fsid already connected and does not start (`CONFLICT`, naming the other connection): one cluster is not read twice.
 
 **Own file.** Every field that is not listed is an error.
 
@@ -104,7 +106,7 @@ Every type states the fsid as its environment (`ceph.fsid.v1`, strong and exclus
 
 A key is written only when the SDK's kind accepts the value: a host bucket named by a fully qualified name has no `ceph.host`. Relationships: OSD is a member of its host, a pool uses its CRUSH rule, a bucket is a member of its parent, a PG is a member of its pool, a metadata server is a member of its file system, a file system uses its pools.
 
-**Absent, denied, stale and zero.** A member that the cluster did not report is absent, never zero. A kind whose part has no data has no list: the read says `FORBIDDEN` with the command that was refused, `UNSUPPORTED` for a command the release or an unloaded module lacks, or `UNAVAILABLE` for a part that was not read yet. A part that failed after it had data keeps that data, and the `unread` member of each record names the parts that are not fresh, with the time of their data. The cluster record also holds the time of the snapshot, the state of every part with its cause (`connection_lost`, `no_quorum`, `wrong_cluster`, `no_active_manager`, `denied`, `unsupported`, `not_found`, `timeout`, `too_large`, `malformed`, `inconsistent`, `failed`), the connection (`ok`, `lost`, `no_quorum` or `mismatch`, since when) and the manager (`ok`, `none` or `unknown`). The placement group list holds at most the first problem PGs; when it is cut, its count is the real total and its coverage is partial.
+**Absent, denied, stale and zero.** A member that the cluster did not report is absent, never zero. A kind whose part has no data has no list: the read says `FORBIDDEN` with the command that was refused, `UNSUPPORTED` for a command the release or an unloaded module lacks, or `UNAVAILABLE` for a part that was not read yet. A part that failed after it had data keeps that data, and the `unread` member of each record names the parts that are not fresh, with the time of their data. A part is `ok` only when it was read after the last interruption of the connection or the manager and at the version that the newest `status` reports; otherwise it is `stale` with the cause `interrupted` or `changed`. The cluster record also holds `data_as_of` (the snapshot time to the minute, so that the record of a quiet cluster does not change with every read), the state of every part with its cause (`connection_lost`, `no_quorum`, `wrong_cluster`, `no_active_manager`, `changed`, `interrupted`, `denied`, `unsupported`, `not_found`, `timeout`, `too_large`, `malformed`, `inconsistent`, `failed`) and, for a part that is not ok, the time of its data, the connection (`ok`, `lost`, `no_quorum` or `mismatch`, since when) and the manager (`ok`, `none` or `unknown`). The placement group list holds at most the first problem PGs; when it is cut, its count is the real total and its coverage is partial.
 
 ## Metrics
 
@@ -121,7 +123,7 @@ Connection actions that a window and an agent both run. They change nothing, and
 | `ceph_explain_osd` | `explain-osd` | `osd` (required): why it is down, out, slow or full, CRUSH path, devices, pools, problem PGs, and its stored configuration (values only with `sensitive: true`) |
 | `ceph_simulate_loss` | `simulate-loss` | `mode` (required): `outage` or `permanent`; `osds`, `buckets` or `groups` (sets of OSDs that fail together, such as a shelf): the effect on each pool, and for `permanent` what recovery moves and fills, and whether Ceph marks the lost OSDs out by itself (not with `noout`, when a whole subtree of `mon_osd_down_out_subtree_limit` or larger is down, or below `mon_osd_min_in_ratio`). A pool the engine cannot compute is `uncertain`, never safe. One simulation runs at a time for each connection |
 | `ceph_locate_pg` | `locate-pg` | `pg` (required): the OSDs of a placement group and how CRUSH chose them |
-| `ceph_pool_placement` | `pool-placement` | `pool` (required), `after`: how many placement groups of the pool each OSD holds, 2,000 OSDs per answer; `next_after` starts the next page |
+| `ceph_pool_placement` | `pool-placement` | `pool` (required), `after`, `epoch`: how many placement groups of the pool each OSD holds, 2,000 OSDs per answer; `next_after` starts the next page, and `epoch` of the previous page makes the answer say `epoch_changed` when the pages do not fit together |
 | `ceph_locate_object` | `locate-object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged. A pool that the placement engine cannot compute is `UNSUPPORTED` with the reason |
 
 ## Development

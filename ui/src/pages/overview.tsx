@@ -2,11 +2,11 @@ import { Button, CellView, DataTable, EmptyState, ListRows, Meter, Notice, PageH
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { NO_VALUE, PART_LABEL, PART_ROLE, counted, formatBytes, formatCount, formatPercent, partName, partWords, rateWords, timeWords, unreadParts, type AnswerData, type ClusterBody, type NextActions, type PartBody, type Ratios } from '../ceph';
+import { NO_VALUE, counted, formatBytes, formatCount, formatPercent, isUpdating, partLabel, partName, partRole, partWords, rateWords, timeWords, unreadParts, type AnswerData, type ClusterBody, type NextActions, type PartBody, type Ratios } from '../ceph';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { ACTIONS, OVERVIEW_PAGE } from '../ids';
-import { ageOf, partOf, pendingParts, PLACEMENT_PARTS, type Trouble } from '../model/freshness';
+import { ageOf, isSettled, partOf, pendingParts, PLACEMENT_PARTS, type Trouble } from '../model/freshness';
 import { ActionList } from '../parts/ActionList';
 import { Aged, Banner } from '../parts/Banner';
 import styles from '../parts/parts.module.css';
@@ -158,23 +158,25 @@ export const eventWords = (message: string): string => message.replace(/\s*\[[=.
 
 const partColumns: ReadonlyArray<DataTableColumn<PartBody>> = [
   { id: 'part', header: 'Part', fit: 'id', cell: (part) => partName(part.part), sortKey: (part) => partName(part.part) },
-  { id: 'state', header: 'State', fit: 'fixed', width: 120, cell: (part) => <CellView cell={{ kind: 'status', label: PART_LABEL[part.state], role: PART_ROLE[part.state] }} />, sortKey: (part) => PART_LABEL[part.state] },
-  { id: 'age', header: 'Data from', fit: 'fixed', width: 96, cell: (part) => (part.data_at === undefined ? <CellView cell={{ kind: 'none', reason: 'There is no data' }} /> : <CellView cell={{ kind: 'age', at: Date.parse(part.data_at) }} />) },
+  { id: 'state', header: 'State', fit: 'fixed', width: 120, cell: (part) => <CellView cell={{ kind: 'status', label: partLabel(part), role: partRole(part) }} />, sortKey: (part) => partLabel(part) },
+  { id: 'age', header: 'Data from', fit: 'fixed', width: 96, cell: (part) => (part.state === 'ok' || (isUpdating(part) && part.data_at === undefined) ? 'Current' : part.data_at === undefined ? <CellView cell={{ kind: 'none', reason: 'There is no data' }} /> : <CellView cell={{ kind: 'age', at: Date.parse(part.data_at) }} />) },
   { id: 'why', header: 'What it means', fit: 'flex', cell: (part) => (part.state === 'ok' ? <CellView cell={{ kind: 'none', reason: 'Nothing to say' }} /> : <CellView cell={{ kind: 'text', text: partWords(part), tip: partWords(part) }} />) },
 ];
 
 /** How many of the parts are fresh, with those that are still on their way apart from the others. */
 export function partsLine(cluster: ClusterBody): string {
   const waiting = pendingParts(cluster).length;
-  const others = unreadParts(cluster).length - waiting;
+  const renewed = cluster.parts.filter(isUpdating).length;
+  const others = unreadParts(cluster).length - waiting - renewed;
   const all = cluster.parts.length;
-  if (waiting + others === 0) return `All ${all} parts are fresh`;
-  const line = [...(waiting === 0 ? [] : [`${waiting} of ${all} parts are not read yet`]), ...(others === 0 ? [] : [waiting === 0 ? `${others} of ${all} parts are not fresh` : `${others} are not fresh`])];
+  const verb = (count: number): string => (count === 1 ? 'is' : 'are');
+  if (waiting + others === 0) return renewed === 0 ? `All ${all} parts are fresh` : `${renewed} of ${all} parts ${verb(renewed)} being updated, the others are fresh`;
+  const line = [...(waiting === 0 ? [] : [`${waiting} of ${all} parts ${verb(waiting)} not read yet`]), ...(others === 0 ? [] : [`${others}${waiting === 0 ? ` of ${all} parts` : ''} ${verb(others)} not fresh`])];
   return line.join(', ');
 }
 
 function Parts({ cluster }: { readonly cluster: ClusterBody }) {
-  const unread = unreadParts(cluster);
+  const unread = unreadParts(cluster).filter((part) => !isUpdating(part));
   const [all, setAll] = useState(false);
   const rows = all ? cluster.parts : unread;
   return (
@@ -193,8 +195,9 @@ export function noActions(cluster: ClusterBody, trouble: Trouble | undefined, da
   if (trouble !== undefined || data?.connection.state !== undefined && data.connection.state !== 'ok') return { label: `Nothing needed an action when the data was read${timeWords(data?.oldest_at) === undefined ? '' : `, at ${timeWords(data?.oldest_at)} or later`}. What is needed now is not known`, role: 'info' };
   const waiting = pendingParts(cluster).length;
   if (waiting > 0) return { label: `Nothing so far: ${counted(waiting, 'part')} of the cluster ${waiting === 1 ? 'is' : 'are'} not read yet`, role: 'info' };
-  const missing = unreadParts(cluster).filter((part) => part.state !== 'unsupported');
+  const missing = unreadParts(cluster).filter((part) => part.state !== 'unsupported' && !isUpdating(part));
   if (missing.length > 0) return { label: `Nothing in what was read needs an action. Not in it: ${missing.map((part) => partName(part.part)).join(', ')}`, role: 'info' };
+  if (data?.stale === true || cluster.parts.some(isUpdating)) return { label: 'Nothing in what was read needs an action. Newer data is on its way', role: 'info' };
   return { label: 'Nothing needs an action', role: 'healthy' };
 }
 
@@ -210,7 +213,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
 
   let body;
   if (read.failure !== undefined) {
-    body = trouble === undefined ? <EmptyState icon="octagon-x" title="The cluster could not be read" hint={read.failure} action={{ label: 'Retry', onSelect: read.retry }} /> : <Stack gap={12}><Banner trouble={trouble} /><EmptyState icon="octagon-x" title="Nothing is shown" action={{ label: 'Retry', onSelect: read.retry }} /></Stack>;
+    body = trouble === undefined ? <EmptyState icon="octagon-x" title={connection.status === 'failed' ? 'This connection is not open' : 'The cluster could not be read'} hint={read.failure} action={{ label: 'Retry', onSelect: read.retry }} /> : <Stack gap={12}><Banner trouble={trouble} /><EmptyState icon="octagon-x" title="Nothing is shown" action={{ label: 'Retry', onSelect: read.retry }} /></Stack>;
   } else if (cluster === undefined) {
     body = <EmptyState icon="loader" title="Reading the cluster" />;
   } else {
@@ -223,11 +226,11 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
         <SectionCard
           title="Next actions"
           count={next.data === undefined ? undefined : urgent.length}
-          meta="Commands are text to copy; nothing here changes the cluster"
+          meta={ageOf(next.data?.data, cluster, PLACEMENT_PARTS)?.kind === 'updating' ? 'Updating: newer data is on its way' : 'Commands are text to copy; nothing here changes the cluster'}
           actions={hidden > 0 || every ? <Button size="row" variant="ghost" onClick={() => setEvery((now) => !now)} aria-expanded={every}>{every ? 'Show fewer' : `Show ${hidden} more`}</Button> : undefined}
         >
           <Answered answer={next} cluster={cluster} aged={false} what="Next actions">
-            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{ageOf(data.data, cluster, PLACEMENT_PARTS) === undefined ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} /></>)}
+            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{isSettled(ageOf(data.data, cluster, PLACEMENT_PARTS)) ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} /></>)}
           </Answered>
         </SectionCard>
         <SectionGrid

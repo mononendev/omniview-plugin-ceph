@@ -1,7 +1,7 @@
 import type { Cell, RatioCell, StatusRole } from '@omniviewdev/kit';
 import type { DetailKvRow, DetailKvSection, DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
 
-import { absentWord, absentWords, formatBytes, formatPercent, isStale, partName, PART_LABEL, PART_ROLE, type Unread } from '../ceph';
+import { absentWord, absentWords, formatBytes, formatPercent, isStale, isUpdating, partLabel, partName, partRole, type Unread } from '../ceph';
 
 export const text = (value: string | number | undefined, reason?: string): Cell => (value === undefined || value === '' ? { kind: 'none', ...(reason === undefined ? {} : { reason }) } : { kind: 'text', text: String(value) });
 export const mono = (value: string | undefined, reason?: string): Cell => (value === undefined || value === '' ? { kind: 'none', ...(reason === undefined ? {} : { reason }) } : { kind: 'text', text: value, mono: true });
@@ -32,14 +32,14 @@ export function pairs(id: string, title: string, rows: ReadonlyArray<readonly [l
 
 /** The parts of the record that are not fresh, each with its state: a page says it before it shows old or missing values. */
 export function freshnessSection(body: Body): readonly DetailSection[] {
-  const unread = body.unread ?? [];
+  const unread = (body.unread ?? []).filter((note) => !isUpdating(note));
   if (unread.length === 0) return [];
   return [
     {
       kind: 'list', id: 'unread', title: 'Not fresh', priority: 1, count: unread.length, placement: 'main',
       rows: unread.map((note) => ({
         id: note.part,
-        lead: { kind: 'status', label: PART_LABEL[note.state], role: PART_ROLE[note.state] },
+        lead: { kind: 'status', label: partLabel(note), role: partRole(note) },
         title: { kind: 'text', text: partName(note.part) },
         detail: note.data_at === undefined ? 'There is no data from it.' : `The data is from ${new Date(note.data_at).toLocaleString()}.`,
       })),

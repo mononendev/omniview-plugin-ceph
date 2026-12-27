@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 
 import { formatCount, type AnswerData, type ClusterBody, type PlacementCheck } from '../ceph';
 import type { Answer } from '../data/useAnswer';
-import { ageOf, isWaiting, MISMATCH, partOf, PLACEMENT_PARTS } from '../model/freshness';
+import { ageOf, isSettled, isWaiting, MISMATCH, partOf, PLACEMENT_PARTS } from '../model/freshness';
 import { doubtWords } from '../model/protection';
 import { Aged } from './Banner';
 
@@ -14,11 +14,11 @@ export function answerWords(answer: Pick<Answer<unknown>, 'code' | 'message'>, n
       return notFound;
     case 'FORBIDDEN':
     case 'UNAUTHORIZED':
-      return 'Access to this answer is denied.';
+      return 'Access to what this is computed from is denied.';
     case 'UNAVAILABLE':
       return 'The OSD map and the CRUSH map of this cluster are not loaded, so it cannot be computed.';
     case 'UNSUPPORTED':
-      return 'The placement engine does not compute this pool.';
+      return 'It cannot be computed for this pool, or this cluster does not offer what it needs.';
     case 'CONFLICT':
       return MISMATCH.text;
     case 'RESOURCE_LIMIT':
@@ -28,7 +28,7 @@ export function answerWords(answer: Pick<Answer<unknown>, 'code' | 'message'>, n
   }
 }
 
-/** The answer of an action, or what stands in its place while there is none. An answer that is no longer renewed, or that is computed from old data, stays, under a line that says so. A caller that says the age itself sets `aged` to false. */
+/** The answer of an action, or what stands in its place while there is none. An answer that is no longer renewed, or that is computed from old data, stays, under a line that says so. An answer that is only being renewed has no line here: it would push the content down with every change of the OSD map. A caller that says the age itself sets `aged` to false. */
 export function Answered<T extends { readonly data?: AnswerData }>({ answer, what, cluster, notFound, aged = true, children }: { readonly answer: Answer<T>; readonly what: string; readonly cluster: ClusterBody | undefined; readonly aged?: boolean; readonly notFound?: string; readonly children: (data: T) => ReactNode }) {
   if (answer.data === undefined) {
     if (answer.code === 'UNAVAILABLE' && isWaiting(partOf(cluster, 'osdmap'))) return <EmptyState compact icon="loader" title="The cluster is still being read" />;
@@ -38,7 +38,7 @@ export function Answered<T extends { readonly data?: AnswerData }>({ answer, wha
   return (
     <>
       {answer.state === 'failed' ? <Notice tone="warning">{`This is the last answer. ${answerWords(answer, 'It could not be renewed.')}`}</Notice> : null}
-      {aged ? <Aged data={answer.data.data} cluster={cluster} /> : null}
+      {aged && !isSettled(ageOf(answer.data.data, cluster, PLACEMENT_PARTS)) ? <Aged data={answer.data.data} cluster={cluster} /> : null}
       {children(answer.data)}
     </>
   );
@@ -46,8 +46,9 @@ export function Answered<T extends { readonly data?: AnswerData }>({ answer, wha
 
 /** How far the computed placement can be trusted, on which every prediction rests: a quiet line when the cluster confirms it, a warning when it does not. */
 export function Trust({ check, data, cluster }: { readonly check: PlacementCheck; readonly data: AnswerData | undefined; readonly cluster: ClusterBody | undefined }) {
-  // Old data is why nothing confirms it: that is said once.
-  if (ageOf(data, cluster, PLACEMENT_PARTS)?.kind === 'old') return <Aged data={data} cluster={cluster} />;
+  // The age of the data is why nothing confirms it: that is said once, and without alarm while the data is only being renewed.
+  const age = ageOf(data, cluster, PLACEMENT_PARTS)?.kind;
+  if (age === 'old' || age === 'updating') return <Aged data={data} cluster={cluster} />;
   const words = doubtWords(check.reliability, check.reason);
   return words === undefined ? (
     <Status role="healthy">{`Placement verified for all ${formatCount(check.compared)} placement groups`}</Status>

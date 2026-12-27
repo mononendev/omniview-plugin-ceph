@@ -75,6 +75,12 @@ const (
 	CauseMalformed      = "malformed"
 	CauseInconsistent   = "inconsistent"
 	CauseFailed         = "failed"
+	// CauseChanged: status reports a newer version of the part (an OSD map
+	// epoch, a health or PG state fingerprint, ...) than the one read.
+	CauseChanged = "changed"
+	// CauseInterrupted: the part was read before the connection or the
+	// manager was interrupted, and not since.
+	CauseInterrupted = "interrupted"
 )
 
 // Status is the state of one part.
@@ -598,6 +604,10 @@ func CauseWords(cause string) string {
 		return "the cluster has no such object"
 	case CauseFailed:
 		return "the command failed"
+	case CauseChanged:
+		return "the cluster reports a newer version, which is being read"
+	case CauseInterrupted:
+		return "it was read before the connection or the manager was interrupted, and is being read again"
 	}
 	return ""
 }

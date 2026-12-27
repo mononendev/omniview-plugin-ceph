@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,16 +15,23 @@ import (
 
 // Limits of the refresh load. The status lane reads `status` once per
 // Interval. Every other part is read at most once per minGap (longer after a
-// slow or big read, up to maxGap); a failed read waits minGap, then twice as
-// long each time, up to maxBackoff; a denied or unsupported one waits the
-// slow interval. The OSD map part runs at most 3 attempts of 3 commands plus
-// the tree. So with the default Interval of 10 s, in any minute:
+// slow or big read, up to maxGap). When status reports a change of the OSD
+// map, the PG states or the health, those parts are read again after
+// changeFloor instead (longer after a slow or big read: the long gap stays
+// for expensive reads); an OSD map read that needed a second attempt keeps
+// the full gap. A failed read waits minGap, then twice as long each time, up
+// to maxBackoff; a denied or unsupported one waits the slow interval. A pass
+// that read parts whose answers carry no fsid reads `status` once more for
+// the monitor parts and once for the manager parts, before their data is
+// kept. So with the default Interval of 10 s, in any minute:
 //
-//	status                                       6
-//	16 other parts, at most 2 reads each        32
-//	OSD map, up to 9 more commands per read     18
-//	                                            --
-//	WorstCaseCommandsPerMinute                  56
+//	status                                                6
+//	status after a pass, at most 2 per pass              12
+//	OSD map on change: 6 reads of osd dump, crush, tree  24
+//	PGs and health on change: 6 reads each               12
+//	14 other parts, at most 2 reads each                 28
+//	                                                     --
+//	WorstCaseCommandsPerMinute                           82
 //
 // On-demand queries (ok-to-stop, safe-to-destroy, pg ls) come on top.
 const (
@@ -33,9 +41,27 @@ const (
 	// gapPerDuration and gapPerMiB lengthen the gap after a slow or big read.
 	gapPerDuration = 20
 	gapPerMiB      = 15 * time.Second
+	// changeFloor, changePerDuration and changePerMiB make the gap of a
+	// part that status reports as changed.
+	changeFloor       = 10 * time.Second
+	changePerDuration = 5
+	changePerMiB      = 5 * time.Second
 
-	WorstCaseCommandsPerMinute = 6 + 16*2 + 2*(maxMapAttempts*3+1-1)
+	WorstCaseCommandsPerMinute = 6 + 2*6 + 6*4 + 2*6 + 14*2
 )
+
+// fastOnChange are the parts read after changeFloor when status reports a
+// change: what shows an OSD that just failed.
+func fastOnChange(p Part) bool {
+	return p == PartOSDMap || p == PartPGs || p == PartHealth
+}
+
+// changeGap is the time before a part of fastOnChange that was read is read
+// again when status reports a change.
+func changeGap(d time.Duration, bytes int) time.Duration {
+	g := max(changeFloor, changePerDuration*d, time.Duration(float64(changePerMiB)*float64(bytes)/(1<<20)))
+	return min(g, maxGap)
+}
 
 // partState is the bookkeeping of one part.
 type partState struct {
@@ -48,6 +74,9 @@ type partState struct {
 	// suspect: the data may be out of date because the connection or the
 	// manager was gone; read again as soon as the part may.
 	suspect bool
+	// changeAt is when a part of fastOnChange may be read again because
+	// status reports a change; zero for the others.
+	changeAt time.Time
 }
 
 // state is the last good data of every part. It is guarded by Cluster.mu.
@@ -179,6 +208,9 @@ func (c *Cluster) ok(p Part, now time.Time, took time.Duration, bytes int) {
 	if p != PartStatus {
 		ps.notBefore = now.Add(c.jitter(readGap(took, bytes)))
 	}
+	if fastOnChange(p) {
+		ps.changeAt = now.Add(c.jitter(changeGap(took, bytes)))
+	}
 }
 
 // fail records a failed read of p. c.mu must be held.
@@ -238,7 +270,8 @@ func (c *Cluster) suspectAll(managerOnly bool) {
 // due decides whether to read a part now. c.mu must be held.
 func (c *Cluster) due(p Part, now time.Time, changed bool, every time.Duration) bool {
 	ps := c.st.parts[p]
-	if now.Before(ps.notBefore) {
+	fast := changed && ps.failures == 0 && !ps.changeAt.IsZero() && !now.Before(ps.changeAt)
+	if now.Before(ps.notBefore) && !fast {
 		return false
 	}
 	if ps.State != StateOK || ps.suspect {
@@ -355,9 +388,27 @@ func (c *Cluster) readParts(ctx context.Context) error {
 	defer c.partsLane.Unlock()
 	ctx, cancel := c.bind(ctx)
 	defer cancel()
-	for _, p := range Parts() {
-		if p == PartStatus {
-			continue
+	defer func() {
+		c.mu.Lock()
+		c.staged = nil
+		c.mu.Unlock()
+	}()
+	// mgrTimedOut: a manager command of this pass timed out; the other
+	// manager parts wait for the next pass.
+	mgrTimedOut := false
+	order := slices.Clone(partOrder)
+	c.mu.Lock()
+	// The manager parts tried longest ago go first, so that one that times out does not hold the others back.
+	first := slices.IndexFunc(order, managerPart)
+	slices.SortStableFunc(order[first:], func(a, b Part) int {
+		return c.st.parts[a].lastAttempt.Compare(c.st.parts[b].lastAttempt)
+	})
+	c.mu.Unlock()
+	for i, p := range order {
+		if i == first {
+			if err := c.commit(ctx); err != nil {
+				return err
+			}
 		}
 		c.mu.Lock()
 		if c.st.wrong != nil {
@@ -370,13 +421,14 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		}
 		now := c.now()
 		s, ok := c.stepOf(p)
-		if ok && managerPart(p) && !c.st.manager() {
+		if ok && managerPart(p) && (!c.st.manager() || mgrTimedOut) {
 			ok = false
 		}
 		if ok && !c.due(p, now, s.changed, s.every) {
 			ok = false
 		}
 		rel := c.st.release()
+		failures := c.st.parts[p].failures
 		c.mu.Unlock()
 		if !ok {
 			continue
@@ -390,12 +442,50 @@ func (c *Cluster) readParts(ctx context.Context) error {
 			}
 			return err
 		}
+		if managerPart(p) {
+			c.mu.Lock()
+			ps := c.st.parts[p]
+			mgrTimedOut = mgrTimedOut || (ps.failures > failures && ps.Cause == CauseTimeout)
+			c.mu.Unlock()
+		}
+	}
+	if err := c.commit(ctx); err != nil {
+		return err
 	}
 	return c.confirmPlacement(ctx)
 }
 
-// readOne runs one command of a part and records the result: set stores the
-// value (c.mu held). It returns errStop when the pass must end.
+// commit keeps the staged reads of the pass when `status`, read after them,
+// still reports this cluster; otherwise they are dropped and nothing of
+// them is published.
+func (c *Cluster) commit(ctx context.Context) error {
+	c.mu.Lock()
+	n := len(c.staged)
+	c.mu.Unlock()
+	if n == 0 {
+		return nil
+	}
+	err := c.readStatus(ctx)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	staged := c.staged
+	c.staged = nil
+	if err != nil {
+		return err
+	}
+	if c.st.conn.State != ConnOK || c.st.parts[PartStatus].State != StateOK {
+		return nil
+	}
+	for _, keep := range staged {
+		keep()
+	}
+	c.publish(c.now())
+	return nil
+}
+
+// readOne runs one command of a part. A failure is recorded at once; a good
+// answer is staged: set stores the value (c.mu held) when commit keeps it.
+// It returns errStop when the pass must end.
 func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part, cmd cephcmd.Command[T], set func(T)) error {
 	start := time.Now()
 	v, raw, err := cephcmd.Run(ctx, c.r, rel, cmd)
@@ -406,9 +496,10 @@ func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part
 	if err != nil {
 		return c.failed(p, now, err)
 	}
-	set(v)
-	c.ok(p, now, took, len(raw))
-	c.publish(now)
+	c.staged = append(c.staged, func() {
+		set(v)
+		c.ok(p, now, took, len(raw))
+	})
 	return nil
 }
 
@@ -433,26 +524,67 @@ func (c *Cluster) failed(p Part, now time.Time, err error) error {
 	return nil
 }
 
+// versions are what status reports of the versions of the parts.
+type versions struct {
+	epoch                           uint32
+	health, pgStates, progress, mgr string
+	monEpoch, fsEpoch               uint64
+}
+
+// reported returns the versions of the newest status (zero without one).
+func (s *state) reported() (v versions) {
+	if s.status == nil {
+		return v
+	}
+	r := s.status
+	v.epoch = r.OSDMap.Epoch
+	v.health = healthFingerprint(r.Health)
+	v.pgStates = pgStatesFingerprint(r.PGMap.PGsByState)
+	v.progress = progressFingerprint(r.ProgressEvents)
+	v.mgr = mgrFingerprint(r.MgrMap)
+	v.monEpoch = r.MonMap.Epoch
+	if r.FSMap != nil {
+		v.fsEpoch = r.FSMap.Epoch
+	}
+	return v
+}
+
+// changed says that status reports a newer version of part p than the one
+// read: its data is known to be out of date. Parts that status gives no
+// version of never change by this test.
+func (s *state) changed(p Part) bool {
+	if s.status == nil || s.parts[PartStatus].State != StateOK || !s.parts[p].HasData() {
+		return false
+	}
+	v := s.reported()
+	switch p {
+	case PartOSDMap:
+		return s.osd == nil || s.osd.Epoch != v.epoch
+	case PartHealth:
+		return s.healthFP != v.health
+	case PartPGs:
+		return s.pgsEpoch != v.epoch || s.pgStatesFP != v.pgStates
+	case PartUsage:
+		return s.usageEpoch != v.epoch
+	case PartPoolUsage:
+		return s.dfEpoch != v.epoch
+	case PartProgress:
+		return s.progressFP != v.progress
+	case PartMons:
+		return s.monEpoch != v.monEpoch
+	case PartMgrs:
+		return s.mgrFP != v.mgr
+	case PartFS:
+		return s.fsEpoch != v.fsEpoch
+	}
+	return false
+}
+
 // stepOf returns how to read a part. c.mu must be held.
 func (c *Cluster) stepOf(p Part) (step, bool) {
 	st, opts := c.st, c.opts
-	var epoch uint32
-	var healthFP, pgFP, progFP, mgrFP string
-	var monEpoch, fsEpoch uint64
-	fresh := st.status != nil && st.parts[PartStatus].State == StateOK
-	if st.status != nil {
-		s := st.status
-		epoch = s.OSDMap.Epoch
-		healthFP = healthFingerprint(s.Health)
-		pgFP = pgStatesFingerprint(s.PGMap.PGsByState)
-		progFP = progressFingerprint(s.ProgressEvents)
-		mgrFP = mgrFingerprint(s.MgrMap)
-		monEpoch = s.MonMap.Epoch
-		if s.FSMap != nil {
-			fsEpoch = s.FSMap.Epoch
-		}
-	}
-	epochChanged := fresh && (st.osd == nil || st.osd.Epoch != epoch)
+	v := st.reported()
+	epoch, healthFP, pgFP, progFP, mgrFP, monEpoch, fsEpoch := v.epoch, v.health, v.pgStates, v.progress, v.mgr, v.monEpoch, v.fsEpoch
 	simple := func(every time.Duration, changed bool, read func(context.Context, cephcmd.Release) error) (step, bool) {
 		return step{part: p, every: every, changed: changed, read: read}, true
 	}
@@ -462,23 +594,23 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 			return readOne(c, ctx, rel, p, cephcmd.Versions(), func(v *cephcmd.VersionsReport) { st.versions = v })
 		})
 	case PartHealth:
-		return simple(opts.SlowInterval, fresh && healthFP != st.healthFP, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.HealthDetail(), func(v *cephcmd.HealthDetailReport) { st.health, st.healthFP = v, healthFP })
 		})
 	case PartOSDMap:
-		return simple(opts.SlowInterval, epochChanged, c.readOSDMap)
+		return simple(opts.SlowInterval, st.changed(p), c.readOSDMap)
 	case PartPGs:
-		return simple(opts.SlowInterval, fresh && (st.pgsEpoch != epoch || pgFP != st.pgStatesFP), func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.PGDumpBrief(), func(v *cephcmd.PGBriefReport) {
 				st.pgs, st.pgsEpoch, st.pgStatesFP = v, epoch, pgFP
 			})
 		})
 	case PartUsage:
-		return simple(opts.UsageInterval, fresh && st.usageEpoch != epoch, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.UsageInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.OSDDFTree(), func(v *cephcmd.OSDDFReport) { st.usage, st.usageEpoch = v, epoch })
 		})
 	case PartPoolUsage:
-		return simple(opts.UsageInterval, fresh && st.dfEpoch != epoch, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.UsageInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.DFDetail(), func(v *cephcmd.DFReport) { st.df, st.dfEpoch = v, epoch })
 		})
 	case PartPoolIO:
@@ -486,19 +618,19 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 			return readOne(c, ctx, rel, p, cephcmd.PoolStats(), func(v []cephcmd.PoolIO) { st.poolIO = v })
 		})
 	case PartProgress:
-		return simple(opts.SlowInterval, fresh && progFP != st.progressFP, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.Progress(), func(v *cephcmd.ProgressReport) { st.progress, st.progressFP = v, progFP })
 		})
 	case PartMons:
-		return simple(opts.SlowInterval, fresh && monEpoch != st.monEpoch, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.MonDump(), func(v *cephcmd.MonDumpReport) { st.mons, st.monEpoch = v, monEpoch })
 		})
 	case PartMgrs:
-		return simple(opts.SlowInterval, fresh && mgrFP != st.mgrFP, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.MgrDump(), func(v *cephcmd.MgrDumpReport) { st.mgrs, st.mgrFP = v, mgrFP })
 		})
 	case PartFS:
-		return simple(opts.SlowInterval, fresh && fsEpoch != st.fsEpoch, func(ctx context.Context, rel cephcmd.Release) error {
+		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.FSDump(), func(v *cephcmd.FSDumpReport) { st.fs, st.fsEpoch = v, fsEpoch })
 		})
 	case PartAutoscale:
@@ -664,6 +796,10 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		st.place, st.placeErr = place, placeErr
 		now := c.now()
 		c.ok(p, now, time.Since(start), bytes)
+		if attempt > 1 {
+			// A map that changed while it was read waits the full gap.
+			st.parts[p].changeAt = st.parts[p].notBefore
+		}
 		c.publish(now)
 		return nil
 	}

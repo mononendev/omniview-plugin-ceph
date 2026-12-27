@@ -242,6 +242,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					Properties: map[string]sdkaction.SchemaProperty{
 						"pool":  {Type: sdkaction.SchemaString, Description: "The name of the pool.", MinLength: new(uint64(1))},
 						"after": {Type: sdkaction.SchemaInteger, Description: "Give the OSDs with an id above this one: next_after of the previous answer when it was truncated."},
+						"epoch": {Type: sdkaction.SchemaInteger, Description: "The epoch of the previous page: the answer says epoch_changed when it is from another OSD map, and the pages do not fit together."},
 					},
 					Required:             []string{"pool"},
 					AdditionalProperties: new(false),
@@ -489,7 +490,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
-		_, rep, err := s.report(ctx)
+		snap, rep, err := s.report(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -498,6 +499,9 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 			out.Pools = rep.Survival.Pools
 		}
 		if pool != "" {
+			if err := analysis.NeedOSDMap(snap); err != nil {
+				return resource.Value{}, err
+			}
 			out.Pools = slices.DeleteFunc(slices.Clone(out.Pools), func(ps analysis.PoolSurvival) bool { return ps.Name != pool })
 			if len(out.Pools) == 0 {
 				return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no pool of that name."}
@@ -579,7 +583,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		}
 		return answer(location)
 	case actionPoolPlacement:
-		params, err := parameters(req.Input, "pool", "after")
+		params, err := parameters(req.Input, "pool", "after", "epoch")
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -591,6 +595,10 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, err
 		}
+		epoch, err := optionalInt(params, "epoch", -1)
+		if err != nil {
+			return resource.Value{}, err
+		}
 		snap, check, err := s.placementCheck(ctx)
 		if err != nil {
 			return resource.Value{}, err
@@ -599,6 +607,7 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if err != nil {
 			return resource.Value{}, placementError(err)
 		}
+		placed.EpochChanged = epoch >= 0 && uint32(epoch) != placed.Epoch
 		return answer(placed)
 	case actionSimulateLoss:
 		loss, err := lossRequest(req.Input)

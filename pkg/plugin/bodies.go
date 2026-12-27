@@ -92,14 +92,15 @@ type clusterKeys struct {
 	FSID string `json:"fsid"`
 }
 
+// partBody is the state of one part in the cluster record. It holds no time that changes with each read: DataAt is
+// given for a part that is not ok, whose data stays as it is until the part is read again.
 type partBody struct {
-	Part      cluster.Part   `json:"part"`
-	State     cluster.State  `json:"state"`
-	DataAt    *time.Time     `json:"data_at,omitempty"`
-	CheckedAt *time.Time     `json:"checked_at,omitempty"`
-	Cause     string         `json:"cause,omitempty"`
-	Detail    string         `json:"detail,omitempty"`
-	Commands  []cephcmd.Name `json:"commands"`
+	Part     cluster.Part   `json:"part"`
+	State    cluster.State  `json:"state"`
+	DataAt   *time.Time     `json:"data_at,omitempty"`
+	Cause    string         `json:"cause,omitempty"`
+	Detail   string         `json:"detail,omitempty"`
+	Commands []cephcmd.Name `json:"commands"`
 }
 
 // osdCounts counts the OSDs of the OSD map. An id that only the CRUSH map lists is none: it is not a daemon that is down.
@@ -132,8 +133,9 @@ type counts struct {
 
 type clusterBody struct {
 	FSID string `json:"fsid"`
-	// Time is the time of the snapshot.
-	Time           time.Time            `json:"time"`
+	// DataAsOf is the time of the snapshot to the minute, so that the record of a quiet cluster changes at most once
+	// a minute. Actions give the exact times in their data member.
+	DataAsOf       time.Time            `json:"data_as_of"`
 	Release        cluster.ReleaseInfo  `json:"release"`
 	Connection     cluster.Connection   `json:"connection"`
 	Manager        cluster.Manager      `json:"manager"`
@@ -163,7 +165,7 @@ func hasData(s *cluster.Snapshot, p cluster.Part) bool { return s.Parts[p].HasDa
 
 func buildCluster(s *cluster.Snapshot) ([]entry, error) {
 	body := clusterBody{
-		FSID: s.FSID, Time: s.Time, Release: s.Release, Connection: s.Conn, Manager: s.Manager, Flags: nonNil(s.Flags), Ratios: s.Ratios, Health: s.Health,
+		FSID: s.FSID, DataAsOf: s.Time.UTC().Truncate(time.Minute), Release: s.Release, Connection: s.Conn, Manager: s.Manager, Flags: nonNil(s.Flags), Ratios: s.Ratios, Health: s.Health,
 		Capacity: s.Capacity, IO: s.IO, Recovery: s.Recovery, PGStates: nonNil(s.PGStates), Balancer: s.Balancer,
 		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Keys: clusterKeys{FSID: s.FSID},
 	}
@@ -217,13 +219,9 @@ func buildCluster(s *cluster.Snapshot) ([]entry, error) {
 		if pb.State == "" {
 			pb.State = cluster.StateFailed
 		}
-		if st.HasData() {
+		if st.HasData() && st.State != cluster.StateOK {
 			at := st.DataAt
 			pb.DataAt = &at
-		}
-		if st.State != cluster.StateOK && !st.CheckedAt.IsZero() {
-			at := st.CheckedAt
-			pb.CheckedAt = &at
 		}
 		body.Parts = append(body.Parts, pb)
 	}

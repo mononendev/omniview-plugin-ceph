@@ -145,8 +145,11 @@ type Cluster struct {
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
 
-	mu     sync.Mutex // guards st, subs and publishing; never held during a command
-	st     *state
+	mu sync.Mutex // guards st, subs and publishing; never held during a command
+	st *state
+	// staged keep the reads of a pass whose answers carry no fsid until
+	// status confirms the fsid after them; guarded by mu, used in the parts lane.
+	staged []func()
 	latest atomic.Pointer[Snapshot]
 	subs   map[chan *Snapshot]struct{}
 
@@ -467,6 +470,21 @@ var partCommands = map[Part][]cephcmd.Name{
 	PartDevices:   {cephcmd.CmdDeviceLs},
 	PartCrashes:   {cephcmd.CmdCrashLs},
 }
+
+// partOrder is the order of a parts pass: the monitor parts, the OSD map
+// first, then the manager parts, so that a manager that does not answer
+// holds no monitor part back.
+var partOrder = func() []Part {
+	out := []Part{PartOSDMap}
+	for _, mgr := range []bool{false, true} {
+		for _, p := range Parts() {
+			if p != PartStatus && p != PartOSDMap && managerPart(p) == mgr {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}()
 
 // managerPart reports whether every command of the part is served by the
 // manager, so that the part cannot be read without an active one.

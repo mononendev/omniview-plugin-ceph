@@ -159,16 +159,45 @@ type LeftoverUpmap struct {
 	Table string
 	// OSDs are the named OSDs that do not exist.
 	OSDs []int32
-	// HasEffect: removing the entry would change the PG's up or acting set
-	// or a primary. Leftovers usually have none: a target that is out (its
-	// reweight is 0) makes the entry or pair be skipped.
-	HasEffect bool
+	// Effect says whether removing the entry would change the PG's raw, up
+	// or acting set or a primary. Leftovers usually have none: a target that
+	// is out (reweight 0) makes the entry or pair be skipped. EffectUnknown
+	// means the engine could not compute it (EffectErr says why); never
+	// treat it as "no effect".
+	Effect    Effect
+	EffectErr error
 	// AssumedReweight: the answer depends on an assumed reweight.
 	AssumedReweight bool
 }
 
+// Effect is the effect of removing an upmap entry.
+type Effect int
+
+const (
+	// EffectUnknown: not computed (for example the pool is refused or the
+	// work limit was reached); see LeftoverUpmap.EffectErr.
+	EffectUnknown Effect = iota
+	// EffectNone: removing the entry changes nothing (the PG does not exist,
+	// or its sets and primaries stay the same).
+	EffectNone
+	// EffectPresent: removing the entry changes the PG's placement.
+	EffectPresent
+)
+
+func (e Effect) String() string {
+	switch e {
+	case EffectNone:
+		return "none"
+	case EffectPresent:
+		return "present"
+	}
+	return "unknown"
+}
+
 // LeftoverUpmaps lists the upmap entries that name OSDs that do not exist,
-// in PG and table order.
+// in PG and table order. An entry whose effect cannot be computed (refused
+// pool, work limit) is listed with EffectUnknown and the reason in
+// EffectErr; the call itself fails only when ctx ends.
 func (s *Snapshot) LeftoverUpmaps(ctx context.Context) ([]LeftoverUpmap, error) {
 	var out []LeftoverUpmap
 	gone := func(o int32) bool { return o != NoOSD && !s.existsOSD(o) }
@@ -216,11 +245,13 @@ func (s *Snapshot) LeftoverUpmaps(ctx context.Context) ([]LeftoverUpmap, error) 
 		lo := &out[i]
 		idx, ok := s.poolIndex[lo.PG.Pool]
 		if !ok || lo.PG.PS >= s.pools[idx].pgNum {
-			continue // the PG does not exist: no effect
+			lo.Effect = EffectNone // the PG does not exist
+			continue
 		}
 		p := s.pools[idx]
 		r, err := s.poolRule(p)
 		if err != nil {
+			lo.Effect, lo.EffectErr = EffectUnknown, err // the pool is refused
 			continue
 		}
 		w := s.newWork(p)
@@ -237,13 +268,22 @@ func (s *Snapshot) LeftoverUpmaps(ctx context.Context) ([]LeftoverUpmap, error) 
 		var a, b pgOut
 		w.pgReads = w.pgReads[:0]
 		w.pgDraws = 0
-		if err := s.mapPGWith(ctx, w, p, r, lo.PG.PS, full, &a); err != nil {
-			return nil, s.drawRefusal(err, p, lo.PG)
+		err = s.mapPGWith(ctx, w, p, r, lo.PG.PS, full, &a)
+		if err == nil {
+			err = s.mapPGWith(ctx, w, p, r, lo.PG.PS, without, &b)
 		}
-		if err := s.mapPGWith(ctx, w, p, r, lo.PG.PS, without, &b); err != nil {
-			return nil, s.drawRefusal(err, p, lo.PG)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			lo.Effect, lo.EffectErr = EffectUnknown, s.drawRefusal(err, p, lo.PG)
+			continue
 		}
-		lo.HasEffect = !sameOut(&a, &b)
+		hasEffect := !sameOut(&a, &b)
+		lo.Effect = EffectNone
+		if hasEffect {
+			lo.Effect = EffectPresent
+		}
 		if len(w.pgReads) > 0 {
 			// Does the answer change if the assumed reweights were 1.0?
 			var a2, b2 pgOut
@@ -252,9 +292,13 @@ func (s *Snapshot) LeftoverUpmaps(ctx context.Context) ([]LeftoverUpmap, error) 
 			err2 := s.mapPGWith(ctx, w, p, r, lo.PG.PS, without, &b2)
 			w.alt = false
 			if err1 != nil || err2 != nil {
-				return nil, s.drawRefusal(errors.Join(err1, err2), p, lo.PG)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				lo.Effect, lo.EffectErr = EffectUnknown, s.drawRefusal(errors.Join(err1, err2), p, lo.PG)
+				continue
 			}
-			lo.AssumedReweight = sameOut(&a2, &b2) == lo.HasEffect
+			lo.AssumedReweight = sameOut(&a2, &b2) == hasEffect
 		}
 	}
 	return out, nil

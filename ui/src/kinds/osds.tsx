@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 
 import type { DetailListRow, DetailTableSection } from '@omniviewdev/runtime/ui/pages/v1';
 
-import { counted, formatBytes, formatPercent, PART_LABEL, partName, type OSDBody, type ClusterBody, type OSDExplanation, type Ratios } from '../ceph';
+import { counted, formatBytes, formatPercent, partLabel, partName, partRole, type OSDBody, type ClusterBody, type OSDExplanation, type Ratios } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
@@ -73,7 +73,7 @@ const optionColumns: DetailTableSection<Option>['columns'] = [
 function configSection(explanation: OSDExplanation): KindDetail['sections'] {
   const { config } = explanation;
   if (config.state !== 'ok' && config.options.length === 0) {
-    return [{ kind: 'list', id: 'config', title: 'Stored configuration', placement: 'main', rows: [{ id: 'state', lead: { kind: 'status', label: PART_LABEL[config.state], role: config.state === 'unsupported' ? 'stopped' : 'error' }, title: { kind: 'text', text: config.state === 'denied' ? 'The credentials of this connection may not read the stored configuration.' : `${partName('config')} could not be read.` } }] }];
+    return [{ kind: 'list', id: 'config', title: 'Stored configuration', placement: 'main', rows: [{ id: 'state', lead: { kind: 'status', label: partLabel(config), role: partRole(config) }, title: { kind: 'text', text: config.state === 'denied' ? 'The credentials of this connection may not read the stored configuration.' : config.state === 'pending' ? `${partName('config')} was not read yet.` : `${partName('config')} could not be read.` } }] }];
   }
   const hidden = config.options.some((option) => option.value_hidden && !option.secret);
   return [

@@ -2,6 +2,7 @@ package placement
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -186,8 +187,52 @@ func TestLeftoverUpmaps(t *testing.T) {
 	}
 	for i := range want {
 		g, w := got[i], want[i]
-		if g.PG != w.PG || g.Table != w.Table || !slices.Equal(g.OSDs, w.OSDs) || g.HasEffect || g.AssumedReweight != w.AssumedReweight {
+		if g.PG != w.PG || g.Table != w.Table || !slices.Equal(g.OSDs, w.OSDs) || g.Effect != EffectNone || g.AssumedReweight != w.AssumedReweight {
 			t.Fatalf("entry %d: got %+v want %+v", i, g, w)
+		}
+	}
+}
+
+// A leftover entry of a pool the engine refuses has an unknown effect, never
+// "none": pg_upmap_items 1.0 = [raw0→X, 4→999] really moves a copy.
+func TestLeftoverUpmapOfRefusedPool(t *testing.T) {
+	crush, osd, tree := synthCluster(4, 2, 32)
+	s := snapshotOf(t, crush, osd, tree)
+	m, _ := s.MapPG(context.Background(), PGID{1, 0})
+	to := int32(-1)
+	for o := int32(0); o < 8; o++ {
+		if !slices.ContainsFunc(m.Raw, func(r int32) bool { return hostOf(r) == hostOf(o) }) {
+			to = o
+			break
+		}
+	}
+	osd["pg_upmap_items"] = []any{doc{"pgid": "1.0", "mappings": []any{
+		doc{"from": float64(m.Raw[0]), "to": float64(to)}, doc{"from": 4.0, "to": 999.0}}}}
+	// Same cluster with a legacy bucket algorithm: pool 1 is refused (R1).
+	refused := roundTripAny(crush)
+	list(refused, "buckets")[0].(doc)["alg"] = "straw"
+	for _, c := range []struct {
+		name   string
+		crush  doc
+		effect Effect
+	}{{"mapped", crush, EffectPresent}, {"refused", refused, EffectUnknown}} {
+		s := snapshotOf(t, c.crush, osd, tree)
+		got, err := s.LeftoverUpmaps(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || !slices.Equal(got[0].OSDs, []int32{999}) {
+			t.Fatalf("%s: %+v", c.name, got)
+		}
+		if got[0].Effect != c.effect {
+			t.Fatalf("%s: effect %v, want %v", c.name, got[0].Effect, c.effect)
+		}
+		var ue *UnsupportedError
+		if c.effect == EffectUnknown && (!errors.As(got[0].EffectErr, &ue) || ue.Reason != ReasonLegacyBucketAlg) {
+			t.Fatalf("%s: reason %v", c.name, got[0].EffectErr)
+		}
+		if c.effect != EffectUnknown && got[0].EffectErr != nil {
+			t.Fatalf("%s: unexpected reason %v", c.name, got[0].EffectErr)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
 )
 
@@ -77,5 +78,42 @@ func TestLeftoverUpmapOfARemovedOSD(t *testing.T) {
 				t.Errorf("action %+v", a)
 			}
 		})
+	}
+}
+
+// TestLeftoverUpmapOfARefusedPool: when the engine cannot compute the pool of
+// an entry, its effect is not known: no command removes it.
+func TestLeftoverUpmapOfARefusedPool(t *testing.T) {
+	ctx := context.Background()
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	var dump map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	dump["max_osd"] = 12
+	// Moves a copy of 1.0 from osd.0, wherever it is, and names osd.10.
+	dump["pg_upmap_items"] = []any{map[string]any{"pgid": "1.0", "mappings": []any{
+		map[string]any{"from": 0, "to": 1}, map[string]any{"from": 3, "to": 10}}}}
+	r.Set("osd_dump.json", mustJSON(dump))
+	c, err := cluster.Open(ctx, r, cluster.Options{ExpectedFSID: designFSID, Placement: placement.Options{MaxPGsPerPool: 32}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Analyze(ctx, snap, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(rep.Actions, func(a Action) bool { return a.ID == "UPMAP_LEFTOVER" })
+	if i < 0 {
+		t.Fatalf("no action for the entry: %+v", rep.Actions)
+	}
+	a := rep.Actions[i]
+	if slices.ContainsFunc(a.Commands, func(c string) bool { return strings.Contains(c, "rm-pg-upmap") }) ||
+		len(a.Evidence) != 1 || !strings.Contains(a.Evidence[0], "not computed") {
+		t.Errorf("action %+v", a)
 	}
 }

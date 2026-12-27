@@ -15,11 +15,26 @@ import (
 // every part that is not denied or unsupported takes the connection's cause,
 // and a part with data is stale. Without an active manager, the same holds
 // for the manager's parts.
-func effective(p Part, v Status, st *state) Status {
+//
+// A part that is ok is current only if it was read after the last
+// interruption of the connection or the manager, and at the version that the
+// newest status reports; else it is stale with the cause interrupted or
+// changed.
+func effective(p Part, ps *partState, st *state) Status {
+	v := ps.Status
 	v.Commands = slices.Clone(v.Commands)
 	cause := causeOfConn(st.conn.State)
 	if cause == "" && managerPart(p) && !st.manager() {
 		cause = CauseNoManager
+	}
+	if cause == "" && v.State == StateOK {
+		switch {
+		case ps.suspect:
+			v.State, v.Cause, v.Detail = StateStale, CauseInterrupted, "read before the connection or the manager was interrupted"
+		case st.changed(p):
+			v.State, v.Cause, v.Detail = StateStale, CauseChanged, "status reports a newer version"
+		}
+		return v
 	}
 	if cause == "" || v.State == StateDenied || v.State == StateUnsupported {
 		return v
@@ -48,7 +63,7 @@ func (c *Cluster) assemble(now time.Time) *Snapshot {
 		Parts: make(map[Part]Status, len(st.parts)),
 	}
 	for p, ps := range st.parts {
-		s.Parts[p] = effective(p, ps.Status, st)
+		s.Parts[p] = effective(p, ps, st)
 	}
 	s.Manager = Manager{State: ManagerUnknown}
 	if st.status != nil && st.status.MgrMap != nil {

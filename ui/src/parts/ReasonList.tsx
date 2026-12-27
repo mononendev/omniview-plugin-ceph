@@ -1,5 +1,6 @@
 import { Status, type StatusRole } from '@omniviewdev/kit';
 
+import type { Age } from '../model/freshness';
 import styles from './parts.module.css';
 
 export type ReasonItem = {
@@ -15,6 +16,9 @@ export function sentence(text: string): string {
   const start = /^osd\.\d/.test(text) ? text : `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
   return /[.!?]$/.test(start) ? start : `${start}.`;
 }
+
+/** That nothing is wrong, as far as the age of the data lets it be said: good for current data, the same without the good mark while it is being renewed, and `unknown` for data that is old or not complete. */
+export const nothingWrong = (age: Age | undefined, well: ReasonItem, unknown: ReasonItem): ReasonItem => (age === undefined ? well : age.kind === 'updating' ? { ...well, state: { label: 'Updating', role: 'info' } } : unknown);
 
 /** What is wrong or notable, each with its state, why it is so and what shows it. Nothing is cut: the reason is what the list is for. */
 export function ReasonList({ label, items }: { readonly label: string; readonly items: readonly ReasonItem[] }) {

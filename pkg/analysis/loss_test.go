@@ -584,3 +584,50 @@ func TestCephMarksOutByItself(t *testing.T) {
 		t.Errorf("interval 0: %+v", m)
 	}
 }
+
+// TestMarkOutOptionValues: values in the forms Ceph stores are read; one that
+// cannot be read takes the default and says so with the stored text.
+func TestMarkOutOptionValues(t *testing.T) {
+	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	with := func(name, value string) *cluster.Snapshot {
+		c := *snap
+		c.Sensitive = true
+		c.Parts = maps.Clone(snap.Parts)
+		c.Parts[cluster.PartConfig] = cluster.Status{State: cluster.StateOK, DataAt: snap.Time}
+		c.Config = []cluster.ConfigOption{{Section: "global", Name: name, Value: value}}
+		return &c
+	}
+	for _, tc := range []struct {
+		name, value string
+		osds        []int32
+		automatic   int
+		assumed     string
+	}{
+		{"mon_osd_down_out_interval", "1K", []int32{0}, 1, ""},
+		{"mon_osd_down_out_interval", "0", []int32{0}, 0, ""},
+		{"mon_osd_down_out_interval", "10m", []int32{0}, 1, `"10m"`},
+		{"mon_osd_min_in_ratio", "7.5e-1", []int32{6, 7, 8, 9}, 3, ""},
+		{"mon_osd_min_in_ratio", "75%", []int32{6, 7, 8, 9}, 3, `"75%"`},
+		{"mon_osd_min_in_ratio", "nan", []int32{6, 7, 8, 9}, 3, `"nan"`},
+	} {
+		m := simulate(t, with(tc.name, tc.value), LossRequest{Mode: LossPermanent, OSDs: tc.osds}).Recovery.MarkOut
+		named := slices.ContainsFunc(m.Assumed, func(a string) bool { return strings.Contains(a, tc.name) })
+		quoted := tc.assumed != "" && slices.ContainsFunc(m.Assumed, func(a string) bool { return strings.Contains(a, tc.assumed) })
+		if m.Automatic != tc.automatic || named != (tc.assumed != "") || (tc.assumed != "" && !quoted) {
+			t.Errorf("%s = %s: %+v", tc.name, tc.value, m)
+		}
+	}
+}
+
+// TestMarkOutCountsDownOSDs: OSDs that are down already and still in are
+// marked out first and use up the ratio.
+func TestMarkOutCountsDownOSDs(t *testing.T) {
+	snap := *snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	snap.OSDs = slices.Clone(snap.OSDs)
+	snap.OSDs[0].Up, snap.OSDs[1].Up = false, false // down, in
+	// 10 OSDs: osd.0 and osd.1 go out first (10/10, 9/10), then osd.6 (8/10); 7/10 < 0.75 stops osd.7.
+	m := simulate(t, &snap, LossRequest{Mode: LossPermanent, OSDs: []int32{6, 7}}).Recovery.MarkOut
+	if m.In != 2 || m.Automatic != 1 || !slices.ContainsFunc(m.Reasons, func(r string) bool { return strings.Contains(r, "osd.7") }) {
+		t.Errorf("%+v", m)
+	}
+}

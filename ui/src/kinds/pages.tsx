@@ -3,7 +3,7 @@ import type { ContextV1, DetailPageV1, DetailPageViewV1, DetailSection, DetailSt
 import { resourceVisualKey, typeVisualKey, type HostRecord } from '@omniviewdev/runtime/ui/v2';
 import { useMemo } from 'react';
 
-import { formatCount, freshnessCue, partName, partWords, timeWords, type ClusterBody, type Unread } from '../ceph';
+import { formatCount, freshnessCue, isUpdating, partName, partWords, timeWords, type ClusterBody, type Unread } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useCluster } from '../data/useCluster';
 import { useRecords } from '../data/useRecords';
@@ -60,6 +60,9 @@ export function missingPart(cluster: ClusterBody | undefined, part: string): str
   return state === undefined || state.state === 'ok' || state.data_at !== undefined ? undefined : partWords(state);
 }
 
+/** The quiet word while the part behind a type is being renewed. It is told from the cluster, whose marks do not flicker. */
+const renewCue = (cluster: ClusterBody | undefined, type: string): string | undefined => (cluster?.parts.some((part) => part.part === PART_OF_TYPE[type] && isUpdating(part)) === true ? 'Updating' : undefined);
+
 /**
  * What stands over the rows of a list: that the data is old, since when and why, and that the list is cut. The host draws a list and has no other place for it than the figures under the header, so it is said as figures.
  */
@@ -72,7 +75,7 @@ export function listSummary(trouble: Trouble | undefined, body: Observed | undef
     if (oldest !== undefined) stats.push({ label: 'This list is old, from', value: timeWords(oldest), note: 'or later' });
     else if (trouble.partly) stats.push({ label: 'This list', value: 'Is current', note: 'The monitors report it' });
   }
-  const first = body?.unread?.find((note) => note.state === 'stale');
+  const first = body?.unread?.find((note) => note.state === 'stale' && !isUpdating(note));
   if (trouble === undefined && first !== undefined) stats.push({ label: 'Old data in this list', value: partName(first.part), tone: 'warning', note: `From ${timeWords(oldestOf(body?.unread ?? [])) ?? 'an unknown time'} or later` });
   if (cut !== undefined) stats.push({ label: 'Listed', value: `${formatCount(cut.listed)} of ${formatCount(cut.total)}`, tone: 'warning', note: 'Filters and counts cover only what is listed' });
   return stats.length === 0 ? undefined : { stats, columns: stats.length > 2 ? 3 : 2 };
@@ -113,7 +116,7 @@ function useKindList<TBody extends Observed, TMore>(kind: KindDefinition<TBody, 
   const rows = useMemo(() => records.map((record) => rowOf(record, more)), [records, more]);
   const missing = rows.length === 0 ? missingPart(cluster, PART_OF_TYPE[kind.type] ?? '') : undefined;
   const problems = kind.type === PG_TYPE ? cluster?.counts.problem_pgs : undefined;
-  const cue = problems?.truncated === true ? `First ${rows.length} of ${problems.total}` : freshnessCue(rows[0]?.body);
+  const cue = problems?.truncated === true ? `First ${rows.length} of ${problems.total}` : (freshnessCue(rows[0]?.body) ?? renewCue(cluster, kind.type));
   let state: ListSource<never>['state'] = read.state;
   if (read.state.kind === 'loading' || read.conflict === true) {
     // It is on its way, or it is another cluster's: what is missing of the old one says nothing.
@@ -148,7 +151,7 @@ export function listPage<TBody extends Observed, TMore>(kind: KindDefinition<TBo
 
 function useKindDetail<TBody extends Observed, TMore>(kind: KindDefinition<TBody, TMore>, context: ContextV1): DetailPageViewV1 {
   const { params } = context.route;
-  const { connection, trouble } = useCluster(context.plugin, context.route.connection);
+  const { cluster, connection, trouble } = useCluster(context.plugin, context.route.connection);
   const read = useRecords(connection, kind.type);
   const more = kind.useMore(connection);
   const { records } = read;
@@ -164,7 +167,7 @@ function useKindDetail<TBody extends Observed, TMore>(kind: KindDefinition<TBody
   const view = useMemo<DetailView | undefined>(() => {
     if (row === undefined || detail === undefined) return undefined;
     // A manager that is away makes only some records old, and each says it of itself.
-    const old = trouble !== undefined && (!trouble.partly || (row.body.unread ?? []).some((note) => note.state === 'stale'));
+    const old = trouble !== undefined && (!trouble.partly || (row.body.unread ?? []).some((note) => note.state === 'stale' && !isUpdating(note)));
     const tabs: Record<string, DetailTabContent> = {
       overview: { kind: 'overview', sections: [...freshnessSection(row.body), ...detail.sections] },
       ...detail.tabs,
@@ -190,7 +193,7 @@ function useKindDetail<TBody extends Observed, TMore>(kind: KindDefinition<TBody
   if (state.kind === 'not-found' && trouble !== undefined && wanted !== '') state = { ...state, message: `${trouble.title}. In the old data: ${state.message}` };
 
   return {
-    scope: [connectionFace(connection, freshnessCue(row?.body))],
+    scope: [connectionFace(connection, freshnessCue(row?.body) ?? renewCue(cluster, kind.type))],
     source: { state, view, refreshing: read.refreshing, refresh: read.refresh },
     resourceReference: row?.record.record.reference,
     record: state.kind === 'ready' && row !== undefined ? () => row.record : undefined,

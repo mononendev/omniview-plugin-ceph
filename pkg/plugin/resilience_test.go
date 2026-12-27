@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -121,8 +122,8 @@ func TestLostConnectionThroughTheTransport(t *testing.T) {
 	if conn, _ := c["connection"].(map[string]any); conn["state"] != "lost" || conn["since"] == nil {
 		t.Errorf("connection %v", c["connection"])
 	}
-	if c["time"] == nil || c["manager"] == nil {
-		t.Errorf("cluster record lacks time or manager: %v", c)
+	if c["data_as_of"] == nil || c["manager"] == nil {
+		t.Errorf("cluster record lacks data_as_of or manager: %v", c)
 	}
 	for _, a := range []resource.ActionRequest{
 		{Action: actionSurvival, Input: mustValue(t, map[string]any{})},
@@ -320,5 +321,136 @@ func TestLateStopKeepsTheNewerSession(t *testing.T) {
 	p.mu.RUnlock()
 	if kept {
 		t.Fatal("the session's own stop kept its entry")
+	}
+}
+
+// TestUnreadMapIsNotNotFound: while the OSD map cannot be read, an OSD or a
+// pool is never said not to exist.
+func TestUnreadMapIsNotNotFound(t *testing.T) {
+	h := newHarness(t)
+	h.fixtures.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		if spec.Name == cephcmd.CmdOSDDump {
+			return cephcmd.Output{ExitCode: 13, Stderr: []byte("Error EACCES: access denied")}, nil, true
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.StartConnection(ctx, "full"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitAllRead(t, "full")
+	pinned, _ := h.pinned(ctx, t, "full")
+	for _, a := range []resource.ActionRequest{
+		{Action: actionSurvival, Input: mustValue(t, map[string]any{"pool": "rep_host"})},
+		{Action: actionExplainOSD, Input: mustValue(t, map[string]any{"osd": 3})},
+		{Action: actionPoolPlacement, Input: mustValue(t, map[string]any{"pool": "rep_host"})},
+	} {
+		a.Route = resource.AccessRoute{Connection: "full"}
+		_, err := h.client.Action(pinned, a)
+		if codeOf(err) != "FORBIDDEN" || !strings.Contains(err.Error(), "OSD map") {
+			t.Errorf("%s: %v", a.Action, err)
+		}
+	}
+}
+
+// TestPoolPlacementPagesSayTheirEpoch: a page names the OSD map epoch, and a
+// page asked for with another epoch says that the epoch changed.
+func TestPoolPlacementPagesSayTheirEpoch(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.StartConnection(ctx, "full"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitAllRead(t, "full")
+	pinned, _ := h.pinned(ctx, t, "full")
+	page := func(in map[string]any) map[string]any {
+		t.Helper()
+		v, err := h.client.Action(pinned, resource.ActionRequest{Route: resource.AccessRoute{Connection: "full"}, Action: actionPoolPlacement, Input: mustValue(t, in)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		native, err := resource.NativeFromValue(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return native.(map[string]any)
+	}
+	first := page(map[string]any{"pool": "rep_host"})
+	epoch, ok := first["epoch"].(int64)
+	if !ok || epoch == 0 || first["epoch_changed"] == true {
+		t.Fatalf("first page %v", first)
+	}
+	if again := page(map[string]any{"pool": "rep_host", "epoch": epoch}); again["epoch_changed"] == true {
+		t.Errorf("same epoch: %v", again["epoch_changed"])
+	}
+	if other := page(map[string]any{"pool": "rep_host", "epoch": epoch - 1}); other["epoch_changed"] != true {
+		t.Errorf("older epoch: %v", other["epoch_changed"])
+	}
+}
+
+// TestQuietClusterRecordIsStable: a snapshot that differs only in its times
+// gives the same cluster record.
+func TestQuietClusterRecordIsStable(t *testing.T) {
+	now := time.Date(2026, 12, 27, 8, 0, 30, 0, time.UTC)
+	snap := &cluster.Snapshot{FSID: testFSID, Time: now, Seq: 1, Conn: cluster.Connection{State: cluster.ConnOK},
+		Parts: map[cluster.Part]cluster.Status{
+			cluster.PartStatus: {State: cluster.StateOK, DataAt: now, CheckedAt: now},
+			cluster.PartOSDMap: {State: cluster.StateOK, DataAt: now.Add(-20 * time.Second), CheckedAt: now},
+			cluster.PartPGs:    {State: cluster.StateFailed, CheckedAt: now, Cause: cluster.CauseTimeout},
+		}}
+	later := *snap
+	later.Time, later.Seq = now.Add(10*time.Second), 2
+	later.Parts = map[cluster.Part]cluster.Status{
+		cluster.PartStatus: {State: cluster.StateOK, DataAt: later.Time, CheckedAt: later.Time},
+		cluster.PartOSDMap: {State: cluster.StateOK, DataAt: later.Time, CheckedAt: later.Time},
+		cluster.PartPGs:    {State: cluster.StateFailed, CheckedAt: later.Time, Cause: cluster.CauseTimeout},
+	}
+	a, err := buildCluster(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := buildCluster(&later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ja, jb := a[0].Raw, b[0].Raw
+	if string(ja) != string(jb) {
+		t.Errorf("record changed with the times only:\n%s\n%s", ja, jb)
+	}
+	if !strings.Contains(string(ja), `"data_as_of":"2026-12-27T08:00:00Z"`) {
+		t.Errorf("no data as of: %s", ja)
+	}
+}
+
+// TestOneClusterTwoConnections: the second connection to the same cluster
+// does not start and names the first.
+func TestOneClusterTwoConnections(t *testing.T) {
+	h := newHarness(t)
+	file, err := os.ReadFile(h.ceph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.ceph, append(file, "  - {id: twin, hosts: [ceph3.lan], run: {mode: plain}}\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.StartConnection(ctx, "full"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.client.StartConnection(ctx, "twin")
+	if codeOf(err) != "CONFLICT" || !strings.Contains(err.Error(), "full") {
+		t.Fatalf("second connection to one cluster: %v", err)
 	}
 }

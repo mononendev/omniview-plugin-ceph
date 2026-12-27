@@ -1,0 +1,176 @@
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// TestReturnIsNotCurrent: after the connection or the manager returns, a part
+// read before the interruption is stale until it is read again.
+func TestReturnIsNotCurrent(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	readAll(t, c, clk)
+	r.SetHook(func(context.Context, cephcmd.Spec, []string, int) (cephcmd.Output, error, bool) {
+		return cephcmd.Output{}, fmt.Errorf("ssh: %w", cephcmd.ErrTransport), true
+	})
+	clk.add(3 * time.Hour)
+	mustSnapshot(t, c, ctx)
+	r.SetHook(nil)
+	clk.add(time.Minute)
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := c.Latest()
+	if s.Conn.State != ConnOK {
+		t.Fatalf("connection %+v", s.Conn)
+	}
+	for _, p := range Parts() {
+		st := s.Parts[p]
+		if p != PartStatus && (st.State != StateStale || st.Cause != CauseInterrupted) {
+			t.Errorf("%s after the connection returned: %+v", p, st)
+		}
+	}
+	if !s.Freshness(PartOSDMap).Stale {
+		t.Error("freshness says current")
+	}
+	if err := c.readParts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.Latest().Parts[PartOSDMap]; st.State != StateOK {
+		t.Errorf("OSD map after it was read again: %+v", st)
+	}
+
+	// The manager: gone, then back.
+	clk.add(time.Hour)
+	editJSON(t, r, "status.json", func(m map[string]any) { m["mgrmap"].(map[string]any)["available"] = false })
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	editJSON(t, r, "status.json", func(m map[string]any) { m["mgrmap"].(map[string]any)["available"] = true })
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.Latest().Parts[PartUsage]; st.State != StateStale || st.Cause != CauseInterrupted {
+		t.Errorf("usage after the manager returned: %+v", st)
+	}
+}
+
+// TestNewVersionIsNotCurrent: when status reports a newer OSD map epoch, the
+// OSD map part is stale at once, and it is read again within seconds even
+// though its gap has not passed.
+func TestNewVersionIsNotCurrent(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	first := readAll(t, c, clk)
+	bump := func(file string, path ...string) {
+		editJSON(t, r, file, func(m map[string]any) {
+			for _, k := range path[:len(path)-1] {
+				m = m[k].(map[string]any)
+			}
+			k := path[len(path)-1]
+			n, _ := m[k].(json.Number).Int64()
+			m[k] = n + 1
+		})
+	}
+	bump("status.json", "osdmap", "epoch")
+	bump("osd_dump.json", "epoch")
+	clk.add(2 * time.Second)
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := c.Latest()
+	if st := s.Parts[PartOSDMap]; st.State != StateStale || st.Cause != CauseChanged {
+		t.Errorf("OSD map at an older epoch: %+v", st)
+	}
+	if st := s.Parts[PartPGs]; st.State != StateStale || st.Cause != CauseChanged {
+		t.Errorf("PGs at an older epoch: %+v", st)
+	}
+	clk.add(changeFloor + 3*time.Second) // well inside the 30 s gap, past the floor and its jitter
+	if err := c.readParts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s = c.Latest()
+	if s.Epoch != first.Epoch+1 || s.Parts[PartOSDMap].State != StateOK || s.Parts[PartPGs].State != StateOK {
+		t.Errorf("after the floor: epoch %d, %+v %+v", s.Epoch, s.Parts[PartOSDMap], s.Parts[PartPGs])
+	}
+}
+
+// TestHungManagerDoesNotHoldMonitors: every monitor part is read before the
+// first manager command, and after a manager timeout the pass skips the
+// other manager parts.
+func TestHungManagerDoesNotHoldMonitors(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, _ := open(t, r, Options{})
+	var mu sync.Mutex
+	var order []cephcmd.Service
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if spec.Name == cephcmd.CmdStatus {
+			return cephcmd.Output{}, nil, false
+		}
+		order = append(order, spec.Service)
+		if spec.Service == cephcmd.ServiceMgr {
+			return cephcmd.Output{}, fmt.Errorf("runner: %w", context.DeadlineExceeded), true
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	s := mustSnapshot(t, c, ctx)
+	mu.Lock()
+	defer mu.Unlock()
+	first := slices.Index(order, cephcmd.ServiceMgr)
+	if first < 0 || slices.Contains(order[first:], cephcmd.ServiceMon) {
+		t.Errorf("order %v", order)
+	}
+	if n := len(order) - first; n != 1 {
+		t.Errorf("%d manager commands after a timeout", n)
+	}
+	for _, p := range Parts() {
+		if !managerPart(p) && s.Parts[p].State != StateOK {
+			t.Errorf("monitor part %s: %+v", p, s.Parts[p])
+		}
+	}
+}
+
+// TestAnotherClusterWithinAPass: data of commands that carry no fsid is kept
+// only when status confirms the fsid after them.
+func TestAnotherClusterWithinAPass(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, _ := open(t, r, Options{})
+	r.SetHook(func(_ context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		if spec.Name == cephcmd.CmdPGDumpBrief {
+			editJSON(t, r, "status.json", func(m map[string]any) { m["fsid"] = "11111111-2222-3333-4444-555555555555" })
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	s, err := c.Snapshot(ctx)
+	if err == nil {
+		t.Fatal("no error after another cluster answered")
+	}
+	if s == nil {
+		s = c.Latest()
+	}
+	if s.Conn.State != ConnMismatch {
+		t.Fatalf("connection %+v", s.Conn)
+	}
+	if s.Parts[PartPGs].HasData() || len(s.ProblemPGs) != 0 {
+		t.Errorf("PGs of the other cluster kept: %+v", s.Parts[PartPGs])
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.st.pgs != nil || c.st.parts[PartPGs].HasData() {
+		t.Error("PGs of the other cluster stored")
+	}
+}

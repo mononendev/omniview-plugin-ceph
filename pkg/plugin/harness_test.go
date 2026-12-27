@@ -151,6 +151,8 @@ type harness struct {
 	runners map[string]*fakeRunner
 	// fixtures serves the recorded fixtures of pkg/cephcmd: every part has data.
 	fixtures *cephcmdtest.Runner
+	// twin serves the same fixtures for a second connection.
+	twin     *cephcmdtest.Runner
 	ceph     string
 	pve      string
 	provider *provider
@@ -191,15 +193,22 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{runners: map[string]*fakeRunner{"lab": lab, "home": newFakeRunner(t)}, fixtures: fixtures, ceph: cephFile, pve: pveFile}
+	twin, err := cephcmdtest.NewRunner("../cephcmd/testdata/fixtures/squid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{runners: map[string]*fakeRunner{"lab": lab, "home": newFakeRunner(t)}, fixtures: fixtures, twin: twin, ceph: cephFile, pve: pveFile}
 	old := refreshInterval
 	refreshInterval = 2 * time.Second
 	t.Cleanup(func() { refreshInterval = old })
 
 	plugin := sdk.NewPlugin(sdk.PluginOpts{ID: "ceph", Settings: Settings()})
 	dial := func(_ context.Context, spec connections.Spec) (cephcmd.Runner, error) {
-		if spec.ID == "full" {
+		switch spec.ID {
+		case "full":
 			return h.fixtures, nil
+		case "twin":
+			return h.twin, nil
 		}
 		return h.runners[spec.ID], nil
 	}

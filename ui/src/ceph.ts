@@ -15,7 +15,7 @@ export type PartState =
 export type PartBody = {
   readonly part: string;
   readonly state: PartState;
-  /** When the data that is shown was read. Absent when there is none. */
+  /** When the data that is shown was read. Absent for a part that is `ok`, and when there is none. */
   readonly data_at?: string;
   readonly cause?: string;
   readonly detail?: string;
@@ -62,7 +62,8 @@ export type ClassCapacity = { readonly class: string; readonly total_bytes?: num
 export type ClusterBody = {
   readonly fsid: string;
   readonly release: { readonly major: number; readonly name: string; readonly mixed: boolean };
-  readonly time?: string;
+  /** The time of the snapshot, to the minute. The record of a quiet cluster changes no more often than that. */
+  readonly data_as_of?: string;
   readonly connection: ClusterConnection;
   readonly manager?: { readonly state: 'ok' | 'none' | 'unknown'; readonly since?: string };
   readonly flags: readonly string[];
@@ -442,6 +443,16 @@ export const PART_ROLE: Readonly<Record<PartState, StatusRole>> = { ok: 'healthy
 
 export const PART_LABEL: Readonly<Record<PartState, string>> = { ok: 'Read', pending: 'Not read yet', stale: 'Old', failed: 'Failed', denied: 'Denied', unsupported: 'Not offered' };
 
+type PartNote = Pick<Unread, 'state' | 'cause'>;
+
+/**
+ * A part whose data is about to be read again: the cluster has a newer version, or the connection or the manager has just come back. It happens with every change of the OSD map, so the pages say it quietly and never as something wrong.
+ */
+export const isUpdating = (note: PartNote): boolean => note.state === 'stale' && (note.cause === 'changed' || note.cause === 'interrupted');
+
+export const partRole = (note: PartNote): StatusRole => (isUpdating(note) ? 'info' : PART_ROLE[note.state]);
+export const partLabel = (note: PartNote): string => (isUpdating(note) ? 'Updating' : PART_LABEL[note.state]);
+
 /** What stands in the place of a value whose part has no data. "Failed" there would be read as the state of what the value counts. */
 export const NO_VALUE: Readonly<Record<Exclude<PartState, 'ok' | 'stale'>, string>> = { pending: 'Not read yet', failed: 'Not read', denied: 'Denied', unsupported: 'Not offered' };
 
@@ -482,7 +493,7 @@ export const timeWords = (iso: string | undefined): string | undefined => {
 const CAUSE_WORDS: Readonly<Record<string, string>> = {
   connection_lost: 'the connection is lost',
   wrong_cluster: 'another cluster answers',
-  no_quorum: 'the monitors have no quorum',
+  no_quorum: 'the monitors do not answer',
   no_active_manager: 'no manager is active',
   not_found: 'the command was not found',
   timeout: 'the command took too long',
@@ -503,10 +514,11 @@ export function partWords(part: PartBody): string {
       return `This cluster does not offer the commands${commands}.`;
     case 'stale': {
       const at = timeWords(part.data_at);
+      if (isUpdating(part)) return `${part.cause === 'changed' ? 'The cluster has a newer version' : 'It was read before the connection or the manager was interrupted'}, and it is read again in a moment.${at === undefined ? '' : ` The data is from ${at}.`}`;
       return `It could not be read again${cause}.${at === undefined ? '' : ` The data is from ${at}.`}`;
     }
     case 'ok':
-      return part.data_at === undefined ? 'Read.' : `Read ${timeWords(part.data_at)}.`;
+      return 'It is current.';
     case 'pending':
       return cause === '' ? `It is read in the first seconds of a connection${commands}.` : `It was not read yet${cause}${commands}.`;
     default:
@@ -538,13 +550,13 @@ export function absentWord(body: Observed | undefined, part: string): string | u
 }
 
 /** The value of a part that is no longer renewed. */
-export const isStale = (body: Observed | undefined, part: string): boolean => body?.unread?.some((note) => note.part === part && note.state === 'stale') === true;
+export const isStale = (body: Observed | undefined, part: string): boolean => body?.unread?.some((note) => note.part === part && note.state === 'stale' && !isUpdating(note)) === true;
 
 /** The one short line over a list whose records hold parts that are not fresh, at most 40 characters. */
 export function freshnessCue(body: Observed | undefined): string | undefined {
-  const unread = body?.unread ?? [];
+  const unread = (body?.unread ?? []).filter((note) => !isUpdating(note));
   const first = unread[0];
   if (first === undefined) return undefined;
-  const text = `${partName(first.part)}: ${PART_LABEL[first.state].toLowerCase()}${unread.length > 1 ? `, ${unread.length - 1} more` : ''}`;
+  const text = `${partName(first.part)}: ${partLabel(first).toLowerCase()}${unread.length > 1 ? `, ${unread.length - 1} more` : ''}`;
   return text.length > 40 ? `${text.slice(0, 39)}…` : text;
 }

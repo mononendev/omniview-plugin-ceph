@@ -1,16 +1,16 @@
 import { expect, test } from 'vitest';
 
-import { absentWord, PART_LABEL, PART_ROLE, partWords, timeWords, type AnswerData, type ClusterBody, type PartBody, type PartState } from '../ceph';
+import { absentWord, freshnessCue, partLabel, partRole, PART_LABEL, PART_ROLE, partWords, timeWords, type AnswerData, type ClusterBody, type PartBody, type PartState } from '../ceph';
 import { listSummary } from '../kinds/pages';
 import { countItems, healthLine, healthState, noActions, partsLine } from '../pages/overview';
-import { ageOf, oldestOf, PLACEMENT_PARTS, troubleOf } from './freshness';
+import { ageOf, isSettled, oldestOf, PLACEMENT_PARTS, readKey, troubleOf, withHeld, withHeldDoubt } from './freshness';
 
 const THEN = '2026-12-27T08:59:00Z';
 const BEFORE = '2026-12-27T08:45:00Z';
 const SINCE = '2026-12-27T09:00:00Z';
 const NOW = '2026-12-27T12:00:00Z';
 
-const part = (name: string, state: PartState = 'ok', over: Partial<PartBody> = {}): PartBody => ({ part: name, state, commands: [name], ...(state === 'ok' ? { data_at: NOW } : state === 'stale' ? { data_at: THEN } : {}), ...over });
+const part = (name: string, state: PartState = 'ok', over: Partial<PartBody> = {}): PartBody => ({ part: name, state, commands: [name], ...(state === 'stale' ? { data_at: THEN } : {}), ...over });
 
 const cluster = (over: Partial<ClusterBody> = {}): ClusterBody => ({
   fsid: 'f', release: { major: 19, name: 'squid', mixed: false }, connection: { state: 'ok' }, manager: { state: 'ok' }, flags: [], health: { status: 'HEALTH_OK', checks: [] },
@@ -70,10 +70,10 @@ test('a part that was not read yet is neutral, and only what went wrong is red',
   // Without a manager its parts are never asked for: they are not on their way.
   const blocked = cluster({ manager: { state: 'none', since: SINCE }, parts: [part('status'), part('pgs', 'pending', { cause: 'no_active_manager' })] });
   expect(partWords(blocked.parts[1]!)).toContain('It was not read yet: no manager is active');
-  expect(partsLine(blocked)).toBe('1 of 2 parts are not fresh');
+  expect(partsLine(blocked)).toBe('1 of 2 parts is not fresh');
   expect(noActions(blocked, undefined, fresh).label).toContain('Not in it: Placement groups');
   expect(partsLine(starting)).toBe('5 of 6 parts are not read yet');
-  expect(partsLine(cluster({ parts: [part('status'), part('pgs', 'pending'), part('usage', 'failed')] }))).toBe('1 of 3 parts are not read yet, 1 are not fresh');
+  expect(partsLine(cluster({ parts: [part('status'), part('pgs', 'pending'), part('usage', 'failed')] }))).toBe('1 of 3 parts is not read yet, 1 is not fresh');
 });
 
 test('a count that is not there says why, and never what could be the state of what it counts', () => {
@@ -109,4 +109,55 @@ test('a list says over its rows that it is old, or that it is cut', () => {
   expect(listSummary(undefined, {}, { total: 4812, listed: 2000 })!.stats).toMatchObject([{ value: '2,000 of 4,812' }]);
   // One part is old while the cluster answers.
   expect(listSummary(undefined, { unread }, undefined)!.stats).toMatchObject([{ value: 'OSD map and CRUSH map', note: `From ${timeWords(BEFORE)} or later` }]);
+});
+
+test('data that is only being renewed is told quietly everywhere', () => {
+  for (const cause of ['changed', 'interrupted']) {
+    const renewed = part('osdmap', 'stale', { cause });
+    const body = cluster({ parts: [part('status'), renewed, part('pgs'), part('usage')] });
+    expect(partLabel(renewed)).toBe('Updating');
+    expect(partRole(renewed)).toBe('info');
+    expect(partWords(renewed)).toContain('read again in a moment');
+    expect(troubleOf(body)).toBeUndefined();
+    expect(healthState(body).label).toBe('Healthy');
+    expect(partsLine(body)).toBe('1 of 4 parts is being updated, the others are fresh');
+    expect(listSummary(undefined, { unread: [renewed] }, undefined)).toBeUndefined();
+    expect(freshnessCue({ unread: [renewed] })).toBeUndefined();
+    expect(noActions(body, undefined, { ...fresh, stale: true })).toEqual({ label: 'Nothing in what was read needs an action. Newer data is on its way', role: 'info' });
+    const age = ageOf({ ...fresh, stale: true }, body, PLACEMENT_PARTS);
+    expect(age?.kind).toBe('updating');
+    expect(isSettled(age)).toBe(true);
+  }
+  // One part that is really old beside it is still told.
+  const mixed = cluster({ parts: [part('status'), part('osdmap', 'stale', { cause: 'changed' }), part('pgs', 'stale', { cause: 'timeout' }), part('usage')] });
+  expect(ageOf({ ...fresh, stale: true }, mixed, PLACEMENT_PARTS)?.kind).toBe('old');
+  expect(partsLine(mixed)).toBe('1 of 4 parts is not fresh');
+  expect(freshnessCue({ unread: mixed.parts.slice(1, 3) })).toBe('Placement groups: old');
+});
+
+test('an answer that is behind the record of the cluster is being updated, not doubtful', () => {
+  expect(ageOf({ ...fresh, stale: true }, cluster(), PLACEMENT_PARTS)?.kind).toBe('updating');
+  expect(ageOf({ ...fresh, stale: true, connection: { state: 'lost', since: SINCE } }, cluster(), PLACEMENT_PARTS)?.kind).toBe('old');
+});
+
+test('a part has data when it is current or old, and the time is that of the cluster', () => {
+  const at = { data_as_of: NOW };
+  expect(readKey(cluster({ ...at }), 'osdmap')).toBe(NOW);
+  expect(readKey(cluster({ ...at, parts: [part('osdmap', 'stale')] }), 'osdmap')).toBe(NOW);
+  for (const state of ['pending', 'failed', 'denied'] as const) expect(readKey(cluster({ ...at, parts: [part('osdmap', state)] }), 'osdmap')).toBeUndefined();
+  expect(readKey(undefined, 'osdmap')).toBeUndefined();
+});
+
+test('a held mark keeps the new numbers and never calls them verified', () => {
+  const answer = { data: fresh, reliability: 'verified', check: { reliability: 'verified', epoch: 2 }, pools: [{ name: 'a', pgs: 8, reliability: 'verified' }, { name: 'b', pgs: 8, reliability: 'unreliable' }] };
+  const held = withHeldDoubt(answer);
+  expect(JSON.stringify(held)).not.toContain('"verified"');
+  expect(held.pools).toMatchObject([{ pgs: 8, reliability: 'unverified' }, { reliability: 'unreliable' }]);
+  expect(ageOf(held.data, cluster(), PLACEMENT_PARTS)?.kind).toBe('updating');
+  // Answers without a verdict, such as the next actions, are only marked.
+  expect(withHeldDoubt({ data: fresh, actions: [1] })).toEqual({ data: { ...fresh, stale: true }, actions: [1] });
+  const marked = withHeld(cluster(), ['osdmap']);
+  expect(marked.parts.map(partLabel)).toEqual(['Read', 'Updating', 'Read', 'Read']);
+  // What is really wrong is not covered by the held mark.
+  expect(withHeld(cluster({ parts: [part('osdmap', 'denied')] }), ['osdmap']).parts[0]!.state).toBe('denied');
 });

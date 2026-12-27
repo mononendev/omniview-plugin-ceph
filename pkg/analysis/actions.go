@@ -433,29 +433,37 @@ func leftoverAction(all []placement.LeftoverUpmap) Action {
 		a.Title = "1 exception of the OSD map names an OSD that does not exist"
 	}
 	remove := map[string]string{"pg_upmap": "rm-pg-upmap", "pg_upmap_items": "rm-pg-upmap-items", "pg_upmap_primaries": "rm-pg-upmap-primary"}
-	sorted := slices.Clone(all)
-	slices.SortStableFunc(sorted, func(x, y placement.LeftoverUpmap) int {
-		rank := func(l placement.LeftoverUpmap) int {
-			switch {
-			case l.HasEffect:
-				return 0
-			case l.AssumedReweight:
-				return 1
-			}
+	// What matters first; only an entry proven to have no effect gets a command.
+	rank := func(l placement.LeftoverUpmap) int {
+		switch {
+		case l.Effect == placement.EffectPresent:
+			return 0
+		case l.Effect == placement.EffectUnknown:
+			return 1
+		case l.AssumedReweight:
 			return 2
 		}
-		return cmp.Compare(rank(x), rank(y))
-	})
+		return 3
+	}
+	sorted := slices.Clone(all)
+	slices.SortStableFunc(sorted, func(x, y placement.LeftoverUpmap) int { return cmp.Compare(rank(x), rank(y)) })
 	b := actionBuilder{&a}
 	for _, l := range sorted {
 		effect := "has no effect, left over"
-		switch {
-		case l.HasEffect:
+		switch rank(l) {
+		case 0:
 			effect = "changes where the placement group is"
-		case l.AssumedReweight:
+		case 1:
+			effect = "effect not computed"
+			if l.EffectErr != nil {
+				effect += " (" + errReason(l.EffectErr) + ")"
+			}
+		case 2:
 			effect = "has no effect as far as computed; the cluster does not confirm it"
-		case len(a.Commands) == 1:
-			a.Commands = append(a.Commands, "ceph osd "+remove[l.Table]+" "+l.PG.String()+"   # removes an entry that has no effect now")
+		default:
+			if len(a.Commands) == 1 {
+				a.Commands = append(a.Commands, "ceph osd "+remove[l.Table]+" "+l.PG.String()+"   # removes an entry that has no effect now")
+			}
 		}
 		b.evidence(fmt.Sprintf("%s of %s names %s: %s", l.Table, l.PG, joinIDs(l.OSDs), effect))
 		b.subject("pg:" + l.PG.String())

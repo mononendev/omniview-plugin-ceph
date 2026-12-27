@@ -226,7 +226,8 @@ func TestRefreshByChange(t *testing.T) {
 	// with the time a read takes, also under the race detector).
 	clk.add(2 * time.Minute)
 	mustSnapshot(t, c, ctx)
-	if got := names(r.Calls()); got != "status,osd df tree,df detail,osd pool stats" {
+	// The last status confirms the fsid before the answers, which carry none, are kept.
+	if got := names(r.Calls()); got != "status,osd df tree,df detail,osd pool stats,status" {
 		t.Fatalf("usage cycle read %s", got)
 	}
 	// Epoch change with the same crush_version: no CRUSH dump.
@@ -245,7 +246,7 @@ func TestRefreshByChange(t *testing.T) {
 	editJSON(t, r, "status.json", func(m map[string]any) { m["health"].(map[string]any)["status"] = "HEALTH_ERR" })
 	clk.add(time.Second)
 	mustSnapshot(t, c, ctx)
-	if got := names(r.Calls()); got != "status,health detail" {
+	if got := names(r.Calls()); got != "status,health detail,status" {
 		t.Fatalf("health change read %s", got)
 	}
 	// Slow interval: everything slow.
@@ -288,6 +289,8 @@ func TestEpochChangesDuringRefresh(t *testing.T) {
 		dumps++
 		return cephcmd.Output{Stdout: dumpWith(40+dumps, cv)}, nil, true
 	}
+	// status reports the epoch of the last dump, which the part ends at.
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = 44 })
 	c, clk := open(t, r, Options{})
 	s, err := c.Snapshot(context.Background())
 	if err != nil {
@@ -398,6 +401,12 @@ func TestSlowCommands(t *testing.T) {
 	if st.State != StateStale || st.Cause != CauseTimeout || st.DataAt != first.Parts[PartUsage].DataAt {
 		t.Fatalf("usage %+v", st)
 	}
+	// After a manager timeout the other manager parts wait for the next pass, which tries them first.
+	if s.Parts[PartPoolUsage].DataAt != first.Parts[PartPoolUsage].DataAt {
+		t.Fatal("a manager part was read after a manager timeout in the same pass")
+	}
+	clk.add(time.Minute)
+	s = mustSnapshot(t, c, context.Background())
 	if s.Parts[PartPoolUsage].State != StateOK || s.Parts[PartPoolUsage].DataAt != clk.now() {
 		t.Fatal("cycle stopped after a slow command")
 	}

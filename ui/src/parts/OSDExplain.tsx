@@ -4,7 +4,7 @@ import { formatPercent, type ClusterBody, type OSDExplanation } from '../ceph';
 import type { Answer } from '../data/useAnswer';
 import { ageOf } from '../model/freshness';
 import { ActionList } from './ActionList';
-import { ReasonList, sentence, type ReasonItem } from './ReasonList';
+import { nothingWrong, ReasonList, sentence, type ReasonItem } from './ReasonList';
 import { Answered } from './Shared';
 import styles from './parts.module.css';
 
@@ -61,7 +61,7 @@ export function OSDExplain({ name, answer, cluster }: { readonly name: string; r
         return (
           <Stack gap={12}>
             <SectionCard title="Why it is in this state" {...(reasons.length === 0 ? {} : { count: reasons.length })}>
-              <ReasonList label={`Why ${name} is in this state`} items={reasons.length > 0 ? reasons : [ageOf(data.data, cluster, EXPLAINED_BY) === undefined ? WELL : NOT_KNOWN]} />
+              <ReasonList label={`Why ${name} is in this state`} items={reasons.length > 0 ? reasons : [nothingWrong(ageOf(data.data, cluster, EXPLAINED_BY), WELL, NOT_KNOWN)]} />
             </SectionCard>
             <SectionCard title="Next actions" count={data.actions.length} meta="Commands are text to copy; nothing here changes the cluster">
               {data.actions.length === 0 ? <div className={styles.pad}>No next action names this OSD.</div> : <ActionList label={`Next actions for ${name}`} actions={data.actions} />}

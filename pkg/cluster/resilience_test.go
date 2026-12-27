@@ -314,12 +314,19 @@ func TestLoadWhileEverythingChanges(t *testing.T) {
 	if worst > WorstCaseCommandsPerMinute {
 		t.Errorf("%d commands in one minute, documented worst case %d", worst, WorstCaseCommandsPerMinute)
 	}
-	for _, big := range []cephcmd.Name{cephcmd.CmdPGDumpBrief, cephcmd.CmdOSDDFTree, cephcmd.CmdOSDTree, cephcmd.CmdDFDetail} {
+	for _, big := range []cephcmd.Name{cephcmd.CmdOSDDFTree, cephcmd.CmdDFDetail} {
 		if perName[big] > 2 {
 			t.Errorf("%s read %d times in one minute", big, perName[big])
 		}
 	}
-	if perName[cephcmd.CmdStatus] != 6 {
+	// What shows a failed OSD follows a change after changeFloor.
+	for _, fast := range []cephcmd.Name{cephcmd.CmdPGDumpBrief, cephcmd.CmdOSDTree, cephcmd.CmdHealthDetail} {
+		if perName[fast] > int(time.Minute/changeFloor) {
+			t.Errorf("%s read %d times in one minute", fast, perName[fast])
+		}
+	}
+	// status: the status lane, and at most two confirmations per pass.
+	if perName[cephcmd.CmdStatus] > 18 {
 		t.Errorf("status %d times a minute", perName[cephcmd.CmdStatus])
 	}
 	tries := 0

@@ -214,6 +214,16 @@ func (p *provider) onStart(ctx context.Context, conn types.Connection, s *sessio
 		}
 	}
 	p.mu.Lock()
+	for id, fsid := range p.fsids {
+		if id != conn.ID && fsid == s.cluster.FSID() {
+			p.mu.Unlock()
+			return &resource.ResourceOperationError{
+				Code: "CONFLICT", Title: "Already connected",
+				Message:     "This cluster (fsid " + fsid + ") is already connected as " + id + ". Reading one cluster through two connections doubles the load on it, so this one does not start.",
+				Suggestions: []string{"Keep one of the two entries: remove the other from the Proxmox VE cluster file or from the Ceph cluster file."},
+			}
+		}
+	}
 	p.fsids[conn.ID], p.owners[conn.ID] = s.cluster.FSID(), s
 	p.sessions.set(conn.ID, s)
 	p.mu.Unlock()

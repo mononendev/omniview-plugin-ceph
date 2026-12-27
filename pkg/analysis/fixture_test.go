@@ -3,6 +3,7 @@ package analysis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -273,5 +274,26 @@ func TestWordsWithoutData(t *testing.T) {
 	}
 	if !found {
 		t.Error("no OSD_DOWN action")
+	}
+}
+
+// TestNoSuchNeedsTheOSDMap: "no such OSD or pool" is said only when the OSD
+// map was read; else the answer is the state of that part.
+func TestNoSuchNeedsTheOSDMap(t *testing.T) {
+	snap := *fixtureSnapshot(t, "squid")
+	snap.Parts = maps.Clone(snap.Parts)
+	for _, st := range []cluster.Status{{State: cluster.StatePending}, {State: cluster.StateDenied, Cause: cluster.CauseDenied}} {
+		snap.Parts[cluster.PartOSDMap] = st
+		snap.OSDs, snap.Pools = nil, nil
+		var unread *UnreadError
+		if _, err := ExplainOSD(context.Background(), &snap, nil, 3); !errors.As(err, &unread) || unread.Part != cluster.PartOSDMap || unread.Status.State != st.State {
+			t.Errorf("%s: explain: %v", st.State, err)
+		}
+		if _, err := PlacePool(context.Background(), &snap, nil, "rbd", -1); !errors.As(err, &unread) {
+			t.Errorf("%s: pool placement: %v", st.State, err)
+		}
+		if err := NeedOSDMap(&snap); !errors.As(err, &unread) {
+			t.Errorf("%s: need: %v", st.State, err)
+		}
 	}
 }

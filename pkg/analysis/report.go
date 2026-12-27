@@ -92,6 +92,26 @@ type OSDExplanation struct {
 	Config  OSDConfig        `json:"config"`
 }
 
+// UnreadError: what a question needs was not read, so whether something
+// exists cannot be told. Status is the state of the part.
+type UnreadError struct {
+	Part   cluster.Part
+	Status cluster.Status
+}
+
+func (e *UnreadError) Error() string {
+	return "analysis: the " + string(e.Part) + " part is " + string(e.Status.State)
+}
+
+// NeedOSDMap returns an *UnreadError unless the OSD map part has data, which
+// a name or id is looked up in.
+func NeedOSDMap(snap *cluster.Snapshot) error {
+	if st := snap.Part(cluster.PartOSDMap); !st.HasData() {
+		return &UnreadError{Part: cluster.PartOSDMap, Status: st}
+	}
+	return nil
+}
+
 // ErrNoOSD is returned for an OSD id the snapshot does not know.
 var ErrNoOSD = errors.New("analysis: no such OSD")
 
@@ -99,6 +119,9 @@ var ErrNoOSD = errors.New("analysis: no such OSD")
 // actions are computed from the snapshot alone (without survival and
 // capacity).
 func ExplainOSD(ctx context.Context, snap *cluster.Snapshot, rep *Report, id int32) (*OSDExplanation, error) {
+	if err := NeedOSDMap(snap); err != nil {
+		return nil, err
+	}
 	osds := osdIndex(snap)
 	o, ok := osds[id]
 	if !ok {

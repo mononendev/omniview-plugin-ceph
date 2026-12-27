@@ -1,12 +1,16 @@
 import { jsonToValue, useBinding, valueToJSON, type ReadBinding } from '@omniviewdev/runtime/ui/v2';
 import { useMemo } from 'react';
 
-import { clusterOf } from '../ceph';
+import { clusterOf, type AnswerData } from '../ceph';
 import { CLUSTER_TYPE } from '../ids';
-import { partOf } from '../model/freshness';
+import { readKey, withHeldDoubt } from '../model/freshness';
 import type { CephConnection } from './connection';
 import { useAgain } from './useAgain';
+import { useHeld } from './useHeld';
 import { useRecords } from './useRecords';
+
+const STALE: readonly string[] = ['stale'];
+const NOTHING: readonly string[] = [];
 
 /** What a page knows of the answer of one read action. */
 export type Answer<T> = {
@@ -39,8 +43,11 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
     },
     [refresh],
   );
-  useAgain(result.state.error?.code === 'UNAVAILABLE', partOf(clusterOf(useRecords(connection, CLUSTER_TYPE).records[0]?.record.body), 'osdmap'), retry);
-  const data = useMemo(() => (result.data === undefined ? undefined : (valueToJSON(result.data) as T)), [result.data]);
+  useAgain(result.state.error?.code === 'UNAVAILABLE', readKey(clusterOf(useRecords(connection, CLUSTER_TYPE).records[0]?.record.body), 'osdmap'), retry);
+  const answer = useMemo(() => (result.data === undefined ? undefined : (valueToJSON(result.data) as T)), [result.data]);
+  const stale = (answer as { readonly data?: AnswerData } | undefined)?.data?.stale === true;
+  const held = useHeld(stale ? STALE : NOTHING, `${id ?? ''} ${action} ${input ?? ''}`).length > 0;
+  const data = useMemo(() => (answer !== undefined && held ? withHeldDoubt(answer) : answer), [answer, held]);
   if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry };
   if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry };
   if (binding === undefined) return { data: undefined, state: 'loading', code: undefined, message: undefined, retry };

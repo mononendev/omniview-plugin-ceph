@@ -1,9 +1,10 @@
 import { useMemo } from 'react';
 
-import { clusterOf, type ClusterBody } from '../ceph';
+import { clusterOf, isUpdating, type ClusterBody } from '../ceph';
 import { CLUSTER_TYPE } from '../ids';
-import { MISMATCH, troubleOf, type Trouble } from '../model/freshness';
+import { MISMATCH, troubleOf, withHeld, type Trouble } from '../model/freshness';
 import { useCephConnection, type CephConnection } from './connection';
+import { useHeld } from './useHeld';
 import { useRecords } from './useRecords';
 
 export type ClusterRead = {
@@ -26,7 +27,9 @@ export function useCluster(plugin: string, connectionID: string | undefined): Cl
   const connection = useCephConnection(plugin, connectionID);
   const read = useRecords(connection, CLUSTER_TYPE);
   const record = read.records[0];
-  const cluster = useMemo(() => (record === undefined ? undefined : clusterOf(record.record.body)), [record]);
+  const current = useMemo(() => (record === undefined ? undefined : clusterOf(record.record.body)), [record]);
+  const renewed = useHeld(useMemo(() => (current?.parts ?? []).filter(isUpdating).map((part) => part.part), [current]), connectionID ?? '');
+  const cluster = useMemo(() => (current === undefined ? undefined : withHeld(current, renewed)), [current, renewed]);
   const failed = read.state.kind === 'failed' ? read.state : undefined;
   const { conflict } = read;
   const lapsed = failed !== undefined && cluster !== undefined;

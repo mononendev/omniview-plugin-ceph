@@ -4,7 +4,7 @@ import { useMemo } from 'react';
 
 import { clusterOf } from '../ceph';
 import { CLUSTER_TYPE, PART_OF_TYPE } from '../ids';
-import { isWaiting, MISMATCH, partOf } from '../model/freshness';
+import { isWaiting, MISMATCH, partOf, readKey } from '../model/freshness';
 import type { CephConnection } from './connection';
 import { useAgain } from './useAgain';
 
@@ -56,7 +56,7 @@ export function useRecords(connection: CephConnection, type: string): RecordsRea
     [refresh],
   );
 
-  useAgain(result.state.error?.code === 'UNAVAILABLE', part, retry);
+  useAgain(result.state.error?.code === 'UNAVAILABLE', readKey(cluster, PART_OF_TYPE[type] ?? ''), retry);
 
   if (status === 'failed') {
     return { served: false, records: NONE, state: { kind: 'failed', message: connection.message, retry: connection.retry }, complete: false, refreshing: false, refresh: noRefresh };

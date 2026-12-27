@@ -81,6 +81,41 @@ func (e *partError) public(cause error) *resource.ResourceOperationError {
 	}
 }
 
+// unreadError: an answer needs a part that has no data, so it cannot tell whether what was asked for exists.
+func unreadError(e *analysis.UnreadError) *resource.ResourceOperationError {
+	noun := map[cluster.Part]string{cluster.PartOSDMap: "the OSD map"}[e.Part]
+	if noun == "" {
+		noun = "the " + string(e.Part) + " part"
+	}
+	why := cluster.CauseWords(e.Status.Cause)
+	switch e.Status.State {
+	case cluster.StateDenied:
+		return &resource.ResourceOperationError{Err: e, Code: "FORBIDDEN", Title: "Not permitted",
+			Message: "The cephx user of this connection may not read " + noun + ", which this answer needs. It needs " + capabilityLines(e.Status.Commands) + "."}
+	case cluster.StateUnsupported:
+		return &resource.ResourceOperationError{Err: e, Code: "UNSUPPORTED", Title: "Not available",
+			Message: "This cluster cannot give " + noun + ", which this answer needs."}
+	case cluster.StatePending:
+		message := noun + " is being read; this answer needs it."
+		if why != "" {
+			message = noun + " cannot be read now (" + why + "); this answer needs it."
+		}
+		return &resource.ResourceOperationError{Err: e, Code: "UNAVAILABLE", Title: "Being read", Message: upperFirst(message)}
+	}
+	message := noun + " could not be read; this answer needs it."
+	if why != "" {
+		message = noun + " could not be read (" + why + "); this answer needs it."
+	}
+	return &resource.ResourceOperationError{Err: e, Code: "UNAVAILABLE", Title: "Could not be read", Message: upperFirst(message)}
+}
+
+func upperFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
 // wrongClusterError: the hosts of a connection now reach another cluster. The session reads nothing more and serves no
 // data, so that the data of one cluster is never shown as another's.
 type wrongClusterError struct {
@@ -117,6 +152,7 @@ func (classifier) ClassifyError(err error) error {
 	var part *partError
 	var wrong *wrongClusterError
 	var refused *analysis.RefusedError
+	var unread *analysis.UnreadError
 	var transport *TransportUnavailableError
 	var unsupported *connections.UnsupportedError
 	var mismatch *cluster.FSIDMismatchError
@@ -129,6 +165,8 @@ func (classifier) ClassifyError(err error) error {
 		return part.public(err)
 	case errors.As(err, &wrong):
 		return wrong.public()
+	case errors.As(err, &unread):
+		return unreadError(unread)
 	case errors.As(err, &refused):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not computed for this pool",
 			Message: "The cluster was read, but the placement engine cannot compute pool " + refused.Pool + ": " + refused.Reason + "."}

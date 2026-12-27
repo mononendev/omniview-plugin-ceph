@@ -7,7 +7,7 @@ import { crushLink, simulateLink } from '../links';
 import { domainsOf } from '../model/crush';
 import { domainWords, levelName, lossWords, redundancyWords, spreadWords, worstWords, type PoolWarning } from '../model/protection';
 import { ageOf, PLACEMENT_PARTS } from '../model/freshness';
-import { ReasonList } from './ReasonList';
+import { nothingWrong, ReasonList, type ReasonItem } from './ReasonList';
 import { answerWords, Trust } from './Shared';
 import styles from './parts.module.css';
 
@@ -18,6 +18,9 @@ const levelColumns = (erasure: boolean, reliability: Reliability, configured: re
   { id: 'worst', header: 'Worst case', fit: 'flex', cell: (level) => <CellView cell={{ kind: 'text', text: worstWords(level, erasure), tip: worstWords(level, erasure) }} /> },
   { id: 'simulate', header: 'Look further', fit: 'fixed', width: 108, cell: (level) => (level.worst_group === undefined ? '' : <Link to={/^osd\.\d+$/.test(level.worst_group) ? simulateLink({ osds: [Number(level.worst_group.slice(4))], mode: 'permanent' }) : simulateLink({ buckets: [level.worst_group], mode: 'permanent' })}>Simulate it</Link>) },
 ];
+
+const WELL: ReasonItem = { id: 'none', state: { label: 'Well', role: 'healthy' }, title: 'Nothing that was read deserves a warning', evidence: [] };
+const NOT_KNOWN: ReasonItem = { id: 'none', state: { label: 'Not known', role: 'info' }, title: 'No warning was found, but the data is old or not complete', evidence: [] };
 
 export type PoolProtectionProps = { readonly pool: PoolBody; readonly rule: RuleBody | undefined; readonly survival: PoolSurvival | undefined; readonly answer: Answer<Survival>; readonly cluster: ClusterBody | undefined; readonly warnings: readonly PoolWarning[] };
 
@@ -54,7 +57,7 @@ export function PoolProtection({ pool, rule, survival, answer, cluster, warnings
       <SectionCard title="Warnings" count={warnings.length}>
         <ReasonList
           label={`Warnings of ${pool.name}`}
-          items={warnings.length === 0 ? [answer.data !== undefined && ageOf(answer.data.data, cluster, PLACEMENT_PARTS) === undefined ? { id: 'none', state: { label: 'Well', role: 'healthy' }, title: 'Nothing that was read deserves a warning', evidence: [] } : { id: 'none', state: { label: 'Not known', role: 'info' }, title: 'No warning was found, but the data is old or not complete', evidence: [] }] : warnings.map((warning) => ({ id: warning.code, state: warning.severity === 'warning' ? { label: 'Warning', role: 'attention' } : { label: 'Note', role: 'info' }, title: warning.title, text: warning.reason, evidence: [] }))}
+          items={warnings.length === 0 ? [answer.data === undefined ? NOT_KNOWN : nothingWrong(ageOf(answer.data.data, cluster, PLACEMENT_PARTS), WELL, NOT_KNOWN)] : warnings.map((warning) => ({ id: warning.code, state: warning.severity === 'warning' ? { label: 'Warning', role: 'attention' } : { label: 'Note', role: 'info' }, title: warning.title, text: warning.reason, evidence: [] }))}
         />
       </SectionCard>
     </Stack>

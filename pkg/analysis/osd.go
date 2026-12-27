@@ -248,6 +248,10 @@ type PoolPlacement struct {
 	Source      string      `json:"source"`
 	Reliability Reliability `json:"reliability"`
 	OSDs        []OSDShare  `json:"osds"` // by id, at most maxPoolPlacementOSDs after NextAfter of the request
+	// Epoch is the OSD map epoch of the answer; the pages of one epoch fit together.
+	Epoch uint32 `json:"epoch"`
+	// EpochChanged: the request named the epoch of a previous page, and this answer is from another.
+	EpochChanged bool `json:"epoch_changed"`
 	// TotalOSDs is the number of OSDs that hold the pool.
 	TotalOSDs int `json:"total_osds"`
 	// Truncated: more OSDs follow; ask again with after = NextAfter.
@@ -262,12 +266,15 @@ var maxPoolPlacementOSDs = 2000
 // PlacePool counts the PGs of a pool on each OSD. It gives the OSDs with an
 // id above after (all for a negative after), at most maxPoolPlacementOSDs.
 func PlacePool(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, pool string, after int32) (*PoolPlacement, error) {
+	if err := NeedOSDMap(snap); err != nil {
+		return nil, err
+	}
 	i := slices.IndexFunc(snap.Pools, func(p cluster.Pool) bool { return p.Name == pool })
 	if i < 0 {
 		return nil, ErrNoPool
 	}
 	p := snap.Pools[i]
-	out := &PoolPlacement{Data: snap.Freshness(placementParts...), Pool: p.ID, Name: p.Name, Source: "cluster", Reliability: Unverified, OSDs: []OSDShare{}}
+	out := &PoolPlacement{Data: snap.Freshness(placementParts...), Epoch: snap.Epoch, Pool: p.ID, Name: p.Name, Source: "cluster", Reliability: Unverified, OSDs: []OSDShare{}}
 	if check != nil {
 		out.Reliability = check.Reliability
 	}

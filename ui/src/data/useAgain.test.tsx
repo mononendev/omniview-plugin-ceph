@@ -2,21 +2,22 @@
 import { renderHook } from '@testing-library/react';
 import { expect, test, vi } from 'vitest';
 
-import type { PartBody } from '../ceph';
 import { useAgain } from './useAgain';
-
-const part = (state: PartBody['state'], data_at?: string): PartBody => ({ part: 'osdmap', state, commands: [], ...(data_at === undefined ? {} : { data_at }) });
 
 test('a read that failed before its part was there is asked again once the part is', () => {
   const again = vi.fn();
-  const { rerender } = renderHook(({ failed, of }: { failed: boolean; of: PartBody | undefined }) => useAgain(failed, of, again), { initialProps: { failed: true, of: part('pending') as PartBody | undefined } });
+  const { rerender } = renderHook(({ failed, read }: { failed: boolean; read: string | undefined }) => useAgain(failed, read, again), { initialProps: { failed: true, read: undefined as string | undefined } });
   expect(again).not.toHaveBeenCalled();
-  rerender({ failed: true, of: part('ok', 'a') });
+  rerender({ failed: true, read: 'a' });
   expect(again).toHaveBeenCalledTimes(1);
-  // It fails again: it is not asked in a loop, only when the part is read anew.
-  rerender({ failed: false, of: part('ok', 'a') });
-  rerender({ failed: true, of: part('ok', 'a') });
+  // It fails again: it is not asked in a loop, only for a later state of the cluster.
+  rerender({ failed: false, read: 'a' });
+  rerender({ failed: true, read: 'a' });
   expect(again).toHaveBeenCalledTimes(1);
-  rerender({ failed: true, of: part('ok', 'b') });
+  rerender({ failed: true, read: 'b' });
   expect(again).toHaveBeenCalledTimes(2);
+  // The part went and came back within the same minute.
+  rerender({ failed: true, read: undefined });
+  rerender({ failed: true, read: 'b' });
+  expect(again).toHaveBeenCalledTimes(3);
 });
