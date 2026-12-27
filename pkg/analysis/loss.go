@@ -126,8 +126,13 @@ type LossRecovery struct {
 	NearFull     int       `json:"nearfull"`
 	BackfillFull int       `json:"backfillfull"`
 	Full         int       `json:"full"`
-	Approximate  bool      `json:"approximate"`
-	Notes        []string  `json:"notes"` // why it is approximate, at most MaxExamples
+	// Approximate: which placement groups get their copies back, or whether the OSDs have the room, is not exact.
+	Approximate bool     `json:"approximate"`
+	Notes       []string `json:"notes"` // why it is approximate, at most MaxExamples
+	// SizesApproximate: the moved bytes and the fill of the OSDs are estimates. Which placement groups move and get
+	// their copies back does not depend on them.
+	SizesApproximate       bool   `json:"sizes_approximate"`
+	SizesApproximateReason string `json:"sizes_approximate_reason,omitempty"`
 	// Missing says why the state after recovery, or the fill of the OSDs, is unknown.
 	Missing string `json:"missing,omitempty"`
 	// MarkOut says whether Ceph marks the lost OSDs out by itself. The state above is the one after every lost OSD
@@ -428,6 +433,7 @@ type recovered struct {
 	total  map[int32]float64 // bytes
 	used   map[int32]float64 // bytes used after recovery, without the OSDs of gone
 	notes  []string          // why the result is approximate
+	sizes  bool              // the moved bytes are estimated from the mean placement group
 	err    string            // the loss cannot be simulated
 	usage  string            // why the fill is unknown
 }
@@ -616,8 +622,7 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 		each := float64(*p.Used) / float64(held)
 		rp.moveBytes = each * float64(moves)
 		if moves > 0 {
-			// pg dump pgs_brief has no sizes; on a real cluster the mean was 31 % too high to 18 % too low.
-			a.note("the bytes that move are estimated from the mean placement group of each pool: placement groups differ in size, so the moved bytes and the fill can be off by tens of percent")
+			a.sizes = true
 		}
 		for o, n := range gain {
 			if _, ok := a.used[o]; ok {
@@ -667,8 +672,15 @@ func (a *recovered) pool(snap *cluster.Snapshot, id int64) *PoolRecovery {
 	return out
 }
 
+// sizesWhy says why sizes are estimates: pg dump pgs_brief has none. On a real cluster the mean was 31 % too high to
+// 18 % too low.
+const sizesWhy = "the bytes that move are estimated from the mean placement group of each pool: placement groups differ in size, so the moved bytes and the fill can be off by tens of percent"
+
 func (a *recovered) report(snap *cluster.Snapshot) *LossRecovery {
-	out := &LossRecovery{OSDs: []OSDFill{}, Approximate: len(a.notes) > 0, Notes: append([]string{}, a.notes[:min(len(a.notes), MaxExamples)]...)}
+	out := &LossRecovery{OSDs: []OSDFill{}, Approximate: len(a.notes) > 0, Notes: append([]string{}, a.notes[:min(len(a.notes), MaxExamples)]...), SizesApproximate: a.sizes}
+	if a.sizes {
+		out.SizesApproximateReason = sizesWhy
+	}
 	if a.err != "" {
 		out.Missing = "the loss cannot be simulated: " + a.err
 		return out

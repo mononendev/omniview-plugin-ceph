@@ -96,7 +96,7 @@ const recoveryColumns = (approximate: boolean, missing: string | undefined): Rea
       if (recovery === undefined) return <CellView cell={{ kind: 'none', reason: pool.error ?? 'Not computed' }} />;
       if (pool.uncertain_all_lost > 0) return <CellView cell={{ kind: 'status', label: 'Not certain, data can be lost', role: 'attention', ...tipOf(pool) }} />;
       if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
-      if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio` }} />;
+      if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio, by the estimated sizes` }} />;
       if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;
       return <CellView cell={{ kind: 'status', ...recoversTold(pool, approximate, missing) }} />;
     },
@@ -154,11 +154,13 @@ function MarkOut({ report }: { readonly report: LossReport }) {
   );
 }
 
-function Result({ report, cluster }: { readonly report: LossReport; readonly cluster: ClusterBody | undefined }) {
+/** What a loss does. Exported for its test. */
+export function Result({ report, cluster }: { readonly report: LossReport; readonly cluster: ClusterBody | undefined }) {
   const ratios = cluster?.ratios;
   const stopped = useMemo(() => stoppedOf(cluster?.flags, report.io_stopped), [cluster?.flags, report.io_stopped]);
   const top = headline(report, stopped);
   const { recovery } = report;
+  const estimated = recovery?.approximate === true || recovery?.sizes_approximate === true;
   const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.pgs_lose_availability - a.pgs_lose_availability || b.uncertain_all_lost - a.uncertain_all_lost || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
   const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified', stopped), [report.mode, report.pools, report.check.reliability, stopped]);
   const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true, recovery?.missing), [recovery?.approximate, recovery?.missing]);
@@ -182,14 +184,20 @@ function Result({ report, cluster }: { readonly report: LossReport; readonly clu
       {recovery === undefined ? (
         <Notice tone="info">If the OSDs stay away for longer, Ceph can mark them out and rebuild their data. Choose “Lost for good” to see if it does, and what moves then.</Notice>
       ) : (
-        <SectionCard title="After recovery" meta="Estimated: every placement group of a pool counts with the same size" pad>
+        <SectionCard title="After recovery" pad>
           <div className={styles.pane}>
             <MarkOut report={report} />
             <StatStrip label="After recovery" items={items} />
+            {recovery.sizes_approximate ? (
+              <div>
+                <Status role="info">Data to move and fill are estimates</Status>
+                {recovery.sizes_approximate_reason === undefined ? null : <p className={`${styles.prose} ${styles.muted}`}>{sentence(recovery.sizes_approximate_reason)}</p>}
+              </div>
+            ) : null}
             {recovery.missing === undefined ? null : <Notice tone="warning">{`The use of the OSDs after recovery is not known: ${recovery.missing}.`}</Notice>}
             <DataTable label="Recovery of each pool" rows={hit} getRowKey={(pool) => String(pool.pool)} columns={rebuilt} maxHeight={360} />
             {recovery.osds.length === 0 ? (
-              recovery.missing === undefined ? <Status role={report.check.reliability === 'verified' && !recovery.approximate ? 'healthy' : 'info'}>By this estimate, no OSD passes a full ratio</Status> : null
+              recovery.missing === undefined ? <Status role={report.check.reliability === 'verified' && !estimated ? 'healthy' : 'info'}>{estimated ? 'By this estimate, no OSD passes a full ratio' : 'No OSD passes a full ratio'}</Status> : null
             ) : (
               <DataTable label="OSDs that pass a full ratio" rows={recovery.osds} getRowKey={(fill) => String(fill.osd)} columns={fills} maxHeight={320} />
             )}

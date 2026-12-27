@@ -185,12 +185,29 @@ func TestDataNamesThePartsUsed(t *testing.T) {
 }
 
 // TestMovedBytesAreAnEstimate: pg dump pgs_brief has no sizes, so the bytes
-// that recovery moves come from the mean placement group of each pool; the
-// result says so.
+// that recovery moves come from the mean placement group of each pool, and the
+// result says so. Which groups get their copies back is exact: an estimate of
+// their size does not make that approximate.
 func TestMovedBytesAreAnEstimate(t *testing.T) {
 	snap := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
-	rec := simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}).Recovery
-	if rec.BytesMove == nil || !rec.Approximate || !slices.ContainsFunc(rec.Notes, func(n string) bool { return strings.Contains(n, "mean") }) {
-		t.Errorf("recovery %+v", rec)
+	raw, err := json.Marshal(simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}).Recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		BytesMove   uint64   `json:"bytes_move"`
+		Approximate bool     `json:"approximate"`
+		Notes       []string `json:"notes"`
+		Sizes       bool     `json:"sizes_approximate"`
+		SizesReason string   `json:"sizes_approximate_reason"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.BytesMove == 0 || !rec.Sizes || !strings.Contains(rec.SizesReason, "mean") {
+		t.Errorf("the sizes are not marked as an estimate: %s", raw)
+	}
+	if rec.Approximate || len(rec.Notes) != 0 {
+		t.Errorf("an exact recovery is called approximate: %s", raw)
 	}
 }

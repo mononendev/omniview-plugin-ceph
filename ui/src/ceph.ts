@@ -416,9 +416,12 @@ export type LossReport = Dated & Pausable & {
     readonly nearfull: number;
     readonly backfillfull: number;
     readonly full: number;
+    /** Which placement groups get their copies back, or whether the OSDs have the room, is not exact; `notes` say why. */
     readonly approximate: boolean;
-    /** Why the result is approximate. */
     readonly notes: readonly string[];
+    /** The moved bytes and the fill of the OSDs are estimates. Which placement groups get their copies back does not depend on them. */
+    readonly sizes_approximate: boolean;
+    readonly sizes_approximate_reason?: string;
     /** The numbers here are those once every lost OSD is out. Ceph marks only `automatic` of the `in` that are in out by itself, and rebuilds nothing of the others until a person does it. */
     readonly mark_out: { readonly in: number; readonly automatic: number; readonly reasons: readonly string[]; readonly assumed: readonly string[] };
     readonly missing?: string;
