@@ -11,6 +11,7 @@ import (
 
 	"github.com/omniviewdev/systems-broker/pkg/sshsection"
 	"go.yaml.in/yaml/v3"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // maxFileBytes bounds a file that is read: a list of clusters is small, and the plugin never reads what is not.
@@ -29,15 +30,18 @@ const maxFileBytes = 1 << 20
 //	      host_keys: {ceph1: ["ssh-ed25519 AAAA..."]}
 //	    run:                          # optional: how the ceph command runs on a host
 //	      mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook (the toolbox deployment)
-//	      user: omniview-ro           # the cephx user of plain and cephadm; client.admin when absent
+//	      user: omniview-ro           # the cephx user (`--id`); client.admin when absent
 //	      cluster: ceph               # plain only: the name of the cluster, for a host with more than one
 //	      rook:                       # rook only
+//	        kubeconfig: ~/.kube/config  # required: no default, not even the KUBECONFIG of the environment
 //	        context: prod             # required: the context of the kubeconfig
 //	        namespace: rook-ceph      # default rook-ceph
-//	        deployment: rook-ceph-tools
+//	        deployment: rook-ceph-tools  # default rook-ceph-tools; or
+//	        selector: app=omniview-ceph-toolbox  # a label selector of the toolbox pods instead of the deployment
+//	        container: ceph           # optional: the pod's default container when absent
 //
 // A key, a keyring or a password has no field: the plugin never holds one. The cephx user is a name, and its keyring
-// is the one of the host.
+// is the one of the host or of the toolbox container.
 type ClusterFile struct {
 	Clusters []ClusterEntry `yaml:"clusters"`
 }
@@ -65,9 +69,55 @@ type RunEntry struct {
 
 // RookEntry is the rook section of a run section.
 type RookEntry struct {
+	Kubeconfig string `yaml:"kubeconfig"`
 	Context    string `yaml:"context"`
 	Namespace  string `yaml:"namespace"`
 	Deployment string `yaml:"deployment"`
+	Selector   string `yaml:"selector"`
+	Container  string `yaml:"container"`
+}
+
+// maxPathLen bounds the path of a kubeconfig.
+const maxPathLen = 4096
+
+// rook checks the rook section and fills in its defaults.
+func (r RookEntry) rook() (*Rook, error) {
+	switch {
+	case r.Kubeconfig == "":
+		return nil, errors.New("run.rook.kubeconfig is required: the path of the kubeconfig (there is no default; write ~/.kube/config to use that one)")
+	case len(r.Kubeconfig) > maxPathLen || hasControl(r.Kubeconfig):
+		return nil, errors.New("run.rook.kubeconfig is not a path")
+	case !filepath.IsAbs(r.Kubeconfig) && !strings.HasPrefix(r.Kubeconfig, "~/"):
+		return nil, errors.New("run.rook.kubeconfig must be an absolute path or start with ~/")
+	case r.Context == "" || len(r.Context) > maxFieldLen*2 || hasControl(r.Context):
+		return nil, errors.New("run.rook.context is required: the context of the kubeconfig")
+	case r.Deployment != "" && r.Selector != "":
+		return nil, errors.New("run.rook names the toolbox by deployment or by selector, not both")
+	}
+	rook := &Rook{Kubeconfig: r.Kubeconfig, Context: r.Context, Namespace: r.Namespace, Deployment: r.Deployment, Selector: r.Selector, Container: r.Container}
+	if rook.Namespace == "" {
+		rook.Namespace = "rook-ceph"
+	}
+	if !dnsLabel(rook.Namespace) {
+		return nil, errors.New("run.rook.namespace is not a Kubernetes namespace name")
+	}
+	if rook.Selector != "" {
+		selector, err := labels.Parse(rook.Selector)
+		if err != nil || selector.Empty() || len(rook.Selector) > maxPathLen || hasControl(rook.Selector) {
+			return nil, errors.New("run.rook.selector is not a label selector that selects pods")
+		}
+	} else {
+		if rook.Deployment == "" {
+			rook.Deployment = "rook-ceph-tools"
+		}
+		if !dnsSubdomain(rook.Deployment) {
+			return nil, errors.New("run.rook.deployment is not a Kubernetes deployment name")
+		}
+	}
+	if rook.Container != "" && !dnsLabel(rook.Container) {
+		return nil, errors.New("run.rook.container is not a Kubernetes container name")
+	}
+	return rook, nil
 }
 
 // expandPath resolves a leading ~ to the home directory of the person.
@@ -197,20 +247,11 @@ func (r RunEntry) run() (Run, error) {
 	case run.Mode != RunRook && r.Rook != nil:
 		return Run{}, errors.New("run.rook applies to mode rook only")
 	case run.Mode == RunRook:
-		rook := *r.Rook
-		if rook.Context == "" || len(rook.Context) > maxFieldLen*2 || hasControl(rook.Context) {
-			return Run{}, errors.New("run.rook.context is required: the context of the kubeconfig")
+		rook, err := r.Rook.rook()
+		if err != nil {
+			return Run{}, err
 		}
-		if rook.Namespace == "" {
-			rook.Namespace = "rook-ceph"
-		}
-		if rook.Deployment == "" {
-			rook.Deployment = "rook-ceph-tools"
-		}
-		if !validToken(rook.Namespace) || !validToken(rook.Deployment) {
-			return Run{}, errors.New("run.rook.namespace and run.rook.deployment must be names")
-		}
-		run.Rook = &Rook{Context: rook.Context, Namespace: rook.Namespace, Deployment: rook.Deployment}
+		run.Rook = rook
 	}
 	return run, nil
 }

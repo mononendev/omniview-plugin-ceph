@@ -180,7 +180,8 @@ func classify(exit int, stderr []byte) Kind {
 	if strings.Contains(s, "error connecting to the cluster") || strings.Contains(s, "monclient") {
 		switch {
 		case strings.Contains(s, "[errno 13]"), strings.Contains(s, "[errno 1]"),
-			strings.Contains(s, "permission"), strings.Contains(s, "handle_auth_bad_method"):
+			strings.Contains(s, "permission"), strings.Contains(s, "handle_auth_bad_method"),
+			strings.Contains(s, "no keyring found"), strings.Contains(s, "unable to find a keyring"):
 			return KindDenied
 		}
 		return KindUnavailable

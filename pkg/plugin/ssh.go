@@ -129,16 +129,6 @@ func (a *accesses) forget(id string) {
 	}
 }
 
-func (a *accesses) peek(id string) (*sshrunner.Access, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	e, ok := a.byID[id]
-	if !ok {
-		return nil, false
-	}
-	return e.acc, true
-}
-
 // drop closes acc and forgets it, unless a later start built another for the connection. It also ends the dialog's own
 // access: the session that made it different is gone.
 func (a *accesses) drop(id string, acc *sshrunner.Access) {

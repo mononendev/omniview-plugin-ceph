@@ -1,6 +1,6 @@
 # Ceph plugin
 
-Read-only Omniview plugin for a Ceph cluster that is Proxmox VE managed, cephadm or manual; Rook is not supported in this release. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
+Read-only Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Rook or manual. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
 
 ## Pages
 
@@ -104,13 +104,15 @@ clusters:
       mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook
       user: omniview              # cephx user, as `--id`; client.admin when absent
       cluster: ceph               # plain only: `--cluster`
-      rook:                       # rook only
-        context: prod
-        namespace: rook-ceph
-        deployment: rook-ceph-tools
+      rook:                       # rook only, see "How `ceph` is run in a Rook cluster"
+        kubeconfig: ~/.kube/config  # required: no default, not even $KUBECONFIG
+        context: prod             # required
+        namespace: rook-ceph      # default rook-ceph
+        deployment: rook-ceph-tools  # default rook-ceph-tools; or selector: <label selector of the toolbox pods>
+        container: ceph           # optional: the pod's default container when absent
 ```
 
-Object names and configuration values are sensitive: they stay off until `sensitive: true`, which only this file can give. A connection without a pinned `fsid` learns it on its first start and refuses a different cluster afterwards. A connection carries no secret and no path of a key; the files the section names are read when a connection starts. `mode: rook` is described by the schema and refused when the connection starts: this release does not run `ceph` in a Rook toolbox.
+Object names and configuration values are sensitive: they stay off until `sensitive: true`, which only this file can give. A connection without a pinned `fsid` learns it on its first start and refuses a different cluster afterwards. A connection carries no secret and no path of a key; the files the section names are read when a connection starts. A Rook cluster has no `hosts` and no `ssh` section; the path of its kubeconfig is not part of the connection either.
 
 ## How `ceph` is run over SSH
 
@@ -129,6 +131,108 @@ Object names and configuration values are sensitive: they stay off until `sensit
   ```
 
   Then set `run: {user: omniview}` in the cluster's entry. On Proxmox VE two more steps are needed, because its `ceph.conf` is root's and names the keyring of every client under `/etc/pve/priv`: add `[client.omniview]` with `keyring = /etc/ceph/$cluster.$name.keyring` to `/etc/pve/ceph.conf`, and give the SSH user its own `~/.ceph/ceph.conf` with the `fsid` and `mon_host` of the cluster and the same `[client.omniview]` section. The error of a refused account says what is wrong in one message; the commands are here.
+
+## How `ceph` is run in a Rook cluster
+
+A cluster with `run: {mode: rook}` needs no SSH and no Proxmox VE: the plugin runs `ceph` in a pod of the toolbox deployment, through the exec API of Kubernetes, with the same guarantees as over SSH.
+
+- **Kubernetes access.** Only the kubeconfig that `run.rook.kubeconfig` names is read (`~/` is the home directory; `$KUBECONFIG` and `~/.kube/config` are not used unless named), and only the context that `run.rook.context` names. It is read again whenever the toolbox is searched, so a new login is picked up. A login program of the kubeconfig (an `exec` plugin such as `aws eks get-token` or `kubelogin`) runs as it does for kubectl, without a terminal: a program that needs one to log in fails with "No login", and a login in a terminal (`kubectl --kubeconfig … --context … get pods`) fixes it. The plugin uses client-go in its own process; no `kubectl` is needed.
+- **The pod.** The pods of the deployment (`run.rook.deployment`, found by the replica set the pod belongs to, so no right on deployments is needed) or of a label selector (`run.rook.selector`) are listed; the first one that runs and is ready, by name, is used, in `run.rook.container` or the default container of the pod. Its `ceph status` must answer with the fsid of the connection, as on SSH: another cluster is refused. A pod that is deleted or replaced, or whose container restarts while a command runs, is noticed: the command is asked once more in the pod that is ready then, and when none is ready yet the run fails with that reason and a later one uses the new pod. The pod in use is the cluster record's `transport.node` (with `transport.via: kubernetes`) and the connection fact `ceph.node`.
+- **Commands.** The same table, refused before any request when the vector is not one of its commands. The exec request carries the same fixed script and the command as its argument vector, word by word: the pod runs it without a shell in between, and no shell string is built from data. The exec has a terminal: a command that is cancelled, times out, exceeds its output limit or whose connection is stopped gets ^C on it and ends in the pod with what it started; the watcher of the script ends it after a limit a little above the plugin's own when the API server went away and nobody can send ^C. Exec goes over WebSocket, and over SPDY when the API server does not offer WebSockets or refuses them (see the Role below); after one refusal the runner uses SPDY at once. At most four commands run at once.
+- **Errors.** Each says what to do: no kubeconfig, not a kubeconfig, no such context, login refused (401) or no login (the login program failed), certificate not trusted, not permitted in Kubernetes (403, with the right that is missing), no toolbox (no pod of the deployment or selector), toolbox not ready (with the phase or the reason of its container), toolbox pod gone, and Kubernetes API not reachable. A Kubernetes API that does not answer is a lost connection (`lost`); a toolbox whose `ceph` cannot reach a quorum is `no_quorum`, as on SSH. `ceph` that refuses the cephx user of the toolbox, or a container without `ceph`, has its own message. After a failure the next search waits, 1 s doubling up to 30 s.
+
+**Least rights.** The toolbox of Rook (`rook-ceph-tools`) holds the keyring of `client.admin`, which can change and delete everything. To read with the capabilities of the table instead, create a `CephClient` and run a small toolbox of your own that mounts its key; then point `run.rook` at it with `run.user` set to the name of the client.
+
+```yaml
+apiVersion: ceph.rook.io/v1
+kind: CephClient
+metadata: {name: omniview, namespace: rook-ceph}   # Rook keeps its key in the secret rook-ceph-client-omniview
+spec:
+  caps:
+    mon: 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow service mon r'
+    mgr: 'allow command "osd df", allow command "pg dump", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "device ls", allow command "crash ls"'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omniview-ceph-toolbox
+  namespace: rook-ceph
+  labels: {app: omniview-ceph-toolbox}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: omniview-ceph-toolbox}
+  template:
+    metadata:
+      labels: {app: omniview-ceph-toolbox}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext: {runAsUser: 167, runAsGroup: 167, fsGroup: 167, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: ceph
+          image: quay.io/ceph/ceph:v20
+          command: [/bin/bash, -c]
+          args:
+            - |
+              set -e
+              hosts=$(sed 's/[a-z0-9_-]*=//g' /etc/rook/mon-endpoints)
+              printf '[global]\nmon_host = %s\n[client.omniview]\nkeyfile = /etc/omniview/key\n' "$hosts" > /etc/ceph/ceph.conf
+              trap 'exit 0' TERM INT
+              sleep infinity & wait
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: conf, mountPath: /etc/ceph}
+            - {name: tmp, mountPath: /tmp}
+            - {name: run, mountPath: /var/run/ceph}
+            - {name: mons, mountPath: /etc/rook, readOnly: true}
+            - {name: key, mountPath: /etc/omniview, readOnly: true}
+      volumes:
+        - {name: conf, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+        - {name: run, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - name: mons
+          configMap: {name: rook-ceph-mon-endpoints, items: [{key: data, path: mon-endpoints}]}
+        - name: key
+          secret: {secretName: rook-ceph-client-omniview, defaultMode: 0440, items: [{key: omniview, path: key}]}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: omniview-ceph, namespace: rook-ceph}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: omniview-ceph, namespace: rook-ceph}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: omniview-ceph, namespace: rook-ceph}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: omniview-ceph}
+subjects:
+  - {kind: ServiceAccount, name: omniview-ceph, namespace: rook-ceph}
+```
+
+```yaml
+clusters:
+  - id: prod-ceph
+    run:
+      mode: rook
+      user: omniview
+      rook: {kubeconfig: ~/.kube/omniview-ceph.yaml, context: prod-ceph, deployment: omniview-ceph-toolbox}
+```
+
+The toolbox runs as the `ceph` user with a read-only root, no capabilities and no service account token; it writes its `ceph.conf` from Rook's mon endpoints when it starts (restart it after the monitors move). Give the plugin a kubeconfig for the service account `omniview-ceph` (for example with a token from `kubectl -n rook-ceph create token omniview-ceph`), and nothing else: the Role allows `get` and `list` on pods and `create` on `pods/exec` in that namespace only. **`create` on `pods/exec` lets whoever holds the kubeconfig run any program in any pod of the namespace**, not just `ceph` in the toolbox, with the rights of that pod; the cephx caps then bound what that toolbox can do to Ceph, and the plugin itself runs only its table. Use a namespace of its own for the toolbox when the other pods of `rook-ceph` (the operator, the monitors, with their keyrings) must stay out of reach: a Role cannot name single pods for exec by label. Before Kubernetes 1.35 an exec over WebSocket is authorized as `get` on `pods/exec`; with the Role above it is refused and the plugin uses SPDY, which `create` allows. `get` on `pods/exec` would let it use WebSocket and gives no more than `create` already does.
 
 ## Resource types
 
@@ -178,7 +282,7 @@ cd ui && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build
 hack/package.sh 0.0.0 linux_amd64        # builds, packs and verifies dist/ceph-linux_amd64.tar.gz
 ```
 
-`pkg/placement` computes CRUSH placement offline; `pkg/cephcmd`, `pkg/cluster` and `pkg/analysis` read and analyse a cluster; `pkg/connections` and `pkg/plugin` are the plugin; `pkg/sshrunner` runs `ceph` over SSH (`sshrunner/sshdtest` is the in-process SSH server of the tests). `hack/sandbox` runs the transport, every command of the table and the analyses against a real cluster (see its header).
+`pkg/placement` computes CRUSH placement offline; `pkg/cephcmd`, `pkg/cluster` and `pkg/analysis` read and analyse a cluster; `pkg/connections` and `pkg/plugin` are the plugin; `pkg/sshrunner` runs `ceph` over SSH and in the toolbox of a Rook cluster (`sshrunner/sshdtest` is the in-process SSH server and Kubernetes API server of the tests). `hack/sandbox` runs the transport, every command of the table and the analyses against a real cluster (see its header; `SANDBOX_TRANSPORT=rook` for a toolbox, see `hack/sandbox/rook.go`).
 
 ## Releases
 

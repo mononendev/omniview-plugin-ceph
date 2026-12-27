@@ -1,7 +1,8 @@
 //go:build !windows
 
 // Package sshdtest is an SSH server in the process of a test that runs the command it is asked for with the local sh,
-// against a fake `ceph`: the real remote script and quoting, a cluster that the test controls. It is for tests only.
+// against a fake `ceph`: the real remote script and quoting, a cluster that the test controls. Kube is the same for the
+// toolbox of a Rook cluster: a Kubernetes API server whose pods run the exec requests here. It is for tests only.
 package sshdtest
 
 import (
@@ -36,11 +37,10 @@ import (
 // terminal, so a hangup is what the server does when the client closes the session while the command runs: it signals
 // the process group, which is what sshd does when the pty goes away.
 type Node struct {
-	t      *testing.T
+	fake
 	ln     net.Listener
 	Port   int
 	signer ssh.Signer
-	dir    string
 	client ssh.PublicKey
 
 	Conns   atomic.Int64
@@ -72,6 +72,7 @@ echo "$@" >> "$FAKE/calls"
 if [ -f "$FAKE/sleep" ]; then sleep "$(cat "$FAKE/sleep")" & echo "$!" > "$FAKE/child"; wait "$!"; fi
 if [ -f "$FAKE/big" ]; then head -c "$(cat "$FAKE/big")" /dev/zero | tr '\0' 'x'; exit 0; fi
 if [ -f "$FAKE/fail" ]; then echo "Error EACCES: access denied" >&2; exit 13; fi
+if [ -f "$FAKE/exit" ]; then cat "$FAKE/stderr" >&2; exit "$(cat "$FAKE/exit")"; fi
 case " $* " in
   *" status "*) f=status ;;
   *" osd dump "*) f=osd_dump ;;
@@ -92,6 +93,26 @@ func NewNode(t *testing.T, fsid string, client ssh.PublicKey) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := fakeDir(t, fsid)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{fake: fake{t: t, dir: dir}, ln: ln, Port: ln.Addr().(*net.TCPAddr).Port, signer: signer, client: client, active: map[net.Conn]bool{}}
+	go n.accept()
+	t.Cleanup(n.Stop)
+	return n
+}
+
+// fake is the directory of a fake ceph and the test it belongs to.
+type fake struct {
+	t   *testing.T
+	dir string
+}
+
+// fakeDir is the directory of a fake ceph: bin/ceph, the answer of `status` with the fsid, and the files that steer it.
+func fakeDir(t *testing.T, fsid string) string {
+	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
@@ -103,32 +124,25 @@ func NewNode(t *testing.T, fsid string, client ssh.PublicKey) *Node {
 	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(Status(fsid)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := &Node{t: t, ln: ln, Port: ln.Addr().(*net.TCPAddr).Port, signer: signer, dir: dir, client: client, active: map[net.Conn]bool{}}
-	go n.accept()
-	t.Cleanup(n.Stop)
-	return n
+	return dir
 }
 
-func (n *Node) Set(name, value string) {
+func (n *fake) Set(name, value string) {
 	n.t.Helper()
 	if err := os.WriteFile(filepath.Join(n.dir, name), []byte(value), 0o644); err != nil {
 		n.t.Fatal(err)
 	}
 }
 
-func (n *Node) Unset(name string) { _ = os.Remove(filepath.Join(n.dir, name)) }
+func (n *fake) Unset(name string) { _ = os.Remove(filepath.Join(n.dir, name)) }
 
-func (n *Node) Calls() []string {
+func (n *fake) Calls() []string {
 	raw, _ := os.ReadFile(filepath.Join(n.dir, "calls"))
 	return strings.Split(strings.TrimSpace(string(raw)), "\n")
 }
 
 // pid is the process id of the last fake ceph; 0 when none ran.
-func (n *Node) PID() int {
+func (n *fake) PID() int {
 	raw, err := os.ReadFile(filepath.Join(n.dir, "pid"))
 	if err != nil {
 		return 0
@@ -138,7 +152,7 @@ func (n *Node) PID() int {
 }
 
 // ChildPID is the process that the last fake ceph that slept started: it must end with its parent.
-func (n *Node) ChildPID() int {
+func (n *fake) ChildPID() int {
 	b, err := os.ReadFile(filepath.Join(n.dir, "child"))
 	if err != nil {
 		return 0

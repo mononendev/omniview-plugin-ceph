@@ -20,6 +20,8 @@
 //	SANDBOX_CEPHX     the cephx user, as `run.user` (default: client.admin)
 //	SANDBOX_TRUST     the fingerprint to approve, after a first run printed the offered key
 //
+// SANDBOX_TRANSPORT=rook runs the checks in the toolbox of a Rook cluster instead: see rook.go.
+//
 // The exit status is 0 when every check passed, 1 when one failed, 3 when a host key waits for approval.
 package main
 
@@ -82,7 +84,11 @@ func env(name, def string) string {
 }
 
 func main() {
-	if err := run(); err != nil {
+	start := run
+	if os.Getenv("SANDBOX_TRANSPORT") == "rook" {
+		start = runRook
+	}
+	if err := start(); err != nil {
 		fmt.Fprintln(os.Stderr, "sandbox:", err)
 		os.Exit(2)
 	}

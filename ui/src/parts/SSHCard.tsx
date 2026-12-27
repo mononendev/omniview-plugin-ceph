@@ -11,25 +11,34 @@ export const orderWords = (transport: ClusterTransport): string | undefined =>
   transport.nodes === undefined ? undefined : transport.nodes.length < 2 ? 'None: this connection has only one node' : transport.nodes.map((node) => (node === transport.node ? `${node} (${transport.state === 'connected' ? 'in use' : 'tried last'})` : node)).join(', then ');
 
 /** The node for the header of the Overview, where a failover is seen without a scroll. */
-export const nodeFact = (transport: ClusterTransport): string =>
-  transport.state !== 'connected' ? `SSH: ${transport.node}, ${(STATE_LABELS[transport.state] ?? transport.state).toLowerCase()}` : `SSH: ${transport.node}${(transport.passed ?? []).length === 0 ? '' : ' after a failover'}`;
+export const nodeFact = (transport: ClusterTransport): string => {
+  const via = transport.via === 'kubernetes' ? 'Toolbox pod' : 'SSH';
+  return transport.state !== 'connected' ? `${via}: ${transport.node}, ${(STATE_LABELS[transport.state] ?? transport.state).toLowerCase()}` : `${via}: ${transport.node}${(transport.passed ?? []).length === 0 ? '' : ' after a failover'}`;
+};
 
-/** Which node runs ceph now, which would be next, and why a node was left or cannot be used. */
+/** Which node or toolbox pod runs ceph now, which would be next, and why a node or the pod was left or cannot be used. */
 export function SSHCard({ transport, onOpen }: { readonly transport: ClusterTransport; readonly onOpen: (() => void) | undefined }) {
   const { failure } = transport;
   const passed = transport.passed ?? [];
+  const toolbox = transport.via === 'kubernetes';
   return (
-    <SectionCard title="SSH" pad {...(onOpen === undefined ? {} : { actions: <Button size="row" variant="ghost" onClick={onOpen}>SSH host key</Button> })}>
+    <SectionCard title={toolbox ? 'Rook toolbox' : 'SSH'} pad {...(onOpen === undefined || toolbox ? {} : { actions: <Button size="row" variant="ghost" onClick={onOpen}>SSH host key</Button> })}>
       <div className={styles.pane}>
         {failure === undefined ? null : <Notice tone={transport.state === 'failed' ? 'error' : 'warning'} title={`${transport.node}: ${failure.title}`}>{[failure.message, failure.suggestion].filter(Boolean).join(' ')}</Notice>}
-        {transport.wrong_cluster === undefined ? null : <Notice tone="error" title={`${transport.node} is in another cluster`}>{`It answers with the fsid ${transport.wrong_cluster}. The plugin does not use it, and does not try the next node: check the hosts of the connection.`}</Notice>}
+        {transport.wrong_cluster === undefined ? null : (
+          <Notice tone="error" title={`${transport.node} is in another cluster`}>
+            {toolbox
+              ? `It answers with the fsid ${transport.wrong_cluster}. The plugin does not use it: check the context and the namespace of the connection.`
+              : `It answers with the fsid ${transport.wrong_cluster}. The plugin does not use it, and does not try the next node: check the hosts of the connection.`}
+          </Notice>
+        )}
         <KeyValue
           labelWidth={130}
           rows={[
-            { label: transport.state === 'connected' ? 'Runs ceph on' : 'Tried last', value: transport.node },
+            { label: transport.state === 'connected' ? (toolbox ? 'Runs ceph in pod' : 'Runs ceph on') : 'Tried last', value: transport.node },
             { label: 'State', value: <Status role={ROLES[transport.state] ?? 'info'}>{STATE_LABELS[transport.state] ?? transport.state}</Status> },
             { label: 'Since', value: timeWords(transport.since) },
-            { label: 'Failover', value: orderWords(transport) },
+            ...(toolbox ? [] : [{ label: 'Failover', value: orderWords(transport) }]),
           ]}
         />
         {passed.length === 0 ? null : (

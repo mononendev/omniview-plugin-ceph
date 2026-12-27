@@ -30,12 +30,31 @@ const (
 	RunRook RunMode = "rook"
 )
 
-// Rook says where the toolbox of a Rook cluster is.
+// Rook says where the toolbox of a Rook cluster is, and how the Kubernetes API that reaches it is found.
 type Rook struct {
+	// Kubeconfig is the path of the kubeconfig as the file writes it: absolute, or under the home directory with `~/`.
+	// It has no default: `~/.kube/config` is used only when the file names it.
+	Kubeconfig string
 	// Context is the context of the kubeconfig that reaches the cluster.
-	Context    string
-	Namespace  string
+	Context   string
+	Namespace string
+	// Deployment is the toolbox deployment whose pods run ceph; Selector is a label selector of the pods instead.
+	// Exactly one of the two is set.
 	Deployment string
+	Selector   string
+	// Container is the container of the pod that runs ceph; empty is the pod's default container.
+	Container string
+}
+
+// KubeconfigFile is the path of the kubeconfig with `~/` resolved.
+func (r Rook) KubeconfigFile() (string, error) { return expandPath(r.Kubeconfig) }
+
+// Toolbox names the pods that run ceph, for messages: the deployment, or the selector.
+func (r Rook) Toolbox() string {
+	if r.Selector != "" {
+		return "the pods that match " + r.Selector
+	}
+	return "the deployment " + r.Deployment
 }
 
 // Run says how the ceph command runs on the hosts of a cluster.
@@ -45,7 +64,7 @@ type Run struct {
 	User string
 	// Cluster is the name of the cluster (`--cluster`) of a plain run. Empty is "ceph".
 	Cluster string
-	// Rook is set when, and only when, Mode is RunRook.
+	// Rook is set when, and only when, Mode is RunRook. The cephx user (User) is then the one ceph uses in the pod.
 	Rook *Rook
 }
 
@@ -70,18 +89,18 @@ type Spec struct {
 	Run        Run
 }
 
-// UnsupportedError says that a cluster is described well but this release cannot run it.
-type UnsupportedError struct{ Reason string }
-
-func (e *UnsupportedError) Error() string { return e.Reason }
-
-// NotConfiguredError says that a cluster has no usable ssh section: nothing is contacted until it has one.
+// NotConfiguredError says that a cluster has no usable ssh section: nothing is contacted over SSH until it has one.
 type NotConfiguredError struct {
 	File   string
 	Reason string
+	// Rook: the cluster is reached through the Kubernetes API and has no SSH at all.
+	Rook bool
 }
 
 func (e *NotConfiguredError) Error() string {
+	if e.Rook {
+		return "This cluster in " + e.File + " runs ceph in the toolbox of a Rook cluster through the Kubernetes API of its kubeconfig context. It has no SSH: the plugin opens no SSH connection for it and there is no host key to approve."
+	}
 	if e.Reason != "" {
 		return "The ssh section of this cluster in " + e.File + " is not valid, so nothing is contacted: " + e.Reason + "."
 	}
@@ -89,18 +108,14 @@ func (e *NotConfiguredError) Error() string {
 		"Add `ssh:` with at least `user:` to the cluster's entry (see the README for an example) and connect again."
 }
 
-// Reachable returns a *NotConfiguredError when the cluster has no valid ssh section.
+// Reachable returns a *NotConfiguredError when the cluster has no valid ssh section, and for a Rook cluster, which has
+// no SSH.
 func (s Spec) Reachable() error {
+	if s.Run.Mode == RunRook {
+		return &NotConfiguredError{File: s.File, Rook: true}
+	}
 	if s.SSH == nil {
 		return &NotConfiguredError{File: s.File, Reason: s.SSHProblem}
-	}
-	return nil
-}
-
-// Runnable returns an *UnsupportedError for what this release cannot run, and nil for the rest.
-func (s Spec) Runnable() error {
-	if s.Run.Mode == RunRook {
-		return &UnsupportedError{Reason: "Running ceph in the toolbox of a Rook cluster is not supported in this release. Use a cluster with `mode: plain` or `mode: cephadm` and reach one of its hosts over SSH."}
 	}
 	return nil
 }
@@ -189,6 +204,33 @@ func validateHosts(hosts []string) error {
 		seen[key] = struct{}{}
 	}
 	return nil
+}
+
+// dnsLabel accepts a Kubernetes name of the RFC 1123 label form: a namespace or a container.
+func dnsLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// dnsSubdomain accepts a Kubernetes name of the RFC 1123 subdomain form: a deployment.
+func dnsSubdomain(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if !dnsLabel(label) {
+			return false
+		}
+	}
+	return true
 }
 
 // validToken accepts the names the ceph command takes as one argument: a cephx user or a cluster name.

@@ -153,7 +153,7 @@ type clusterBody struct {
 	PlacementError string               `json:"placement_error,omitempty"`
 	Sensitive      bool                 `json:"sensitive"`
 	Keys           clusterKeys          `json:"keys"`
-	// Transport says which node runs ceph and why it cannot, when the commands go over SSH. Absent for other transports.
+	// Transport says which node or toolbox pod runs ceph and why it cannot.
 	Transport *transportBody `json:"transport,omitempty"`
 }
 
@@ -552,7 +552,8 @@ func buildFilesystems(s *cluster.Snapshot) ([]entry, error) {
 	return out, nil
 }
 
-// transportFailure is the words of a node that cannot be used, as the shared SSH package writes them.
+// transportFailure is the words of a node or a pod that cannot be used, as the shared SSH package or the toolbox
+// runner writes them.
 type transportFailure struct {
 	Class      string `json:"class"`
 	Title      string `json:"title"`
@@ -560,8 +561,11 @@ type transportFailure struct {
 	Suggestion string `json:"suggestion,omitempty"`
 }
 
-// transportBody says how the commands reach the cluster: the node that runs ceph, and why a node cannot be used.
+// transportBody says how the commands reach the cluster: the node or the toolbox pod that runs ceph, and why it cannot
+// be used.
 type transportBody struct {
+	// Via is "ssh", or "kubernetes" for the toolbox of a Rook cluster, whose Node is the pod.
+	Via  string `json:"via"`
 	Node string `json:"node"`
 	// State is "connected", "failed" or "lost".
 	State   string            `json:"state"`
@@ -592,30 +596,27 @@ func (t *transportBody) key() string {
 	if t.Failure != nil {
 		failure = t.Failure.Class + t.Failure.Message
 	}
-	key := t.Account + "|" + t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster + "|" + strings.Join(t.Nodes, ",")
+	key := t.Via + "|" + t.Account + "|" + t.Node + "|" + t.State + "|" + t.Since.String() + "|" + failure + "|" + t.WrongCluster + "|" + strings.Join(t.Nodes, ",")
 	for _, p := range t.Passed {
 		key += "|" + p.Node + "/" + p.Message
 	}
 	return key
 }
 
-// transportBody is the transport of the session, nil when its runner is not the SSH one or has not tried a node.
+// transportBody is the transport of the session, nil when its runner is a test's or has not tried a node or a pod.
 func (s *session) transportBody() *transportBody {
 	info := transportOf(s)
-	if info == nil || info.Node == "" || info.State == "" {
+	if info == nil || info.node == "" || info.state == "" {
 		return nil
 	}
-	body := &transportBody{Node: info.Node, State: info.State, Since: info.Since.UTC().Truncate(time.Second), Account: account(s.spec), IsClientAdmin: account(s.spec) == adminAccount}
-	if f := info.Failure; f != nil {
-		body.Failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message, Suggestion: f.Suggestion}
-	}
-	if info.Mismatch != nil {
-		body.WrongCluster = info.Mismatch.Actual
+	body := &transportBody{Via: info.via, Node: info.node, State: info.state, Since: info.since.UTC().Truncate(time.Second), Account: account(s.spec), IsClientAdmin: account(s.spec) == adminAccount, Failure: info.failure}
+	if info.mismatch != nil {
+		body.WrongCluster = info.mismatch.Actual
 	}
 	if s.acc != nil {
 		body.Nodes = s.acc.NodeNames()
 	}
-	for _, p := range info.Passed {
+	for _, p := range info.passed {
 		body.Passed = append(body.Passed, passedNode{Node: p.Node, Title: p.Title, Message: p.Message})
 	}
 	return body

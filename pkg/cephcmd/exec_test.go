@@ -37,6 +37,9 @@ func TestClassify(t *testing.T) {
 		{13, "Error EACCES: access denied: does your client key have mgr caps?", KindDenied},
 		{1, "[errno 13] RADOS permission denied (error connecting to the cluster)", KindDenied},
 		{1, "[errno 110] RADOS timed out (error connecting to the cluster)", KindUnavailable},
+		// Without a key ceph never asks the monitors, so it says nothing about a quorum.
+		{1, "auth: unable to find a keyring on /etc/ceph/ceph.client.x.keyring: (2) No such file or directory\n[errno 95] error connecting to the cluster", KindDenied},
+		{1, "monclient: authenticate NOTE: no keyring found; disabled cephx authentication\n[errno 95] error connecting to the cluster", KindDenied},
 		{110, "", KindUnavailable},
 		{2, "Error ENOENT: unrecognized erasure code profile 'x'", KindNotFound},
 		{22, "no valid command found; 10 closest matches:", KindUnsupported},

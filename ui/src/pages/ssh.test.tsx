@@ -79,6 +79,16 @@ test('a connection refused for its host key leads to the key; any other failure 
   expect(screen.getByRole('button', { name: 'SSH host key' })).toBeInTheDocument();
 });
 
+test('a Rook cluster names its toolbox pod and offers no SSH host key', () => {
+  const toolbox: ClusterTransport = { via: 'kubernetes', node: 'rook-ceph-tools-5f7d8-a', state: 'lost', since: '2026-12-27T12:00:00Z', failure: { class: 'unreachable', title: 'Kubernetes API not reachable', message: 'The API server did not answer.' } };
+  expect(nodeFact(toolbox)).toBe('Toolbox pod: rook-ceph-tools-5f7d8-a, connection lost');
+  render(<SSHCard transport={toolbox} onOpen={vi.fn()} />);
+  expect(screen.getByText('Rook toolbox')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'SSH host key' })).toBeNull();
+  expect(screen.queryByText('Failover')).toBeNull();
+  expect(screen.getByText('rook-ceph-tools-5f7d8-a: Kubernetes API not reachable')).toBeInTheDocument();
+});
+
 test('the Overview says the node in use, the order of the nodes, and why one was left', () => {
   const base: ClusterTransport = { node: 'ceph2', state: 'connected', since: '2026-12-27T12:00:00Z', nodes: ['ceph1', 'ceph2', 'ceph3'], passed: [{ node: 'ceph1', title: 'Node not reachable', message: 'connection refused' }] };
   expect(nodeFact(base)).toBe('SSH: ceph2 after a failover');

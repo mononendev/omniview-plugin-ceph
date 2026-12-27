@@ -186,7 +186,7 @@ func newHarnessOpts(t *testing.T, opts harnessOptions) *harness {
 	}
 	cephFile := filepath.Join(dir, ".config", "omniview-ceph", "clusters.yaml")
 	pveFile := filepath.Join(dir, ".config", "omniview-proxmox", "clusters.yaml")
-	cephText := "clusters:\n  - {id: lab, name: Lab, hosts: [ceph1.lan], run: {mode: cephadm}}\n  - {id: kube, run: {mode: rook, rook: {context: prod}}}\n  - {id: full, name: Full, hosts: [ceph2.lan], run: {mode: plain}}\n"
+	cephText := "clusters:\n  - {id: lab, name: Lab, hosts: [ceph1.lan], run: {mode: cephadm}}\n  - {id: kube, run: {mode: rook, rook: {kubeconfig: ~/.kube/none.yaml, context: prod}}}\n  - {id: full, name: Full, hosts: [ceph2.lan], run: {mode: plain}}\n"
 	if opts.Ceph != "" {
 		cephText = opts.Ceph
 	}
@@ -223,6 +223,8 @@ func newHarnessOpts(t *testing.T, opts harnessOptions) *harness {
 			return h.fixtures, nil
 		case "twin":
 			return h.twin, nil
+		case "kube":
+			return toolboxDial(context.Background(), spec)
 		}
 		return h.runners[spec.ID], nil
 	}

@@ -13,6 +13,7 @@ import (
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 	"github.com/omniviewdev/plugin-sdk/pkg/types"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner/sshdtest"
 )
 
@@ -310,4 +311,15 @@ func TestSSHStartedSessionKeepsItsAccessWhenTheFileChanges(t *testing.T) {
 	if _, err := h.client.StopConnection(ctx, "lab"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// peek is the access of a connection, if any.
+func (a *accesses) peek(id string) (*sshrunner.Access, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.byID[id]
+	if !ok {
+		return nil, false
+	}
+	return e.acc, true
 }

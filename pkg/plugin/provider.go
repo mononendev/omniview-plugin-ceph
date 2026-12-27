@@ -53,7 +53,8 @@ func Settings() []settings.Setting {
 
 // Options are what the host process gives the plugin.
 type Options struct {
-	// Dial replaces the SSH transport: tests give it a fake runner. Nil reaches the hosts over SSH.
+	// Dial replaces the transport: tests give it a fake runner. Nil reaches the hosts over SSH, and the toolbox of a
+	// Rook cluster through the Kubernetes API.
 	Dial Dialer
 }
 
@@ -150,17 +151,19 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 	if err != nil {
 		return nil, classifier{}.ClassifyError(err)
 	}
-	if err := spec.Runnable(); err != nil {
-		return nil, classifier{}.ClassifyError(err)
-	}
 	var (
 		runner cephcmd.Runner
 		acc    *sshrunner.Access
 	)
-	if p.dial != nil {
+	switch {
+	case p.dial != nil:
 		runner, err = p.dial(ctx, spec)
-	} else if err = spec.Reachable(); err == nil {
-		runner, acc, err = p.sshDial(ctx, spec)
+	case spec.Run.Mode == connections.RunRook:
+		runner, err = toolboxDial(ctx, spec)
+	default:
+		if err = spec.Reachable(); err == nil {
+			runner, acc, err = p.sshDial(ctx, spec)
+		}
 	}
 	if err != nil {
 		return nil, classifier{}.ClassifyError(err)
@@ -224,22 +227,23 @@ func (p *provider) onStart(ctx context.Context, conn types.Connection, s *sessio
 	if _, err := s.newest(); err != nil {
 		return classifier{}.ClassifyError(err)
 	}
+	where := reach(s.spec)
 	switch snap.Conn.State {
 	case cluster.ConnOK:
 	case cluster.ConnNoQuorum:
 		return &resource.ResourceOperationError{
 			Code: "CONNECTION_ERROR", Title: "No quorum",
-			Message: "The hosts of the cluster answer, but `ceph status` waited for the monitors in vain: they have no quorum or are not reachable from these hosts, or ceph hangs on the host.",
+			Message: "`ceph status` runs on " + where + ", but waited for the monitors in vain: they have no quorum or are not reachable from there, or ceph hangs there.",
 		}
 	case cluster.ConnNoAnswer:
 		return &resource.ResourceOperationError{
 			Code: "CONNECTION_ERROR", Title: "No answer",
-			Message: "The hosts of the cluster did not finish `ceph status` within its time limit: the monitors may have no quorum, or the link to the hosts is too slow to tell.",
+			Message: "`ceph status` did not finish on " + where + " within its time limit: the monitors may have no quorum, or the link to " + where + " is too slow to tell.",
 		}
 	default:
 		return &resource.ResourceOperationError{
 			Code: "CONNECTION_ERROR", Title: "Cluster not reachable",
-			Message: "The first read of the cluster failed: the connection to its hosts is lost.",
+			Message: "The first read of the cluster failed: the connection to " + where + " is lost.",
 		}
 	}
 	p.mu.Lock()
@@ -276,20 +280,29 @@ func (p *provider) forget(id string, s *session) {
 	}
 }
 
+// reach names where ceph runs for a connection: its hosts, or the toolbox pod of a Rook cluster.
+func reach(spec connections.Spec) string {
+	if spec.Run.Mode == connections.RunRook {
+		return "the toolbox pod of the cluster"
+	}
+	return "the hosts of the cluster"
+}
+
 func checkConnection(_ context.Context, conn types.Connection, s *session) (types.ConnectionStatus, error) {
 	status := types.ConnectionStatus{Connection: &conn}
 	snap, _ := s.current()
+	where := reach(s.spec)
 	switch {
 	case snap == nil:
 		status.Status, status.Error, status.Details = types.ConnectionStatusPending, "Not read yet", "The cluster has not been read yet."
 	case snap.Conn.State == cluster.ConnLost:
-		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "The hosts of the cluster have not answered since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."+transportWords(s)
+		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "No answer from "+where+" since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."+transportWords(s)
 	case snap.Conn.State == cluster.ConnNoQuorum:
-		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No quorum", "ceph has waited for the monitors in vain since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": they have no quorum or are not reachable from the hosts, or ceph hangs on the host."
+		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No quorum", "ceph has waited for the monitors in vain since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": they have no quorum or are not reachable from "+where+", or ceph hangs there."
 	case snap.Conn.State == cluster.ConnNoAnswer:
-		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No answer", "`ceph status` has not finished within its time limit since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": the monitors may have no quorum, or the link to the hosts is too slow to tell."
+		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No answer", "`ceph status` has not finished within its time limit since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": the monitors may have no quorum, or the link to "+where+" is too slow to tell."
 	case snap.Conn.State == cluster.ConnMismatch:
-		status.Status, status.Error, status.Details = types.ConnectionStatusError, "Another cluster", "The hosts of this connection now reach the cluster "+snap.Conn.ActualFSID+", not "+snap.FSID+". The connection reads nothing more."
+		status.Status, status.Error, status.Details = types.ConnectionStatusError, "Another cluster", "This connection now reaches the cluster "+snap.Conn.ActualFSID+", not "+snap.FSID+", through "+where+". The connection reads nothing more."
 	default:
 		status.Status, status.Details = types.ConnectionStatusConnected, "Connected to a Ceph "+snap.Release.Name+" cluster"
 		if account(s.spec) == adminAccount {
@@ -319,8 +332,8 @@ func (p *provider) connectionMetadata(_ context.Context, _ types.Connection, s *
 	now := time.Now().UTC()
 	update.Set[FactFSID] = resource.ConnectionMetadataObservation{State: "success", Value: s.cluster.FSID(), ObservedAt: now}
 	update.Set[FactAccount] = resource.ConnectionMetadataObservation{State: "success", Value: account(s.spec), ObservedAt: now}
-	if info := transportOf(s); info != nil && info.Node != "" {
-		update.Set[FactNode] = resource.ConnectionMetadataObservation{State: "success", Value: info.Node, ObservedAt: now}
+	if info := transportOf(s); info != nil && info.node != "" {
+		update.Set[FactNode] = resource.ConnectionMetadataObservation{State: "success", Value: info.node, ObservedAt: now}
 	}
 	if snap, _ := s.current(); snap != nil && snap.Release.Major != 0 {
 		update.Set[FactRelease] = resource.ConnectionMetadataObservation{State: "success", Value: snap.Release.Name, ObservedAt: now}
@@ -335,7 +348,7 @@ var refreshInterval time.Duration
 const (
 	FactFSID    = "ceph.fsid"
 	FactRelease = "ceph.release"
-	// FactNode is the node that runs ceph for the connection.
+	// FactNode is the node that runs ceph for the connection, or the toolbox pod of a Rook cluster.
 	FactNode = "ceph.node"
 	// FactAccount is the cephx user the commands run as: client.admin when the connection names none.
 	FactAccount = "ceph.account"
@@ -412,27 +425,70 @@ func (p *provider) ResolveSchema(ctx context.Context, request resource.SchemaReq
 	return resource.SchemaBinding{State: "available", Revision: &revision, Dialect: resource.DialectJSONSchema202012, Document: document}, nil
 }
 
-// transportOf says how the connection's commands reach the cluster; nil for a runner that is not the SSH one.
-func transportOf(s *session) *sshrunner.Info {
-	r, ok := s.runner.(*sshrunner.Runner)
-	if !ok {
-		return nil
-	}
-	info := r.Info()
-	return &info
+// The transports, as the cluster record names them.
+const (
+	viaSSH        = "ssh"
+	viaKubernetes = "kubernetes"
+)
+
+// transportInfo is how the commands of a connection reach the cluster, whatever the transport.
+type transportInfo struct {
+	via string
+	// node is the node that runs ceph over SSH, or the toolbox pod.
+	node     string
+	state    string
+	since    time.Time
+	failure  *transportFailure
+	mismatch *sshrunner.ClusterMismatchError
+	passed   []sshrunner.Passed
 }
 
-// transportWords is the why of a lost connection in the words of the shared SSH package, with the node.
+// noun is what node names, for a sentence.
+func (t *transportInfo) noun() string {
+	if t.via == viaKubernetes {
+		return "Pod"
+	}
+	return "Node"
+}
+
+// transportOf says how the connection's commands reach the cluster; nil for a runner that a test gives.
+func transportOf(s *session) *transportInfo {
+	switch r := s.runner.(type) {
+	case *sshrunner.Runner:
+		info := r.Info()
+		out := &transportInfo{via: viaSSH, node: info.Node, state: info.State, since: info.Since, mismatch: info.Mismatch, passed: info.Passed}
+		if f := info.Failure; f != nil {
+			out.failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message, Suggestion: f.Suggestion}
+		}
+		return out
+	case *sshrunner.Toolbox:
+		info := r.Info()
+		out := &transportInfo{via: viaKubernetes, node: info.Pod, state: info.State, since: info.Since, mismatch: info.Mismatch}
+		if f := info.Failure; f != nil {
+			out.failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message}
+		}
+		return out
+	}
+	return nil
+}
+
+// transportWords is the why of a lost connection in the words of the transport, with the node or the pod.
 func transportWords(s *session) string {
 	info := transportOf(s)
-	if info == nil || info.Node == "" {
+	if info == nil || info.node == "" {
 		return ""
 	}
 	switch {
-	case info.Mismatch != nil:
-		return " Node " + info.Node + " is in another cluster."
-	case info.Failure != nil:
-		return " Node " + info.Node + ": " + info.Failure.Title + ": " + info.Failure.Message
+	case info.mismatch != nil:
+		return " " + info.noun() + " " + info.node + " is in another cluster."
+	case info.failure != nil:
+		return " " + info.noun() + " " + info.node + ": " + info.failure.Title + ": " + info.failure.Message
 	}
-	return " Node " + info.Node + "."
+	return " " + info.noun() + " " + info.node + "."
+}
+
+// toolboxDial is the transport of a Rook cluster: ceph in its toolbox pod, through the Kubernetes API of the
+// kubeconfig context of the cluster's entry.
+func toolboxDial(_ context.Context, spec connections.Spec) (cephcmd.Runner, error) {
+	return sshrunner.NewToolbox(sshrunner.ToolboxOptions{Spec: spec, FSID: spec.FSID})
 }

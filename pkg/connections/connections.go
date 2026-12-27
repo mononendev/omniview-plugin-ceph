@@ -114,6 +114,15 @@ func connectionOf(l loaded) (*types.Connection, error) {
 		labels["hosts"] = strings.Join(spec.Hosts, ", ")
 	}
 	switch {
+	case spec.Run.Rook != nil:
+		// Never the path of the kubeconfig: it names where credentials are.
+		labels["kube_context"] = spec.Run.Rook.Context
+		labels["namespace"] = spec.Run.Rook.Namespace
+		if spec.Run.Rook.Selector != "" {
+			labels["toolbox_selector"] = spec.Run.Rook.Selector
+		} else {
+			labels["toolbox"] = spec.Run.Rook.Deployment
+		}
 	case spec.SSH != nil:
 		labels["ssh"] = "configured"
 		labels["ssh_user"] = spec.SSH.User

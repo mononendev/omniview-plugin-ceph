@@ -119,7 +119,7 @@ func upperFirst(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// wrongClusterError: the hosts of a connection now reach another cluster. The session reads nothing more and serves no
+// wrongClusterError: a connection now reaches another cluster. The session reads nothing more and serves no
 // data, so that the data of one cluster is never shown as another's.
 type wrongClusterError struct {
 	expected, actual string
@@ -128,17 +128,17 @@ type wrongClusterError struct {
 }
 
 func (e *wrongClusterError) Error() string {
-	return "the hosts reach the cluster " + e.actual + ", not " + e.expected
+	return "the connection reaches the cluster " + e.actual + ", not " + e.expected
 }
 
 func (e *wrongClusterError) public() *resource.ResourceOperationError {
-	advice := "Check the hosts of the connection. If the cluster was rebuilt on purpose, restart the plugin so that the connection learns the new fsid."
+	advice := "Check the hosts of the connection, or the context and namespace of a Rook cluster. If the cluster was rebuilt on purpose, restart the plugin so that the connection learns the new fsid."
 	if e.pinned {
-		advice = "Check the hosts of the connection. If the cluster was rebuilt on purpose, change the fsid of the connection in its file, then start it again."
+		advice = "Check the hosts of the connection, or the context and namespace of a Rook cluster. If the cluster was rebuilt on purpose, change the fsid of the connection in its file, then start it again."
 	}
 	return &resource.ResourceOperationError{
 		Err: e, Code: "CONFLICT", Title: "Another cluster",
-		Message:     "The hosts of this connection now reach the cluster " + e.actual + ", not " + e.expected + ". The connection reads nothing more and shows no data of either cluster.",
+		Message:     "This connection now reaches the cluster " + e.actual + ", not " + e.expected + ". The connection reads nothing more and shows no data of either cluster.",
 		Suggestions: []string{advice},
 	}
 }
@@ -196,7 +196,7 @@ func (classifier) classify(err error) error {
 	var keyring *accessError
 	var sessions *sshrunner.SessionLimitError
 	var noTerminal *sshrunner.NoTerminalError
-	var unsupported *connections.UnsupportedError
+	var toolbox *sshrunner.ToolboxError
 	var mismatch *cluster.FSIDMismatchError
 	var release *cluster.ReleaseError
 	var command *cephcmd.Error
@@ -211,6 +211,8 @@ func (classifier) classify(err error) error {
 			Message: "Node " + sessions.Node + " refused another SSH session on the connection: sshd allows only a few at once (MaxSessions in sshd_config, ten by default) and they are in use, by this plugin's commands that are still ending or by something else on the same connection. It passes on its own; raise MaxSessions if it stays."}
 	case errors.As(err, &ssh):
 		return sshFailure(ssh)
+	case errors.As(err, &toolbox):
+		return toolboxFailure(toolbox)
 	case errors.As(err, &notConfigured):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "SSH not configured", Message: notConfigured.Error()}
 	case errors.As(err, &nodeCluster):
@@ -226,8 +228,6 @@ func (classifier) classify(err error) error {
 	case errors.As(err, &refused):
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not computed for this pool",
 			Message: "The cluster was read, but the placement engine cannot compute pool " + refused.Pool + ": " + refused.Reason + "."}
-	case errors.As(err, &unsupported):
-		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not supported", Message: unsupported.Error()}
 	case errors.As(err, &mismatch):
 		return (&wrongClusterError{expected: mismatch.Expected, actual: mismatch.Actual}).public()
 	case errors.As(err, &release):
@@ -251,11 +251,11 @@ func commandError(err error) error {
 		// Not wrapped: the cause is a time limit of the command, which a host would take for the end of its own call.
 		var ce *cephcmd.Error
 		if errors.As(err, &ce) && ce.TimeLimit {
-			return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No answer", Message: "The cluster did not answer within the time limit: its monitors may have no quorum, or the link to its hosts is too slow to tell."}
+			return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No answer", Message: "The cluster did not answer within the time limit: its monitors may have no quorum, or the link to where ceph runs is too slow to tell."}
 		}
-		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "ceph waited for the monitors in vain: they have no quorum or are not reachable from the hosts, or ceph hangs on the host."}
+		return &resource.ResourceOperationError{Code: "UNAVAILABLE", Title: "No quorum", Message: "ceph waited for the monitors in vain: they have no quorum or are not reachable from where ceph runs, or ceph hangs there."}
 	case cephcmd.KindTransport:
-		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Connection lost", Message: "The connection to the hosts of the cluster failed."}
+		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Connection lost", Message: "The connection to the hosts or the toolbox pod of the cluster failed."}
 	case cephcmd.KindUnsupported:
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not offered by this cluster", Message: "This cluster does not offer what was asked."}
 	case cephcmd.KindNotFound:
@@ -269,7 +269,8 @@ func notFound(k *kind, id string) error {
 }
 
 // accessError: ceph ran on the node and could not be used by the SSH account: the cluster refused it, or the program is
-// not there. The words say what the account needs, because a user other than root rarely has it.
+// not there. The words say what the account needs, because a user other than root rarely has it. For a Rook cluster
+// the node is the toolbox pod, and the account is the cephx user of the container.
 type accessError struct {
 	cause   error
 	node    string
@@ -277,12 +278,16 @@ type accessError struct {
 	cephx   string // the cephx user, without "client."
 	missing bool   // ceph is not installed or not on the PATH of the account
 	cephadm bool
+	rook    *connections.Rook
 }
 
 func (e *accessError) Error() string { return e.cause.Error() }
 func (e *accessError) Unwrap() error { return e.cause }
 
 func (e *accessError) public() *resource.ResourceOperationError {
+	if e.rook != nil {
+		return e.toolbox()
+	}
 	out := &resource.ResourceOperationError{Err: e.cause, Code: "FORBIDDEN", Title: "ceph refused the SSH account"}
 	if e.missing {
 		out.Code, out.Title = "UNSUPPORTED", "ceph not found on the node"
@@ -303,6 +308,22 @@ func (e *accessError) public() *resource.ResourceOperationError {
 	return out
 }
 
+// toolbox words a toolbox pod whose ceph refused its cephx user or that has no ceph.
+func (e *accessError) toolbox() *resource.ResourceOperationError {
+	user := adminAccount
+	if e.cephx != "" {
+		user = "client." + e.cephx
+	}
+	if e.missing {
+		return &resource.ResourceOperationError{Err: e.cause, Code: "UNSUPPORTED", Title: "ceph not found in the toolbox",
+			Message:     "The toolbox pod " + e.node + " in namespace " + e.rook.Namespace + " has no `sh` or no `ceph` command: the container does not run the Ceph image.",
+			Suggestions: []string{"Point run.rook at the toolbox of the cluster (" + e.rook.Toolbox() + " now), or name its container with run.rook.container (README: Rook)."}}
+	}
+	return &resource.ResourceOperationError{Err: e.cause, Code: "FORBIDDEN", Title: "ceph refused the toolbox's user",
+		Message:     "ceph ran in the toolbox pod " + e.node + " as " + user + " and was refused, or could not read its configuration or keyring.",
+		Suggestions: []string{"The toolbox of Rook holds the keyring of client.admin only. For a read-only user, create a CephClient with the capabilities of the README and run the plugin's own toolbox that mounts its keyring, then set `run: {user: <name>}` (README: Rook, least rights). The plugin never reads or shows a keyring."}}
+}
+
 // startFailure adds to the failure of the first command what a person needs when the account cannot use ceph.
 func startFailure(spec connections.Spec, runner cephcmd.Runner, err error) error {
 	var command *cephcmd.Error
@@ -310,8 +331,11 @@ func startFailure(spec connections.Spec, runner cephcmd.Runner, err error) error
 		return err
 	}
 	node := ""
-	if r, ok := runner.(*sshrunner.Runner); ok {
+	switch r := runner.(type) {
+	case *sshrunner.Runner:
 		node = r.Info().Node
+	case *sshrunner.Toolbox:
+		node = r.Info().Pod
 	}
 	user := ""
 	if spec.SSH != nil {
@@ -319,9 +343,27 @@ func startFailure(spec connections.Spec, runner cephcmd.Runner, err error) error
 	}
 	switch {
 	case command.Kind == cephcmd.KindDenied:
-		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, cephadm: spec.Run.Mode == connections.RunCephadm}
-	case command.ExitCode == 127:
-		return &accessError{cause: err, node: node, sshUser: user, missing: true, cephadm: spec.Run.Mode == connections.RunCephadm}
+		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, cephadm: spec.Run.Mode == connections.RunCephadm, rook: spec.Run.Rook}
+	case command.ExitCode == 127 || (spec.Run.Rook != nil && command.ExitCode == 126):
+		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, missing: true, cephadm: spec.Run.Mode == connections.RunCephadm, rook: spec.Run.Rook}
 	}
 	return err
+}
+
+// toolboxFailure words a failure of the Kubernetes side of a Rook cluster for the host.
+func toolboxFailure(failure *sshrunner.ToolboxError) *resource.ResourceOperationError {
+	code := "CONNECTION_ERROR"
+	switch failure.Class {
+	case sshrunner.ClassKubeconfig, sshrunner.ClassContext:
+		code = "PROVIDER_ERROR"
+	case sshrunner.ClassLogin:
+		code = "UNAUTHORIZED"
+	case sshrunner.ClassForbidden, sshrunner.ClassCertificate:
+		code = "FORBIDDEN"
+	case sshrunner.ClassNoToolbox:
+		code = "NOT_FOUND"
+	case sshrunner.ClassNotReady, sshrunner.ClassPodLost:
+		code = "UNAVAILABLE"
+	}
+	return &resource.ResourceOperationError{Err: failure, Code: code, Title: failure.Title, Message: failure.Message}
 }
