@@ -64,6 +64,24 @@ describe('the SSH host key dialog', () => {
     expect(request.route.connection).toBe('');
   });
 
+  it('puts the focus on Cancel, never on Trust, when a key waits for approval', async () => {
+    vi.mocked(runtime.callAction).mockResolvedValueOnce(answer(unknown));
+    render(<HostKeySheet connection="lab" name="Lab" onClose={vi.fn()} />);
+    await screen.findByRole('button', { name: 'Trust this key' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
+  });
+
+  it('moves the focus to Cancel when Check host key finds a key, so that Enter does not approve it', async () => {
+    vi.mocked(runtime.callAction).mockResolvedValueOnce(answer(idle)).mockResolvedValueOnce(answer(unknown));
+    render(<HostKeySheet connection="lab" name="Lab" onClose={vi.fn()} />);
+    const check = await screen.findByRole('button', { name: 'Check host key' });
+    check.focus();
+    fireEvent.click(check);
+    await screen.findByRole('button', { name: 'Trust this key' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
+    expect(screen.getByRole('button', { name: 'Trust this key' })).not.toHaveFocus();
+  });
+
   it('keeps the key on screen and says nothing when the person declines', async () => {
     vi.mocked(runtime.callAction).mockResolvedValueOnce(answer(unknown));
     vi.mocked(runtime.runAction).mockResolvedValue({ status: 'denied' });

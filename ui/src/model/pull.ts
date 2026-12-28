@@ -52,13 +52,21 @@ function waits({ flags, osds }: PullFacts): string {
     : ` Ceph starts to rebuild the copies when it marks ${held.length > 2 ? 'them' : namesOf(held)} out.`;
 }
 
-/** How the data gets off a disk whose OSDs run. An OSD that is out already is only waited for. */
-function moveOff({ osds, flags }: PullFacts): string {
+/** How the data gets off a disk whose OSDs run. An OSD that is out already is only waited for. `moving`: once all of them are out, data moves off the disk. */
+function moveOff({ osds, flags }: PullFacts, moving = false): string {
   const up = osds.filter((osd) => osd.up);
   const inside = up.filter((osd) => osd.in).map((osd) => osd.id);
   const names = namesOf(up.map((osd) => osd.id));
   const many = up.length !== 1;
-  const wait = `wait until Ceph holds the data elsewhere.${stopped(flags)}`;
+  const still = ['nobackfill', 'norebalance'].filter((flag) => flags.includes(flag));
+  if (up.length > 0 && inside.length === 0 && moving && still.length > 0) {
+    const one = still.length === 1;
+    return `${names} ${many ? 'are' : 'is'} out, but Ceph does not move the data off this disk while the ${one ? 'flag' : 'flags'} ${still.join(' and ')} ${one ? 'is' : 'are'} set. Unset ${one ? 'it' : 'them'} first, keep ${many ? 'the OSDs' : 'the OSD'} running, and wait until Ceph holds the data elsewhere.`;
+  }
+  // It holds back only data that is not missing a copy, so whether it does here is not known.
+  const held = flags.includes('norebalance') ? ' The flag norebalance is set, which can keep the data from moving.' : '';
+  const wait = `wait until Ceph holds the data elsewhere.${stopped(flags)}${held}`;
+  if (up.length > 0 && inside.length === 0 && moving) return `${names} ${many ? 'are' : 'is'} out, and data is moving off this disk or waits for its turn: keep ${many ? 'them' : 'it'} running, and ${wait}`;
   if (up.length > 0 && inside.length === 0) return `${names} ${many ? 'are' : 'is'} out already: keep ${many ? 'them' : 'it'} running, and ${wait} If nothing moves, Ceph has found no place for it.`;
   return `Take ${up.length === 0 ? 'its OSDs' : namesOf(inside)} out of the cluster, keep ${inside.length < up.length ? names : many ? 'them' : 'it'} running, and ${wait}`;
 }
@@ -108,11 +116,12 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
         text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd(),
       };
+    // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while nobackfill or norebalance holds it; else it is `missing`.
     case 'in_use':
       if (facts.aged) break;
       return {
         keep: false, alone: true, state: { label: 'In use', role: 'info' }, title: 'In use: a pull takes one copy of its data away',
-        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. To be safe, empty it first. ${moveOff(facts)}${others}`,
+        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. ${facts.osds.some((osd) => osd.up && osd.in) ? 'To be safe, empty it first. ' : ''}${moveOff(facts, true)}${others}`,
       };
     case 'elsewhere':
       if (facts.aged) break;

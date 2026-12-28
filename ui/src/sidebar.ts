@@ -1,7 +1,8 @@
-import type { SidebarNodeV1 } from '@omniviewdev/runtime/ui/pages/v1';
+import type { SidebarContextV1, SidebarNodeV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { typeVisualKey } from '@omniviewdev/runtime/ui/v2';
+import { useMemo, useSyncExternalStore } from 'react';
 
-import { CRUSH_PAGE, OVERVIEW_PAGE, PROVIDER, SHELVES_PAGE, SIMULATE_PAGE } from './ids';
+import { CLUSTERS_PAGE, CRUSH_PAGE, OVERVIEW_PAGE, PROVIDER, SHELVES_PAGE, SIMULATE_PAGE } from './ids';
 import { SERVICE_KINDS, STORAGE_KINDS, type KindEntry } from './kinds';
 
 const leaf = (kind: KindEntry): SidebarNodeV1 => ({ id: kind.listPage, label: kind.label, icon: kind.icon, visual: typeVisualKey(PROVIDER, kind.type) });
@@ -16,4 +17,27 @@ export function sidebarNodes(): readonly SidebarNodeV1[] {
     { id: 'group-storage', label: 'Storage', icon: 'database', expanded: true, children: STORAGE_KINDS.map(leaf) },
     { id: 'group-services', label: 'Services', icon: 'server', expanded: true, children: SERVICE_KINDS.map(leaf) },
   ];
+}
+
+/**
+ * The sidebar's data hook. On a page of a connection it is the tree above. On the Clusters page, which is read in no connection, it is the navigator: the page itself, then each cluster, which opens its Overview
+ * (the window starts it first, and says why when that fails), with its state while it is not connected.
+ */
+export function useSidebarNodes({ route, connections }: SidebarContextV1): readonly SidebarNodeV1[] | undefined {
+  const view = useSyncExternalStore(connections.subscribe, connections.getSnapshot);
+  const landing = route.page === CLUSTERS_PAGE;
+  const tree = useMemo(() => sidebarNodes(), []);
+  const navigator = useMemo(
+    () =>
+      landing && view.loaded
+        ? [
+            { id: CLUSTERS_PAGE, label: 'Clusters', icon: 'house' } satisfies SidebarNodeV1,
+            ...view.connections.map(
+              (connection): SidebarNodeV1 => ({ id: `connection:${connection.key}`, label: connection.name, icon: 'database', connection: connection.key, ...(connection.state === 'connected' ? {} : { status: { role: connection.role, label: connection.word } }) }),
+            ),
+          ]
+        : undefined,
+    [landing, view],
+  );
+  return landing ? navigator : tree;
 }

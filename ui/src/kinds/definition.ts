@@ -1,5 +1,5 @@
 import type { Cell, IconName, StatusRole } from '@omniviewdev/kit';
-import type { DetailSection, DetailTab, DetailTabContent, ListQuickFilters } from '@omniviewdev/runtime/ui/pages/v1';
+import type { DetailSection, DetailTab, DetailTabContent } from '@omniviewdev/runtime/ui/pages/v1';
 import type { HostRecord } from '@omniviewdev/runtime/ui/v2';
 
 import type { Unread } from '../ceph';
@@ -44,7 +44,6 @@ export type KindDefinition<TBody extends { readonly unread?: readonly Unread[] }
   readonly name: (body: TBody) => string;
   readonly columns: ReadonlyArray<KindColumn<Row<TBody, TMore>>>;
   readonly defaultSort: { readonly column: string; readonly direction: 'ascending' | 'descending' };
-  readonly quickFilters?: ListQuickFilters<Row<TBody, TMore>>;
   /** What the list joins to each record, read once for the page. */
   readonly useMore: (connection: CephConnection) => (body: TBody) => TMore;
   /** The tab the page opens on, which answers the question a person comes with; the facts of the record follow it. */

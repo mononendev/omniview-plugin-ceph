@@ -3,6 +3,7 @@ package plugin
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strconv"
@@ -222,9 +223,10 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 		}
 		current, err := k.visible(s, snap, ids, point)
 		if err != nil {
-			if first {
+			if first && !beingRead(err) {
 				return err
 			}
+			// A part whose first read is on its way is waited for: a watch that ended now would be followed no more.
 			// A kind that had a list keeps it: its parts keep their last data, with their age in the records.
 			continue
 		}
@@ -276,6 +278,12 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 		}
 		seen = next
 	}
+}
+
+// beingRead says whether err is only that the part of the kind has not been read yet.
+func beingRead(err error) bool {
+	var part *partError
+	return errors.As(err, &part) && part.status.State == cluster.StatePending
 }
 
 // cutOf says whether the list of the kind in the snapshot is cut.

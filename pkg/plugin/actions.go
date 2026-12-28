@@ -25,12 +25,12 @@ import (
 // ceph_simulate_loss.
 const (
 	actionSurvival      = "survival"
-	actionNextActions   = "next-actions"
-	actionExplainOSD    = "explain-osd"
-	actionLocateObject  = "locate-object"
-	actionLocatePG      = "locate-pg"
-	actionPoolPlacement = "pool-placement"
-	actionSimulateLoss  = "simulate-loss"
+	actionNextActions   = "next_actions"
+	actionExplainOSD    = "explain_osd"
+	actionLocateObject  = "locate_object"
+	actionLocatePG      = "locate_pg"
+	actionPoolPlacement = "pool_placement"
+	actionSimulateLoss  = "simulate_loss"
 
 	// maxActionBytes bounds the JSON of an answer. The analyses bound their own lists; this is the last guard, and an
 	// answer that exceeds it is refused with the way to narrow it, never cut.

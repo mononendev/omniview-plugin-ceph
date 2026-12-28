@@ -91,6 +91,7 @@ type provider struct {
 	dial     Dialer
 	sessions *registry
 	accesses *accesses
+	starts   *startFailures
 
 	mu      sync.RWMutex
 	fsids   map[string]string   // fsid of each started connection
@@ -105,7 +106,7 @@ var (
 )
 
 func newProvider(files func() (connections.Files, error), opts Options) (*provider, error) {
-	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), accesses: newAccesses(), fsids: map[string]string{}, owners: map[string]*session{}}
+	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), accesses: newAccesses(), starts: newStartFailures(), fsids: map[string]string{}, owners: map[string]*session{}}
 	registrations := make([]resource.Registration[session], len(kinds))
 	for i, k := range kinds {
 		registrations[i] = k.registration()
@@ -125,10 +126,10 @@ func newProvider(files func() (connections.Files, error), opts Options) (*provid
 				}
 				return connections.Load(ctx, f)
 			},
-			CreateClient:    p.createClient,
+			CreateClient:    p.startClient,
 			DestroyClient:   p.destroyClient,
 			CheckConnection: checkConnection,
-			OnStart:         p.onStart,
+			OnStart:         p.startSession,
 			OnStop: func(_ context.Context, conn types.Connection, s *session) error {
 				p.forget(conn.ID, s)
 				return nil
@@ -145,11 +146,11 @@ func newProvider(files func() (connections.Files, error), opts Options) (*provid
 func (p *provider) createClient(ctx context.Context, conn types.Connection) (*session, error) {
 	f, err := p.files()
 	if err != nil {
-		return nil, classifier{}.ClassifyError(err)
+		return nil, err
 	}
 	spec, err := connections.Resolve(f, conn)
 	if err != nil {
-		return nil, classifier{}.ClassifyError(err)
+		return nil, err
 	}
 	var (
 		runner cephcmd.Runner
@@ -166,7 +167,7 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 		}
 	}
 	if err != nil {
-		return nil, classifier{}.ClassifyError(err)
+		return nil, err
 	}
 	if setter, ok := runner.(interface{ SetFSID(string) }); ok && spec.FSID != "" {
 		setter.SetFSID(spec.FSID)
@@ -184,7 +185,7 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 		probe, err := cluster.Probe(ctx, runner)
 		if err != nil {
 			_ = runner.Close()
-			return nil, classifier{}.ClassifyError(startFailure(spec, runner, err))
+			return nil, startFailure(spec, runner, err)
 		}
 		fsid = probe.FSID
 		if setter, ok := runner.(interface{ SetFSID(string) }); ok {
@@ -199,7 +200,7 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 		if errors.As(err, &mismatch) {
 			err = &wrongClusterError{expected: mismatch.Expected, actual: mismatch.Actual, pinned: spec.FSID != ""}
 		}
-		return nil, classifier{}.ClassifyError(err)
+		return nil, err
 	}
 	p.learned.Store(conn.ID, fsid)
 	id := conn.ID
@@ -225,10 +226,10 @@ func (p *provider) destroyClient(ctx context.Context, s *session) error {
 func (p *provider) onStart(ctx context.Context, conn types.Connection, s *session) error {
 	snap, _, err := s.next(ctx, 0)
 	if err != nil {
-		return classifier{}.ClassifyError(err)
+		return err
 	}
 	if _, err := s.newest(); err != nil {
-		return classifier{}.ClassifyError(err)
+		return err
 	}
 	where := reach(s.spec)
 	switch snap.Conn.State {

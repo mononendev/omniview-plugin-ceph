@@ -32,7 +32,7 @@ func TestPluginThroughTheSDKTransport(t *testing.T) {
 	if len(connections) != 4 || !ids["lab"] || !ids["home"] || !ids["kube"] || !ids["full"] {
 		t.Fatalf("connections: %v", ids)
 	}
-	if _, err := h.client.StartConnection(ctx, "kube"); err == nil || codeOf(err) != "PROVIDER_ERROR" || !strings.Contains(err.Error(), "~/.kube/none.yaml does not exist") {
+	if _, err := h.client.StartConnection(ctx, "kube"); err == nil || codeOf(err) != "CONNECTION_ERROR" || !strings.Contains(err.Error(), "~/.kube/none.yaml does not exist") {
 		t.Fatalf("a Rook cluster whose kubeconfig is missing says so: %v", err)
 	}
 	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
@@ -264,7 +264,7 @@ func TestDeniedStatusRefusesTheStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.client.StartConnection(context.Background(), "lab")
-	if codeOf(err) != "FORBIDDEN" {
+	if codeOf(err) != "CONNECTION_ERROR" || !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("a refused status: %v", err)
 	}
 	if !h.runners["lab"].isClosed() {

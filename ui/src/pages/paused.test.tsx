@@ -82,3 +82,11 @@ test('a pool is not told as surviving, and a muted check of Ceph does not make t
   expect(healthState({ ...paused('pauserd', 'pausewr'), health: { status: 'HEALTH_OK', checks: [] } })).toEqual({ label: 'I/O is stopped now', role: 'error' });
   expect(healthState({ ...paused(), health: { status: 'HEALTH_OK', checks: [] } }).label).toBe('Healthy');
 });
+
+test('the protection of a pool says where to see which disks share a shelf, and not that the plugin cannot know it', () => {
+  const held = survival([level('osd'), level('host')], { size: 3, min_size: 2 });
+  const data: Survival = { check: { reliability: 'verified', epoch: 1, compared: 32, differ: 0 }, pools: [held] };
+  render(<LinkProvider handler={{ hrefOf: () => '#', onOpen: () => {} }}><PoolProtection pool={pool()} rule={undefined} survival={held} answer={{ data, state: 'ready', code: undefined, message: undefined, retry: () => {} }} cluster={paused()} warnings={[]} /></LinkProvider>);
+  expect(screen.queryByText(/The plugin does not know which disks share a shelf/)).not.toBeInTheDocument();
+  expect(screen.getByRole('link', { name: 'Shelves' })).toBeInTheDocument();
+});

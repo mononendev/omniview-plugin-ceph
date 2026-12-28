@@ -164,8 +164,8 @@ func main() {
 		name  string
 		input map[string]any
 	}{
-		{"survival", map[string]any{}}, {"next-actions", map[string]any{}}, {"explain-osd", map[string]any{"osd": atoi(osd)}},
-		{"locate-object", map[string]any{"pool": "sbpool", "name": "sandbox-object"}},
+		{"survival", map[string]any{}}, {"next_actions", map[string]any{}}, {"explain_osd", map[string]any{"osd": atoi(osd)}},
+		{"locate_object", map[string]any{"pool": "sbpool", "name": "sandbox-object"}},
 	} {
 		value, err := c.Action(pinned, resource.ActionRequest{Route: route, Action: a.name, Input: native(a.input)})
 		check("action "+a.name, err, valueSize(value), " bytes")

@@ -110,15 +110,6 @@ export function pgDetail(pg: PGBody, more: PGMore, osds: ReadonlyMap<number, OSD
 export const PGS: KindDefinition<PGBody, PGMore> = {
   type: PG_TYPE, listPage: 'list-pg', detailPage: PG_PAGE, nouns: { one: 'Placement group', other: 'PGs with problems' }, icon: 'boxes', identity: 'id', name: (pg) => pg.id,
   columns, defaultSort: { column: 'state', direction: 'ascending' },
-  quickFilters: {
-    label: 'Placement groups',
-    filters: [
-      { id: 'stopped', label: 'No I/O', tone: 'error', test: (row) => !row.body.state.split('+').includes('active') },
-      { id: 'damaged', label: 'Damaged', tone: 'error', test: (row) => row.body.state.includes('inconsistent') || row.body.state.includes('failed_repair') },
-      { id: 'missing', label: 'Copies missing', tone: 'warning', test: (row) => (missing(row) ?? 0) > 0 },
-      { id: 'moving', label: 'Moving', tone: 'info', test: (row) => /remapped|backfill|recover/.test(row.body.state) },
-    ],
-  },
   useMore: usePGMore,
   useDetail: (connection, body, more) => {
     const { bodies } = useRecords<OSDBody>(connection, OSD_TYPE);

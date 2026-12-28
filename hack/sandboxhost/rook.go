@@ -138,12 +138,12 @@ func rookMain() {
 		name  string
 		input map[string]any
 	}{
-		{"survival", map[string]any{}}, {"next-actions", map[string]any{}}, {"explain-osd", map[string]any{"osd": osd}},
-		{"simulate-loss", map[string]any{"mode": "outage", "osds": []any{osd}}},
-		{"simulate-loss", map[string]any{"mode": "permanent", "osds": []any{osd}}},
-		{"locate-pg", map[string]any{"pg": firstPG}},
-		{"pool-placement", map[string]any{"pool": firstPool}},
-		{"locate-object", map[string]any{"pool": firstPool, "name": "sandbox-object"}},
+		{"survival", map[string]any{}}, {"next_actions", map[string]any{}}, {"explain_osd", map[string]any{"osd": osd}},
+		{"simulate_loss", map[string]any{"mode": "outage", "osds": []any{osd}}},
+		{"simulate_loss", map[string]any{"mode": "permanent", "osds": []any{osd}}},
+		{"locate_pg", map[string]any{"pg": firstPG}},
+		{"pool_placement", map[string]any{"pool": firstPool}},
+		{"locate_object", map[string]any{"pool": firstPool, "name": "sandbox-object"}},
 	} {
 		value, err := c.Action(pinned, resource.ActionRequest{Route: route, Action: a.name, Input: native(a.input)})
 		check("action "+a.name+" "+fmt.Sprint(a.input), err, valueSize(value), " bytes")

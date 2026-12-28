@@ -28,7 +28,7 @@ func Texts(spec connections.Spec) sshaccess.Texts {
 	return sshaccess.Texts{
 		ConfigFile: spec.File,
 		Compare:    "the node's own console or a local login on it",
-		Approve:    "Approve it from the connection's Overview: SSH host key.",
+		Approve:    "Approve it on the Clusters page of the Ceph plugin: Check host key.",
 	}
 }
 
@@ -79,7 +79,11 @@ func (r resolver) Directory(ctx context.Context) (sshaccess.Directory, error) {
 			dir.Nodes[n.Name] = sshaccess.Address{Note: n.Name + " has no entry in hosts; its address comes from ssh.nodes."}
 			continue
 		}
-		dir.Nodes[n.Name] = sshaccess.Address{Host: n.Host, Source: "hosts", Detail: "the hosts list of the cluster in " + r.spec.File}
+		from := r.spec.HostsFrom
+		if from == "" {
+			from = "the hosts list of the cluster in " + r.spec.File
+		}
+		dir.Nodes[n.Name] = sshaccess.Address{Host: n.Host, Source: "hosts", Detail: from}
 	}
 	return dir, nil
 }

@@ -105,8 +105,26 @@ func TestSSHHostKeyIsApprovedWhileTheConnectionCannotStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.client.StartConnection(ctx, "lab")
-	if codeOf(err) != "FORBIDDEN" || !contains(err.Error(), "offered the ssh-ed25519 host key", "which is not in") {
+	// A class whose words a host replaces by its own ("Access denied") would hide the reason: a start that failed is a
+	// connection error, with the plugin's sentence.
+	if codeOf(err) != "CONNECTION_ERROR" || !contains(err.Error(), "offered the ssh-ed25519 host key", "which is not in") {
 		t.Fatalf("%v", err)
+	}
+	// The whole reason, with its title and advice, is kept for the start page of the plugin.
+	failures, err := sshAction(t, h, actionStartFailures, map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, _ := failures["failures"].([]any)
+	if len(listed) != 1 {
+		t.Fatalf("one failed start: %v", failures)
+	}
+	failure, _ := listed[0].(map[string]any)
+	if failure["connection"] != "lab" || failure["class"] != "host_key_unknown" || failure["title"] == "" || !contains(failure["message"].(string), "offered the ssh-ed25519 host key") || failure["at"] == "" {
+		t.Fatalf("the failure of lab in the plugin's words: %v", failure)
+	}
+	if suggestions, _ := failure["suggestions"].([]any); len(suggestions) == 0 {
+		t.Errorf("the advice is kept: %v", failure)
 	}
 	state, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
 	if err != nil {
@@ -128,6 +146,9 @@ func TestSSHHostKeyIsApprovedWhileTheConnectionCannotStart(t *testing.T) {
 	}
 	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
 		t.Fatalf("after approval: %+v %v", status, err)
+	}
+	if failures, err := sshAction(t, h, actionStartFailures, map[string]any{}); err != nil || len(failures["failures"].([]any)) != 0 {
+		t.Errorf("a start that worked clears the failure: %v %v", failures, err)
 	}
 	if node.Conns.Load() < 2 {
 		t.Errorf("the check and the start both dialled: %d", node.Conns.Load())
@@ -176,7 +197,7 @@ func TestSSHAccountThatCannotUseCephSaysWhatItNeeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.client.StartConnection(ctx, "lab")
-	if codeOf(err) != "FORBIDDEN" || !contains(err.Error(), "tester", "keyring") {
+	if codeOf(err) != "CONNECTION_ERROR" || !contains(err.Error(), "tester", "keyring") {
 		t.Fatalf("%v", err)
 	}
 	if strings.Contains(err.Error(), "EACCES") {

@@ -132,7 +132,6 @@ export function listPage<TBody extends Observed, TMore>(kind: KindDefinition<TBo
       tile: { icon: kind.icon, tone: TILE.tone, type: typeVisualKey(PROVIDER, kind.type) },
       columns,
       defaultSort: kind.defaultSort,
-      ...(kind.quickFilters === undefined ? {} : { quickFilters: kind.quickFilters }),
       lines: 1,
       getRowKey: (row) => row.key,
       searchText: (row) => kind.columns.map((column) => cellText(column.cell(row))).join(' ').toLowerCase(),

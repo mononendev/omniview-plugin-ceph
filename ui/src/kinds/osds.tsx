@@ -10,7 +10,7 @@ import { useCluster } from '../data/useCluster';
 import { useShelves } from '../data/useShelves';
 import { ACTIONS, OSD_PAGE, OSD_TYPE } from '../ids';
 import { crushLink, osdLink, pgLink, poolLink, shelvesLink, simulateLink } from '../links';
-import { fullLevel, osdState, osdStateOrder } from '../model/crush';
+import { osdState, osdStateOrder } from '../model/crush';
 import { brokerWords, deviceSlot, drivesOf, ROLE_WORDS, serialWords } from '../model/shelves';
 import { OSDExplain } from '../parts/OSDExplain';
 import { answerWords } from '../parts/Shared';
@@ -201,14 +201,6 @@ function useOSDDetail(connection: CephConnection, body: OSDBody | undefined): Ki
 export const OSDS: KindDefinition<OSDBody, OSDMore> = {
   type: OSD_TYPE, listPage: 'list-osd', detailPage: OSD_PAGE, nouns: { one: 'OSD', other: 'OSDs' }, icon: 'hard-drive', identity: 'id', name: (osd) => osd.name,
   columns, defaultSort: { column: 'state', direction: 'ascending' },
-  quickFilters: {
-    label: 'OSDs',
-    filters: [
-      { id: 'down', label: 'Down', tone: 'error', test: (row) => row.body.exists && !row.body.destroyed && !row.body.up },
-      { id: 'out', label: 'Out', tone: 'warning', test: (row) => row.body.exists && !row.body.destroyed && !row.body.in },
-      { id: 'full', label: 'Near full', tone: 'warning', test: (row) => fullLevel(row.body.utilization, row.more.ratios) !== undefined },
-    ],
-  },
   useMore: useOSDMore,
   firstTab: { id: 'explain', label: 'Explain', icon: 'lightbulb' },
   extraTabs: [{ id: 'config', label: 'Stored configuration', icon: 'settings-2' }],

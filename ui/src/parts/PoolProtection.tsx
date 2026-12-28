@@ -3,7 +3,7 @@ import { useMemo } from 'react';
 
 import type { ClusterBody, PoolBody, PoolSurvival, Protection, Reliability, RuleBody, Survival } from '../ceph';
 import type { Answer } from '../data/useAnswer';
-import { crushLink, simulateLink } from '../links';
+import { crushLink, shelvesLink, simulateLink } from '../links';
 import { domainsOf } from '../model/crush';
 import { domainWords, levelName, lossWords, poolUnknown, redundancyWords, spreadWords, worstWords, type PoolWarning } from '../model/protection';
 import { ageOf } from '../model/freshness';
@@ -58,7 +58,10 @@ export function PoolProtection({ pool, rule, survival, answer, cluster, warnings
             <DataTable label="Protection by level" rows={survival.protections} getRowKey={(level) => `${level.kind}-${level.name}`} columns={columns} maxHeight={360} />
             <div className={styles.pad}>
               {answer.data === undefined ? null : <Trust check={answer.data.check} data={answer.data.data} cluster={cluster} />}
-              <p className={`${styles.prose} ${styles.muted}`}>A server that fails is not the same as lost disks: I/O to its placement groups stops until its OSDs run again, and no data is lost. The plugin does not know which disks share a shelf.</p>
+              <p className={`${styles.prose} ${styles.muted}`}>
+                A server that fails is not the same as lost disks: I/O to its placement groups stops until its OSDs run again, and no data is lost. CRUSH does not know which disks share a shelf: <Link to={shelvesLink()}>Shelves</Link> shows
+                where each disk is, and the <Link to={simulateLink({ mode: 'permanent' })}>failure simulator</Link> takes a shelf as one failure.
+              </p>
             </div>
           </>
         )}

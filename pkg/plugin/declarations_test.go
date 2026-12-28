@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
+	"github.com/omniviewdev/plugin-sdk/pkg/ident"
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 )
@@ -31,6 +32,12 @@ func TestDeclarationsMeetTheAuthoringRules(t *testing.T) {
 	for _, d := range p.connectionActions().Actions {
 		if d.Effect != sdkaction.EffectRead || d.OutputSchema == nil || d.Scope != sdkaction.ScopeConnection {
 			t.Errorf("action %s is a read with an output schema: %+v", d.ID, d)
+		}
+	}
+	// An agent finds an action as the tool <plugin>_<action>, and a host offers no tool whose id breaks the rule.
+	for _, d := range append(p.connectionActions().Actions, p.pluginActions().Actions...) {
+		if d.Presentation != nil && d.Presentation.Agent != nil && *d.Presentation.Agent && !ident.ValidToolID(providerID+"_"+d.ID) {
+			t.Errorf("the tool of action %s is not a valid tool id (%s)", d.ID, ident.ToolIDPattern)
 		}
 	}
 	// Every key field and relationship names something the SDK knows and a body that the kind builds.

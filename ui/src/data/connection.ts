@@ -1,4 +1,4 @@
-import { useConnectionReadiness, useResourceTypes } from '@omniviewdev/runtime/ui/v2';
+import { useConnectionReadiness, useConnections, useResourceTypes } from '@omniviewdev/runtime/ui/v2';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 /** What a page reads about the connection it is in, before it reads anything of Ceph. */
@@ -17,11 +17,19 @@ export type CephConnection = {
   readonly types: ReadonlySet<string> | undefined;
 };
 
+/** What a page of a connection says when its route names none, and the plugin has several or none. */
+export const NO_CLUSTER = 'No cluster is chosen. Choose one on the Clusters page of the plugin.';
+export const NO_CLUSTERS = "No Ceph cluster is configured. The Clusters page of the plugin says where clusters are read from.";
+
 /**
  * The connection a page is read in: its readiness (a read never connects, so the page starts a connection it finds stopped) and the catalog of what the cluster serves. Everything a Ceph page reads goes through it,
  * so that the lists, the detail pages and the Overview wait for, and fail with, the same thing.
  */
-export function useCephConnection(plugin: string, connection: string | undefined): CephConnection {
+export function useCephConnection(plugin: string, routed: string | undefined): CephConnection {
+  // A route that names no connection is read in the plugin's only connection, as the window does; with several, none is chosen.
+  const { connections: listed } = useConnections({ plugin });
+  const only = listed.data?.length === 1 ? listed.data[0]?.id : undefined;
+  const connection = routed !== undefined && routed !== '' ? routed : only;
   const named = connection !== undefined && connection !== '';
   const readiness = useConnectionReadiness({ pluginID: plugin, connectionID: connection ?? '', enabled: named });
   const { phase, connect } = readiness;
@@ -43,10 +51,16 @@ export function useCephConnection(plugin: string, connection: string | undefined
   );
 
   const name = readiness.connection?.name;
-  if (named && phase === 'disconnected' && asked) {
+  if (!named) {
+    // A page of a connection opened with none says so, and never waits for a connection that nobody chose.
+    return listed.isPending
+      ? { plugin, connection, name, status: 'loading', message: undefined, retry: again, types: undefined }
+      : { plugin, connection, name, status: 'failed', message: listed.data?.length === 0 ? NO_CLUSTERS : NO_CLUSTER, retry: again, types: undefined };
+  }
+  if (phase === 'disconnected' && asked) {
     return { plugin, connection, name, status: 'failed', message: 'The connection is not connected.', retry: again, types: undefined };
   }
-  if (!named || phase === 'checking' || phase === 'disconnected' || phase === 'connecting') {
+  if (phase === 'checking' || phase === 'disconnected' || phase === 'connecting') {
     return { plugin, connection, name, status: 'loading', message: undefined, retry: again, types: undefined };
   }
   if (phase !== 'connected') {

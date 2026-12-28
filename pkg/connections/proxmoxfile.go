@@ -3,9 +3,11 @@ package connections
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -28,8 +30,8 @@ type pveCluster struct {
 var yamlLine = regexp.MustCompile(`line (\d+)`)
 
 // parsePVEFile reads the clusters of that file. A cluster gets the id the file gives it, which is the connection id the
-// Proxmox VE plugin gives it. Ceph runs on the nodes of such a cluster, so the host to reach is the one its API url
-// names. Errors name a line and never quote the file, which holds a secret.
+// Proxmox VE plugin gives it. Ceph runs on the nodes of such a cluster: those that its ssh section names, and the host
+// of its API url when that is a name (see nodesOf). Errors name a line and never quote the file, which holds a secret.
 func parsePVEFile(raw []byte, path string) ([]Spec, error) {
 	var file pveFile
 	if err := yaml.Unmarshal(raw, &file); err != nil {
@@ -72,11 +74,34 @@ func (c pveCluster) spec(path string, index int) (Spec, error) {
 	if !validHost(host) {
 		return Spec{}, fmt.Errorf("cluster %q: the host of url is not a host name or an address", c.ID)
 	}
-	spec := Spec{ID: c.ID, Name: c.Name, Hosts: []string{host}, Run: Run{Mode: RunPlain}}
+	spec := Spec{ID: c.ID, Name: c.Name, Run: Run{Mode: RunPlain}}
 	if spec.Name == "" {
 		spec.Name = spec.ID
 	}
 	spec.File = filepath.Base(path)
 	spec.SSH, spec.SSHProblem = decodeSSH(&c.SSH, path, index)
+	spec.nodesOf(host)
 	return spec, nil
+}
+
+// nodesOf decides what the plugin dials for a cluster of the Proxmox VE file, so that it never dials a machine that the
+// file does not name as a node. The Proxmox VE plugin reads the nodes from the API and dials each by the ssh section;
+// this plugin does not use the API, so the nodes are those of ssh.nodes, and the host of the url is one only when it
+// can be: a name is a node's (pve1.lan is pve1); an address may be a port forward, a tunnel or a cluster address, and
+// gives way to the nodes of the section; a loopback address is this computer and is never dialled.
+func (s *Spec) nodesOf(host string) {
+	named := s.SSH != nil && len(s.SSH.Nodes) > 0
+	address, err := netip.ParseAddr(host)
+	isAddress := err == nil
+	loopback := (isAddress && address.IsLoopback()) || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")
+	switch {
+	case named && (isAddress || loopback):
+		// The section names the nodes.
+	case loopback:
+		s.NoNode = "The url of this cluster in " + s.File + " names " + host + ", which is this computer and not a node of the cluster (a port forward or a tunnel), so the plugin does not run ceph there. " +
+			"Name the nodes under ssh.nodes with the address and port of their SSH, such as nodes: {pve1: {address: 127.0.0.1, port: 2222}}, and connect again."
+	default:
+		s.Hosts = []string{host}
+		s.HostsFrom = "the host of the url of the cluster in " + s.File
+	}
 }

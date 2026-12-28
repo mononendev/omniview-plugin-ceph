@@ -57,10 +57,11 @@ export type SSHState =
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
-const object = (value: unknown): Readonly<Record<string, unknown>> | undefined => (typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
+/** A JSON object of an answer, read member by member; anything else is undefined. */
+export const objectOf = (value: unknown): Readonly<Record<string, unknown>> | undefined => (typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
 
 export function offeredKeyOf(value: unknown): OfferedKey | undefined {
-  const key = object(value);
+  const key = objectOf(value);
   if (key === undefined || text(key.fingerprint) === '') return undefined;
   return {
     node: text(key.node),
@@ -76,13 +77,13 @@ export function offeredKeyOf(value: unknown): OfferedKey | undefined {
 }
 
 function failureOf(value: unknown): SSHFailure | undefined {
-  const failure = object(value);
+  const failure = objectOf(value);
   if (failure === undefined) return undefined;
   return { class: text(failure.class), title: text(failure.title), message: text(failure.message), suggestion: text(failure.suggestion), hostKey: offeredKeyOf(failure.hostKey) };
 }
 
 function endpointOf(value: unknown): SSHEndpoint | undefined {
-  const endpoint = object(value);
+  const endpoint = objectOf(value);
   if (endpoint === undefined) return undefined;
   const jumps = Array.isArray(endpoint.jumps) ? endpoint.jumps.filter((jump): jump is string => typeof jump === 'string') : [];
   return {
@@ -98,7 +99,7 @@ function endpointOf(value: unknown): SSHEndpoint | undefined {
 
 /** Reads an answer of `ssh-state` or `ssh-check-host-key` (as JSON). */
 export function sshStateOf(answer: unknown): SSHState {
-  const state = object(answer) ?? {};
+  const state = objectOf(answer) ?? {};
   if (state.configured !== true) return { configured: false, failure: failureOf(state.failure) };
   return {
     configured: true,

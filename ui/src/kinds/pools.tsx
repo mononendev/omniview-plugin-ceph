@@ -122,13 +122,6 @@ export function poolDetail(pool: PoolBody, more: PoolMore): KindDetail {
 export const POOLS: KindDefinition<PoolBody, PoolMore> = {
   type: POOL_TYPE, listPage: 'list-pool', detailPage: POOL_PAGE, nouns: { one: 'Pool', other: 'Pools' }, icon: 'layers', identity: 'name', name: (pool) => pool.name,
   columns, defaultSort: { column: 'protection', direction: 'ascending' },
-  quickFilters: {
-    label: 'Pools',
-    filters: [
-      { id: 'osd-only', label: 'No host can fail', tone: 'warning', test: (row) => ['attention', 'error'].includes(protectionSummary(row.more.survival).role) },
-      { id: 'warned', label: 'With warnings', tone: 'warning', test: (row) => row.more.warnings.some((warning) => warning.severity === 'warning') },
-    ],
-  },
   useMore: usePoolMore,
   firstTab: { id: 'protection', label: 'Protection', icon: 'shield-check' },
   useDetail: (_connection, body, more) => useMemo(() => (body === undefined || more === undefined ? undefined : poolDetail(body, more)), [body, more]),

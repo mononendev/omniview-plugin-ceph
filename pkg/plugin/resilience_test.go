@@ -475,3 +475,41 @@ func TestOneClusterTwoConnections(t *testing.T) {
 		t.Fatalf("second connection to one cluster: %v", err)
 	}
 }
+
+// A watch opened while the first read of its part is still on its way waits for it: the host would otherwise stop
+// following the type, and log a failure for each type at every connect.
+func TestWatchWaitsForAPartThatIsBeingRead(t *testing.T) {
+	now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	early := &cluster.Snapshot{FSID: testFSID, Time: now, Seq: 1, Conn: cluster.Connection{State: cluster.ConnOK},
+		Parts: map[cluster.Part]cluster.Status{cluster.PartPGs: {State: cluster.StatePending}}}
+	s := &session{changed: make(chan struct{})}
+	s.publish(early)
+	k := kindOf(t, typePG)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	watch, stop := context.WithCancel(ctx)
+	e := &captureEmitter{done: stop}
+	ended := make(chan error, 1)
+	go func() { ended <- k.source(watch, s, resource.SourceRequest{Target: target("lab", typePG, nil)}, e) }()
+	select {
+	case err := <-ended:
+		t.Fatalf("the watch ended before the part was read: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	read := *early
+	read.Seq, read.Parts = 2, map[cluster.Part]cluster.Status{cluster.PartPGs: {State: cluster.StateOK, DataAt: now}}
+	s.publish(&read)
+	if err := <-ended; err != nil && watch.Err() == nil {
+		t.Fatalf("%v", err)
+	}
+	if e.coverage == nil {
+		t.Fatal("the watch sent no snapshot once the part was read")
+	}
+	// A part that cannot be read is said at once.
+	denied := *early
+	denied.Seq, denied.Parts = 3, map[cluster.Part]cluster.Status{cluster.PartPGs: {State: cluster.StateDenied}}
+	s.publish(&denied)
+	if err := k.source(ctx, s, resource.SourceRequest{Target: target("lab", typePG, nil)}, &captureEmitter{done: func() {}}); codeOf(classifier{}.ClassifyError(err)) != "FORBIDDEN" {
+		t.Fatalf("a denied part ends the watch: %v", err)
+	}
+}

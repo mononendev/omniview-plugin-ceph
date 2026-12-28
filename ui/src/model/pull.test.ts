@@ -99,7 +99,7 @@ test('good news about a disk whose OSDs are not all known is not told as sure', 
 
 test('an OSD that is out already is not asked to be taken out', () => {
   const out = facts({ osds: [{ id: 4, up: true, in: false }] });
-  for (const verdict of ['last_copy', 'stops_io', 'in_use'] as const) {
+  for (const verdict of ['last_copy', 'stops_io'] as const) {
     const { text } = pullTold(pull(verdict, { pgs: 2 }), out);
     expect(text).not.toMatch(/take (osd\.4|the OSD) out/i);
     expect(text).toMatch(/osd\.4 is out already: keep it running, and wait until Ceph holds the data elsewhere/);
@@ -113,4 +113,25 @@ test('verdicts that are careful only because Ceph does not say where the objects
   expect(carefulWords(cluster('denied'))).toMatch(/^The key of this connection may not run ceph pg ls/);
   expect(carefulWords(cluster('failed'))).toMatch(/was not read/);
   expect([carefulWords(cluster('ok')), carefulWords(cluster('pending')), carefulWords(cluster('denied', 'failed')), carefulWords(undefined)]).toEqual([undefined, undefined, undefined, undefined]);
+});
+
+test('a disk in use whose OSDs are out is told as one that data is moving off', () => {
+  const { text } = pullTold(pull('in_use', { pgs: 14 }), facts({ osds: [{ id: 4, up: true, in: false }] }));
+  expect(text).toMatch(/osd\.4 is out, and data is moving off this disk or waits for its turn: keep it running, and wait until Ceph holds the data elsewhere/);
+  expect(text).not.toMatch(/found no place|empty it first/);
+  // An OSD that is in still has to be taken out, and other verdicts do not say whether data moves.
+  expect(pullTold(pull('in_use', { pgs: 14 }), facts({ osds: [{ id: 4, up: true, in: false }, { id: 5, up: true, in: true }] })).text).toMatch(/Take osd\.5 out/);
+  expect(pullTold(pull('last_copy', { pgs: 1 }), facts({ osds: [{ id: 4, up: true, in: false }] })).text).not.toMatch(/is moving/);
+});
+
+test.each([[['nobackfill'], /the flag nobackfill is set/], [['norebalance'], /the flag norebalance is set/], [['nobackfill', 'norebalance'], /the flags nobackfill and norebalance are set/]])('with %j nothing moves off a disk whose OSDs are out, and waiting is not the advice', (flags, words) => {
+  const { text } = pullTold(pull('in_use', { pgs: 14 }), facts({ flags, osds: [{ id: 4, up: true, in: false }] }));
+  expect(text).toMatch(words);
+  expect(text).toMatch(/osd\.4 is out, but Ceph does not move the data off this disk while .* Unset .* first/);
+  expect(text).not.toMatch(/data is moving|waiting alone/);
+});
+
+test('norecover does not change what is said of a disk that data moves off, and norebalance is told where an OSD must be taken out', () => {
+  expect(pullTold(pull('in_use', { pgs: 14 }), facts({ flags: ['norecover'], osds: [{ id: 4, up: true, in: false }] })).text).toMatch(/data is moving off this disk or waits for its turn/);
+  for (const verdict of ['last_copy', 'stops_io', 'in_use'] as const) expect(pullTold(pull(verdict, { pgs: 2 }), facts({ flags: ['norebalance'], osds: [{ id: 4, up: true, in: true }] })).text).toMatch(/The flag norebalance is set, which can keep the data from moving/);
 });

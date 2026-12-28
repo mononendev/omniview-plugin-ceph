@@ -212,6 +212,12 @@ func (p *provider) pluginActions() *resource.PluginActionRegistration {
 				}, "fingerprint"),
 				Presentation: notForAgents(),
 			},
+			{
+				ID: actionStartFailures, Label: "Why connections did not start", Icon: "circle-alert", Hidden: true,
+				Description: "Read the last failed start of each connection that has not started since: the title, the reason and the advice, in the plugin's words. Never connects.",
+				Scope:       sdkaction.ScopePlugin, Effect: sdkaction.EffectRead,
+				ParamsSchema: &sdkaction.Schema{AdditionalProperties: new(false)}, Presentation: notForAgents(),
+			},
 		},
 		Action: p.runSSHAction,
 	}
@@ -246,6 +252,11 @@ func (p *provider) presentSpec(ctx context.Context, id string) (connections.Spec
 func (p *provider) runSSHAction(ctx context.Context, req resource.ActionRequest) (resource.Value, error) {
 	switch req.Action {
 	case actionSSHState, actionSSHCheck, actionSSHTrustKey:
+	case actionStartFailures:
+		if _, err := parameters(req.Input); err != nil {
+			return resource.Value{}, err
+		}
+		return p.starts.value()
 	default:
 		return resource.Value{}, resource.NewError("UNSUPPORTED", "The plugin has no action "+req.Action+".")
 	}

@@ -180,7 +180,14 @@ export function HostKeySheet({ connection, name, onClose, onTrusted }: HostKeySh
       size="standard"
       meta="Compare the key on the node's own console before you trust it."
       onClose={onClose}
-      footer={<FormActions primary={primary} cancel={{ label: 'Close', onSelect: onClose }} />}
+      // While a key waits for approval the safe answer is under Enter: the lane is drawn anew for each offered key, with the focus on Cancel, so that the focus is never on Trust (not after Check host key either).
+      footer={
+        pending === undefined ? (
+          <FormActions primary={primary} cancel={{ label: 'Close', onSelect: onClose }} />
+        ) : (
+          <FormActions key={pending.fingerprint} primary={primary} cancel={{ label: 'Cancel', onSelect: onClose }} autoFocus="cancel" />
+        )
+      }
     >
       {body}
     </Sheet>

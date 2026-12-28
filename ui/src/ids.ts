@@ -19,6 +19,8 @@ export const PART_OF_TYPE: Readonly<Record<string, string>> = {
   [HOST_TYPE]: 'osdmap', [OSD_TYPE]: 'osdmap', [POOL_TYPE]: 'osdmap', [BUCKET_TYPE]: 'osdmap', [RULE_TYPE]: 'osdmap', [PG_TYPE]: 'pgs', [MONITOR_TYPE]: 'mons', [MANAGER_TYPE]: 'mgrs', [MDS_TYPE]: 'fs', [FILESYSTEM_TYPE]: 'fs',
 };
 
+/** The start page of the plugin: its clusters, and why one did not start. */
+export const CLUSTERS_PAGE = 'clusters';
 export const OVERVIEW_PAGE = 'overview';
 export const CRUSH_PAGE = 'crush';
 export const SIMULATE_PAGE = 'simulate';
@@ -31,12 +33,12 @@ export const PG_PAGE = 'detail-pg';
 /** The read actions of the backend (`pkg/plugin/actions.go`). */
 export const ACTIONS = {
   survival: 'survival',
-  nextActions: 'next-actions',
-  explainOSD: 'explain-osd',
-  locateObject: 'locate-object',
-  locatePG: 'locate-pg',
-  poolPlacement: 'pool-placement',
-  simulateLoss: 'simulate-loss',
+  nextActions: 'next_actions',
+  explainOSD: 'explain_osd',
+  locateObject: 'locate_object',
+  locatePG: 'locate_pg',
+  poolPlacement: 'pool_placement',
+  simulateLoss: 'simulate_loss',
   shelves: 'shelves',
   shelvesRetry: 'shelves-retry',
 } as const;

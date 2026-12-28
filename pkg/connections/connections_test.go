@@ -308,3 +308,75 @@ func TestSectionIsDecodedStrictlyAndErrorsNameTheLine(t *testing.T) {
 		}
 	}
 }
+
+// From the same ssh section the plugin dials what the Proxmox VE plugin dials: a node the file names. The host of the API
+// URL is a node only when it is a name; an address there may be a port forward, a tunnel or a virtual address.
+func TestProxmoxURLDialsOnlyWhatTheFileNamesAsANode(t *testing.T) {
+	text := `
+clusters:
+  - id: forwarded
+    url: https://127.0.0.1:28006
+    ssh:
+      user: root
+      nodes:
+        pve-sandbox: {address: 127.0.0.1, port: 28022}
+  - id: loopback
+    url: https://localhost:8006
+    ssh: {user: root, port: 28022}
+  - id: address
+    url: https://10.1.2.3:8006
+    ssh:
+      user: root
+      nodes:
+        pve1: {address: 10.1.2.4}
+  - id: lone-address
+    url: https://10.1.2.3:8006
+    ssh: {user: root}
+  - id: named
+    url: https://pve1.lan:8006
+    ssh: {user: root}
+`
+	file := write(t, "clusters.yaml", text)
+	files := Files{Proxmox: []string{file}}
+	cs, err := Load(context.Background(), files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := map[string]Spec{}
+	for _, c := range cs {
+		spec, err := Resolve(files, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs[c.ID] = spec
+		if c.ID == "loopback" && c.Labels["ssh"] != "no node" {
+			t.Errorf("a cluster with no node to dial says so on its connection: %v", c.Labels)
+		}
+	}
+	nodes := func(id string) string {
+		var got []string
+		for _, n := range specs[id].Nodes() {
+			got = append(got, n.Name+"="+n.Host)
+		}
+		return strings.Join(got, " ")
+	}
+	if got := nodes("forwarded"); got != "pve-sandbox=" {
+		t.Errorf("a forwarded URL is never dialled; the node of the section is: %q", got)
+	}
+	if err := specs["forwarded"].Reachable(); err != nil {
+		t.Errorf("%v", err)
+	}
+	var missing *NotConfiguredError
+	if err := specs["loopback"].Reachable(); !errors.As(err, &missing) || !strings.Contains(err.Error(), "localhost") || !strings.Contains(err.Error(), "ssh.nodes") || !strings.Contains(err.Error(), "clusters.yaml") {
+		t.Errorf("a loopback address of the URL alone is refused with the way out: %v", err)
+	}
+	if got := nodes("address"); got != "pve1=" {
+		t.Errorf("an address in the URL gives way to the nodes of the section: %q", got)
+	}
+	if got := nodes("lone-address"); got != "n1=10.1.2.3" || !strings.Contains(specs["lone-address"].HostsFrom, "url") {
+		t.Errorf("an address that is all the file names is dialled, and said to come from the URL: %q %q", got, specs["lone-address"].HostsFrom)
+	}
+	if got := nodes("named"); got != "pve1=pve1.lan" || !strings.Contains(specs["named"].HostsFrom, "url") {
+		t.Errorf("a node name in the URL is a node: %q %q", got, specs["named"].HostsFrom)
+	}
+}

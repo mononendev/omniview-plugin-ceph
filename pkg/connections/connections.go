@@ -123,6 +123,9 @@ func connectionOf(l loaded) (*types.Connection, error) {
 		} else {
 			labels["toolbox"] = spec.Run.Rook.Deployment
 		}
+	case spec.SSH != nil && spec.NoNode != "":
+		labels["ssh"] = "no node"
+		labels["ssh_user"] = spec.SSH.User
 	case spec.SSH != nil:
 		labels["ssh"] = "configured"
 		labels["ssh_user"] = spec.SSH.User

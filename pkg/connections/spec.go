@@ -79,6 +79,10 @@ type Spec struct {
 	Sensitive bool
 	// Hosts are the hosts to reach, in the order to try them. A Rook cluster has none.
 	Hosts []string
+	// HostsFrom says in words where Hosts came from, for the person who checks the address of a node.
+	HostsFrom string
+	// NoNode is why the file names no node to run ceph on, though the cluster has an ssh section; then Hosts is empty.
+	NoNode string
 	// File is the base name of the file the cluster was read from, for messages.
 	File string
 	// SSH is the cluster's ssh section, decoded strictly by the shared package. Nil: the cluster has none, and the plugin
@@ -89,15 +93,21 @@ type Spec struct {
 	Run        Run
 }
 
-// NotConfiguredError says that a cluster has no usable ssh section: nothing is contacted over SSH until it has one.
+// NotConfiguredError says that a cluster has no usable ssh section, or no node to dial: nothing is contacted over SSH
+// until it has.
 type NotConfiguredError struct {
 	File   string
 	Reason string
 	// Rook: the cluster is reached through the Kubernetes API and has no SSH at all.
 	Rook bool
+	// NoNode is why the file names no node, when that is the problem (Spec.NoNode).
+	NoNode string
 }
 
 func (e *NotConfiguredError) Error() string {
+	if e.NoNode != "" {
+		return e.NoNode
+	}
 	if e.Rook {
 		return "This cluster in " + e.File + " runs ceph in the toolbox of a Rook cluster through the Kubernetes API of its kubeconfig context. It has no SSH: the plugin opens no SSH connection for it and there is no host key to approve."
 	}
@@ -116,6 +126,9 @@ func (s Spec) Reachable() error {
 	}
 	if s.SSH == nil {
 		return &NotConfiguredError{File: s.File, Reason: s.SSHProblem}
+	}
+	if s.NoNode != "" {
+		return &NotConfiguredError{File: s.File, NoNode: s.NoNode}
 	}
 	return nil
 }
