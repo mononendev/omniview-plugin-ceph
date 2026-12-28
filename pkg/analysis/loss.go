@@ -76,7 +76,8 @@ type PoolLoss struct {
 	PGsLoseData        int `json:"pgs_lose_data"`
 	AlreadyUnavailable int `json:"already_unavailable"`
 	AlreadyNoData      int `json:"already_no_data"`
-	// UncertainAllLost are PGs that are not known to be clean and whose every acting member is lost: they are not in
+	// UncertainAllLost are PGs that are not known to be clean and keep too few copies or chunks to read the data without
+	// the lost OSDs: none for replicas, fewer than k for erasure coding (counted by position). They are not in
 	// the counts above, and they can lose their data, or their I/O stops.
 	UncertainAllLost int         `json:"uncertain_all_lost"`
 	Examples         []string    `json:"examples"` // PGs with the worst effect, at most MaxExamples
@@ -308,7 +309,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 			continue
 		}
 		row.PGs, row.Doubt = pr.PGs, doubtOf(pr)
-		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.Uncertain, protect.PGStates, gone); err != nil {
+		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, protect.PGStates, gone); err != nil {
 			return nil, err
 		}
 		if row.ApproximateReason, err = approximateWhy(ctx, ps, pr); err != nil {
@@ -381,8 +382,9 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 }
 
 // uncertainAllLost counts the uncertain PGs whose acting set, as the cluster reports it or else as the engine computes
-// it, has members and only lost ones.
-func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, uncertain []placement.PGUncertainty,
+// it, has members and keeps fewer than k of them without the lost OSDs: distinct OSDs for replicas (k = 1), positions
+// for erasure coding.
+func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, k int, erasure bool, uncertain []placement.PGUncertainty,
 	states map[placement.PGID]placement.PGStatus, gone map[int32]bool) (int, error) {
 	if len(uncertain) == 0 {
 		return 0, nil
@@ -408,15 +410,7 @@ func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, u
 			}
 			acting = m.Acting
 		}
-		members, kept := 0, false
-		for _, o := range acting {
-			if o == cephcmd.NoOSD {
-				continue
-			}
-			members++
-			kept = kept || !gone[o]
-		}
-		if members > 0 && !kept {
+		if members, kept := usableCopies(acting, gone, erasure); members > 0 && kept < max(k, 1) {
 			n++
 		}
 	}
@@ -749,4 +743,21 @@ func (a *recovered) report(snap *cluster.Snapshot) *LossRecovery {
 		out.OSDs, out.Truncated = out.OSDs[:MaxFindings], true
 	}
 	return out
+}
+
+// usableCopies counts the members of an acting set, and those left without the OSDs of gone: positions for erasure coding,
+// distinct OSDs for replicas.
+func usableCopies(acting []int32, gone map[int32]bool, erasure bool) (members, kept int) {
+	seen := map[int32]bool{}
+	for _, o := range acting {
+		if o == cephcmd.NoOSD || !erasure && seen[o] {
+			continue
+		}
+		seen[o] = true
+		members++
+		if !gone[o] {
+			kept++
+		}
+	}
+	return members, kept
 }

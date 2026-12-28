@@ -193,8 +193,12 @@ func (b *builder) pullOf(known, maybe []int32, complete bool) *analysis.Pull {
 	}
 	p := b.opts.Pull(known, complete && len(maybe) == 0)
 	if len(maybe) > 0 {
-		if q := b.opts.Pull(slices.Concat(known, maybe), complete); lastRank(&q) == 0 && lastRank(&p) == 1 {
-			p = analysis.Pull{Verdict: analysis.PullMaybeLast, OSDs: p.OSDs, PGs: q.PGs, Assumed: slices.Clone(maybe),
+		if q := b.opts.Pull(slices.Concat(known, maybe), complete); lastRank(&q) < 3 && lastRank(&q) < lastRank(&p) {
+			verdict := analysis.PullMaybeLast
+			if q.Verdict == analysis.PullStopsIO {
+				verdict = analysis.PullStopsIO
+			}
+			p = analysis.Pull{Verdict: verdict, OSDs: p.OSDs, PGs: q.PGs, StopsIO: q.StopsIO, Assumed: slices.Clone(maybe),
 				Reason: "If " + osdList(maybe) + " also " + pick(len(maybe) == 1, "uses", "use") + " this drive: " + q.Reason}
 		}
 	}
@@ -272,7 +276,7 @@ func (b *builder) look(shelves []Shelf) []Look {
 		x := b.osds[id]
 		if x != nil && x.Exists && x.Up && x.In && !b.placed[id].Known {
 			// An OSD that runs but is not placed shows nowhere else; its disk may hold the last copy.
-			if p := b.osdPull(id); lastRank(p) == 0 {
+			if p := b.osdPull(id); lastRank(p) < 2 {
 				o := b.placed[id]
 				lastCopy = append(lastCopy, Look{ID: "last:osd." + strconv.Itoa(int(id)), Why: LookLastCopy, Host: o.Host,
 					OSDs: []SlotOSD{b.slotOSD(id, RoleData)}, Reason: o.Reason, Pull: p})
@@ -309,12 +313,21 @@ func (b *builder) look(shelves []Shelf) []Look {
 	return all
 }
 
-// lastRank puts the pulls that may lose the last copy first, unless only OSDs assumed on the drive make them so.
+// lastRank puts the pulls to keep first: last copy, maybe the last copy, then I/O that stops; a verdict that only
+// OSDs assumed on the drive give is not one of them.
 func lastRank(p *analysis.Pull) int {
-	if p != nil && len(p.Assumed) == 0 && (p.Verdict == analysis.PullLastCopy || p.Verdict == analysis.PullMaybeLast) {
-		return 0
+	if p == nil || len(p.Assumed) > 0 {
+		return 3
 	}
-	return 1
+	switch p.Verdict {
+	case analysis.PullLastCopy:
+		return 0
+	case analysis.PullMaybeLast:
+		return 1
+	case analysis.PullStopsIO:
+		return 2
+	}
+	return 3
 }
 
 // lookDrive fills an entry with the place of a joined drive and its pull.

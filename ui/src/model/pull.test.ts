@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 
 import type { Pull } from '../ceph';
-import { askCeph, askWords, mustStay, pullTold, type PullFacts } from './pull';
+import { askCeph, askWords, holdsLast, mustStay, pullTold, stayWords, type PullFacts } from './pull';
 
 const facts = (over: Partial<PullFacts> = {}): PullFacts => ({ aged: false, flags: [], osds: [{ id: 4, up: false, in: true }], ...over });
 const pull = (verdict: Pull['verdict'], over: Partial<Pull> = {}): Pull => ({ verdict, osds: [4], ...over });
@@ -47,12 +47,13 @@ test.each(['last_copy', 'maybe_last', 'missing'] as const)('%s stays a warning w
 });
 
 test('Ceph is asked for all OSDs of the disk at once', () => {
-  expect(askCeph([1, 2])).toEqual(['ceph osd safe-to-destroy osd.1 osd.2']);
-  expect(askCeph([])).toEqual([]);
+  expect(askCeph(pull('missing', { osds: [1, 2] }))).toEqual(['ceph osd safe-to-destroy osd.1 osd.2']);
+  expect(askCeph(pull('stops_io', { osds: [1, 2] }))).toEqual(['ceph osd ok-to-stop osd.1 osd.2', 'ceph osd safe-to-destroy osd.1 osd.2']);
+  expect(askCeph(pull('unknown', { osds: [] }))).toEqual([]);
 });
 
 test('the words before the command never speak of a pull unless the data is safe', () => {
-  for (const verdict of ['last_copy', 'maybe_last', 'missing', 'in_use', 'unknown'] as const) expect(askWords(pullTold(pull(verdict), facts()))).not.toMatch(/pull/);
+  for (const verdict of ['last_copy', 'maybe_last', 'stops_io', 'missing', 'in_use', 'unknown'] as const) expect(askWords(pullTold(pull(verdict), facts()))).not.toMatch(/pull/);
   expect(askWords(pullTold(pull('elsewhere'), facts({ aged: true })))).not.toMatch(/pull/);
   expect(askWords(pullTold(pull('elsewhere'), facts()))).toMatch(/right before you pull/);
 });
@@ -62,4 +63,28 @@ test('a danger that only an OSD of unknown place could bring is not known: no or
   expect(told).toMatchObject({ keep: false, title: 'Not known if data would be lost', text: expect.stringMatching(/^If osd\.50 also uses this drive/) });
   expect(mustStay(pull('maybe_last', { assumed: [50] }))).toBe(false);
   expect(mustStay(pull('maybe_last'))).toBe(true);
+});
+
+const UP = { osds: [{ id: 4, up: true, in: true }] };
+
+test('a pull that stops clients is an order for now, in other words than a loss of data', () => {
+  const told = pullTold(pull('stops_io', { pgs: 5 }), facts(UP));
+  expect(told).toMatchObject({ keep: true, state: { role: 'error' }, title: 'Do not pull now: 5 placement groups stop I/O until recovery ends', text: expect.stringMatching(/take osd\.4 out of the cluster, keep it running/) });
+  expect(told.text).not.toMatch(/lost/);
+  expect(pullTold(pull('stops_io', { pgs: 1 }), facts(UP)).title).toMatch(/1 placement group stops I\/O/);
+  expect([stayWords(pull('stops_io')), stayWords(pull('last_copy')), stayWords(pull('missing')), stayWords(pull('stops_io', { assumed: [50] }))]).toEqual(['Not now', 'Do not pull', undefined, undefined]);
+  expect([mustStay(pull('stops_io')), holdsLast(pull('stops_io'))]).toEqual([true, false]);
+});
+
+test.each([[['noout'], /recovery does not start by itself/], [['norecover', 'noout'], /waiting alone does not help/], [[], /elsewhere\.$/]])('with the flags %j, "until recovery ends" says whether it ends', (flags, words) => {
+  expect(pullTold(pull('stops_io', { pgs: 5 }), facts({ ...UP, flags })).text).toMatch(words);
+});
+
+test('every verdict that a person may act on is told to be for one disk alone', () => {
+  expect((['last_copy', 'maybe_last', 'stops_io', 'missing', 'in_use', 'elsewhere', 'unknown'] as const).filter((verdict) => pullTold(pull(verdict), facts()).alone)).toEqual(['missing', 'in_use', 'elsewhere']);
+});
+
+test('a last copy also says how many placement groups stop with it', () => {
+  expect(pullTold(pull('last_copy', { pgs: 1, stops_io: 9 }), facts()).text).toMatch(/lost for good\. 9 placement groups stop I\/O too\. First get/);
+  expect(pullTold(pull('maybe_last', { reason: 'It is down', stops_io: 1 }), facts()).text).toBe('It is down. 1 placement group stops I/O too. Treat the disk as the last copy until this is settled.');
 });

@@ -1,4 +1,4 @@
-import { LinkProvider } from '@omniviewdev/kit';
+import { LinkProvider, type PageLinkTarget } from '@omniviewdev/kit';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, test } from 'vitest';
@@ -24,8 +24,8 @@ const answer = (over: Partial<Shelves> = {}): Shelves => ({
   broker: 'on', sensitive: true, hosts: [host('ceph1'), host('ceph2', { state: 'failed', reason: 'Login refused: the node refused the key.', needs_retry: true })], shelves: [shelf], drives: [], look: [], anywhere: [], osds: [], crush: [], actions: [], placed: 2, unplaced: 1, ...over,
 });
 const inPage = (content: ReactNode) => render(<LinkProvider handler={{ hrefOf: () => '#', onOpen: () => {} }}>{content}</LinkProvider>);
-const show = (data: Shelves, onShow: (shelf: string, slot: string) => void = () => {}, aged = false) =>
-  inPage(<ShelvesBody data={data} aged={aged} flags={[]} openPage={() => {}} onRetry={() => {}} busy={undefined} error={undefined} at={undefined} onShow={onShow} slotsOf={(item) => <p>{`slots of ${item.id}`}</p>} />);
+const show = (data: Shelves, onShow: (shelf: string, slot: string) => void = () => {}, aged = false, openPage: (target: PageLinkTarget) => void = () => {}) =>
+  inPage(<ShelvesBody data={data} aged={aged} flags={[]} openPage={openPage} onRetry={() => {}} busy={undefined} error={undefined} at={undefined} onShow={onShow} slotsOf={(item) => <p>{`slots of ${item.id}`}</p>} />);
 const showSlots = (slots: readonly ShelfSlot[], selected?: string, sensitive = true, onSelect: (slot: string) => void = () => {}) =>
   inPage(<ShelfSlots name={shelf.name} slots={slots} drives={drivesOf({ drives: [{ ref: 'd1', model: 'TEST DISK', paths: [], ...(sensitive ? { serial: 'SER1' } : {}) }] })} sensitive={sensitive} aged={false} flags={[]} noDB={new Set()} selected={selected} onSelect={onSelect} />);
 
@@ -162,4 +162,21 @@ test('a disk that must stay and has no known slot is told once, before the list'
   show(answer({ look: [{ id: 'l', why: 'down', osds: [osd(50, { up: false })], pull: { verdict: 'last_copy', osds: [50], pgs: 2 }, reason: 'No block device.' }] }));
   expect(screen.getByText(/make sure that it is not the disk of osd\.50/)).toBeInTheDocument();
   expect(screen.getByText('ceph device ls-by-daemon osd.50')).toBeInTheDocument();
+});
+
+test('two chosen disks are asked about together, with every OSD that stops with them', () => {
+  const opened: PageLinkTarget[] = [];
+  const look = (id: number, osds: readonly number[]): ShelfLook => ({ id: `l${id}`, why: 'down', osds: [osd(id, { up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: `s${id}`, slot_number: id, pull: { verdict: 'missing', osds } });
+  const unseen: ShelfLook = { id: 'n', why: 'not_presented', osds: [], shelf: shelf.id, shelf_name: shelf.name, slot: 's9', slot_number: 9, pull: { verdict: 'unknown', osds: [] } };
+  show(answer({ look: [look(1, [1]), look(2, [2, 7]), unseen] }), undefined, false, (target) => opened.push(target));
+  const boxes = screen.getAllByRole('checkbox', { name: 'Choose' });
+  const ask = screen.getByRole('button', { name: 'What if I pull these together' });
+  expect(boxes[2]).toHaveAttribute('aria-disabled', 'true');
+  fireEvent.click(boxes[0]!);
+  fireEvent.click(ask);
+  expect(opened).toEqual([]);
+  fireEvent.click(boxes[1]!);
+  fireEvent.click(ask);
+  expect(screen.getByText('ceph osd safe-to-destroy osd.1 osd.2 osd.7')).toBeInTheDocument();
+  expect(opened).toEqual([{ page: 'simulate', params: { osds: '1,2,7', mode: 'permanent' } }]);
 });

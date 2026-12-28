@@ -15,6 +15,8 @@ export type PullTold = {
   /** The verdict, whole when it is read alone. */
   readonly title: string;
   readonly text: string;
+  /** A person may act on it, so it needs `ALONE` beside it. */
+  readonly alone: boolean;
 };
 
 const UNKNOWN: Told = { label: 'Not known', role: 'attention' };
@@ -22,8 +24,17 @@ const UNKNOWN: Told = { label: 'Not known', role: 'attention' };
 /** Whether the verdict rests only on OSDs that are not known to be on the drive. */
 const isAssumed = (pull: Pull | undefined): boolean => (pull?.assumed ?? []).length > 0;
 
-/** Whether the drive must stay where it is, by what is known of the OSDs on it. */
-export const mustStay = (pull: Pull | undefined): boolean => !isAssumed(pull) && (pull?.verdict === 'last_copy' || pull?.verdict === 'maybe_last');
+/** Whether data can be lost with the drive, by what is known of the OSDs on it. */
+export const holdsLast = (pull: Pull | undefined): boolean => !isAssumed(pull) && (pull?.verdict === 'last_copy' || pull?.verdict === 'maybe_last');
+
+/** Whether the drive must stay where it is now: data can be lost with it, or clients stop. */
+export const mustStay = (pull: Pull | undefined): boolean => holdsLast(pull) || (!isAssumed(pull) && pull?.verdict === 'stops_io');
+
+/** What a tile says of a drive that must stay. A pull that only stops clients has other words than one that loses data: in a cluster that recovers it is true of many disks. */
+export const stayWords = (pull: Pull | undefined): string | undefined => (holdsLast(pull) ? 'Do not pull' : mustStay(pull) ? 'Not now' : undefined);
+
+/** Each verdict is computed for one disk while all the others stay. */
+export const ALONE = 'This is for this disk alone. After one disk is pulled, read again before the next.';
 
 /** A flag that keeps recovery from finishing, so that nobody waits for it in vain. */
 function stopped(flags: readonly string[]): string {
@@ -41,6 +52,9 @@ function waits({ flags, osds }: PullFacts): string {
     : ` Ceph starts to rebuild the copies when it marks ${held.length > 2 ? 'them' : namesOf(held)} out.`;
 }
 
+/** The placement groups that stand still besides those that can be lost. */
+const alsoStops = (pull: Pull | undefined): string => ((pull?.stops_io ?? 0) === 0 ? '' : ` ${counted(pull?.stops_io ?? 0, 'placement group')} ${pull?.stops_io === 1 ? 'stops' : 'stop'} I/O too.`);
+
 /**
  * What a pull of the drive does to the data, in words for a person who stands in front of the shelf. Only `elsewhere` is good news, and only by data that is not old: what is not known is told as not known, never as safe.
  */
@@ -54,39 +68,50 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
   switch (assumed ? 'unknown' : pull?.verdict) {
     case 'last_copy':
       return {
-        keep: true, state: { label: 'Do not pull', role: 'error' },
+        keep: true, alone: false, state: { label: 'Do not pull', role: 'error' },
         title: `Do not pull: ${pgs === 0 ? 'some placement groups have' : `${counted(pgs, 'placement group')} ${pgs === 1 ? 'has' : 'have'}`} no other complete copy`,
         // A pool with one copy never gets another by waiting: the data must move off.
-        text: `Without this disk that data can be lost for good. ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : `First take ${up.length === 0 ? 'its OSDs' : namesOf(up)} out of the cluster, keep ${up.length === 1 ? 'it' : 'them'} running, and wait until Ceph holds the data elsewhere.${stopped(facts.flags)}`}`,
+        text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : `First take ${up.length === 0 ? 'its OSDs' : namesOf(up)} out of the cluster, keep ${up.length === 1 ? 'it' : 'them'} running, and wait until Ceph holds the data elsewhere.${stopped(facts.flags)}`}`,
       };
     case 'maybe_last':
-      return { keep: true, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}Treat the disk as the last copy until this is settled.` };
+      return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}${alsoStops(pull).trimStart()}${alsoStops(pull) === '' ? '' : ' '}Treat the disk as the last copy until this is settled.` };
+    case 'stops_io':
+      return {
+        keep: true, alone: false, state: { label: 'Not now', role: 'error' },
+        title: `Do not pull now: ${pgs === 0 ? 'some placement groups stop' : `${counted(pgs, 'placement group')} ${pgs === 1 ? 'stops' : 'stop'}`} I/O until recovery ends`,
+        // Waiting is no way out for a pool that needs all its copies: the data must move off.
+        text: `Too few copies would be left, so clients that use this data stand still. To avoid that, take ${up.length === 0 ? 'its OSDs' : namesOf(up)} out of the cluster, keep ${up.length === 1 ? 'it' : 'them'} running, and wait until Ceph holds the data elsewhere.${stopped(facts.flags) || (facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : '')}`,
+      };
     case 'missing':
       return {
-        keep: false, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
+        keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
         text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd(),
       };
     case 'in_use':
       if (facts.aged) break;
       return {
-        keep: false, state: { label: 'In use', role: 'info' }, title: 'In use: a pull takes one copy of its data away',
+        keep: false, alone: true, state: { label: 'In use', role: 'info' }, title: 'In use: a pull takes one copy of its data away',
         text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. To be safe, take ${facts.osds.length > 1 ? 'its OSDs' : 'the OSD'} out of the cluster first and wait until Ceph holds the data elsewhere.`,
       };
     case 'elsewhere':
       if (facts.aged) break;
       return {
-        keep: false, state: { label: 'Data is safe', role: 'healthy' }, title: 'Ceph holds all its data elsewhere',
+        keep: false, alone: true, state: { label: 'Data is safe', role: 'healthy' }, title: 'Ceph holds all its data elsewhere',
         text: `${up.length === 0 ? 'No placement group needs this disk.' : `No placement group needs this disk, but ${namesOf(up)} still ${up.length === 1 ? 'runs' : 'run'} on it: stop ${up.length === 1 ? 'it' : 'them'} before you pull the disk.`}`,
       };
     default:
       break;
   }
   const old = facts.aged && (pull?.verdict === 'elsewhere' || pull?.verdict === 'in_use');
-  return { keep: false, state: UNKNOWN, title: 'Not known if data would be lost', text: `${old ? 'The data about the placement groups is old. ' : reason}Do not pull the disk until it is known.` };
+  return { keep: false, alone: false, state: UNKNOWN, title: 'Not known if data would be lost', text: `${old ? 'The data about the placement groups is old. ' : reason}Do not pull the disk until it is known.` };
 }
 
 /** The words before Ceph's own command. Only a drive that no data needs is spoken of as one to pull. */
 export const askWords = (told: PullTold): string => (told.state.role === 'healthy' ? 'Ask Ceph once more right before you pull the disk:' : 'To check this with Ceph:');
 
-/** Ceph's own answer for all OSDs that stop with the drive, asked at once: two of them can hold the two last copies. */
-export const askCeph = (osds: readonly number[]): readonly string[] => (osds.length === 0 ? [] : [`ceph osd safe-to-destroy ${osds.map((id) => `osd.${id}`).join(' ')}`]);
+/** Ceph's own answer for all OSDs that stop with the drive, asked at once: two of them can hold the two last copies. Whether clients stop is another question to Ceph than whether data is lost. */
+export function askCeph(pull: Pull | undefined): readonly string[] {
+  if (pull === undefined || pull.osds.length === 0) return [];
+  const names = pull.osds.map((id) => `osd.${id}`).join(' ');
+  return [...(pull.verdict === 'stops_io' ? [`ceph osd ok-to-stop ${names}`] : []), `ceph osd safe-to-destroy ${names}`];
+}

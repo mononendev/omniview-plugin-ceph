@@ -652,3 +652,49 @@ func TestMarkOutCountsDownOSDs(t *testing.T) {
 		t.Errorf("%+v", m)
 	}
 }
+
+const noOSD = 2147483647
+
+// TestErasureCodingLosesDataBelowKChunks: a PG of erasure coding that is not clean loses its data when fewer than k
+// chunks are left, not only when every acting member is gone.
+func TestErasureCodingLosesDataBelowKChunks(t *testing.T) {
+	var devs []dev
+	for i := range 8 {
+		devs = append(devs, dev{i, "hostA", "hdd"})
+	}
+	rules := []map[string]any{{"rule_id": 0, "rule_name": "ec_osd", "type": 3, "steps": []map[string]any{
+		{"op": "set_chooseleaf_tries", "num": 5}, {"op": "set_choose_tries", "num": 100},
+		{"op": "take", "item_name": "default~hdd"}, {"op": "choose_indep", "num": 0, "type": "osd"}, {"op": "emit"}}}}
+	pools := []map[string]any{{"pool": 1, "pool_name": "ec22", "type": 3, "size": 4, "min_size": 2, "crush_rule": 0, "pg_num": 32, "erasure_code_profile": "ec22"}}
+	r := buildCluster(t, devs, pools, rules)
+	var dump map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	dump["erasure_code_profiles"] = map[string]any{"ec22": map[string]any{"k": "2", "m": "2", "plugin": "jerasure", "technique": "reed_sol_van", "crush-failure-domain": "osd"}}
+	r.Set("osd_dump.json", mustJSON(dump))
+	// Every PG has lost its last two chunks: two are left, k = 2.
+	var brief map[string]any
+	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	for _, raw := range brief["pg_stats"].([]any) {
+		pg := raw.(map[string]any)
+		acting := pg["acting"].([]any)
+		acting[2], acting[3] = float64(noOSD), float64(noOSD)
+		pg["state"] = "active+undersized+degraded"
+		if acting[0].(float64) == 0 || acting[1].(float64) == 0 {
+			want++
+		}
+	}
+	r.Set("pg_dump_pgs_brief.json", mustJSON(brief))
+	if want == 0 {
+		t.Fatal("no PG keeps a chunk on osd.0")
+	}
+	snap := snapshotOf(t, r, designFSID)
+	ec := poolLoss(t, simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}), "ec22")
+	if ec.UncertainAllLost != want {
+		t.Fatalf("%d PGs keep fewer than k chunks, want %d (%+v)", ec.UncertainAllLost, want, ec)
+	}
+}

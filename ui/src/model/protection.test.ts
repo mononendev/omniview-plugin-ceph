@@ -60,12 +60,17 @@ test('the headline of a simulation is good only when every pool is sure', () => 
   expect(headline(report({ pools: [loss({ verdict: 'data_lost', pgs_lose_data: 1 }), loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] })).tone).toBe('error');
 });
 
-test('placement groups that lose every OSD that serves them are counted, though they are not certain', () => {
+test('placement groups that keep no copy known to be complete are the headline of a loss for good, whatever else happens', () => {
   const bare = loss({ name: 'x', verdict: 'uncertain', uncertain: 9, uncertain_all_lost: 4 });
-  expect(headline(report({ pools: [loss(), bare] }))).toMatchObject({ tone: 'warning', title: '4 placement groups lose every OSD that serves them', text: expect.stringContaining('their data is lost') });
+  expect(headline(report({ pools: [loss(), bare] }))).toMatchObject({ tone: 'error', title: 'Data can be lost in 1 pool', text: expect.stringMatching(/^4 placement groups of x would keep no copy, or too few chunks/) });
+  const worse = headline(report({ pools: [loss({ name: 'x', verdict: 'io_stops', pgs_lose_availability: 3, uncertain: 9, uncertain_all_lost: 2 })] }));
+  expect(worse).toMatchObject({ tone: 'error', title: 'Data can be lost in 1 pool', text: expect.stringContaining('I/O also stops in x') });
+  expect(worse.text).not.toMatch(/No loss of data/);
+  expect(poolVerdict(loss({ verdict: 'io_stops', uncertain_all_lost: 2 }), 'permanent')).toEqual({ label: 'Data can be lost', role: 'error' });
+  expect(headline(report({ mode: 'outage', pools: [bare] })).tone).toBe('warning');
   expect(headline(report({ mode: 'outage', pools: [bare] })).text).toContain('I/O to them can stop until the OSDs are back');
-  expect(headline(report({ pools: [loss({ verdict: 'data_lost', pgs_lose_data: 1 }), bare] })).text).toContain('4 more placement groups that are not known to be complete lose every OSD that serves them');
-  expect(poolVerdict(bare, 'permanent')).toEqual({ label: 'Data can be lost', role: 'attention' });
+  expect(headline(report({ pools: [loss({ verdict: 'data_lost', pgs_lose_data: 1 }), bare] })).text).toContain('4 more placement groups that are not clean now would keep no copy, or too few chunks');
+  expect(poolVerdict(bare, 'permanent')).toEqual({ label: 'Data can be lost', role: 'error' });
   expect(poolVerdict(bare, 'outage').label).toBe('I/O can stop');
   // A pool that the engine refuses is told by that, not as uncertain.
   expect(poolVerdict(loss({ verdict: 'uncertain', error: 'refused' }), 'outage').label).toBe('Not computed');

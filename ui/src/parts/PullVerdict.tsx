@@ -1,7 +1,7 @@
 import { Notice, Status } from '@omniviewdev/kit';
 
 import type { Pull } from '../ceph';
-import { askCeph, askWords, pullTold, type PullFacts } from '../model/pull';
+import { ALONE, askCeph, askWords, pullTold, type PullFacts } from '../model/pull';
 import { CommandList } from './CommandList';
 import styles from './parts.module.css';
 import shelf from './shelf.module.css';
@@ -16,13 +16,14 @@ export function PullVerdict({ pull, facts }: PullVerdictProps) {
     <div>
       <Status role={told.state.role}>{told.title}</Status>
       <p className={`${styles.prose} ${styles.muted}`}>{told.text}</p>
+      {told.alone ? <p className={`${styles.prose} ${shelf.alone}`}>{ALONE}</p> : null}
     </div>
   );
 }
 
 /** Ceph's own answer to the same question, for the person to ask. */
 export function AskCeph({ pull, facts }: PullVerdictProps) {
-  const commands = askCeph(pull?.osds ?? []);
+  const commands = askCeph(pull);
   if (commands.length === 0) return null;
   return (
     <div className={shelf.ask}>

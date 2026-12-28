@@ -9,7 +9,7 @@ import { useCluster } from '../data/useCluster';
 import { useShelves } from '../data/useShelves';
 import { ACTIONS, SHELVES_PAGE } from '../ids';
 import { osdLink, simulateLink } from '../links';
-import { isAged, mustStay } from '../model/pull';
+import { holdsLast, isAged } from '../model/pull';
 import { brokerWords, byReason, canRetry, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
@@ -182,7 +182,7 @@ export function ShelvesBody({ data, aged, flags, openPage, onRetry, busy, error,
   const roaming = data.anywhere.filter((id) => !unread.has(id));
   const noDB = withoutDB(data.look);
   // A disk that must stay, and that nobody can point to: told once for all shelves.
-  const lost = [...new Set(data.look.flatMap((look) => (look.slot === undefined && mustStay(look.pull) ? look.osds.flatMap((osd) => (osd.role === 'data' ? [osd.id] : [])) : [])))];
+  const lost = [...new Set(data.look.flatMap((look) => (look.slot === undefined && holdsLast(look.pull) ? look.osds.flatMap((osd) => (osd.role === 'data' ? [osd.id] : [])) : [])))];
   const looks = foldLooks(data.look).listed.length + (data.more_look ?? 0);
   const whole = !aged && read === data.hosts.length && data.unplaced === 0;
   const stats: StatItem[] = [
@@ -217,6 +217,7 @@ export function ShelvesBody({ data, aged, flags, openPage, onRetry, busy, error,
             sensitive={data.sensitive}
             aged={aged}
             flags={flags}
+            onTogether={openPage === undefined ? undefined : (osds) => openPage(simulateLink({ osds, mode: 'permanent' }))}
             onShow={(shelfID, slot) => {
               turn(shelfID, true);
               setAsked((count) => count + 1);

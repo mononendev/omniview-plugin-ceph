@@ -375,6 +375,7 @@ export type PoolLoss = {
   readonly already_unavailable: number;
   readonly already_no_data: number;
   /** Of the uncertain ones, those that lose every OSD that serves them. No other count holds them. */
+  /** Not clean, and too few copies (none) or chunks (fewer than k) left without the lost OSDs. */
   readonly uncertain_all_lost: number;
   readonly uncertain: number;
   readonly uncertain_reason?: string;
@@ -439,10 +440,10 @@ export type LossGroup = { readonly name: string; readonly osds: readonly number[
 export type BrokerState = 'on' | 'off' | 'not_bundled' | 'no_ssh';
 export type SlotState = 'occupied' | 'empty' | 'no_os_device' | 'hidden' | 'unknown';
 export type DeviceRole = 'data' | 'db' | 'wal';
-/** What pulling a drive does to the data, worst first: `last_copy` (do not pull: `pgs` have no other complete copy), `maybe_last` (it may hold the only copy), `missing` (wait for recovery), `in_use` (no data is lost, `pgs` have a copy fewer), `elsewhere` (Ceph holds all its data elsewhere), `unknown` (`reason`). */
-export type PullVerdict = 'last_copy' | 'maybe_last' | 'missing' | 'in_use' | 'elsewhere' | 'unknown';
+/** What pulling a drive does to the data, worst first: `last_copy` (do not pull: `pgs` keep too few copies or chunks to read their data), `maybe_last` (it may hold the only copy), `stops_io` (do not pull now: `pgs` fall below min_size), `missing` (wait for recovery), `in_use` (no data is lost, `pgs` keep another copy and min_size), `elsewhere` (no PG has a copy on it), `unknown` (`reason`). Every verdict holds for that drive alone. */
+export type PullVerdict = 'last_copy' | 'maybe_last' | 'stops_io' | 'missing' | 'in_use' | 'elsewhere' | 'unknown';
 /** What pulling one drive does: the loss of every OSD on it (data, DB and WAL) at once. `osds`: those known to stop. */
-export type Pull = { readonly verdict: PullVerdict; readonly osds: readonly number[]; readonly pgs?: number; readonly reason?: string; /** OSDs not known to be on the drive whose assumed presence alone gives this verdict; for `osds` alone it would be better. */ readonly assumed?: readonly number[] };
+export type Pull = { readonly verdict: PullVerdict; readonly osds: readonly number[]; readonly pgs?: number; /** With `last_copy` or `maybe_last`: PGs that also stop I/O. */ readonly stops_io?: number; readonly reason?: string; /** OSDs not known to be on the drive whose assumed presence alone gives this verdict; for `osds` alone it would be better. */ readonly assumed?: readonly number[] };
 
 /** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */
 export type ShelfDrive = {

@@ -491,3 +491,28 @@ func maybeLost(r *Report, s Shelf) []int32 {
 	slices.Sort(out)
 	return slices.Compact(out)
 }
+
+// The drives to keep come first: a last copy, then maybe the last copy, then I/O that stops.
+func TestTheDrivesToKeepAreOrderedByHarm(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc").disk("sdd", 4).drive(4, "sdd").
+		enclosure(0x500a0014, 1, 2, 3, 4)
+	in := Input{MetadataRead: true}
+	for n := 1; n <= 4; n++ {
+		o := dataOSD(int32(n), "ceph1", n)
+		in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: true, In: false})
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	verdicts := map[int32]analysis.PullVerdict{1: analysis.PullMissing, 2: analysis.PullStopsIO, 3: analysis.PullMaybeLast, 4: analysis.PullLastCopy}
+	pull := func(known []int32, _ bool) analysis.Pull {
+		return analysis.Pull{Verdict: verdicts[known[0]], OSDs: known}
+	}
+	r := Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true, Pull: pull})
+	var got []int32
+	for _, l := range r.Look {
+		got = append(got, l.OSDs[0].ID)
+	}
+	if !slices.Equal(got, []int32{4, 3, 2, 1}) {
+		t.Fatalf("order %v", got)
+	}
+}

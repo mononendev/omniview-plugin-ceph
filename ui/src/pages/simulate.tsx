@@ -137,7 +137,7 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
 /** Why a result is not there or not certain. */
 function tipOf(pool: PoolLoss): { readonly tip?: string } {
   if (pool.error !== undefined) return { tip: pool.error };
-  const bare = pool.uncertain_all_lost === 0 ? '' : ` ${counted(pool.uncertain_all_lost, 'of them loses', 'of them lose')} every OSD that serves it.`;
+  const bare = pool.uncertain_all_lost === 0 ? '' : ` ${formatCount(pool.uncertain_all_lost)} of them would keep no copy, or too few chunks.`;
   if (pool.uncertain > 0 || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}` };
   return pool.approximate_reason === undefined ? {} : { tip: `Approximate: ${pool.approximate_reason}.` };
 }
@@ -148,7 +148,7 @@ function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean, stop
   });
   return [
     { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
-    { id: 'result', header: 'Result', fit: 'fixed', width: verified && stopped === undefined ? 196 : 268, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode, stopped), ...tipOf(pool) }} />, sortKey: (pool) => pool.pgs_lose_data * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
+    { id: 'result', header: 'Result', fit: 'fixed', width: verified && stopped === undefined ? 196 : 268, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode, stopped), ...tipOf(pool) }} />, sortKey: (pool) => (pool.pgs_lose_data + pool.uncertain_all_lost) * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
     number('pgs', 'PGs', 64, (pool) => pool.pgs),
     number('continue', stopped === undefined ? 'With I/O' : 'At min_size', 80, (pool) => pool.pgs_continue),
     number('stop', stopped === undefined ? 'I/O stops' : 'Below it', 72, (pool) => pool.pgs_lose_availability),
@@ -170,7 +170,7 @@ const recoveryColumns = (approximate: boolean, missing: string | undefined): Rea
     cell: (pool) => {
       const { recovery } = pool;
       if (recovery === undefined) return <CellView cell={{ kind: 'none', reason: pool.error ?? 'Not computed' }} />;
-      if (pool.uncertain_all_lost > 0) return <CellView cell={{ kind: 'status', label: 'Not certain, data can be lost', role: 'attention', ...tipOf(pool) }} />;
+      if (pool.uncertain_all_lost > 0) return <CellView cell={{ kind: 'status', label: 'Data can be lost', role: 'error', ...tipOf(pool) }} />;
       if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
       if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio, by the estimated sizes` }} />;
       if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;
@@ -237,7 +237,7 @@ export function Result({ report, cluster }: { readonly report: LossReport; reado
   const top = headline(report, stopped);
   const { recovery } = report;
   const estimated = recovery?.approximate === true || recovery?.sizes_approximate === true;
-  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.pgs_lose_availability - a.pgs_lose_availability || b.uncertain_all_lost - a.uncertain_all_lost || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
+  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.uncertain_all_lost - a.uncertain_all_lost || b.pgs_lose_availability - a.pgs_lose_availability || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
   const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified', stopped), [report.mode, report.pools, report.check.reliability, stopped]);
   const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true, recovery?.missing), [recovery?.approximate, recovery?.missing]);
   const fills = useMemo(() => fillColumns(ratios), [ratios]);
@@ -420,11 +420,13 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
               />
             )}
           </div>
-          <p className={`${styles.prose} ${styles.muted}`}>
-            {at === BEHIND_LEVEL
-              ? 'The disks behind a host are every drive it reaches, in its own bays and in shelves it shares: the OSDs of every host that use them are lost. A server that fails without its disks is the host in CRUSH.'
-              : 'Shelves come from the drives each host reports. A shelf that two hosts share is one shelf: its loss takes the OSDs of both.'}
-          </p>
+          {physicalAt ? (
+            <p className={`${styles.prose} ${styles.muted}`}>
+              {at === BEHIND_LEVEL
+                ? 'The disks behind a host are every drive it reaches, in its own bays and in shelves it shares: the OSDs of every host that use them are lost. A server that fails without its disks is the host in CRUSH.'
+                : 'Shelves come from the drives each host reports. A shelf that two hosts share is one shelf: its loss takes the OSDs of both.'}
+            </p>
+          ) : null}
         </div>
         <div className={styles.scroll}>
           <SectionCard title="What happens to them" pad>

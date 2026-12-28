@@ -3,14 +3,14 @@ import { useEffect, useId, useRef, type KeyboardEvent } from 'react';
 
 import { counted, formatPercent, type ShelfDrive, type ShelfSlot, type SlotOSD } from '../ceph';
 import { osdLink } from '../links';
-import { mustStay } from '../model/pull';
+import { holdsLast, stayWords } from '../model/pull';
 import { byReason, helpedWords, ROLE_WORDS, serialWords, slotName, slotNumber, slotTold, type SlotTold } from '../model/shelves';
 import styles from './parts.module.css';
 import { AskCeph, PullVerdict } from './PullVerdict';
 import shelf from './shelf.module.css';
 
 /** A slot in one sentence, for a reader and as its tip. */
-const spoken = (slot: ShelfSlot, told: SlotTold): string => [slotName(slot), told.word, told.text, mustStay(slot.pull) ? 'do not pull' : ''].filter((part) => part !== '').join(', ');
+const spoken = (slot: ShelfSlot, told: SlotTold): string => [slotName(slot), told.word, told.text, stayWords(slot.pull)?.toLowerCase() ?? ''].filter((part) => part !== '').join(', ');
 
 /** The tile that the arrow keys go to: the next in the order, or the nearest in the row above or below. */
 function nextOf(tiles: readonly HTMLElement[], at: number, key: string): number | undefined {
@@ -161,11 +161,11 @@ export function ShelfSlots({ name, slots, drives, sensitive, aged, flags, noDB, 
         {slots.map((item, i) => {
           const told = slotTold(item, noDB);
           return (
-            <div key={item.id} id={`${prefix}${i}`} role="option" aria-selected={item.id === selected} aria-label={spoken(item, told)} title={spoken(item, told)} className={shelf.slot} data-slot={item.id} data-look={told.look}>
+            <div key={item.id} id={`${prefix}${i}`} role="option" aria-selected={item.id === selected} aria-label={spoken(item, told)} title={spoken(item, told)} className={shelf.slot} data-slot={item.id} data-look={told.look} data-last={holdsLast(item.pull) ? '' : undefined}>
               <span className={shelf.number}>{slotNumber(item)}</span>
               <span className={shelf.word}>{told.role === undefined ? told.word : <Status role={told.role}>{told.word}</Status>}</span>
               {told.text === '' ? null : <span className={shelf.text}>{told.text}</span>}
-              {mustStay(item.pull) ? <span className={shelf.stay}>Do not pull</span> : null}
+              {stayWords(item.pull) === undefined ? null : <span className={shelf.stay}>{stayWords(item.pull)}</span>}
             </div>
           );
         })}

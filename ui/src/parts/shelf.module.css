@@ -53,11 +53,33 @@
     white-space: nowrap;
   }
 
+  /* The one sentence under a verdict that nobody must miss. */
+  .alone {
+    font-weight: 600;
+  }
+
+  /* The disks that are chosen, and what to ask of them together. */
+  .together {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--ov-spacing-4) var(--ov-spacing-12);
+    padding: var(--ov-spacing-8) var(--ov-spacing-12);
+    border-block-end: 1px solid var(--ov-border-subtle);
+  }
+
+  .choose {
+    display: flex;
+    align-items: center;
+    gap: var(--ov-spacing-8);
+  }
+
   .stay {
     flex: 0 0 100%;
     font-size: var(--ov-fs-12);
     line-height: var(--ov-lh-16);
-    font-weight: 600;
+    color: var(--ov-fg-secondary);
   }
 
   /* What a person looks for has a thick frame. */
@@ -66,6 +88,17 @@
   .slot[data-look='unseen'] {
     border-width: 2px;
     padding: calc(var(--ov-spacing-4) - 1px) calc(var(--ov-spacing-8) - 1px);
+  }
+
+  /* The last copy of some data stands out from the many disks that only have to wait, whatever else is wrong with it. */
+  .slot[data-last] {
+    border: 2px solid var(--ov-status-error);
+    padding: calc(var(--ov-spacing-4) - 1px) calc(var(--ov-spacing-8) - 1px);
+  }
+
+  .slot[data-last] .stay {
+    font-weight: 600;
+    color: var(--ov-fg);
   }
 
   .slot[data-look='down'] {
