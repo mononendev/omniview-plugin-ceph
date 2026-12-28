@@ -344,3 +344,33 @@ func (a *accesses) peek(id string) (*sshrunner.Access, bool) {
 	}
 	return e.acc, true
 }
+
+// A host of the list that is this computer is not dialled, and the person is told why: the next node serves, and the
+// cluster record names the one that was passed over.
+func TestSSHHostThatIsThisComputerIsPassedOverWithItsReason(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	c.Add("n1", testFSID)
+	// localhost has no entry under ssh.nodes: its address would come from the list, and the list is checked.
+	file := strings.Replace(sshFile(c, "mode: plain"), "hosts: [n1.test]", "hosts: [localhost, n1.test]", 1)
+	h := newHarnessOpts(t, harnessOptions{SSH: true, Ceph: file})
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
+		t.Fatalf("%+v %v", status, err)
+	}
+	pinned, _ := h.pinned(ctx, t, "lab")
+	records, err := h.list(pinned, t, "lab", typeCluster)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("%v", err)
+	}
+	transport, _ := bodyMap(t, records[0])["transport"].(map[string]any)
+	passed, _ := transport["passed"].([]any)
+	if transport["node"] != "n1" || len(passed) != 1 {
+		t.Fatalf("%v", transport)
+	}
+	if p, _ := passed[0].(map[string]any); p["node"] != "localhost" || !strings.Contains(p["message"].(string), "this computer") {
+		t.Fatalf("the reason is in words: %v", passed[0])
+	}
+}

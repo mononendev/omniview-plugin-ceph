@@ -233,7 +233,7 @@ func failover(err error) bool {
 	}
 	switch failure.Class {
 	case sshaccess.ClassNetwork, sshaccess.ClassJump, sshaccess.ClassConnectionLost, sshaccess.ClassNotAnswering,
-		sshaccess.ClassUnknownFailure, sshaccess.ClassSessionLimit:
+		sshaccess.ClassUnknownFailure, sshaccess.ClassSessionLimit, sshaccess.ClassUnknownNode:
 		return true
 	}
 	return false
