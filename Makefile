@@ -6,7 +6,7 @@ VERSION ?= $(shell sed -n 's/^version: *//p' plugin.yaml)
 override export GOWORK := off
 override export GOFLAGS :=
 
-.PHONY: init build build-go test package clean
+.PHONY: init build build-go broker test package clean
 
 init:
 	cd ui && pnpm install --frozen-lockfile
@@ -18,6 +18,13 @@ build-go:
 	mkdir -p build/bin
 	CGO_ENABLED=0 go build -trimpath -o build/bin/plugin ./pkg
 
+# Builds the linux/amd64 systems broker the plugin embeds for the shelf views, from the pinned module source, with the
+# broker module's own scripts/embed-broker.sh of that version. Without it the broker is "not bundled".
+BROKER_MODULE := github.com/omniviewdev/systems-broker
+broker:
+	go mod download $(BROKER_MODULE)
+	bash "$$(go list -m -f '{{.Dir}}' $(BROKER_MODULE))/scripts/embed-broker.sh" pkg/broker/embedded
+
 test:
 	go test ./...
 
@@ -27,3 +34,4 @@ package:
 
 clean:
 	rm -rf dist ui/dist build .tools
+	find pkg/broker/embedded -mindepth 1 ! -name .gitkeep -delete

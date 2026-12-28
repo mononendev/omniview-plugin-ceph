@@ -561,10 +561,18 @@ type OSDMeta struct {
 	DefaultDeviceClass string
 	Devices            []string          // kernel names, e.g. "sda"
 	DeviceIDs          map[string]string // kernel name to vendor_model_serial
+	DevicePaths        map[string]string // kernel name to its /dev/disk/by-path name
 	BdevSize           *uint64
 	DedicatedDB        *bool
 	DedicatedWAL       *bool
-	DBDevices          []string
+	// The devices of each role, as Ceph names them: the whole disks below the device the role is on, and that
+	// device's path (/dev/dm-1, /dev/sdb2), below which LVM, dm-crypt and multipath may lie.
+	BdevDevices []string
+	BdevPath    string
+	DBDevices   []string
+	DBPath      string
+	WALDevices  []string
+	WALPath     string
 	FrontAddr          string
 	BackAddr           string
 	Kernel             string
@@ -630,7 +638,8 @@ func decodeOSDMetadata(b []byte) ([]OSDMeta, error) {
 			dst *string
 		}{{"hostname", &md.Hostname}, {"ceph_version_short", &md.CephVersion}, {"ceph_release", &md.CephRelease},
 			{"osd_objectstore", &md.ObjectStore}, {"default_device_class", &md.DefaultDeviceClass},
-			{"front_addr", &md.FrontAddr}, {"back_addr", &md.BackAddr}, {"kernel_version", &md.Kernel}, {"distro_description", &md.Distro}}
+			{"front_addr", &md.FrontAddr}, {"back_addr", &md.BackAddr}, {"kernel_version", &md.Kernel}, {"distro_description", &md.Distro},
+			{"bluestore_bdev_partition_path", &md.BdevPath}, {"bluefs_db_partition_path", &md.DBPath}, {"bluefs_wal_partition_path", &md.WALPath}}
 		for _, f := range fields {
 			if *f.dst, err = get(f.key); err != nil {
 				return err
@@ -664,22 +673,32 @@ func decodeOSDMetadata(b []byte) ([]OSDMeta, error) {
 			return err
 		}
 		md.Devices = splitList(s)
-		if s, err = get("bluefs_db_devices"); err != nil {
-			return err
-		}
-		md.DBDevices = splitList(s)
-		if s, err = get("device_ids"); err != nil {
-			return err
-		}
-		for _, pair := range splitList(s) {
-			dev, did, ok := strings.Cut(pair, "=")
-			if !ok || dev == "" {
-				return perr(p+".device_ids", "expected dev=id pairs")
+		for _, list := range []struct {
+			key string
+			dst *[]string
+		}{{"bluestore_bdev_devices", &md.BdevDevices}, {"bluefs_db_devices", &md.DBDevices}, {"bluefs_wal_devices", &md.WALDevices}} {
+			if s, err = get(list.key); err != nil {
+				return err
 			}
-			if md.DeviceIDs == nil {
-				md.DeviceIDs = map[string]string{}
+			*list.dst = splitList(s)
+		}
+		for _, pairs := range []struct {
+			key string
+			dst *map[string]string
+		}{{"device_ids", &md.DeviceIDs}, {"device_paths", &md.DevicePaths}} {
+			if s, err = get(pairs.key); err != nil {
+				return err
 			}
-			md.DeviceIDs[dev] = did
+			for _, pair := range splitList(s) {
+				dev, value, ok := strings.Cut(pair, "=")
+				if !ok || dev == "" {
+					return perr(p+"."+pairs.key, "expected dev=value pairs")
+				}
+				if *pairs.dst == nil {
+					*pairs.dst = map[string]string{}
+				}
+				(*pairs.dst)[dev] = value
+			}
 		}
 		if s, err = get("bluestore_bdev_size"); err != nil {
 			return err

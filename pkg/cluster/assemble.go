@@ -327,6 +327,7 @@ func assembleMaps(s *Snapshot, st *state) {
 			}
 		}
 	}
+	s.meta = st.meta
 	for _, m := range st.meta {
 		x, ok := osds[m.ID]
 		if !ok {

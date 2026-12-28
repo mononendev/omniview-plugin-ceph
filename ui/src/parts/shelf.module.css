@@ -1,0 +1,65 @@
+/* The slots of a shelf: one tile for each slot, in the order of their numbers. Colours, spacing and type come from the kit's tokens, so they follow the theme and the density. */
+@layer ov.plugin {
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+    gap: var(--ov-spacing-8);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .slot {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+    min-width: 0;
+    padding: var(--ov-spacing-8);
+    border: 1px solid var(--ov-border-subtle);
+    border-radius: var(--ov-radius-control);
+    background: var(--ov-bg-editor);
+  }
+
+  /* An empty slot is drawn quiet; a slot that is not known is dashed, so that it never looks empty. */
+  .slot[data-state='empty'] {
+    background: transparent;
+    color: var(--ov-fg-muted);
+  }
+
+  .slot[data-state='unknown'],
+  .slot[data-state='no_os_device'] {
+    border-style: dashed;
+  }
+
+  .slot[data-role='error'] {
+    border-color: var(--ov-status-error);
+  }
+
+  .slot[data-role='attention'] {
+    border-color: var(--ov-status-attention);
+  }
+
+  .slotName {
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    color: var(--ov-fg-secondary);
+  }
+
+  .slotOSDs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ov-spacing-4) var(--ov-spacing-8);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  .slotText {
+    min-width: 0;
+    overflow: hidden;
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    color: var(--ov-fg-muted);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

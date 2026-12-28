@@ -122,6 +122,8 @@ github.com/omniviewdev/grpc-go v1.85.2-0.20261226152344-6b9ef6035007 h1:dV4akDTn
 github.com/omniviewdev/grpc-go v1.85.2-0.20261226152344-6b9ef6035007/go.mod h1:0rQrOD58yjal/0EaVbGBANindixsCZNQPDV3VKtaKuQ=
 github.com/omniviewdev/plugin-sdk v0.80.2-0.20261227090004-a97540938fe1 h1:l7+Q+xMYp3Lx+hla1imfR2FUXD6fOtQLk9LpkMaOToo=
 github.com/omniviewdev/plugin-sdk v0.80.2-0.20261227090004-a97540938fe1/go.mod h1:Mgze3Y2TJfnRBS6WFcb8FYItvQCglhhx0PIttuXxQ78=
+github.com/omniviewdev/systems-broker v0.0.0-20261227220630-6348b25db006 h1:eGvYYz8Wng8148R9XVprIzdbjF9dvQI+ZznbyNTRfUw=
+github.com/omniviewdev/systems-broker v0.0.0-20261227220630-6348b25db006/go.mod h1:PE/4MrGN4yOu0Ux95Dcc5QcCRZaAmgaAiMl0Pb8Yt4A=
 github.com/omniviewdev/systems-broker v0.1.1-0.20261227173628-bf9e23ac13ed h1:WlIQRWqDAPIKi54c7awv+m0BqPcsV2b26zUj1noPhCg=
 github.com/omniviewdev/systems-broker v0.1.1-0.20261227173628-bf9e23ac13ed/go.mod h1:PE/4MrGN4yOu0Ux95Dcc5QcCRZaAmgaAiMl0Pb8Yt4A=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=

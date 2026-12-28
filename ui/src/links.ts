@@ -1,6 +1,6 @@
 import type { PageLinkTarget } from '@omniviewdev/kit';
 
-import { CRUSH_PAGE, OSD_PAGE, POOL_PAGE, SIMULATE_PAGE, SSH_PAGE } from './ids';
+import { CRUSH_PAGE, OSD_PAGE, POOL_PAGE, SHELVES_PAGE, SIMULATE_PAGE, SSH_PAGE } from './ids';
 import type { LossMode } from './ceph';
 
 // Where each thing of the cluster is shown: the one place a name, a reference and the palette all open.
@@ -17,12 +17,23 @@ export const crushLink = (on: { readonly select?: string; readonly pool?: string
 /** A placement group, by its place: a page of its own is there only for one with a problem. */
 export const pgLink = (id: string): PageLinkTarget => crushLink({ pg: id });
 
-/** The simulator with something chosen already. */
-export const simulateLink = (lost: { readonly buckets?: readonly string[]; readonly osds?: readonly number[]; readonly mode?: LossMode }): PageLinkTarget => ({
+/** The shelves of the cluster. */
+export const shelvesLink = (): PageLinkTarget => ({ page: SHELVES_PAGE });
+
+/** The simulator with something chosen already: buckets, OSDs, shelves by id, or hosts whose disks are lost. */
+export const simulateLink = (lost: {
+  readonly buckets?: readonly string[];
+  readonly osds?: readonly number[];
+  readonly shelves?: readonly string[];
+  readonly behind?: readonly string[];
+  readonly mode?: LossMode;
+}): PageLinkTarget => ({
   page: SIMULATE_PAGE,
   params: {
     ...(lost.buckets === undefined || lost.buckets.length === 0 ? {} : { buckets: lost.buckets.join(',') }),
     ...(lost.osds === undefined || lost.osds.length === 0 ? {} : { osds: lost.osds.join(',') }),
+    ...(lost.shelves === undefined || lost.shelves.length === 0 ? {} : { shelves: lost.shelves.join(',') }),
+    ...(lost.behind === undefined || lost.behind.length === 0 ? {} : { behind: lost.behind.join(',') }),
     ...(lost.mode === undefined ? {} : { mode: lost.mode }),
   },
 });

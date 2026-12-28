@@ -2,13 +2,14 @@ import { useMemo } from 'react';
 
 import type { DetailListRow, DetailTableSection } from '@omniviewdev/runtime/ui/pages/v1';
 
-import { counted, formatBytes, formatPercent, partLabel, partName, partRole, type OSDBody, type ClusterBody, type OSDExplanation, type Ratios } from '../ceph';
+import { counted, formatBytes, formatPercent, partLabel, partName, partRole, type OSDBody, type ClusterBody, type OSDExplanation, type Ratios, type Shelves } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { ACTIONS, OSD_PAGE, OSD_TYPE } from '../ids';
-import { crushLink, osdLink, pgLink, poolLink, simulateLink } from '../links';
+import { crushLink, osdLink, pgLink, poolLink, shelvesLink, simulateLink } from '../links';
 import { fullLevel, osdState, osdStateOrder } from '../model/crush';
+import { brokerWords, deviceWhere, driveWords, ROLE_WORDS } from '../model/shelves';
 import { OSDExplain } from '../parts/OSDExplain';
 import { answerWords } from '../parts/Shared';
 import { absent, bytes, known, mono, pairs, ratio, status, text, yesNo } from './cells';
@@ -83,8 +84,41 @@ function configSection(explanation: OSDExplanation): KindDetail['sections'] {
   ];
 }
 
-/** The page of one OSD: its record, and what the backend explains of it once that is there. */
-export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster: ClusterBody | undefined): KindDetail {
+/** The shelf and slot of each device of the OSD, or why they are not known. */
+function slotSection(osd: OSDBody, slots: Answer<Shelves>): KindDetail['sections'][number] {
+  const section = (rows: readonly DetailListRow[]) => ({ kind: 'list' as const, id: 'slot', title: 'Shelf and slot', placement: 'aside' as const, rows: [...rows, { id: 'all', title: { kind: 'ref' as const, text: 'All shelves', to: shelvesLink() } }] });
+  const data = slots.data;
+  if (data === undefined) {
+    return section([
+      slots.state === 'failed'
+        ? { id: 'failed', lead: { kind: 'status', label: 'Not read', role: 'error' }, title: { kind: 'text', text: answerWords(slots, 'This cluster has no such OSD.') } }
+        : { id: 'wait', lead: { kind: 'status', label: 'Reading', role: 'progress' }, title: { kind: 'text', text: 'Reading the drives of its host' } },
+    ]);
+  }
+  const off = brokerWords(data);
+  if (off !== undefined) return section([{ id: 'off', lead: { kind: 'status', label: 'Not read', role: 'stopped' }, title: { kind: 'text', text: off.title }, detail: off.hint }]);
+  const place = data.osds.find((candidate) => candidate.id === osd.id);
+  if (place === undefined || place.devices.length === 0) {
+    return section([{ id: 'unknown', lead: { kind: 'status', label: 'Not known', role: 'info' }, title: { kind: 'text', text: place?.reason ?? 'Its devices are not known.' } }]);
+  }
+  const shelves = new Map(data.shelves.map((shelf) => [shelf.id, shelf]));
+  return section(
+    place.devices.map((device, i): DetailListRow => {
+      const where = deviceWhere(device, shelves);
+      const lead = device.drive === undefined ? { label: 'Not known', role: 'info' as const } : device.slot === undefined ? { label: 'No slot', role: 'stopped' as const } : { label: 'Placed', role: 'healthy' as const };
+      return {
+        id: `${device.role}-${i}`,
+        lead: { kind: 'status', ...lead },
+        title: { kind: 'text', text: `${ROLE_WORDS[device.role]} on ${device.name === '' ? 'no device' : device.name}: ${where}` },
+        ...(device.reason === undefined ? {} : { detail: device.reason }),
+        ...(driveWords(device) === '' ? {} : { meta: { kind: 'text', text: driveWords(device), mono: true } }),
+      };
+    }),
+  );
+}
+
+/** The page of one OSD: its record, and what the backend explains of it once that is there. `slots` is where its drives are, when the page reads it. */
+export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster: ClusterBody | undefined, slots?: Answer<Shelves>): KindDetail {
   const state = osdState(osd);
   const explanation = answer.data;
   const waiting: DetailListRow =
@@ -120,6 +154,7 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster:
         ['Store', known(osd.objectstore, osd, 'metadata')],
         ['Version', known(osd.version, osd, 'metadata')],
       ], { placement: 'aside', labelWidth: 130 }),
+      ...(slots === undefined ? [] : [slotSection(osd, slots)]),
       ...(explanation === undefined || explanation.problems.length === 0
         ? []
         : [{
@@ -139,9 +174,13 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster:
 
 function useOSDDetail(connection: CephConnection, body: OSDBody | undefined): KindDetail | undefined {
   const answer = useAnswer<OSDExplanation>(connection, ACTIONS.explainOSD, body === undefined ? undefined : { osd: body.id });
+  const slots = useAnswer<Shelves>(connection, ACTIONS.shelves, body === undefined || !body.exists ? undefined : { osd: body.id });
   const { cluster } = useCluster(connection.plugin, connection.connection);
   const { data, state, code, message, retry } = answer;
-  return useMemo(() => (body === undefined ? undefined : osdDetail(body, { data, state, code, message, retry }, cluster)), [body, data, state, code, message, retry, cluster]);
+  return useMemo(
+    () => (body === undefined ? undefined : osdDetail(body, { data, state, code, message, retry }, cluster, slots)),
+    [body, data, state, code, message, retry, cluster, slots],
+  );
 }
 
 export const OSDS: KindDefinition<OSDBody, OSDMore> = {

@@ -203,7 +203,7 @@ func descriptor(id, label, icon, description string, params *sdkaction.Schema, o
 func (p *provider) connectionActions() *resource.ConnectionActionRegistration[session] {
 	closed := &sdkaction.Schema{AdditionalProperties: new(false)}
 	return &resource.ConnectionActionRegistration[session]{
-		Actions: []sdkaction.Descriptor{
+		Actions: append([]sdkaction.Descriptor{
 			descriptor(actionSurvival, "What survives a failure", "shield",
 				"Shows what survives the loss of the disks of one failure domain, for each pool. For OSDs, hosts and each higher level of the CRUSH hierarchy it says whether data stays available, io stops or data is lost, and how many placement groups are affected. A server that fails without its disks stops io and loses no data. It says how far the prediction can be trusted.",
 				&sdkaction.Schema{
@@ -274,7 +274,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					Required:             []string{"mode"},
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.LossReport]()),
-		},
+		}, shelvesDescriptors()...),
 		Action: p.runConnectionAction,
 	}
 }
@@ -611,6 +611,8 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		}
 		placed.EpochChanged = epoch >= 0 && uint32(epoch) != placed.Epoch
 		return answer(placed)
+	case actionShelves, actionShelvesRetry:
+		return s.runShelvesAction(ctx, req)
 	case actionSimulateLoss:
 		loss, err := lossRequest(req.Input)
 		if err != nil {

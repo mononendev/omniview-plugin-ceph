@@ -430,6 +430,89 @@ export type LossReport = Dated & Pausable & {
   };
 };
 
+/** OSDs that fail together, such as the disks of a shelf: a group of the failure simulator. */
+export type LossGroup = { readonly name: string; readonly osds: readonly number[] };
+
+/** Whether the shelf views can read the hosts: `on`, or why not. */
+export type BrokerState = 'on' | 'off' | 'not_bundled' | 'no_ssh';
+export type SlotState = 'occupied' | 'empty' | 'no_os_device' | 'hidden' | 'unknown';
+export type DeviceRole = 'data' | 'db' | 'wal';
+
+/** One physical drive. Serial numbers and WWNs identify hardware. */
+export type ShelfDrive = {
+  readonly key: string;
+  readonly wwn?: string;
+  readonly serial?: string;
+  readonly model?: string;
+  readonly transport?: string;
+  readonly paths: ReadonlyArray<{ readonly host: string; readonly device: string }>;
+};
+export type SlotOSD = { readonly id: number; readonly role: DeviceRole; readonly up: boolean; readonly in: boolean; readonly class?: string; readonly utilization?: number };
+export type ShelfSlot = {
+  readonly id: string;
+  readonly key: string;
+  readonly number?: number;
+  readonly label?: string;
+  readonly state: SlotState;
+  /** Why the slot is not known, or what its state means. */
+  readonly reason?: string;
+  readonly evidence?: 'enclosure' | 'two-readers-agree' | 'one-reader';
+  readonly drive?: ShelfDrive;
+  /** `osd`: `osds` use the drive; `none`: no OSD does; `unknown`: `use_reason`. */
+  readonly use?: 'osd' | 'none' | 'unknown';
+  readonly use_reason?: string;
+  readonly osds: readonly SlotOSD[];
+  readonly hosts: readonly string[];
+};
+export type Shelf = {
+  readonly id: string;
+  readonly name: string;
+  readonly vendor?: string;
+  readonly product?: string;
+  readonly logical_id?: string;
+  readonly hosts: readonly string[];
+  readonly scale: string;
+  readonly slots: readonly ShelfSlot[];
+  /** OSDs with a device in the shelf. */
+  readonly osds: readonly number[];
+  /** OSDs of the hosts that reach the shelf whose devices are not all known: they may be in it. */
+  readonly unplaced: readonly number[];
+  readonly notes: readonly string[];
+};
+export type ShelfHost = {
+  readonly name: string;
+  readonly node?: string;
+  /** `read`, or why not: `off`, `not_bundled`, `no_ssh`, `failed`, `not_read` or a broker state. */
+  readonly state: string;
+  readonly reason?: string;
+  readonly fix?: string;
+  readonly read_at?: string;
+  readonly needs_retry?: boolean;
+  readonly retry_at?: string;
+  readonly partial?: boolean;
+  readonly osds: readonly number[];
+  readonly shelves: readonly string[];
+  readonly drives: number;
+  /** OSDs, of any host, with a device on a drive this host presents. */
+  readonly behind: readonly number[];
+  readonly behind_unplaced: readonly number[];
+};
+export type OSDDevice = { readonly role: DeviceRole; readonly name: string; readonly drive?: ShelfDrive; readonly shelf?: string; readonly slot?: string; readonly reason?: string };
+export type OSDPlace = { readonly id: number; readonly host?: string; readonly crush_host?: string; readonly known: boolean; readonly reason?: string; readonly devices: readonly OSDDevice[]; readonly shelves: readonly string[] };
+export type ShelfBucket = { readonly name: string; readonly type: string; readonly osds: readonly number[]; readonly shelf?: string; readonly reason?: string };
+export type Shelves = Dated & {
+  readonly broker: BrokerState;
+  readonly reason?: string;
+  readonly fix?: string;
+  readonly hosts: readonly ShelfHost[];
+  readonly shelves: readonly Shelf[];
+  readonly osds: readonly OSDPlace[];
+  readonly crush: readonly ShelfBucket[];
+  readonly actions: readonly NextAction[];
+  readonly placed: number;
+  readonly unplaced: number;
+};
+
 /** The body of a record as a cluster, or undefined for a body that is not one. */
 export function clusterOf(body: unknown): ClusterBody | undefined {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) return undefined;

@@ -7,6 +7,7 @@ Read-only Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Roo
 - **Overview**: the health, the next actions with their evidence and commands to copy, capacity, recovery, client I/O and what could not be read.
 - **CRUSH map**: the hierarchy as a tree or as a map of areas. Choose a pool or a rule to see which OSDs it can use and where its copies are; look up a placement group or an object to see each step to its OSDs.
 - **Failure simulator**: what a short outage or the loss of the disks of any hosts, buckets or OSDs does to each pool, and what recovery then moves and fills. It is a calculation on what was read.
+- **Shelves**: the disk shelves and slots of the OSDs, with `ssh.broker.enabled` (see [Shelves and slots](#shelves-and-slots)). Each slot shows its OSDs with their state, use and class, or that it is empty or not known and why. The page of an OSD shows the slot of its data, DB and WAL devices, and the failure simulator offers the loss of a shelf and the loss of the disks behind a host.
 - **Lists with a page for each object**: pools, OSDs, placement groups with problems, monitors, managers, metadata servers and file systems.
 
 A server that fails is not the same as lost disks: its disks can be in a shelf that another host reaches. The pages say "if the disks of this host are lost" for the second. A prediction says whether the cluster confirms it; one that is unconfirmed, uncertain or approximate is never shown as safe.
@@ -270,7 +271,18 @@ Connection actions that a window and an agent both run. They change nothing, and
 | `ceph_simulate_loss` | `simulate-loss` | `mode` (required): `outage` or `permanent`; `osds`, `buckets` or `groups` (sets of OSDs that fail together, such as a shelf): the effect on each pool, and for `permanent` what recovery moves and fills, and whether Ceph marks the lost OSDs out by itself (not with `noout`, when a whole subtree of `mon_osd_down_out_subtree_limit` or larger is down, or below `mon_osd_min_in_ratio`). A pool the engine cannot compute is `uncertain`, never safe. One simulation runs at a time for each connection |
 | `ceph_locate_pg` | `locate-pg` | `pg` (required): the OSDs of a placement group and how CRUSH chose them |
 | `ceph_pool_placement` | `pool-placement` | `pool` (required), `after`, `epoch`: how many placement groups of the pool each OSD holds, 2,000 OSDs per answer; `next_after` starts the next page, and `epoch` of the previous page makes the answer say `epoch_changed` when the pages do not fit together |
+| `ceph_shelves` | `shelves` | `osd`, `since` (optional): the shelf and slot of each OSD's drives, the hosts whose drives were read or why not, and the OSDs that CRUSH puts in another shelf than their disk. `osd` gives one OSD; `since` (milliseconds since 1970) uses no read of the drives older than that time |
 | `ceph_locate_object` | `locate-object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged. A pool that the placement engine cannot compute is `UNSUPPORTED` with the reason |
+
+## Shelves and slots
+
+Ceph does not know which disks share a shelf. With `broker: {enabled: true}` in the `ssh` section of a cluster (off by default), the plugin starts the systems broker on each host that carries OSDs and that it reaches over SSH, on the connection it already has, and reads `host.drive-topology` with the drive topology grant alone: the broker reads the kernel's files and sends no command to a drive or an enclosure. A host's drives are read when a view needs them and at most every five minutes, or again when a person asks. A broker that no view used for five minutes stops. A start that failed is tried again after 5 s, 15 s, 1 min and then every 5 min; a refused login or key, a failed upload or a host that cannot run the broker waits for the person's Try again.
+
+- An OSD is joined to a drive only through the devices that `osd metadata` names (`bluestore_bdev_devices`, the DB and WAL devices), followed through partitions, LVM, dm-crypt and multipath, and only when Ceph's device id or by-path name agrees with the drive that the host presents under that name now. Otherwise the OSD is not placed, with the reason; nothing is guessed.
+- Hosts that share a shelf report the same enclosure id and the same WWNs: the shelf is one shelf, reached by both. Losing it loses the OSDs of both hosts. The disks behind a host are every drive it reaches; losing them loses the OSDs of every host that uses them.
+- A slot number is the number of the kernel and the host bus adapter, which need not be the label printed on the shelf. A slot that no host can tell is not known, never empty.
+- When CRUSH has buckets of type `shelf`, `enclosure`, `jbod` or `jbof`, each is matched to the physical shelf of most of its OSDs; an OSD whose disk is in another shelf is a next action on the Shelves page.
+- Without the broker everything else works as before, and the views say how to turn it on. `make broker` embeds the linux/amd64 broker of the version `go.mod` pins (`hack/package.sh` runs it); a build without it says "not bundled".
 
 ## Development
 

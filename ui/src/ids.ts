@@ -23,6 +23,7 @@ export const OVERVIEW_PAGE = 'overview';
 export const CRUSH_PAGE = 'crush';
 export const SIMULATE_PAGE = 'simulate';
 export const SSH_PAGE = 'ssh';
+export const SHELVES_PAGE = 'shelves';
 export const POOL_PAGE = 'detail-pool';
 export const OSD_PAGE = 'detail-osd';
 export const PG_PAGE = 'detail-pg';
@@ -36,4 +37,6 @@ export const ACTIONS = {
   locatePG: 'locate-pg',
   poolPlacement: 'pool-placement',
   simulateLoss: 'simulate-loss',
+  shelves: 'shelves',
+  shelvesRetry: 'shelves-retry',
 } as const;

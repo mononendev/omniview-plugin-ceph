@@ -271,6 +271,7 @@ type Snapshot struct {
 	placement *placement.Snapshot
 	pgs       []cephcmd.PGBrief
 	pgsEpoch  uint32
+	meta      []cephcmd.OSDMeta
 }
 
 // Placement returns the placement engine snapshot of the OSD map part, or
@@ -281,6 +282,10 @@ func (s *Snapshot) Placement() *placement.Snapshot { return s.placement }
 // PGBriefs returns every PG of `pg dump pgs_brief` (PartPGs), sorted by id,
 // and the OSD map epoch current when it was read. Do not modify.
 func (s *Snapshot) PGBriefs() ([]cephcmd.PGBrief, uint32) { return s.pgs, s.pgsEpoch }
+
+// OSDMetadata returns the metadata of every OSD of `osd metadata` (PartMetadata), sorted by id, with the devices of
+// each role. Do not modify.
+func (s *Snapshot) OSDMetadata() []cephcmd.OSDMeta { return s.meta }
 
 // Part returns the status of a part.
 func (s *Snapshot) Part(p Part) Status { return s.Parts[p] }

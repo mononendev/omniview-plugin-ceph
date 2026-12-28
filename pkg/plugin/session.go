@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
+
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
@@ -35,6 +37,9 @@ type session struct {
 	reports reportCache
 	// simulations holds one token while a simulated failure is computed.
 	simulations chan struct{}
+	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
+	brokers *nodebroker.Brokers
+	drives  drives
 
 	mu      sync.Mutex
 	latest  *cluster.Snapshot
@@ -48,7 +53,8 @@ var errSessionClosed = errors.New("the connection is closed")
 // context of the call that started the connection.
 func newSession(spec connections.Spec, runner cephcmd.Runner, acc *sshrunner.Access, c *cluster.Cluster) *session {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{spec: spec, runner: runner, acc: acc, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{}), simulations: make(chan struct{}, 1)}
+	s := &session{spec: spec, runner: runner, acc: acc, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{}), simulations: make(chan struct{}, 1),
+		brokers: newBrokers(spec, acc)}
 	updates := c.Watch(ctx)
 	go func() {
 		defer close(s.done)
@@ -96,10 +102,13 @@ func (s *session) next(ctx context.Context, version uint64) (*cluster.Snapshot, 
 	}
 }
 
-// close stops the loop, the cluster and the runner, in that order, and returns the first error.
+// close stops the loop, the brokers, the cluster and the runner, in that order, and returns the first error.
 func (s *session) close() error {
 	s.cancel()
 	<-s.done
+	if s.brokers != nil {
+		s.brokers.Close()
+	}
 	return errors.Join(s.cluster.Close(), s.runner.Close())
 }
 

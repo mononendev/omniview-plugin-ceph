@@ -52,3 +52,6 @@ func sdkLevel(level slog.Level) logging.Level {
 		return logging.LevelDebug
 	}
 }
+
+// Slog passes slog records, such as those of the brokers of the shelf views, to log.
+func Slog(log logging.Logger) *slog.Logger { return slog.New(&logHandler{log: log}) }

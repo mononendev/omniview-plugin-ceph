@@ -2,14 +2,15 @@ import { Button, CellView, Chip, DataTable, EmptyState, Link, Meter, Notice, Pag
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
-import { counted, formatBytes, formatCount, formatPercent, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios } from '../ceph';
-import { useAnswer } from '../data/useAnswer';
+import { counted, formatBytes, formatCount, formatPercent, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios, type Shelf, type ShelfHost, type Shelves } from '../ceph';
+import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useCrush } from '../data/useCrush';
 import { ACTIONS, SIMULATE_PAGE } from '../ids';
 import { osdLink, pgLink, poolLink } from '../links';
 import { LEVEL_WORDS, membersState, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
 import { chosenOf, headline, isLossMode, leftIn, poolVerdict, recoversTold, type Chosen } from '../model/loss';
+import { brokerWords, hostState, physicalGroups } from '../model/shelves';
 import { levelName, uncertainWords } from '../model/protection';
 import styles from '../parts/parts.module.css';
 import { sentence } from '../parts/ReasonList';
@@ -33,6 +34,77 @@ const MODES: Readonly<Record<LossMode, string>> = {
 const about = (size: number): string => (size === 0 ? '0 B' : `~${formatBytes(size)}`);
 
 type Target = { readonly key: string; readonly node: CrushNode };
+
+/** The levels that CRUSH does not know: the shelves the broker found, and the disks behind each host. Their keys are no CRUSH type name. */
+const SHELF_LEVEL = 'physical:shelf';
+const BEHIND_LEVEL = 'physical:behind';
+const NO_PARAMS = {};
+
+const LEVEL_LABELS: Readonly<Record<string, string>> = { [SHELF_LEVEL]: 'Shelves', [BEHIND_LEVEL]: 'Disks of hosts' };
+
+const shelfColumns: ReadonlyArray<DataTableColumn<Shelf>> = [
+  { id: 'name', header: 'Shelf', fit: 'id', cell: (shelf) => shelf.name, sortKey: (shelf) => shelf.name, text: (shelf) => shelf.name },
+  { id: 'hosts', header: 'Reached by', fit: 'flex', cell: (shelf) => shelf.hosts.join(', '), text: (shelf) => shelf.hosts.join(', ') },
+  { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: (shelf) => shelf.osds.length, sortKey: (shelf) => shelf.osds.length, sortKind: 'number' },
+  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (shelf) => (shelf.unplaced.length === 0 ? '' : shelf.unplaced.length) },
+];
+
+const behindColumns: ReadonlyArray<DataTableColumn<ShelfHost>> = [
+  { id: 'name', header: 'Host', fit: 'id', cell: (host) => host.name, sortKey: (host) => host.name, text: (host) => host.name },
+  {
+    id: 'state', header: 'Drives', fit: 'fixed', width: 180,
+    cell: (host) => {
+      const state = hostState(host);
+      return <Status role={state.role}>{state.label}</Status>;
+    },
+  },
+  { id: 'osds', header: 'OSDs on its disks', fit: 'fixed', width: 132, align: 'end', cell: (host) => (host.state === 'read' ? host.behind.length : ''), sortKey: (host) => host.behind.length, sortKind: 'number' },
+  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (host) => (host.behind_unplaced.length === 0 ? '' : host.behind_unplaced.length) },
+];
+
+/** The shelves, or the hosts whose disks can be lost, to choose from; or why there are none. */
+function PhysicalTable({ at, answer, chosen, write }: { readonly at: string; readonly answer: Answer<Shelves>; readonly chosen: Chosen; readonly write: (next: Chosen) => void }) {
+  const data = answer.data;
+  if (data === undefined) {
+    return answer.state === 'failed' ? <EmptyState compact icon="octagon-x" title="The shelves could not be read" hint={answer.message} action={{ label: 'Retry', onSelect: answer.retry }} /> : <EmptyState compact icon="loader" title="Reading the shelves" />;
+  }
+  const off = brokerWords(data);
+  if (off !== undefined) return <EmptyState compact icon="server" title={off.title} hint={off.hint} />;
+  if (at === SHELF_LEVEL) {
+    const toggle = (shelf: Shelf) => {
+      const shelves = new Set(chosen.shelves);
+      if (!shelves.delete(shelf.id)) shelves.add(shelf.id);
+      write({ ...chosen, shelves });
+    };
+    if (data.shelves.length === 0) return <EmptyState compact icon="server" title="No shelf is known" hint="The hosts that were read report no enclosure." />;
+    return (
+      <DataTable
+        label="Shelves that can fail"
+        rows={data.shelves}
+        getRowKey={(shelf) => shelf.id}
+        columns={shelfColumns}
+        selection={{ selected: chosen.shelves, onToggle: toggle, label: (shelf) => `Simulate the loss of ${shelf.name}` }}
+        onRowActivate={toggle}
+      />
+    );
+  }
+  const toggle = (host: ShelfHost) => {
+    if (host.state !== 'read') return;
+    const behind = new Set(chosen.behind);
+    if (!behind.delete(host.name)) behind.add(host.name);
+    write({ ...chosen, behind });
+  };
+  return (
+    <DataTable
+      label="Hosts whose disks can be lost"
+      rows={data.hosts}
+      getRowKey={(host) => host.name}
+      columns={behindColumns}
+      selection={{ selected: chosen.behind, onToggle: toggle, label: (host) => `Simulate the loss of the disks behind ${host.name}` }}
+      onRowActivate={toggle}
+    />
+  );
+}
 
 const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
   { id: 'name', header: 'Name', fit: 'id', cell: ({ node }) => node.name, sortKey: ({ node }) => node.name, text: ({ node }) => node.name },
@@ -220,10 +292,10 @@ export function Result({ report, cluster }: { readonly report: LossReport; reado
   );
 }
 
-/** The levels a person can choose from: hosts first, then the other bucket types from the lowest, then single OSDs. */
+/** The levels a person can choose from: hosts first, then shelves and the disks behind hosts, then the other bucket types from the lowest, then single OSDs. */
 function levelsOf(model: CrushModel): readonly string[] {
   const types = model.types.filter((type) => type !== 'root' && type !== 'host');
-  return [...(model.types.includes('host') ? ['host'] : []), ...types, 'osd'];
+  return [...(model.types.includes('host') ? ['host'] : []), SHELF_LEVEL, BEHIND_LEVEL, ...types, 'osd'];
 }
 
 /** The longest list of names that is kept in the address of the page. A longer choice is kept while the page is open. */
@@ -234,19 +306,18 @@ const MAX_PARAM = 1000;
  * the new choice.
  */
 function useChosen(params: Readonly<Record<string, string>>, setParams: CustomPageContextV1['setParams'], mode: LossMode) {
-  const asked = `${params.buckets ?? ''}|${params.osds ?? ''}`;
+  const asked = `${params.buckets ?? ''}|${params.osds ?? ''}|${params.shelves ?? ''}|${params.behind ?? ''}`;
   const [held, setHeld] = useState<{ readonly seen: string; readonly wrote: string | undefined; readonly chosen: Chosen }>(() => ({ seen: asked, wrote: undefined, chosen: chosenOf(params) }));
   let { chosen } = held;
   if (held.seen !== asked) {
     if (held.wrote !== asked) chosen = chosenOf(params);
     setHeld({ seen: asked, wrote: undefined, chosen });
   }
-  const write = (buckets: ReadonlySet<string>, osds: ReadonlySet<number>, next: LossMode = mode) => {
-    const names = [...buckets].join(',');
-    const ids = [...osds].join(',');
-    const fits = names.length <= MAX_PARAM && ids.length <= MAX_PARAM;
-    setHeld({ seen: asked, wrote: fits ? `${names}|${ids}` : '|', chosen: { buckets, osds } });
-    setParams({ mode: next, ...(fits && names !== '' ? { buckets: names } : {}), ...(fits && ids !== '' ? { osds: ids } : {}) });
+  const write = (next: Chosen, nextMode: LossMode = mode) => {
+    const lists = { buckets: [...next.buckets].join(','), osds: [...next.osds].join(','), shelves: [...next.shelves].join(','), behind: [...next.behind].join(',') };
+    const fits = Object.values(lists).every((text) => text.length <= MAX_PARAM);
+    setHeld({ seen: asked, wrote: fits ? `${lists.buckets}|${lists.osds}|${lists.shelves}|${lists.behind}` : '|||', chosen: next });
+    setParams({ mode: nextMode, ...(fits ? Object.fromEntries(Object.entries(lists).filter(([, text]) => text !== '')) : {}) });
   };
   return [chosen, write] as const;
 }
@@ -262,10 +333,17 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
   const [level, setLevel] = useState<string | undefined>(undefined);
   const [query, setQuery] = useState('');
   const levels = useMemo(() => (model === undefined ? [] : levelsOf(model)), [model]);
-  const at = level !== undefined && levels.includes(level) ? level : chosen.buckets.size === 0 && chosen.osds.size > 0 ? 'osd' : (levels[0] ?? 'osd');
+  const crushless = chosen.buckets.size === 0 && chosen.osds.size === 0;
+  const at =
+    level !== undefined && levels.includes(level) ? level : crushless && chosen.shelves.size > 0 ? SHELF_LEVEL : crushless && chosen.behind.size > 0 ? BEHIND_LEVEL : chosen.buckets.size === 0 && chosen.osds.size > 0 ? 'osd' : (levels[0] ?? 'osd');
+  const physicalAt = at === SHELF_LEVEL || at === BEHIND_LEVEL;
+  const physicalChosen = chosen.shelves.size > 0 || chosen.behind.size > 0;
+  const shelves = useAnswer<Shelves>(connection, ACTIONS.shelves, physicalAt || physicalChosen ? NO_PARAMS : undefined);
+  const physical = useMemo(() => (shelves.data === undefined ? undefined : physicalGroups(shelves.data, chosen)), [shelves.data, chosen]);
 
   const targets = useMemo<readonly Target[]>(() => {
     if (model === undefined) return [];
+    if (at === SHELF_LEVEL || at === BEHIND_LEVEL) return [];
     const nodes = at === 'osd' ? [...model.osdById.values()] : [...model.byKey.values()].filter((node) => node.bucket !== undefined && node.type === at);
     return nodes.map((node) => ({ key: node.key, node })).sort((a, b) => a.node.name.localeCompare(b.node.name, 'en', { numeric: true }));
   }, [model, at]);
@@ -277,11 +355,20 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
     if (model === undefined) return undefined;
     const buckets = [...chosen.buckets].filter((name) => model.bucketByName.has(name)).sort();
     const osds = [...chosen.osds].filter((id) => model.osdById.has(id)).sort((a, b) => a - b);
-    return { buckets, osds, unknown: [...[...chosen.buckets].filter((name) => !model.bucketByName.has(name)), ...[...chosen.osds].filter((id) => !model.osdById.has(id)).map((id) => `osd.${id}`)] };
-  }, [model, chosen]);
-  const none = known === undefined || (known.buckets.length === 0 && known.osds.length === 0);
+    const groups = (physical?.groups ?? []).filter((group) => group.osds.length > 0);
+    const empty = (physical?.groups ?? []).filter((group) => group.osds.length === 0).map((group) => group.name);
+    const unknown = [...[...chosen.buckets].filter((name) => !model.bucketByName.has(name)), ...[...chosen.osds].filter((id) => !model.osdById.has(id)).map((id) => `osd.${id}`), ...(physical?.unknown ?? [])];
+    return { buckets, osds, groups, empty, unknown };
+  }, [model, chosen, physical]);
+  // Shelves that are chosen wait for the shelves to be read: a question without them would be another question.
+  const waiting = physicalChosen && physical === undefined;
+  const none = known === undefined || (known.buckets.length === 0 && known.osds.length === 0 && known.groups.length === 0);
   const many = known !== undefined && known.osds.length > MAX_OSDS;
-  const answer = useAnswer<LossReport>(connection, ACTIONS.simulateLoss, none || many || known === undefined ? undefined : { mode, buckets: known.buckets, osds: known.osds });
+  const answer = useAnswer<LossReport>(
+    connection,
+    ACTIONS.simulateLoss,
+    none || many || waiting || known === undefined ? undefined : { mode, buckets: known.buckets, osds: known.osds, ...(known.groups.length === 0 ? {} : { groups: known.groups }) },
+  );
 
   const paused = stoppedOf(cluster?.flags, answer.data?.io_stopped) !== undefined;
 
@@ -291,8 +378,9 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
     if (node.osd !== undefined) {
       if (!osds.delete(node.osd.id)) osds.add(node.osd.id);
     } else if (!buckets.delete(node.name)) buckets.add(node.name);
-    write(buckets, osds);
+    write({ ...chosen, buckets, osds });
   };
+  const without = <K extends keyof Chosen>(key: K, value: Chosen[K] extends ReadonlySet<infer V> ? V : never) => write({ ...chosen, [key]: new Set([...(chosen[key] as ReadonlySet<unknown>)].filter((other) => other !== value)) });
   const selected = useMemo(() => new Set(targets.filter(({ node }) => (node.osd === undefined ? chosen.buckets.has(node.name) : chosen.osds.has(node.osd.id))).map((target) => target.key)), [targets, chosen]);
 
   let body;
@@ -307,47 +395,69 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
       <div className={styles.splitWide}>
         <div className={styles.pane}>
           <div className={styles.toolbar} role="group" aria-label="What fails">
-            <SegmentedControl label="What fails" value={at} onValueChange={setLevel} options={levels.map((type) => ({ value: type, label: pluralOf(levelName(type)).replace(/^./, (first) => first.toUpperCase()) }))} />
-            <div className={styles.field}>
-              <SearchField label="Filter by name, place or class" placeholder="Filter by name, place or class" value={query} onValueChange={setQuery} />
-            </div>
+            <SegmentedControl label="What fails" value={at} onValueChange={setLevel} options={levels.map((type) => ({ value: type, label: LEVEL_LABELS[type] ?? pluralOf(levelName(type)).replace(/^./, (first) => first.toUpperCase()) }))} />
+            {physicalAt ? null : (
+              <div className={styles.field}>
+                <SearchField label="Filter by name, place or class" placeholder="Filter by name, place or class" value={query} onValueChange={setQuery} />
+              </div>
+            )}
           </div>
           <div className={styles.grow}>
-            <DataTable
-              label="What can fail"
-              rows={rows}
-              getRowKey={(target) => target.key}
-              columns={targetColumns}
-              selection={{ selected, onToggle: toggle, label: ({ node }) => `Simulate the failure of ${node.name}` }}
-              onRowActivate={toggle}
-            />
+            {physicalAt ? (
+              <PhysicalTable at={at} answer={shelves} chosen={chosen} write={write} />
+            ) : (
+              <DataTable
+                label="What can fail"
+                rows={rows}
+                getRowKey={(target) => target.key}
+                columns={targetColumns}
+                selection={{ selected, onToggle: toggle, label: ({ node }) => `Simulate the failure of ${node.name}` }}
+                onRowActivate={toggle}
+              />
+            )}
           </div>
-          <p className={`${styles.prose} ${styles.muted}`}>The plugin does not know which disks share a shelf. To simulate a shelf, choose its OSDs.</p>
+          <p className={`${styles.prose} ${styles.muted}`}>
+            {at === BEHIND_LEVEL
+              ? 'The disks behind a host are every drive it reaches, in its own bays and in shelves it shares: the OSDs of every host that use them are lost. A server that fails without its disks is the host in CRUSH.'
+              : 'Shelves come from the drives each host reports. A shelf that two hosts share is one shelf: its loss takes the OSDs of both.'}
+          </p>
         </div>
         <div className={styles.scroll}>
           <SectionCard title="What happens to them" pad>
             <div className={styles.pane}>
               <div>
-                <SegmentedControl label="What happens to them" value={mode} onValueChange={(next) => write(chosen.buckets, chosen.osds, next)} options={[{ value: 'outage', label: 'Short outage' }, { value: 'permanent', label: 'Lost for good' }]} />
+                <SegmentedControl label="What happens to them" value={mode} onValueChange={(next) => write(chosen, next)} options={[{ value: 'outage', label: 'Short outage' }, { value: 'permanent', label: 'Lost for good' }]} />
               </div>
               <p className={styles.prose}>{MODES[mode]}</p>
-              {none ? null : (
+              {none && !physicalChosen ? null : (
                 <div className={styles.chips}>
                   {[...chosen.buckets].map((name) => (
-                    <Chip key={name} onRemove={() => write(new Set([...chosen.buckets].filter((other) => other !== name)), chosen.osds)}>{name}</Chip>
+                    <Chip key={name} onRemove={() => without('buckets', name)}>{name}</Chip>
+                  ))}
+                  {[...chosen.shelves].map((id) => (
+                    <Chip key={`shelf ${id}`} onRemove={() => without('shelves', id)}>{`shelf ${shelves.data?.shelves.find((shelf) => shelf.id === id)?.name ?? id}`}</Chip>
+                  ))}
+                  {[...chosen.behind].map((name) => (
+                    <Chip key={`behind ${name}`} onRemove={() => without('behind', name)}>{`disks behind ${name}`}</Chip>
                   ))}
                   {[...chosen.osds].sort((a, b) => a - b).map((id) => (
-                    <Chip key={id} onRemove={() => write(chosen.buckets, new Set([...chosen.osds].filter((other) => other !== id)))}>{`osd.${id}`}</Chip>
+                    <Chip key={id} onRemove={() => without('osds', id)}>{`osd.${id}`}</Chip>
                   ))}
-                  <Button size="row" variant="ghost" onClick={() => write(new Set(), new Set())}>Clear</Button>
+                  <Button size="row" variant="ghost" onClick={() => write({ buckets: new Set(), osds: new Set(), shelves: new Set(), behind: new Set() })}>Clear</Button>
                 </div>
               )}
             </div>
           </SectionCard>
           {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
+          {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
+          {physical === undefined || physical.maybe.length === 0 ? null : (
+            <Notice tone="warning">{`The devices of ${physical.maybe.map((id) => `osd.${id}`).join(', ')} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
+          )}
           {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
-          {none ? (
-            <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
+          {waiting ? (
+            <EmptyState compact icon="loader" title="Reading the shelves" />
+          ) : none ? (
+            <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, shelves, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
           ) : (
             <Answered answer={answer} cluster={cluster} aged={false} what="The result" notFound="What is chosen does not exist any more.">
               {(report) => <Result report={report} cluster={cluster} />}

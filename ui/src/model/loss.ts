@@ -2,15 +2,20 @@ import { counted, type LossMode, type LossReport, type PoolLoss, type Verdict } 
 import { qualified, type Told } from './protection';
 import type { Stopped } from './stopped';
 
-/** What is chosen to fail: buckets by name and OSDs by id. */
-export type Chosen = { readonly buckets: ReadonlySet<string>; readonly osds: ReadonlySet<number> };
+/** What is chosen to fail: buckets by name, OSDs by id, shelves by id, and hosts whose disks are lost. */
+export type Chosen = { readonly buckets: ReadonlySet<string>; readonly osds: ReadonlySet<number>; readonly shelves: ReadonlySet<string>; readonly behind: ReadonlySet<string> };
 
 export const isLossMode = (text: string | undefined): text is LossMode => text === 'outage' || text === 'permanent';
 
 /** What is chosen, from the address of the page. Text that names nothing is left out. */
 export function chosenOf(params: Readonly<Record<string, string | undefined>>): Chosen {
   const list = (text: string | undefined): string[] => (text ?? '').split(',').filter((part) => part !== '');
-  return { buckets: new Set(list(params.buckets)), osds: new Set(list(params.osds).filter((part) => /^\d+$/.test(part)).map(Number)) };
+  return {
+    buckets: new Set(list(params.buckets)),
+    osds: new Set(list(params.osds).filter((part) => /^\d+$/.test(part)).map(Number)),
+    shelves: new Set(list(params.shelves)),
+    behind: new Set(list(params.behind)),
+  };
 }
 
 /** What one pool is told by, for the loss that is simulated. */

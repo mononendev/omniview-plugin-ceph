@@ -1,0 +1,378 @@
+package plugin
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
+	logging "github.com/omniviewdev/plugin-sdk/log"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
+
+	"github.com/omniviewdev/systems-broker/pkg/client"
+	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/broker"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/shelves"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner"
+)
+
+// The shelf views. With ssh.broker.enabled, the plugin runs the systems broker on each host that carries OSDs and has
+// SSH, with the drive topology grant alone: it reads sysfs and sends no command to a drive or an enclosure. A host's
+// drives are read when a view needs them, at most every drivesTTL unless the person refreshes.
+const (
+	actionShelves      = "shelves"
+	actionShelvesRetry = "shelves-retry"
+
+	// drivesTTL is how long a host's drives are reused before a view reads them again.
+	drivesTTL = 5 * time.Minute
+	// shelvesTimeout bounds one answer: starting a broker uploads it first, which takes up to two minutes on a slow link.
+	shelvesTimeout = 3 * time.Minute
+	// drivesReadTimeout bounds one read of a running broker.
+	drivesReadTimeout = 30 * time.Second
+)
+
+// Broker states of a cluster as the shelf views see it.
+const (
+	brokerOn         = "on"
+	brokerOff        = "off"
+	brokerNoSSH      = "no_ssh"
+	brokerNotBundled = "not_bundled"
+)
+
+// brokerTexts are the plugin's words in the brokers' failures.
+func brokerTexts(spec connections.Spec) nodebroker.Texts {
+	return nodebroker.Texts{
+		Enable:    "Set broker: {enabled: true} in the ssh section of the cluster in " + spec.File + "; the connection then starts again.",
+		Install:   "Install a release of the plugin, or build it with make broker.",
+		Closed:    "The connection to this cluster was stopped.",
+		Reconnect: "Connect to the cluster again.",
+	}
+}
+
+// newBrokers builds the brokers of a connection that reaches its hosts over SSH. They get the drive topology grant and
+// nothing else.
+func newBrokers(spec connections.Spec, acc *sshrunner.Access) *nodebroker.Brokers {
+	if acc == nil {
+		return nil
+	}
+	log := logging.Default().Named("ceph.broker").With(logging.String("cluster_id", spec.ID))
+	return nodebroker.New(&nodebroker.Config{
+		SSH: acc.Manager, Section: spec.SSH, Source: broker.Source, Log: sshrunner.Slog(log),
+		Owner: "omniview-ceph", Cluster: spec.ID, Texts: brokerTexts(spec),
+		Grants: nodebroker.Grants{DriveTopology: true},
+	})
+}
+
+// drives keeps the drive topology of each host for drivesTTL. One read of a host runs at a time; a caller that comes
+// while it runs shares it.
+type drives struct {
+	mu    sync.Mutex
+	hosts map[string]*drivesRead
+}
+
+type drivesRead struct {
+	done chan struct{}
+	topo shelves.Topology
+}
+
+type shelvesOutput struct {
+	Data cluster.Freshness `json:"data"`
+	FSID string            `json:"fsid"`
+	Seq  uint64            `json:"seq"`
+	// Broker is "on", or why the shelves are not read: "off" (ssh.broker.enabled is not set), "not_bundled" or
+	// "no_ssh"; Reason and Fix say it in words.
+	Broker   string            `json:"broker"`
+	Reason   string            `json:"reason,omitempty"`
+	Fix      string            `json:"fix,omitempty"`
+	Hosts    []shelves.Host    `json:"hosts"`
+	Shelves  []shelves.Shelf   `json:"shelves"`
+	OSDs     []shelves.OSD     `json:"osds"`
+	Crush    []shelves.Bucket  `json:"crush"`
+	Actions  []analysis.Action `json:"actions"`
+	Placed   int               `json:"placed"`
+	Unplaced int               `json:"unplaced"`
+}
+
+func shelvesDescriptors() []sdkaction.Descriptor {
+	return []sdkaction.Descriptor{
+		descriptor(actionShelves, "Shelves and slots", "server",
+			"Shows the shelf and slot of each OSD's drives. It says which drive and slot each OSD's data, DB and WAL are on, which slots are empty, and which OSDs a shelf or the disks behind a host carry. It also names OSDs that CRUSH puts in another shelf than the one their disk is in. It needs ssh.broker.enabled for the cluster; without it the answer says how to turn it on. The broker reads only the kernel's files and sends no command to a drive or an enclosure.",
+			&sdkaction.Schema{
+				Properties: map[string]sdkaction.SchemaProperty{
+					"osd":   {Type: sdkaction.SchemaInteger, Description: "Only this OSD, such as 3 for osd.3: its devices and slots, without the shelves.", Minimum: sdkaction.Number("0")},
+					"since": {Type: sdkaction.SchemaInteger, Description: "Use no read of the drives older than this time, in milliseconds since 1970. Without it a read of the last five minutes is used.", Minimum: sdkaction.Number("0")},
+				},
+				AdditionalProperties: new(false),
+			}, reflect.TypeFor[shelvesOutput]()),
+		{
+			ID: actionShelvesRetry, Label: "Start the broker again", Icon: "rotate-ccw", Hidden: true,
+			Description: "Lets the broker of a host start again at once after a failed start. For the person who reads the shelf views.",
+			Scope:       sdkaction.ScopeConnection, Effect: sdkaction.EffectRead, Presentation: notForAgents(),
+			ParamsSchema: &sdkaction.Schema{
+				Properties: map[string]sdkaction.SchemaProperty{
+					"host": {Type: sdkaction.SchemaString, Description: "The host, as the shelf view names it.", MinLength: new(uint64(1))},
+					"at":   {Type: sdkaction.SchemaInteger, Description: "The time of the person's press, in milliseconds since 1970: each press is one request."},
+				},
+				Required:             []string{"host"},
+				AdditionalProperties: new(false),
+			},
+			OutputSchema: actionSchemaOf(reflect.TypeFor[retryOutput]()),
+		},
+	}
+}
+
+type retryOutput struct {
+	Host string `json:"host"`
+}
+
+func (s *session) runShelvesAction(ctx context.Context, req resource.ActionRequest) (resource.Value, error) {
+	if req.Action == actionShelvesRetry {
+		params, err := parameters(req.Input, "host", "at")
+		if err != nil {
+			return resource.Value{}, err
+		}
+		host, err := textParam(params, "host", true, maxNameBytes)
+		if err != nil {
+			return resource.Value{}, err
+		}
+		if s.brokers != nil {
+			s.brokers.Retry(host)
+		}
+		s.drives.forget(host)
+		return answer(retryOutput{Host: host})
+	}
+	params, err := parameters(req.Input, "osd", "since")
+	if err != nil {
+		return resource.Value{}, err
+	}
+	osd := int32(-1)
+	if _, ok := params["osd"]; ok {
+		if osd, err = intParam(params, "osd"); err != nil {
+			return resource.Value{}, err
+		}
+	}
+	var since time.Time
+	if v, ok := params["since"]; ok {
+		var ms int64
+		switch x := v.(type) {
+		case int64:
+			ms = x
+		case uint64:
+			ms = int64(min(x, 1<<62))
+		case float64:
+			ms = int64(x)
+		}
+		if ms <= 0 {
+			return resource.Value{}, invalidInput("since", "since must be a time in milliseconds since 1970.")
+		}
+		since = time.UnixMilli(ms)
+	}
+	snap, err := s.newest()
+	if err != nil {
+		return resource.Value{}, err
+	}
+	in := shelves.InputOf(snap)
+	out := shelvesOutput{Data: snap.Freshness(cluster.PartOSDMap, cluster.PartUsage, cluster.PartMetadata), FSID: snap.FSID, Seq: snap.Seq}
+	out.Broker, out.Reason, out.Fix = s.brokerState()
+	hosts := shelves.HostsOf(in)
+	if osd >= 0 {
+		hosts = nil
+		for i := range in.Metadata {
+			if in.Metadata[i].ID == osd {
+				hosts = []string{shelves.PhysicalHost(in.Metadata[i].Hostname)}
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, shelvesTimeout)
+	defer cancel()
+	rep := shelves.Build(in, s.topologies(ctx, hosts, out.Broker, since))
+	out.Hosts, out.Shelves, out.OSDs, out.Crush, out.Actions = rep.Hosts, rep.Shelves, rep.OSDs, rep.Crush, rep.Actions
+	out.Placed, out.Unplaced = rep.Placed, rep.Unplaced
+	if osd >= 0 {
+		i := slices.IndexFunc(out.OSDs, func(o shelves.OSD) bool { return o.ID == osd })
+		if i < 0 {
+			return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no OSD with that id."}
+		}
+		out.OSDs = out.OSDs[i : i+1]
+		// The OSD's slots, with the state of the drive in them, and nothing else of its shelves.
+		var kept []shelves.Shelf
+		for _, shelf := range out.Shelves {
+			if !slices.Contains(out.OSDs[0].Shelves, shelf.ID) {
+				continue
+			}
+			shelf.Slots = slices.DeleteFunc(shelf.Slots, func(slot shelves.Slot) bool {
+				return !slices.ContainsFunc(slot.OSDs, func(u shelves.SlotOSD) bool { return u.ID == osd })
+			})
+			kept = append(kept, shelf)
+		}
+		out.Shelves = append([]shelves.Shelf{}, kept...)
+		out.Actions = slices.DeleteFunc(out.Actions, func(a analysis.Action) bool { return !slices.Contains(a.Subjects, "osd."+itoa(osd)) })
+		out.Crush = []shelves.Bucket{}
+	}
+	return answer(out)
+}
+
+func itoa(n int32) string { return strconv.FormatInt(int64(n), 10) }
+
+// brokerState says whether the shelf views can read the hosts, and if not why and what to do.
+func (s *session) brokerState() (state, reason, fix string) {
+	switch {
+	case s.brokers == nil:
+		return brokerNoSSH, "This cluster is reached through the Kubernetes API, not over SSH, so the plugin cannot read the drives of its hosts.", ""
+	case s.spec.SSH == nil || !s.spec.SSH.Broker.Enabled:
+		return brokerOff, "The shelf views read the drives of each host with the systems broker, which this cluster does not let the plugin run.",
+			brokerTexts(s.spec).Enable + " The broker reads only the kernel's files, with the drive topology grant alone, and sends no command to a drive or an enclosure."
+	case broker.Source.Bundled() != nil:
+		return brokerNotBundled, "This build of the plugin does not contain the broker.", brokerTexts(s.spec).Install
+	default:
+		return brokerOn, "", ""
+	}
+}
+
+// topologies reads the drives of hosts, in parallel.
+func (s *session) topologies(ctx context.Context, hosts []string, state string, since time.Time) map[string]shelves.Topology {
+	out := make(map[string]shelves.Topology, len(hosts))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, host := range hosts {
+		if host == "" {
+			continue
+		}
+		wg.Go(func() {
+			t := s.topology(ctx, host, state, since)
+			mu.Lock()
+			out[host] = t
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return out
+}
+
+// topology is the drive topology of one host, or why there is none.
+func (s *session) topology(ctx context.Context, host, state string, since time.Time) shelves.Topology {
+	switch state {
+	case brokerOn:
+	case brokerOff:
+		return shelves.Topology{State: brokerOff, Reason: "The broker is not enabled for this cluster.", Fix: brokerTexts(s.spec).Enable}
+	case brokerNotBundled:
+		return shelves.Topology{State: brokerNotBundled, Reason: "This build of the plugin does not contain the broker.", Fix: brokerTexts(s.spec).Install}
+	default:
+		return shelves.Topology{State: brokerNoSSH, Reason: "The plugin has no SSH to " + host + "."}
+	}
+	if !slices.Contains(s.acc.NodeNames(), host) {
+		return shelves.Topology{State: brokerNoSSH,
+			Reason: host + " carries OSDs, but it is not one of the hosts of the cluster in " + s.spec.File + ", so the plugin has no SSH to it.",
+			Fix:    "Add " + host + " to the hosts of the cluster, or to ssh.nodes with its address, in " + s.spec.File + "."}
+	}
+	return s.drives.read(ctx, host, since, func() shelves.Topology {
+		// The read outlives a caller that leaves, for the others that wait for it; it ends with the session.
+		ctx, cancel := context.WithTimeout(s.life, shelvesTimeout)
+		defer cancel()
+		return s.readDrives(ctx, host)
+	})
+}
+
+// readDrives runs host.drive-topology on the broker of host.
+func (s *session) readDrives(ctx context.Context, host string) shelves.Topology {
+	lease, err := s.brokers.Acquire(ctx, host)
+	if err != nil {
+		return s.brokerFailure(host, err)
+	}
+	defer lease.Release()
+	readCtx, cancel := context.WithTimeout(ctx, drivesReadTimeout)
+	defer cancel()
+	topo, err := lease.Client().DriveTopology(readCtx)
+	if err != nil {
+		class := "other"
+		reason := "The broker on " + host + " could not read the drives."
+		if remote, ok := errors.AsType[*client.Error](err); ok {
+			class = remote.Code.String()
+			if remote.Code.String() == "UNSUPPORTED" {
+				reason = "The broker on " + host + " cannot read drives on this host."
+			}
+		} else if errors.Is(readCtx.Err(), context.DeadlineExceeded) {
+			class, reason = "timeout", "The broker on "+host+" did not finish reading the drives in "+drivesReadTimeout.String()+"."
+		}
+		cephLog().Warnw(ctx, "drive topology read failed", "node", host, "error_class", class)
+		return shelves.Topology{Node: host, State: "failed", Reason: reason}
+	}
+	return shelves.Topology{Drives: topo, Node: host, ReadAt: time.Now()}
+}
+
+// brokerFailure is a host whose broker did not start, with its reason and when it starts again.
+func (s *session) brokerFailure(host string, err error) shelves.Topology {
+	t := shelves.Topology{Node: host, State: "failed", Reason: "The broker on " + host + " did not start."}
+	if failure, ok := errors.AsType[*sshaccess.Error](err); ok {
+		t.Reason, t.Fix = failure.Title+": "+failure.Message, failure.Suggestion
+	} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Reason = "The broker on " + host + " did not start in time."
+	}
+	status := s.brokers.Status(host)
+	if status.State != "" {
+		t.State = string(status.State)
+	}
+	t.NeedsRetry = status.NeedsRetry
+	if !status.RetryAt.IsZero() {
+		at := status.RetryAt
+		t.RetryAt = &at
+	}
+	return t
+}
+
+// read returns host's topology: the kept one unless it is older than drivesTTL or than since. Only a read that
+// succeeded is kept.
+func (d *drives) read(ctx context.Context, host string, since time.Time, read func() shelves.Topology) shelves.Topology {
+	d.mu.Lock()
+	if d.hosts == nil {
+		d.hosts = map[string]*drivesRead{}
+	}
+	r := d.hosts[host]
+	if r != nil {
+		select {
+		case <-r.done:
+			if r.topo.Drives == nil || r.topo.ReadAt.Before(since) || time.Since(r.topo.ReadAt) > drivesTTL {
+				r = nil
+			}
+		default:
+			// A read runs: share it.
+		}
+	}
+	if r == nil {
+		r = &drivesRead{done: make(chan struct{})}
+		d.hosts[host] = r
+		go func() {
+			defer close(r.done)
+			r.topo = read()
+		}()
+	}
+	d.mu.Unlock()
+	select {
+	case <-r.done:
+		return r.topo
+	case <-ctx.Done():
+		return shelves.Topology{Node: host, State: "failed", Reason: "Reading the drives of " + host + " took too long."}
+	}
+}
+
+// forget drops what is kept of host.
+func (d *drives) forget(host string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r := d.hosts[host]; r != nil {
+		select {
+		case <-r.done:
+			delete(d.hosts, host)
+		default:
+		}
+	}
+}

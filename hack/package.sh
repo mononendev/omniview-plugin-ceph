@@ -13,6 +13,8 @@ ov() { "./.tools/ov" "$@"; }
 # The type check, the build, the lint and the tests: the tests read what the build wrote.
 (cd ui && pnpm install --frozen-lockfile && pnpm run build && pnpm run lint && pnpm run test)
 rm -rf build/release dist
+# The broker of the shelf views, linux/amd64, from the version go.mod pins: every archive embeds it.
+make broker
 # `ov plugin pack` runs the binary of this machine in describe mode, so it is built even when it is not asked for.
 build() {
 	local os="${1%_*}" arch="${1#*_}" name=plugin

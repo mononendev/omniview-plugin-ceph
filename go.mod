@@ -7,7 +7,7 @@ require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/hashicorp/go-plugin v1.8.0
 	github.com/omniviewdev/plugin-sdk v0.80.2-0.20261227090004-a97540938fe1
-	github.com/omniviewdev/systems-broker v0.1.1-0.20261227173628-bf9e23ac13ed
+	github.com/omniviewdev/systems-broker v0.0.0-20261227220630-6348b25db006
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sys v0.50.0
