@@ -24,20 +24,33 @@ type host struct {
 
 func newHost(name string) *host { return &host{name: name} }
 
+// oddDrives: drives from this number on are of a model whose Ceph ids carry the serial number written otherwise
+// ("TESTSN-NNNNN"), as udev may read another serial number than sysfs.
+const oddDrives = 40000
+
 func ref(n int) *v1.DriveRef {
-	wwn := "naa.5" + strings.Repeat("0", 12) + pad3(n)
-	serial := "TESTSN" + pad3(n)
+	wwn := "naa.5" + strings.Repeat("0", 10) + pad5(n)
+	serial := "TESTSN" + pad5(n)
+	model := "TEST DISK"
+	if n >= oddDrives {
+		model = "ODD DISK"
+	}
 	return &v1.DriveRef{Key: "wwn:" + wwn, Strength: v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_WWN,
-		Wwn: &wwn, Serial: &serial, Model: new("TEST DISK"), Vendor: new("TESTCO"), Transport: v1.DriveTransport_DRIVE_TRANSPORT_SAS}
+		Wwn: &wwn, Serial: &serial, Model: &model, Vendor: new("TESTCO"), Transport: v1.DriveTransport_DRIVE_TRANSPORT_SAS}
 }
 
-func pad3(n int) string {
-	s := "00" + string(rune('0'+n/10%10)) + string(rune('0'+n%10))
-	return s[len(s)-3:]
+func pad5(n int) string {
+	s := "0000" + itoa(n)
+	return s[len(s)-5:]
 }
 
 // cephID is the device id Ceph gives drive n.
-func cephID(n int) string { return "TESTCO_TEST_DISK_TESTSN" + pad3(n) }
+func cephID(n int) string {
+	if n >= oddDrives {
+		return "TESTCO_ODD_DISK_TESTSN-" + pad5(n)
+	}
+	return "TESTCO_TEST_DISK_TESTSN" + pad5(n)
+}
 
 func (h *host) add(id string, record *v1.Record) *host {
 	record.Id = id
@@ -65,10 +78,10 @@ func (h *host) drive(n int, devices ...string) *host {
 
 // enclosure is a shelf of logical id with its slots: drive numbers by bay, 0 for an empty bay.
 func (h *host) enclosure(id uint64, bays ...int) *host {
-	suffix := hex(id)
+	suffix := hexOf(id)
 	h.add("enclosure/"+suffix, &v1.Record{Value: &v1.Record_Enclosure{Enclosure: &v1.Enclosure{
 		LogicalIdentifier: new(id), Vendor: new("TESTCO"), Product: new("SHELF24"),
-		SlotNumberSource: v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL_AND_FIRMWARE,
+		SlotNumberSource: v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL_AND_FIRMWARE, Processors: []*v1.EnclosureProcessor{{}},
 	}}})
 	for bay, n := range bays {
 		s := &v1.DriveSlot{EnclosureId: "enclosure/" + suffix, SlotNumber: new(uint32(bay)),
@@ -81,7 +94,7 @@ func (h *host) enclosure(id uint64, bays ...int) *host {
 	return h
 }
 
-func hex(v uint64) string {
+func hexOf(v uint64) string {
 	const digits = "0123456789abcdef"
 	out := ""
 	for v > 0 {
@@ -117,15 +130,15 @@ func (h *host) topology() Topology {
 
 // osd is the metadata of an OSD on host whose data is on devices (Ceph's names) with drive numbers for its device ids.
 type osdSpec struct {
-	id      int32
-	host    string
-	data    []string
-	path    string
-	db      []string
-	ids     map[string]int
-	byPath  map[string]string
-	badID   string // a device id that names another drive
-	noIDs   bool
+	id     int32
+	host   string
+	data   []string
+	path   string
+	db     []string
+	ids    map[string]int
+	byPath map[string]string
+	badID  string // a device id that names another drive
+	noIDs  bool
 }
 
 func (o osdSpec) meta() cephcmd.OSDMeta {
@@ -151,6 +164,11 @@ func (o osdSpec) meta() cephcmd.OSDMeta {
 
 func build(t *testing.T, osds []osdSpec, buckets []cluster.CrushBucket, hosts ...*host) *Report {
 	t.Helper()
+	return buildWith(t, Options{Sensitive: true}, osds, buckets, hosts...)
+}
+
+func buildWith(t *testing.T, opts Options, osds []osdSpec, buckets []cluster.CrushBucket, hosts ...*host) *Report {
+	t.Helper()
 	in := Input{Buckets: buckets, MetadataRead: true}
 	for _, o := range osds {
 		in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Name: "osd." + itoa(int(o.id)), Host: o.host, Exists: true, Up: true, In: true, Class: "hdd"})
@@ -160,7 +178,7 @@ func build(t *testing.T, osds []osdSpec, buckets []cluster.CrushBucket, hosts ..
 	for _, h := range hosts {
 		topologies[h.name] = h.topology()
 	}
-	return Build(in, topologies)
+	return Build(in, topologies, opts)
 }
 
 func osdOf(t *testing.T, r *Report, id int32) OSD {
@@ -172,6 +190,18 @@ func osdOf(t *testing.T, r *Report, id int32) OSD {
 	}
 	t.Fatalf("osd.%d is not in the report", id)
 	return OSD{}
+}
+
+// driveOf is the drive of a ref.
+func driveOf(t *testing.T, r *Report, ref string) Drive {
+	t.Helper()
+	for _, d := range r.Drives {
+		if d.Ref == ref {
+			return d
+		}
+	}
+	t.Fatalf("drive %q is not in the report", ref)
+	return Drive{}
 }
 
 func slotOf(t *testing.T, r *Report, id string) Slot {
@@ -193,10 +223,10 @@ func TestAnOSDOnLVMAndDMCryptIsInTheSlotOfItsDisk(t *testing.T) {
 	h := newHost("ceph1").disk("sdb", 1).disk("dm-0", 0, "sdb").disk("dm-1", 0, "dm-0").drive(1, "sdb").enclosure(0x500a0001, 1)
 	r := build(t, []osdSpec{{id: 0, host: "ceph1", data: []string{"sdb"}, path: "/dev/dm-1", ids: map[string]int{"sdb": 1}}}, nil, h)
 	o := osdOf(t, r, 0)
-	if !o.Known || len(o.Devices) != 1 || o.Devices[0].Slot != "slot/500a0001/b0" || o.Devices[0].Drive.Serial != "TESTSN001" {
+	if !o.Known || len(o.Devices) != 1 || o.Devices[0].Slot != "enclosure/500a0001/b0" || driveOf(t, r, o.Devices[0].Drive).Serial != "TESTSN00001" {
 		t.Fatalf("osd.0 %+v", o)
 	}
-	if s := slotOf(t, r, "slot/500a0001/b0"); s.State != SlotOccupied || s.Use != UseOSD || len(s.OSDs) != 1 || s.OSDs[0].Role != RoleData {
+	if s := slotOf(t, r, "enclosure/500a0001/b0"); s.State != SlotOccupied || s.Use != UseOSD || len(s.OSDs) != 1 || s.OSDs[0].Role != RoleData {
 		t.Fatalf("slot %+v", s)
 	}
 	if len(r.Shelves) != 1 || !slices.Equal(r.Shelves[0].OSDs, []int32{0}) {
@@ -211,10 +241,10 @@ func TestADeviceIDOfAnotherDriveIsNotKnown(t *testing.T) {
 	h := newHost("ceph1").disk("sdb", 1).drive(1, "sdb").enclosure(0x500a0001, 1)
 	r := build(t, []osdSpec{{id: 0, host: "ceph1", data: []string{"sdb"}, badID: "sdb"}}, nil, h)
 	o := osdOf(t, r, 0)
-	if o.Known || o.Devices[0].Drive != nil || !strings.Contains(o.Devices[0].Reason, "names another drive") {
+	if o.Known || o.Devices[0].Drive != "" || !strings.Contains(o.Devices[0].Reason, "names another drive") {
 		t.Fatalf("osd.0 %+v", o)
 	}
-	if s := slotOf(t, r, "slot/500a0001/b0"); s.Use != UseUnknown || !strings.Contains(s.UseReason, "osd.0") {
+	if s := slotOf(t, r, "enclosure/500a0001/b0"); s.Use != UseUnknown || !strings.Contains(s.UseReason, "osd.0") {
 		t.Fatalf("a drive that an unplaced OSD may use is said to be free: %+v", s)
 	}
 	// Without a device id or by-path name nothing confirms the name.
@@ -236,10 +266,10 @@ func TestAMultipathDriveIsOneDevice(t *testing.T) {
 		drive(2, "sdc", "sdd").enclosure(0x500a0001, 0, 2)
 	r := build(t, []osdSpec{{id: 1, host: "ceph1", data: []string{"sdc", "sdd"}, path: "/dev/dm-3", ids: map[string]int{"sdc": 2, "sdd": 2}}}, nil, h)
 	o := osdOf(t, r, 1)
-	if !o.Known || len(o.Devices) != 1 || o.Devices[0].Name != "sdc, sdd" || o.Devices[0].Slot != "slot/500a0001/b1" {
+	if !o.Known || len(o.Devices) != 1 || o.Devices[0].Name != "sdc, sdd" || o.Devices[0].Slot != "enclosure/500a0001/b1" {
 		t.Fatalf("osd.1 %+v", o)
 	}
-	if s := slotOf(t, r, "slot/500a0001/b0"); s.State != SlotEmpty {
+	if s := slotOf(t, r, "enclosure/500a0001/b0"); s.State != SlotEmpty {
 		t.Fatalf("empty slot %+v", s)
 	}
 }
@@ -254,7 +284,7 @@ func TestTwoOSDsOnOneNVMeShareItsDrive(t *testing.T) {
 	}, nil, h.disk("dm-4", 0, "nvme0n1"))
 	for _, id := range []int32{2, 3} {
 		o := osdOf(t, r, id)
-		if !o.Known || o.Devices[0].Drive == nil || o.Devices[0].Drive.Key != ref(3).GetKey() || o.Devices[0].Slot != "" ||
+		if !o.Known || driveOf(t, r, o.Devices[0].Drive).WWN != ref(3).GetWwn() || o.Devices[0].Slot != "" ||
 			!strings.Contains(o.Devices[0].Reason, "reports no enclosure") {
 			t.Fatalf("osd.%d %+v", id, o)
 		}
@@ -274,7 +304,7 @@ func TestADBOnAnotherDiskIsPartOfTheOSD(t *testing.T) {
 	h := newHost("ceph1").disk("sde", 4).disk("nvme0n1", 3).drive(4, "sde").drive(3, "nvme0n1").enclosure(0x500a0001, 0, 4)
 	r := build(t, []osdSpec{{id: 4, host: "ceph1", data: []string{"sde"}, db: []string{"nvme0n1"}, ids: map[string]int{"sde": 4, "nvme0n1": 3}}}, nil, h)
 	o := osdOf(t, r, 4)
-	if !o.Known || len(o.Devices) != 2 || o.Devices[1].Role != RoleDB || o.Devices[1].Drive.Key != ref(3).GetKey() {
+	if !o.Known || len(o.Devices) != 2 || o.Devices[1].Role != RoleDB || driveOf(t, r, o.Devices[1].Drive).WWN != ref(3).GetWwn() {
 		t.Fatalf("osd.4 %+v", o)
 	}
 	if !slices.Equal(r.Hosts[0].Behind, []int32{4}) || !slices.Equal(r.Shelves[0].OSDs, []int32{4}) {
@@ -295,7 +325,7 @@ func TestAMissingEnclosureAndAHostNotReadSayWhy(t *testing.T) {
 	r := Build(in, map[string]Topology{
 		"ceph3": h.topology(),
 		"ceph4": {State: "off", Reason: "The broker is not enabled for this cluster.", Fix: "Set broker: {enabled: true}."},
-	})
+	}, Options{Sensitive: true})
 	if o := osdOf(t, r, 5); !o.Known || !strings.Contains(o.Devices[0].Reason, "ceph3 reports no enclosure") {
 		t.Fatalf("osd.5 %+v", o)
 	}
@@ -322,13 +352,13 @@ func TestTwoHostsOnOneShelfSeeOneShelf(t *testing.T) {
 	if len(r.Shelves) != 1 || !slices.Equal(r.Shelves[0].Hosts, []string{"ceph1", "ceph2"}) || !slices.Equal(r.Shelves[0].OSDs, []int32{10, 11}) {
 		t.Fatalf("shelves %+v", r.Shelves)
 	}
-	if s := slotOf(t, r, "slot/500a0002/b0"); s.OSDs[0].ID != 10 || len(s.Drive.Paths) != 2 || !slices.Equal(s.Hosts, []string{"ceph1", "ceph2"}) {
+	if s := slotOf(t, r, "enclosure/500a0002/b0"); s.OSDs[0].ID != 10 || len(driveOf(t, r, s.Drive).Paths) != 2 || !slices.Equal(s.Hosts, []string{"ceph1", "ceph2"}) {
 		t.Fatalf("slot 0 %+v", s)
 	}
-	if s := slotOf(t, r, "slot/500a0002/b1"); s.State != SlotOccupied || s.Use != UseNone {
+	if s := slotOf(t, r, "enclosure/500a0002/b1"); s.State != SlotOccupied || s.Use != UseNone {
 		t.Fatalf("slot 1 %+v", s)
 	}
-	if s := slotOf(t, r, "slot/500a0002/b3"); s.State != SlotUnknown || !strings.Contains(s.Reason, "different drives") {
+	if s := slotOf(t, r, "enclosure/500a0002/b3"); s.State != SlotUnknown || !strings.Contains(s.Reason, "different drives") {
 		t.Fatalf("slot 3 %+v", s)
 	}
 	// Losing the disks behind ceph1 loses the OSD of ceph2 on a drive that ceph1 also reaches.
@@ -356,7 +386,7 @@ func TestAWrongCrushShelfIsAnAction(t *testing.T) {
 	}
 	r := build(t, osds, buckets, h)
 	if len(r.Actions) != 1 || r.Actions[0].Subjects[0] != "osd.22" ||
-		!strings.Contains(r.Actions[0].Reason, "CRUSH says shelf shelf-a, the disk is in shelf TESTCO SHELF24 …0a0004") {
+		!strings.Contains(r.Actions[0].Reason, "CRUSH says shelf shelf-a for osd.22, the disk is in shelf TESTCO SHELF24 …0a0004") {
 		t.Fatalf("actions %+v", r.Actions)
 	}
 	if r.Crush[0].Shelf != "enclosure/500a0003" || r.Crush[1].Shelf != "enclosure/500a0004" {

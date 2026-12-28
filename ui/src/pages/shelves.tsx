@@ -1,94 +1,69 @@
 import { Button, DataTable, EmptyState, Link, Notice, PageHeader, SectionCard, Stack, StatStrip, Status, ViewFrame, type DataTableColumn, type StatItem } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 
-import { counted, formatCount, formatPercent, timeWords, type OSDPlace, type Shelf, type ShelfHost, type ShelfSlot, type Shelves } from '../ceph';
+import { counted, formatCount, timeWords, type ClusterBody, type OSDPlace, type Shelf, type ShelfHost, type Shelves } from '../ceph';
+import type { CephConnection } from '../data/connection';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { ACTIONS, SHELVES_PAGE } from '../ids';
 import { osdLink, simulateLink } from '../links';
-import { brokerWords, canRetry, hostState, placedLine, placeReason, ROLE_WORDS, slotName, slotState } from '../model/shelves';
+import { brokerWords, byReason, canRetry, drivesOf, hostState, namesOf, slotsLine } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
+import { LookList } from '../parts/LookList';
 import { NotOpen } from '../parts/NotOpen';
 import styles from '../parts/parts.module.css';
 import { Answered } from '../parts/Shared';
 import shelf from '../parts/shelf.module.css';
+import { ShelfSlots } from '../parts/ShelfSlots';
 import { PLUGIN_NAME, TILE } from '../plugin';
 
 const TITLE = 'Shelves';
 
-/** One slot: its number, what holds it, and the OSDs on its drive. */
-function SlotTile({ slot }: { readonly slot: ShelfSlot }) {
-  const state = slotState(slot);
-  const lead = slot.osds[0];
+/** The slots of one shelf, read when its card is open: a cluster can have many shelves. */
+function Slots({ connection, cluster, item, since, selected, asked, onSelect }: {
+  readonly connection: CephConnection;
+  readonly cluster: ClusterBody | undefined;
+  readonly item: Shelf;
+  readonly since: number;
+  readonly selected: string | undefined;
+  readonly asked: number;
+  readonly onSelect: (slot: string) => void;
+}) {
+  const answer = useAnswer<Shelves>(connection, ACTIONS.shelves, { shelf: item.id, ...(since === 0 ? {} : { since }) });
   return (
-    <li className={shelf.slot} data-state={slot.state} data-role={state.role} title={slot.reason ?? slot.use_reason}>
-      <span className={shelf.slotName}>{slotName(slot)}</span>
-      <Status role={state.role}>{state.label}</Status>
-      {slot.osds.length === 0 ? (
-        <span className={shelf.slotText}>{slot.drive?.model ?? (slot.state === 'empty' ? 'No drive' : '')}</span>
-      ) : (
-        <span className={shelf.slotOSDs}>
-          {slot.osds.map((osd) => (
-            <Link key={`${osd.id}-${osd.role}`} to={osdLink(osd.id)}>{`osd.${osd.id}${osd.role === 'data' ? '' : ` ${ROLE_WORDS[osd.role]}`}`}</Link>
-          ))}
-        </span>
-      )}
-      {lead === undefined ? null : <span className={shelf.slotText}>{[lead.class, lead.utilization === undefined ? undefined : `${formatPercent(lead.utilization)} used`].filter((part) => part !== undefined).join(' · ')}</span>}
-    </li>
+    <Answered answer={answer} cluster={cluster} aged={false} what="The slots" notFound="The hosts do not report this shelf any more.">
+      {(data) => <ShelfSlots name={item.name} slots={data.shelves.find((shelf) => shelf.id === item.id)?.slots ?? []} drives={drivesOf(data)} sensitive={data.sensitive} selected={selected} asked={asked} onSelect={onSelect} />}
+    </Answered>
   );
 }
 
-/** The slots of a shelf that are not known, or whose drive's use is not, each with why. */
-function Doubts({ slots }: { readonly slots: readonly ShelfSlot[] }) {
-  const doubtful = slots.filter((slot) => slot.state === 'unknown' || slot.use === 'unknown' || slot.state === 'no_os_device');
-  if (doubtful.length === 0) return null;
+function ShelfCard({ item, unread, openPage, collapse, children }: { readonly item: Shelf; readonly unread: ReadonlySet<number>; readonly openPage: CustomPageContextV1['openPage']; readonly collapse: { readonly open: boolean; readonly onOpenChange: (open: boolean) => void }; readonly children: ReactNode }) {
+  // The notes of the shelf tell of the hosts that were not read.
+  const lost = item.unplaced.filter((id) => !unread.has(id));
   return (
-    <ul className={styles.evidence} aria-label="Slots that are not known">
-      {doubtful.map((slot) => (
-        <li key={slot.id}>{`${slotName(slot)}: ${slot.reason ?? slot.use_reason ?? ''}`}</li>
-      ))}
-    </ul>
-  );
-}
-
-function ShelfCard({ item, openPage }: { readonly item: Shelf; readonly openPage: CustomPageContextV1['openPage'] }) {
-  const meta = [item.hosts.length > 1 ? `Shared by ${item.hosts.join(' and ')}` : `In ${item.hosts[0] ?? 'no host'}`, counted(item.slots.length, 'slot'), counted(item.osds.length, 'OSD')].join(' · ');
-  return (
-    <SectionCard
-      title={item.name}
-      meta={meta}
-      actions={
-        <Button
-          size="row"
-          variant="ghost"
-          {...(item.osds.length === 0 ? { disabledReason: 'No known OSD has a device in this shelf.' } : {})}
-          onClick={() => openPage?.(simulateLink({ shelves: [item.id], mode: 'permanent' }))}
-        >
-          Simulate the loss of this shelf
-        </Button>
-      }
-      pad
-    >
-      <Stack gap={8}>
+    <SectionCard title={item.name} meta={counted(item.osds.length, 'OSD')} collapse={collapse} pad>
+      <div className={styles.pane}>
+        <div className={shelf.where}>
+          <p className={styles.prose}>{`${slotsLine(item)}. ${item.hosts.length > 1 ? `Shared by ${item.hosts.join(' and ')}.` : `In ${item.hosts[0] ?? 'no host'}.`}`}</p>
+          <Button
+            size="row"
+            variant="ghost"
+            {...(item.osds.length === 0 ? { disabledReason: 'No known OSD has a device in this shelf.' } : {})}
+            onClick={() => openPage?.(simulateLink({ shelves: [item.id], mode: 'permanent' }))}
+          >
+            Simulate its loss
+          </Button>
+        </div>
         {item.notes.map((note) => (
           <Notice key={note} tone="info">{note}</Notice>
         ))}
-        {item.unplaced.length === 0 ? null : (
-          <Notice tone="warning">{`The devices of ${item.unplaced.map((id) => `osd.${id}`).join(', ')} on the hosts of this shelf are not all known: they may be in it, and a slot can then be used by an OSD that is not shown.`}</Notice>
+        {lost.length === 0 ? null : (
+          <Notice tone="warning">{`The devices of ${namesOf(lost)} are not all known: they may be in it, and a slot can then be used by an OSD that is not shown.`}</Notice>
         )}
-        {item.slots.length === 0 ? (
-          <p className={`${styles.prose} ${styles.muted}`}>The hosts list no slot of this shelf.</p>
-        ) : (
-          <ul className={shelf.grid} aria-label={`Slots of ${item.name}`}>
-            {item.slots.map((slot) => (
-              <SlotTile key={slot.id} slot={slot} />
-            ))}
-          </ul>
-        )}
-        <Doubts slots={item.slots} />
-      </Stack>
+        {item.slot_count === 0 ? null : children}
+      </div>
     </SectionCard>
   );
 }
@@ -125,42 +100,80 @@ function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined,
   ];
 }
 
-/** OSDs whose devices are not all known, with why. */
-function Unplaced({ osds }: { readonly osds: readonly OSDPlace[] }) {
+/** OSDs whose devices are not all known: each reason once, with its OSDs. */
+function Unplaced({ osds, more }: { readonly osds: readonly OSDPlace[]; readonly more: number }) {
   const open = osds.filter((osd) => !osd.known);
   if (open.length === 0) return null;
+  const groups = byReason(open, (osd) => `${osd.host === undefined ? '' : `On ${osd.host}: `}${osd.reason ?? 'not known'}`);
   return (
-    <SectionCard title="OSDs that are not placed" count={open.length}>
-      <ul className={`${styles.evidence} ${styles.pad}`} aria-label="OSDs that are not placed">
-        {open.map((osd) => (
-          <li key={osd.id}>
-            <Link to={osdLink(osd.id)}>{`osd.${osd.id}`}</Link>
-            {`${osd.host === undefined ? '' : ` on ${osd.host}`}: ${placeReason(osd) ?? 'not known'}`}
+    <SectionCard title="OSDs that are not placed" count={open.length + more}>
+      <ul className={styles.actions} aria-label="OSDs that are not placed">
+        {groups.map(({ reason, items }) => (
+          <li key={reason} className={styles.action}>
+            <p className={styles.prose}>{reason}</p>
+            <span className={styles.subjects}>
+              {items.slice(0, 24).map((osd) => (
+                <Link key={osd.id} to={osdLink(osd.id)}>{`osd.${osd.id}`}</Link>
+              ))}
+              {items.length > 24 ? <span>{`and ${items.length - 24} more`}</span> : null}
+            </span>
           </li>
         ))}
+        {more > 0 ? <li className={styles.action}><p className={styles.prose}>{`${formatCount(more)} more are not listed.`}</p></li> : null}
       </ul>
     </SectionCard>
+  );
+}
+
+/** Hosts that were not read, before anything that could be taken for the whole. */
+function Unread({ hosts }: { readonly hosts: readonly ShelfHost[] }) {
+  const unread = hosts.filter((host) => host.state !== 'read');
+  return (
+    <>
+      {unread.slice(0, 3).map((host) => (
+        <Notice key={host.name} tone="warning">{`${host.name} is not read: ${[host.reason, host.fix].filter((part) => part !== undefined && part !== '').join(' ') || 'no reason was given.'}${host.osds.length === 0 ? '' : ` Where the disks of its ${counted(host.osds.length, 'OSD')} are is not known.`}`}</Notice>
+      ))}
+      {unread.length > 3 ? <Notice tone="warning">{`${counted(unread.length - 3, 'more host', 'more hosts')} not read: see Hosts below.`}</Notice> : null}
+    </>
   );
 }
 
 /** A press of Try again for the broker of a host: one request for each press. */
 type Press = { readonly host: string; readonly at: number };
 
+/** At most this many shelves are open at first. */
+const OPEN = 3;
+
 /** What the page shows of an answer. Exported for its test. */
-export function ShelvesBody({ data, openPage, onRetry, busy, error }: {
+export function ShelvesBody({ data, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
   readonly data: Shelves;
   readonly openPage: CustomPageContextV1['openPage'];
   readonly onRetry: (host: ShelfHost) => void;
   readonly busy: string | undefined;
   readonly error: string | undefined;
+  /** The slot that is shown. */
+  readonly at: { readonly shelf: string; readonly slot: string } | undefined;
+  readonly onShow: (shelf: string, slot: string) => void;
+  readonly slotsOf: (item: Shelf, asked: number) => ReactNode;
 }) {
+  const [turned, setTurned] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [asked, setAsked] = useState(0);
   const columns = hostColumns(onRetry, busy, openPage);
   const off = brokerWords(data);
   if (off !== undefined) {
     return <EmptyState icon="server" title={off.title} hint={off.hint} />;
   }
+  const turn = (id: string, open: boolean) => setTurned((now) => new Map(now).set(id, open));
+  const urgent = [...new Set(data.look.flatMap((look) => (look.shelf === undefined ? [] : [look.shelf])))];
+  const first = new Set([...new Set([...urgent, ...data.shelves.map((item) => item.id)])].slice(0, OPEN));
   const read = data.hosts.filter((host) => host.state === 'read').length;
+  const unread = new Set(data.hosts.flatMap((host) => (host.state === 'read' ? [] : host.osds)));
+  // Told once for all shelves. The OSDs of a host that was not read are told with the host.
+  const roaming = data.anywhere.filter((id) => !unread.has(id));
+  const looks = data.look.length + (data.more_look ?? 0);
+  const whole = read === data.hosts.length && data.unplaced === 0;
   const stats: StatItem[] = [
+    { label: 'Disks to look at', value: formatCount(looks), ...(looks === 0 ? {} : { tone: data.look.some((look) => look.why === 'down') ? ('error' as const) : ('warning' as const) }) },
     { label: 'Shelves', value: formatCount(data.shelves.length) },
     { label: 'OSDs placed', value: `${data.placed} / ${data.placed + data.unplaced}`, ...(data.unplaced > 0 ? { tone: 'warning' as const } : {}) },
     { label: 'Hosts read', value: `${read} / ${data.hosts.length}`, ...(read < data.hosts.length ? { tone: 'warning' as const } : {}) },
@@ -168,8 +181,27 @@ export function ShelvesBody({ data, openPage, onRetry, busy, error }: {
   return (
     <Stack gap={12}>
       <StatStrip label="Shelves in numbers" items={stats} />
-      <p className={`${styles.prose} ${styles.muted}`}>{`${placedLine(data)} The broker reads the kernel's files on each host and sends no command to a drive or an enclosure. A slot number is the number the kernel and the host bus adapter give, which need not be the label printed on the shelf.`}</p>
+      <Unread hosts={data.hosts} />
+      {roaming.length === 0 ? null : <Notice tone="warning">{`Where the disks of ${namesOf(roaming)} are is not known: they may be in any shelf, and a slot can be used by one of them without showing it.`}</Notice>}
       {error === undefined ? null : <Notice tone="warning">{`The broker could not be asked to start again: ${error}`}</Notice>}
+      <SectionCard title="Disks to look at" count={looks}>
+        {looks === 0 ? (
+          <div className={styles.pad}>
+            <Status role={whole ? 'healthy' : 'info'}>{whole ? 'No OSD is down or out, and no shelf holds a drive that its hosts do not see' : 'Nothing was found in what was read. Not everything was read'}</Status>
+          </div>
+        ) : (
+          <LookList
+            looks={data.look}
+            more={data.more_look ?? 0}
+            sensitive={data.sensitive}
+            onShow={(shelfID, slot) => {
+              turn(shelfID, true);
+              setAsked((count) => count + 1);
+              onShow(shelfID, slot);
+            }}
+          />
+        )}
+      </SectionCard>
       {data.actions.length === 0 ? null : (
         <SectionCard title="Next actions" count={data.actions.length} meta="CRUSH and the shelves the disks are in">
           <ActionList label="Next actions for the shelves" actions={data.actions} />
@@ -178,18 +210,25 @@ export function ShelvesBody({ data, openPage, onRetry, busy, error }: {
       {data.shelves.length === 0 ? (
         <EmptyState compact icon="server" title="No shelf is known" hint={read === 0 ? 'No host was read.' : 'The hosts that were read report no enclosure. Drives inside a server without a backplane that reports slots have no shelf.'} />
       ) : (
-        data.shelves.map((item) => <ShelfCard key={item.id} item={item} openPage={openPage} />)
+        data.shelves.map((item) => (
+          <ShelfCard key={item.id} item={item} unread={unread} openPage={openPage} collapse={{ open: turned.get(item.id) ?? (first.has(item.id) || at?.shelf === item.id), onOpenChange: (open) => turn(item.id, open) }}>
+            {slotsOf(item, at?.shelf === item.id ? asked : 0)}
+          </ShelfCard>
+        ))
       )}
+      <Unplaced osds={data.osds} more={data.more_osds ?? 0} />
       <SectionCard title="Hosts" count={data.hosts.length}>
         <DataTable label="Hosts that carry OSDs" rows={data.hosts} getRowKey={(host) => host.name} columns={columns} />
       </SectionCard>
-      <Unplaced osds={data.osds} />
+      <p className={`${styles.prose} ${styles.muted}`}>
+        The slots are in the order of their numbers. This is not how the front of a shelf looks: no host reports that. The broker reads the files of the kernel on each host and sends no command to a drive or a shelf.
+      </p>
     </Stack>
   );
 }
 
 function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
-  const { plugin, route } = context;
+  const { plugin, route, setParams } = context;
   const { cluster, connection, trouble } = useCluster(plugin, route.connection);
   // A read of the drives again is the same question with a later `since`: what was read before it is not used, and what is read for it is, while the cluster changes.
   const [since, setSince] = useState<number>();
@@ -199,16 +238,21 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const retriedAt = press !== undefined && retried.state === 'ready' ? press.at : 0;
   const after = Math.max(since ?? 0, retriedAt);
   const answer = useAnswer<Shelves>(connection, ACTIONS.shelves, after === 0 ? {} : { since: after });
+  const { shelf: atShelf, slot: atSlot } = route.params;
+  const show = (shelfID: string, slot: string) => setParams({ shelf: shelfID, slot });
   const refresh = () => setSince(Date.now());
   const busy = press !== undefined && retried.state === 'loading' ? press.host : undefined;
   const error = press !== undefined && retried.state === 'failed' ? retried.message : undefined;
+  const slotsOf = (item: Shelf, asked: number) => (
+    <Slots connection={connection} cluster={cluster} item={item} since={after} selected={atShelf === item.id ? atSlot : undefined} asked={asked} onSelect={(slot) => show(item.id, slot)} />
+  );
   let body;
   if (connection.status === 'failed') {
     body = <NotOpen connection={connection} openPage={context.openPage} />;
   } else {
     body = (
       <Answered answer={answer} cluster={cluster} what="The shelves">
-        {(data) => <ShelvesBody data={data} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} />}
+        {(data) => <ShelvesBody data={data} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
       </Answered>
     );
   }
@@ -221,14 +265,9 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
           subtitle={connection.name ?? PLUGIN_NAME}
           tile={{ icon: 'server', tone: TILE.tone }}
           facts={[{ text: 'Read from the kernel of each host' }]}
-          commands={{
-            secondary: [
-              {
-                id: 'refresh', label: 'Read the drives again', icon: 'refresh', onSelect: refresh,
-                ...(answer.data?.broker === 'on' ? {} : { disabledReason: 'The broker does not run for this cluster.' }),
-              },
-            ],
-          }}
+          {...(answer.data !== undefined && answer.data.broker !== 'on'
+            ? {}
+            : { commands: { secondary: [{ id: 'refresh', label: 'Read the drives again', icon: 'refresh', onSelect: refresh, ...(answer.data === undefined ? { disabledReason: 'The shelves are not read yet.' } : {}) }] } })}
         />
       }
     >

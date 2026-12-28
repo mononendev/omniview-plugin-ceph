@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 
+import type { Cell } from '@omniviewdev/kit';
 import type { DetailListRow, DetailTableSection } from '@omniviewdev/runtime/ui/pages/v1';
 
 import { counted, formatBytes, formatPercent, partLabel, partName, partRole, type OSDBody, type ClusterBody, type OSDExplanation, type Ratios, type Shelves } from '../ceph';
@@ -9,7 +10,7 @@ import { useCluster } from '../data/useCluster';
 import { ACTIONS, OSD_PAGE, OSD_TYPE } from '../ids';
 import { crushLink, osdLink, pgLink, poolLink, shelvesLink, simulateLink } from '../links';
 import { fullLevel, osdState, osdStateOrder } from '../model/crush';
-import { brokerWords, deviceWhere, driveWords, ROLE_WORDS } from '../model/shelves';
+import { brokerWords, deviceSlot, drivesOf, ROLE_WORDS, serialWords } from '../model/shelves';
 import { OSDExplain } from '../parts/OSDExplain';
 import { answerWords } from '../parts/Shared';
 import { absent, bytes, known, mono, pairs, ratio, status, text, yesNo } from './cells';
@@ -98,23 +99,36 @@ function slotSection(osd: OSDBody, slots: Answer<Shelves>): KindDetail['sections
   const off = brokerWords(data);
   if (off !== undefined) return section([{ id: 'off', lead: { kind: 'status', label: 'Not read', role: 'stopped' }, title: { kind: 'text', text: off.title }, detail: off.hint }]);
   const place = data.osds.find((candidate) => candidate.id === osd.id);
-  if (place === undefined || place.devices.length === 0) {
+  const devices = place?.devices ?? [];
+  if (devices.length === 0) {
     return section([{ id: 'unknown', lead: { kind: 'status', label: 'Not known', role: 'info' }, title: { kind: 'text', text: place?.reason ?? 'Its devices are not known.' } }]);
   }
-  const shelves = new Map(data.shelves.map((shelf) => [shelf.id, shelf]));
-  return section(
-    place.devices.map((device, i): DetailListRow => {
-      const where = deviceWhere(device, shelves);
-      const lead = device.drive === undefined ? { label: 'Not known', role: 'info' as const } : device.slot === undefined ? { label: 'No slot', role: 'stopped' as const } : { label: 'Placed', role: 'healthy' as const };
-      return {
-        id: `${device.role}-${i}`,
-        lead: { kind: 'status', ...lead },
-        title: { kind: 'text', text: `${ROLE_WORDS[device.role]} on ${device.name === '' ? 'no device' : device.name}: ${where}` },
-        ...(device.reason === undefined ? {} : { detail: device.reason }),
-        ...(driveWords(device) === '' ? {} : { meta: { kind: 'text', text: driveWords(device), mono: true } }),
-      };
-    }),
+  const drives = drivesOf(data);
+  return pairs(
+    'slot', 'Shelf and slot',
+    [
+      ...devices.flatMap((device): ReadonlyArray<readonly [string, Cell | undefined, boolean?]> => {
+        const at = deviceSlot(device, data.shelves);
+        const drive = device.drive === undefined ? undefined : drives.get(device.drive);
+        const role = ROLE_WORDS[device.role];
+        return [
+          [`Slot of the ${role} disk`, at === undefined ? { kind: 'status', label: device.drive === undefined ? 'Not known' : 'No slot is known', role: 'info' } : { kind: 'ref', text: `Slot ${at.slot} of ${at.shelf}`, to: shelvesLink({ shelf: at.shelfID, slot: at.slotID }) }, true],
+          ['Disk', drive === undefined ? undefined : text([...(device.name === '' ? [] : [device.name]), drive.model ?? 'model not reported'].join(', ')), true],
+          ['Serial number', drive === undefined ? undefined : { kind: 'text', text: serialWords(drive, data.sensitive), mono: drive.serial !== undefined }, true],
+          ['Why', device.reason === undefined ? undefined : text(device.reason), true],
+        ];
+      }),
+      ['See also', { kind: 'ref', text: 'All shelves', to: shelvesLink() }],
+    ],
+    { placement: 'aside', labelWidth: 130 },
   );
+}
+
+/** The slot of the disk that holds the data of the OSD, for the head of its page. */
+function slotFact(osd: OSDBody, slots: Answer<Shelves> | undefined): readonly string[] {
+  const device = slots?.data?.osds.find((place) => place.id === osd.id)?.devices?.find((candidate) => candidate.role === 'data');
+  const at = device === undefined || slots?.data === undefined ? undefined : deviceSlot(device, slots.data.shelves);
+  return at === undefined ? [] : [`slot ${at.slot} of ${at.shelf}`];
 }
 
 /** The page of one OSD: its record, and what the backend explains of it once that is there. `slots` is where its drives are, when the page reads it. */
@@ -127,7 +141,7 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster:
       : { id: 'wait', lead: { kind: 'status', label: 'Computing', role: 'progress' }, title: { kind: 'text', text: 'Reading what the cluster says of this OSD' } };
   return {
     ...(state.role === 'progress' ? {} : { state: { label: state.label, role: state.role } }),
-    facts: [...(osd.class === undefined ? [] : [osd.class]), ...(osd.host === undefined ? [] : [`host ${osd.host}`]), ...(osd.utilization === undefined ? [] : [`${formatPercent(osd.utilization)} used`])],
+    facts: [...(osd.class === undefined ? [] : [osd.class]), ...(osd.host === undefined ? [] : [`host ${osd.host}`]), ...slotFact(osd, slots), ...(osd.utilization === undefined ? [] : [`${formatPercent(osd.utilization)} used`])],
     ...(explanation === undefined ? {} : { counts: { config: explanation.config.options.length } }),
     sections: [
       pairs('usage', 'Use', [

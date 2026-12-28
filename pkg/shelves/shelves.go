@@ -1,15 +1,25 @@
 // Package shelves places the OSDs of a cluster in the shelves and slots of their drives. The drives, shelves and slots
 // come from the broker's host.drive-topology of each host, read passively; the OSDs' devices come from `osd metadata`.
 //
+// A person pulls a disk because of this, so a slot is never guessed. One rule gives a drive its slot, on the side of
+// the slot and of the device alike: the slot is occupied by exactly this drive, every host that reports the slot or
+// names the drive in a slot agrees, and the drive is in one bay only. Two numberings of one shelf (the enclosure's and
+// the host bus adapter's) count as one bay only when they pair up the same way for every drive the two share. Anything
+// else is not known, with the reason.
+//
 // An OSD is joined to a drive only through the devices that Ceph names for it (bluestore_bdev_devices, the DB and WAL
 // devices), followed through partitions, LVM, dm-crypt and multipath on the host that runs it, and only when Ceph's
-// device id or by-path name of that device agrees with the drive the host presents under the name now. Anything else is
-// not known, with the reason. Hosts that share a shelf report the same enclosure id and the same drive WWNs: such a
-// shelf is one shelf with a path from each host.
+// device id or by-path name of that device agrees with the drive the host presents under the name now.
+//
+// What was not read is never free: a drive is used by no OSD only when every OSD whose devices are not all known is
+// proven to be elsewhere, by its Ceph device id. Hosts that share a shelf report the same enclosure id and the same
+// drive WWNs: such a shelf is one shelf with a path from each host.
 package shelves
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
 	"slices"
 	"strconv"
@@ -43,8 +53,8 @@ const (
 // Uses of the drive in a slot.
 const (
 	UseOSD     = "osd"     // OSDs use it: Slot.OSDs
-	UseNone    = "none"    // every OSD of every host that presents it is placed elsewhere
-	UseUnknown = "unknown" // an OSD of a host that presents it could not be placed: UseReason
+	UseNone    = "none"    // no OSD uses it, and every OSD whose devices are not all known is proven elsewhere
+	UseUnknown = "unknown" // an OSD whose devices are not all known may use it: UseReason
 )
 
 // Host states.
@@ -53,8 +63,29 @@ const (
 	HostNotRead = "not_read"
 )
 
-// maxStack bounds how deep a device is followed through device-mapper and partitions.
-const maxStack = 8
+// Why a place is worth a look.
+const (
+	LookDown         = "down"          // an OSD that exists and is down
+	LookOut          = "out"           // an OSD that exists, is up and is out
+	LookNotPresented = "not_presented" // a slot in state no_os_device
+)
+
+const (
+	// maxStack bounds how deep a device is followed through device-mapper and partitions.
+	maxStack = 8
+	// maxNamed bounds the OSDs a text names.
+	maxNamed = 10
+	// maxListed bounds the OSDs and places that a view lists.
+	maxListed = 200
+)
+
+// Options say what an answer may hold.
+type Options struct {
+	// Sensitive: the cluster file allows serial numbers, WWNs and enclosure identifiers in answers (sensitive: true).
+	// Without it drives carry neither, texts name drives by their host's device, and shelves and slots have ids
+	// derived from them that do not reveal them.
+	Sensitive bool
+}
 
 // Topology is what one host's broker reported, or why there is nothing.
 type Topology struct {
@@ -75,17 +106,42 @@ type Topology struct {
 	RetryAt    *time.Time
 }
 
-// Report is where the OSDs are.
+// Report is where the OSDs are. Build gives all of it; the views of views.go give the parts that fit an answer.
 type Report struct {
-	Hosts   []Host   `json:"hosts"`
-	Shelves []Shelf  `json:"shelves"`
-	OSDs    []OSD    `json:"osds"`
-	Crush   []Bucket `json:"crush"`
-	// Actions are the OSDs that CRUSH puts in another shelf than the one their disk is in.
+	// View is "all", or the view that cut it: "overview", "shelf" or "osd".
+	View string `json:"view"`
+	// Sensitive: serial numbers, WWNs and enclosure identifiers are in it. Without it they were held back.
+	Sensitive bool   `json:"sensitive"`
+	Hosts     []Host `json:"hosts"`
+	// Shelves; an overview leaves out their slots.
+	Shelves []Shelf `json:"shelves"`
+	// Drives are the drives that the slots and devices here refer to, each once, by Ref.
+	Drives []Drive `json:"drives"`
+	// OSDs; an overview lists only those not placed, without their devices.
+	OSDs []OSD `json:"osds"`
+	// Anywhere are the OSDs not placed that may be in every shelf and behind every host that was read: they belong to
+	// every Shelf.Unplaced and Host.BehindUnplaced, which leave them out to keep the answer small.
+	Anywhere []int32 `json:"anywhere"`
+	// MoreOSDs counts the OSDs that the view leaves out of OSDs.
+	MoreOSDs int `json:"more_osds,omitempty"`
+	// Look are the places a person may look at, most urgent first: OSDs that are down or out, and slots whose drive no
+	// host presents. MoreLook counts those left out.
+	Look     []Look   `json:"look"`
+	MoreLook int      `json:"more_look,omitempty"`
+	Crush    []Bucket `json:"crush"`
+	// Actions are the OSDs that CRUSH puts in another shelf than the one their disk is in, by bucket and shelf.
 	Actions []analysis.Action `json:"actions"`
 	// Placed and Unplaced count the OSDs whose devices are all known, and the others.
 	Placed   int `json:"placed"`
 	Unplaced int `json:"unplaced"`
+
+	// actionOSDs are the OSDs and shelves of each action, by its id.
+	actionOSDs map[string]actionScope
+}
+
+type actionScope struct {
+	osds    []int32
+	shelves []string
 }
 
 // Host is one host that runs OSDs.
@@ -109,26 +165,32 @@ type Host struct {
 	// Behind are the OSDs, of any host, with a device on a drive that this host presents: in its own bays or in a
 	// shelf it reaches. Losing the disks behind the host loses them.
 	Behind []int32 `json:"behind"`
-	// BehindUnplaced are OSDs of this host and of the hosts that share a shelf with it whose devices are not all
-	// known: they may be behind it.
+	// BehindUnplaced, with Report.Anywhere, are the OSDs whose devices are not all known and that may have one on a
+	// drive this host presents.
 	BehindUnplaced []int32 `json:"behind_unplaced"`
 }
 
 // Shelf is one enclosure: a disk shelf or the backplane of a server.
 type Shelf struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Vendor    string `json:"vendor,omitempty"`
-	Product   string `json:"product,omitempty"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Vendor  string `json:"vendor,omitempty"`
+	Product string `json:"product,omitempty"`
+	// LogicalID is the enclosure's identifier, only with Sensitive.
 	LogicalID string `json:"logical_id,omitempty"`
 	// Hosts reach the shelf; more than one is a shared shelf, with a path from each.
 	Hosts []string `json:"hosts"`
-	// Scale is how the slots are numbered: "ses", "kernel", "firmware" or "kernel_and_firmware".
+	// Scale is how the slots are numbered: "ses", "kernel", "firmware" or "kernel_and_firmware"; hosts that number
+	// them differently are in Notes, and the slots of each numbering are listed.
 	Scale string `json:"scale"`
-	Slots []Slot `json:"slots"`
+	// SlotCount is the number of slots, and States counts them by state; a bay of two numberings counts in each.
+	SlotCount int            `json:"slot_count"`
+	States    map[string]int `json:"states"`
+	// Slots; an overview leaves them out.
+	Slots []Slot `json:"slots,omitempty"`
 	// OSDs have a device in the shelf: losing it loses them.
 	OSDs []int32 `json:"osds"`
-	// Unplaced are OSDs of the hosts that reach the shelf whose devices are not all known: they may be in it.
+	// Unplaced, with Report.Anywhere, are the other OSDs that may have a device in the shelf: losing it may lose them.
 	Unplaced []int32  `json:"unplaced"`
 	Notes    []string `json:"notes"`
 }
@@ -142,8 +204,11 @@ type Slot struct {
 	State  string  `json:"state"`
 	Reason string  `json:"reason,omitempty"`
 	// Evidence says how the slot names its drive: "enclosure", "two-readers-agree" or "one-reader".
-	Evidence  string    `json:"evidence,omitempty"`
-	Drive     *Drive    `json:"drive,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+	// Drive is the Ref of the drive in an occupied slot.
+	Drive string `json:"drive,omitempty"`
+	// Same are the slots of the same bay in the other numberings of the shelf.
+	Same      []string  `json:"same,omitempty"`
 	Use       string    `json:"use,omitempty"`
 	UseReason string    `json:"use_reason,omitempty"`
 	OSDs      []SlotOSD `json:"osds"`
@@ -160,11 +225,13 @@ type SlotOSD struct {
 	Utilization *float64 `json:"utilization,omitempty"`
 }
 
-// Drive is one physical drive. Serial numbers and WWNs identify hardware.
+// Drive is one physical drive. Serial numbers and WWNs identify hardware: they are here only with Sensitive.
 type Drive struct {
-	Key       string      `json:"key"`
+	// Ref names the drive in this report.
+	Ref       string      `json:"ref"`
 	WWN       string      `json:"wwn,omitempty"`
 	Serial    string      `json:"serial,omitempty"`
+	Vendor    string      `json:"vendor,omitempty"`
 	Model     string      `json:"model,omitempty"`
 	Transport string      `json:"transport,omitempty"`
 	Paths     []DrivePath `json:"paths"`
@@ -181,10 +248,12 @@ type OSD struct {
 	ID        int32  `json:"id"`
 	Host      string `json:"host,omitempty"`
 	CrushHost string `json:"crush_host,omitempty"`
-	// Known: every device of the OSD is joined to its drive.
-	Known   bool     `json:"known"`
-	Reason  string   `json:"reason,omitempty"`
-	Devices []Device `json:"devices"`
+	// Known: every device of the OSD is joined to its drive, and the place of each drive is known or is in no slot.
+	Known bool `json:"known"`
+	// Reason says why not, for an OSD that is not Known.
+	Reason string `json:"reason,omitempty"`
+	// Devices; an overview leaves them out.
+	Devices []Device `json:"devices,omitempty"`
 	// Shelves have a device of the OSD.
 	Shelves []string `json:"shelves"`
 }
@@ -193,11 +262,31 @@ type OSD struct {
 type Device struct {
 	Role string `json:"role"`
 	// Name is Ceph's kernel name of the device.
-	Name  string `json:"name"`
-	Drive *Drive `json:"drive,omitempty"`
+	Name string `json:"name"`
+	// Drive is the Ref of its drive, when it is joined.
+	Drive string `json:"drive,omitempty"`
 	Shelf string `json:"shelf,omitempty"`
 	Slot  string `json:"slot,omitempty"`
 	// Reason says why the drive or its slot is not known.
+	Reason string `json:"reason,omitempty"`
+}
+
+// Look is one place worth a look: an OSD that is down or out, or a slot whose drive no host presents.
+type Look struct {
+	Why string `json:"why"`
+	// OSDs use the drive: every OSD on it, with its role; for a slot not presented, none is known.
+	OSDs []SlotOSD `json:"osds"`
+	Host string    `json:"host,omitempty"`
+	// Shelf and Slot are where the drive is, when the slot rule proves it.
+	Shelf      string  `json:"shelf,omitempty"`
+	ShelfName  string  `json:"shelf_name,omitempty"`
+	Slot       string  `json:"slot,omitempty"`
+	SlotNumber *uint32 `json:"slot_number,omitempty"`
+	SlotLabel  string  `json:"slot_label,omitempty"`
+	// Model and Serial are the drive's; Serial only with Sensitive.
+	Model  string `json:"model,omitempty"`
+	Serial string `json:"serial,omitempty"`
+	// Reason says why the place is not known, or what the slot's state means.
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -247,28 +336,37 @@ func HostsOf(in Input) []string {
 }
 
 // Build places the OSDs of in with the topologies of their hosts, by host name.
-func Build(in Input, topologies map[string]Topology) *Report {
-	b := newBuilder(in, topologies)
+func Build(in Input, topologies map[string]Topology, opts Options) *Report {
+	b := newBuilder(in, topologies, opts)
 	b.readHosts()
+	b.mergeSlots()
+	b.placeDrives()
 	b.placeOSDs()
 	b.useSlots()
 	return b.report()
 }
 
 type builder struct {
-	in      Input
-	topo    map[string]Topology
-	hosts   map[string]*hostIndex
-	osds    map[int32]*cluster.OSD
-	meta    []cephcmd.OSDMeta
-	drives  map[string]*driveAcc
+	in   Input
+	opts Options
+	topo map[string]Topology
+	// hosts are the hosts that were read.
+	hosts  map[string]*hostIndex
+	osds   map[int32]*cluster.OSD
+	drives map[string]*driveAcc
+	// slots and shelves by their id in the report.
 	slots   map[string]*slotAcc
 	shelves map[string]*shelfAcc
 	placed  map[int32]*OSD
 	// byDrive lists the slots that name a drive, by qualified drive key.
 	byDrive map[string][]string
-	// osdDrives are the qualified keys of the drives of each OSD.
-	osdDrives map[int32][]string
+	// devs are the devices of each OSD: joined to a drive, or open with Ceph's device id.
+	devs map[int32][]devRef
+	// idProven: a Ceph device id confirmed a drive of this vendor and model, so its ids carry the serial numbers the broker
+	// reads: an id that does not is another drive.
+	idProven map[string]bool
+	serials  map[string][]string // normalized serial number to drive keys
+	ident    map[string]string   // Ceph device id to the one drive it names, or ""
 }
 
 type hostIndex struct {
@@ -276,6 +374,7 @@ type hostIndex struct {
 	disks   map[string]*v1.DiskDetails
 	parent  map[string]string // partition name to its disk
 	drives  map[string]*v1.PhysicalDrive
+	qual    map[string]bool // qualified keys of the drives it presents
 	partial bool
 	shelves map[string]bool
 }
@@ -283,9 +382,25 @@ type hostIndex struct {
 type driveAcc struct {
 	ref       *v1.DriveRef
 	key       string
+	out       string // Ref
 	paths     []DrivePath
 	conflicts []string
 	hosts     map[string]bool
+	// place are the slots of its bay, the preferred numbering first, when the slot rule proves it.
+	place []string
+	// placeReason says why a drive that slots name has no place.
+	placeReason string
+}
+
+// placed: the slot rule gives the drive its bay.
+func (d *driveAcc) placed() bool { return len(d.place) > 0 }
+
+// devRef is one device of an OSD. A joined device has its drive; an open one has Ceph's device id, if any.
+type devRef struct {
+	role  string
+	name  string
+	drive string
+	id    string
 }
 
 type observation struct {
@@ -303,20 +418,29 @@ type slotAcc struct {
 	label          string
 	seen           []observation
 	slot           *Slot
+	// drive is the qualified key of the drive that occupies the slot under the slot rule.
+	drive string
 }
 
 type shelfAcc struct {
-	shelf Shelf
-	hosts map[string]bool
-	osds  map[int32]bool
-	slots []string
+	shelf   Shelf
+	logical string
+	hosts   map[string]bool
+	osds    map[int32]bool
+	slots   []string
+	// listsAll: every host's enclosure lists every slot (it has an enclosure processor); a shelf known only from the
+	// HBA lists only the bays that hold a drive it sees.
+	listsAll bool
+	// complete caches builder.complete.
+	complete *bool
 }
 
-func newBuilder(in Input, topologies map[string]Topology) *builder {
+func newBuilder(in Input, topologies map[string]Topology, opts Options) *builder {
 	b := &builder{
-		in: in, topo: topologies, hosts: map[string]*hostIndex{}, osds: map[int32]*cluster.OSD{}, meta: in.Metadata,
+		in: in, opts: opts, topo: topologies, hosts: map[string]*hostIndex{}, osds: map[int32]*cluster.OSD{},
 		drives: map[string]*driveAcc{}, slots: map[string]*slotAcc{}, shelves: map[string]*shelfAcc{}, placed: map[int32]*OSD{},
-		byDrive: map[string][]string{}, osdDrives: map[int32][]string{},
+		byDrive: map[string][]string{}, devs: map[int32][]devRef{}, idProven: map[string]bool{},
+		serials: map[string][]string{}, ident: map[string]string{},
 	}
 	for i := range in.OSDs {
 		b.osds[in.OSDs[i].ID] = &in.OSDs[i]
@@ -324,216 +448,36 @@ func newBuilder(in Input, topologies map[string]Topology) *builder {
 	return b
 }
 
-// qualify is a drive key that names one drive across hosts: a WWN or a serial number, else the host's own key.
-func qualify(host string, ref *v1.DriveRef) string {
-	switch ref.GetStrength() {
-	case v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_WWN, v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_SERIAL:
-		return ref.GetKey()
-	default:
-		return host + "|" + ref.GetKey()
+// outID is the id of a shelf in the report: the enclosure's own with Sensitive, else one derived from it that does
+// not reveal it.
+func (b *builder) outID(raw string) string {
+	if b.opts.Sensitive {
+		return raw
 	}
+	sum := sha256.Sum256([]byte("omniview-ceph-shelf\x00" + raw))
+	return "shelf-" + hex.EncodeToString(sum[:8])
 }
 
-// readHosts indexes each host's topology and merges its drives, shelves and slots with the other hosts'.
-func (b *builder) readHosts() {
-	for _, name := range slices.Sorted(maps.Keys(b.topo)) {
-		t := b.topo[name].Drives
-		if t == nil {
-			continue
-		}
-		h := &hostIndex{name: name, disks: map[string]*v1.DiskDetails{}, parent: map[string]string{},
-			drives: map[string]*v1.PhysicalDrive{}, partial: t.Partial(), shelves: map[string]bool{}}
-		b.hosts[name] = h
-		for _, d := range t.Disks {
-			h.disks[d.GetName()] = d
-			for _, p := range d.GetPartitions() {
-				h.parent[p.GetName()] = d.GetName()
-			}
-		}
-		for _, d := range t.Drives {
-			h.drives[d.GetDrive().GetKey()] = d
-			key := qualify(name, d.GetDrive())
-			acc := b.drives[key]
-			if acc == nil {
-				acc = &driveAcc{ref: d.GetDrive(), key: key, hosts: map[string]bool{}}
-				b.drives[key] = acc
-			}
-			acc.hosts[name] = true
-			for _, p := range d.GetPaths() {
-				acc.paths = append(acc.paths, DrivePath{Host: name, Device: p.GetBlockDevice()})
-			}
-			acc.conflicts = append(acc.conflicts, d.GetIdentityConflicts()...)
-		}
-		b.readEnclosures(h, t.Batch)
-	}
-}
-
-// readEnclosures merges the enclosures and slots of one host. An enclosure without a logical identifier, or one whose
-// id the broker had to make unique on this host, is the host's own: another host's enclosure of the same id is
-// another one.
-func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
-	local := map[string]string{} // record id to shelf id
-	for _, r := range batch.GetRecords() {
-		e := r.GetEnclosure()
-		if e == nil {
-			continue
-		}
-		id := r.GetId()
-		shelf := id
-		if e.LogicalIdentifier == nil || strings.Contains(id, "@") {
-			shelf = h.name + ":" + id
-		}
-		local[id] = shelf
-		h.shelves[shelf] = true
-		acc := b.shelves[shelf]
-		if acc == nil {
-			acc = &shelfAcc{hosts: map[string]bool{}, osds: map[int32]bool{}, shelf: Shelf{
-				ID: shelf, Vendor: e.GetVendor(), Product: e.GetProduct(), Scale: scaleWord(e.GetSlotNumberSource()),
-			}}
-			if e.LogicalIdentifier != nil {
-				acc.shelf.LogicalID = strconv.FormatUint(e.GetLogicalIdentifier(), 16)
-			}
-			b.shelves[shelf] = acc
-		}
-		acc.hosts[h.name] = true
-		if s := scaleWord(e.GetSlotNumberSource()); s != acc.shelf.Scale {
-			acc.shelf.Notes = appendOnce(acc.shelf.Notes, "The hosts number the slots of this shelf differently ("+acc.shelf.Scale+" and "+s+"); slots of each numbering are listed.")
-		}
-		for _, c := range e.GetConflicts() {
-			acc.shelf.Notes = appendOnce(acc.shelf.Notes, h.name+": "+c)
-		}
-	}
-	for _, r := range batch.GetRecords() {
-		s := r.GetDriveSlot()
-		if s == nil {
-			continue
-		}
-		shelf, ok := local[s.GetEnclosureId()]
-		if !ok {
-			continue
-		}
-		id := r.GetId()
-		if shelf != s.GetEnclosureId() {
-			id = h.name + ":" + id
-		}
-		acc := b.slots[id]
-		if acc == nil {
-			key := id[strings.LastIndexByte(id, '/')+1:]
-			acc = &slotAcc{id: id, key: key, shelf: shelf, number: s.SlotNumber, label: s.GetLabel()}
-			b.slots[id] = acc
-			b.shelves[shelf].slots = append(b.shelves[shelf].slots, id)
-		}
-		o := observation{host: h.name, occupancy: s.GetOccupancy(), reason: s.GetOccupancyReason(),
-			evidence: client.DriveSlotEvidence(s), conflicts: s.GetConflicts()}
-		if k := s.GetDriveKey(); k != "" {
-			if d := h.drives[k]; d != nil {
-				o.drive = qualify(h.name, d.GetDrive())
-				b.byDrive[o.drive] = appendOnce(b.byDrive[o.drive], id)
-			}
-		}
-		acc.seen = append(acc.seen, o)
-	}
-}
-
-func scaleWord(s v1.SlotNumberSource) string {
-	switch s {
-	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES:
-		return "ses"
-	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL:
-		return "kernel"
-	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE:
-		return "firmware"
-	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL_AND_FIRMWARE:
-		return "kernel_and_firmware"
-	default:
-		return "unknown"
-	}
-}
-
-func appendOnce[T comparable](list []T, v T) []T {
-	if slices.Contains(list, v) {
-		return list
-	}
-	return append(list, v)
-}
-
-// slotOf merges what the hosts say about a slot. It is computed once.
-func (b *builder) slotOf(id string) *Slot {
-	acc := b.slots[id]
-	if acc.slot != nil {
-		return acc.slot
-	}
-	s := &Slot{ID: id, Key: acc.key, Number: acc.number, Label: acc.label, OSDs: []SlotOSD{}, Hosts: []string{}}
-	acc.slot = s
-	drives := map[string][]string{} // drive key to the hosts that name it
-	var empty, noDevice, hidden, unknown []string
-	var reasons []string
-	for _, o := range acc.seen {
-		s.Hosts = appendOnce(s.Hosts, o.host)
-		switch {
-		case o.drive != "":
-			drives[o.drive] = append(drives[o.drive], o.host)
-			if s.Evidence == "" || o.evidence == client.SlotEvidenceEnclosure {
-				s.Evidence = string(o.evidence)
-			}
-		case o.occupancy == v1.SlotOccupancy_SLOT_OCCUPANCY_EMPTY:
-			empty = append(empty, o.host)
-		case o.occupancy == v1.SlotOccupancy_SLOT_OCCUPANCY_NO_OS_DEVICE:
-			noDevice = append(noDevice, o.host)
-		case o.occupancy == v1.SlotOccupancy_SLOT_OCCUPANCY_HIDDEN_BY_CONTROLLER:
-			hidden = append(hidden, o.host)
-		default:
-			unknown = append(unknown, o.host)
-			why := o.reason
-			if why == "" && len(o.conflicts) != 0 {
-				why = "the evidence conflicts: " + strings.Join(o.conflicts, "; ")
-			}
-			if why == "" {
-				why = "nothing shows whether it holds a drive"
-			}
-			reasons = appendOnce(reasons, o.host+": "+why)
-		}
-	}
-	keys := slices.Sorted(maps.Keys(drives))
-	switch {
-	case len(keys) > 1:
-		s.State = SlotUnknown
-		parts := make([]string, len(keys))
-		for i, k := range keys {
-			parts[i] = strings.Join(drives[k], " and ") + " name " + b.driveName(k)
-		}
-		s.Reason = "The hosts name different drives in this slot: " + strings.Join(parts, "; ") + "."
-		s.Evidence = ""
-	case len(keys) == 1 && len(empty) > 0:
-		s.State = SlotUnknown
-		s.Reason = strings.Join(drives[keys[0]], " and ") + " name a drive in this slot; " + strings.Join(empty, " and ") + " report it empty."
-		s.Evidence = ""
-	case len(keys) == 1:
-		s.State = SlotOccupied
-		s.Drive = b.driveOf(keys[0])
-	case len(hidden) > 0:
-		s.State = SlotHidden
-		s.Reason = "A RAID controller shows only logical volumes, so the drive in this slot is not visible."
-	case len(noDevice) > 0:
-		s.State = SlotNoOSDevice
-		s.Reason = "The enclosure reports a drive in this slot that " + strings.Join(noDevice, " and ") + " does not present: a failed drive the kernel removed, or one that only another host reaches."
-	case len(empty) > 0 && len(unknown) == 0:
-		s.State = SlotEmpty
-	default:
-		s.State = SlotUnknown
-		s.Reason = strings.Join(reasons, "; ")
-		if s.Reason == "" {
-			s.Reason = "No host says whether this slot holds a drive."
-		}
-	}
-	return s
-}
-
+// driveName names a drive in a text: its model and, with Sensitive, its WWN or serial number, else the devices its
+// hosts present it as.
 func (b *builder) driveName(key string) string {
-	if d := b.drives[key]; d != nil && d.ref.GetModel() != "" {
-		return d.ref.GetModel() + " " + shortKey(d.ref)
+	d := b.drives[key]
+	if d == nil {
+		return "a drive"
 	}
-	return key
+	name := d.ref.GetModel()
+	if name == "" {
+		name = "drive"
+	}
+	if b.opts.Sensitive {
+		return name + " " + shortKey(d.ref)
+	}
+	paths := make([]string, 0, len(d.paths))
+	for _, p := range d.paths {
+		paths = appendOnce(paths, p.Host+" "+p.Device)
+	}
+	slices.Sort(paths)
+	return name + " (" + strings.Join(paths, ", ") + ")"
 }
 
 // shortKey is a drive's WWN or serial number, or its key.
@@ -548,13 +492,13 @@ func shortKey(ref *v1.DriveRef) string {
 	}
 }
 
-func (b *builder) driveOf(key string) *Drive {
+func (b *builder) driveOut(key string) Drive {
 	acc := b.drives[key]
-	if acc == nil {
-		return &Drive{Key: key, Paths: []DrivePath{}}
+	d := Drive{Ref: acc.out, Vendor: acc.ref.GetVendor(), Model: acc.ref.GetModel(), Transport: transportWord(acc.ref.GetTransport()),
+		Paths: append([]DrivePath{}, acc.paths...)}
+	if b.opts.Sensitive {
+		d.WWN, d.Serial = acc.ref.GetWwn(), acc.ref.GetSerial()
 	}
-	d := &Drive{Key: acc.ref.GetKey(), WWN: acc.ref.GetWwn(), Serial: acc.ref.GetSerial(), Model: acc.ref.GetModel(),
-		Transport: transportWord(acc.ref.GetTransport()), Paths: slices.Clone(acc.paths)}
 	slices.SortFunc(d.Paths, func(x, y DrivePath) int { return cmp.Or(cmp.Compare(x.Host, y.Host), cmp.Compare(x.Device, y.Device)) })
 	return d
 }
@@ -566,309 +510,37 @@ func transportWord(t v1.DriveTransport) string {
 	return strings.ToLower(strings.TrimPrefix(t.String(), "DRIVE_TRANSPORT_"))
 }
 
-// placeOSDs joins each OSD's devices to drives and slots.
-func (b *builder) placeOSDs() {
-	for i := range b.meta {
-		m := &b.meta[i]
-		o := &OSD{ID: m.ID, Host: PhysicalHost(m.Hostname), Devices: []Device{}, Shelves: []string{}}
-		if x := b.osds[m.ID]; x != nil {
-			o.CrushHost = x.Host
-		}
-		b.placed[m.ID] = o
-		b.place(o, m)
+func appendOnce[T comparable](list []T, v T) []T {
+	if slices.Contains(list, v) {
+		return list
 	}
-	for id, x := range b.osds {
-		if _, ok := b.placed[id]; ok || !x.Exists {
-			continue
-		}
-		reason := "Ceph has no metadata for this OSD, so its devices are not known."
-		if !b.in.MetadataRead {
-			reason = "The OSD metadata (osd metadata) was not read, so the devices are not known."
-		}
-		b.placed[id] = &OSD{ID: id, CrushHost: x.Host, Reason: reason, Devices: []Device{}, Shelves: []string{}}
-	}
+	return append(list, v)
 }
 
-func (b *builder) place(o *OSD, m *cephcmd.OSDMeta) {
-	if o.Host == "" {
-		o.Reason = "Ceph reports no host name for this OSD."
-		return
-	}
-	t, read := b.topo[o.Host]
-	h := b.hosts[o.Host]
-	if !read || h == nil {
-		o.Reason = "The drives of " + o.Host + " were not read."
-		if read && t.Reason != "" {
-			o.Reason = t.Reason
+// osdList names OSDs in a text, at most maxNamed of them.
+func osdList(ids []int32) string {
+	parts := make([]string, 0, min(len(ids), maxNamed)+1)
+	for i, id := range ids {
+		if i == maxNamed {
+			parts = append(parts, "and "+strconv.Itoa(len(ids)-maxNamed)+" more")
+			break
 		}
-		return
+		parts = append(parts, "osd."+strconv.Itoa(int(id)))
 	}
-	roles := []struct {
-		role  string
-		names []string
-		path  string
-		used  bool
-	}{
-		{RoleData, m.BdevDevices, m.BdevPath, true},
-		{RoleDB, m.DBDevices, m.DBPath, m.DedicatedDB != nil && *m.DedicatedDB},
-		{RoleWAL, m.WALDevices, m.WALPath, m.DedicatedWAL != nil && *m.DedicatedWAL},
-	}
-	if len(m.BdevDevices) == 0 && len(m.Devices) > 0 && (m.DedicatedDB == nil || !*m.DedicatedDB) && (m.DedicatedWAL == nil || !*m.DedicatedWAL) {
-		// Older releases name only "devices": with no other device, they are the data devices.
-		roles[0].names = m.Devices
-	}
-	known := true
-	for _, r := range roles {
-		if !r.used {
-			continue
-		}
-		if len(r.names) == 0 {
-			known = false
-			o.Devices = append(o.Devices, Device{Role: r.role, Reason: "Ceph names no device for the " + roleWord(r.role) + " of this OSD."})
-			continue
-		}
-		stack, stackReason := b.stack(h, r.path)
-		for _, name := range r.names {
-			d := b.join(h, m, r.role, name, stack, stackReason)
-			known = known && d.Drive != nil && (d.Slot != "" || d.Reason == noSlot)
-			if d.Reason == noSlot {
-				d.Reason = b.noSlotReason(h)
-			}
-			if d.Drive != nil {
-				// The paths of a multipath drive are one device of the OSD.
-				if i := slices.IndexFunc(o.Devices, func(x Device) bool {
-					return x.Role == d.Role && x.Drive != nil && x.Drive.Key == d.Drive.Key
-				}); i >= 0 {
-					o.Devices[i].Name += ", " + d.Name
-					continue
-				}
-			}
-			o.Devices = append(o.Devices, d)
-			if d.Shelf != "" {
-				o.Shelves = appendOnce(o.Shelves, d.Shelf)
-				b.shelves[d.Shelf].osds[o.ID] = true
-			}
-		}
-	}
-	o.Known = known
-	slices.Sort(o.Shelves)
+	return strings.Join(parts, ", ")
 }
 
-func roleWord(role string) string {
-	switch role {
-	case RoleDB:
-		return "DB"
-	case RoleWAL:
-		return "WAL"
-	default:
-		return "data"
+// and joins words as a person writes them: "a", "a and b", "a, b and c".
+func and(words []string) string {
+	if len(words) < 2 {
+		return strings.Join(words, "")
 	}
-}
-
-// noSlot marks a drive that no slot names, until the reason is worded for its host.
-const noSlot = "\x00no slot"
-
-func (b *builder) noSlotReason(h *hostIndex) string {
-	if len(h.shelves) == 0 {
-		return "No slot names this drive: " + h.name + " reports no enclosure, so it is inside the server or its shelf is not visible (the ses kernel module, or an HBA that reports bays, makes it visible)."
-	}
-	return "No slot names this drive: it is inside the server, or the enclosure does not say which slot holds it."
-}
-
-// stack follows the device a role is on (Ceph's partition path) down to the drives below it.
-func (b *builder) stack(h *hostIndex, path string) (map[string]bool, string) {
-	if path == "" {
-		return nil, ""
-	}
-	name := strings.TrimPrefix(path, "/dev/")
-	if strings.Contains(name, "/") {
-		// /dev/mapper/... or /dev/<vg>/<lv>: a name of udev, not the kernel's; it is not followed.
-		return nil, ""
-	}
-	keys, reason := b.below(h, name, 0)
-	return keys, reason
-}
-
-// below are the drives that name on h lies on, through partitions and device-mapper layers.
-func (b *builder) below(h *hostIndex, name string, depth int) (map[string]bool, string) {
-	if depth > maxStack {
-		return nil, "the device stack below " + name + " is deeper than " + strconv.Itoa(maxStack) + " layers"
-	}
-	d := h.disks[name]
-	if d == nil {
-		if parent, ok := h.parent[name]; ok {
-			return b.below(h, parent, depth+1)
-		}
-		return nil, h.name + " has no block device " + name + " now"
-	}
-	if ref := d.GetDrive(); ref.GetKey() != "" && h.drives[ref.GetKey()] != nil {
-		return map[string]bool{qualify(h.name, ref): true}, ""
-	}
-	if c := d.GetRaidController(); c != "" {
-		return nil, name + " is a logical volume of a RAID controller (" + c + "), which hides its drives"
-	}
-	if len(d.GetSlaves()) == 0 {
-		if d.GetVirtualDevice() {
-			return nil, name + " is a virtual disk"
-		}
-		return nil, h.name + " names no physical drive for " + name
-	}
-	keys := map[string]bool{}
-	for _, slave := range d.GetSlaves() {
-		sub, reason := b.below(h, slave, depth+1)
-		if reason != "" {
-			return nil, reason
-		}
-		maps.Copy(keys, sub)
-	}
-	return keys, ""
-}
-
-// join finds the drive of one device that Ceph names, and its slot.
-func (b *builder) join(h *hostIndex, m *cephcmd.OSDMeta, role, name string, stack map[string]bool, stackReason string) Device {
-	d := Device{Role: role, Name: name}
-	keys, reason := b.below(h, name, 0)
-	if reason != "" {
-		d.Reason = "Ceph names " + name + " for the " + roleWord(role) + ", but " + reason + "."
-		return d
-	}
-	if len(keys) != 1 {
-		d.Reason = "Ceph names " + name + " for the " + roleWord(role) + ", which lies on " + strconv.Itoa(len(keys)) + " drives; it is not one drive."
-		return d
-	}
-	key := slices.Collect(maps.Keys(keys))[0]
-	drive := b.drives[key]
-	if len(drive.conflicts) != 0 {
-		d.Reason = "The paths of the drive under " + name + " report different identities: " + strings.Join(drive.conflicts, "; ") + "."
-		return d
-	}
-	if stack != nil && !stack[key] {
-		d.Reason = "Ceph names " + name + " for the " + roleWord(role) + ", but the device it is on lies on another drive on " + h.name + " now."
-		return d
-	}
-	confirmed, conflict := confirm(h, drive, m, name)
-	switch {
-	case conflict != "":
-		d.Reason = conflict
-		return d
-	case !confirmed:
-		d.Reason = "Nothing confirms that " + name + " on " + h.name + " is still the device Ceph named when the OSD started: Ceph gives no device id or by-path name that the drive has."
-		if stackReason != "" {
-			d.Reason += " The device it is on cannot be followed: " + stackReason + "."
-		}
-		return d
-	}
-	d.Drive = b.driveOf(key)
-	b.osdDrives[m.ID] = appendOnce(b.osdDrives[m.ID], key)
-	slots := b.byDrive[key]
-	switch len(slots) {
-	case 0:
-		d.Reason = noSlot
-	case 1:
-		d.Slot = slots[0]
-		d.Shelf = b.slots[slots[0]].shelf
-	default:
-		// The same drive in slots of two numberings of one shelf is one place; in two shelves it is a conflict.
-		shelves := map[string]bool{}
-		for _, id := range slots {
-			shelves[b.slots[id].shelf] = true
-		}
-		if len(shelves) == 1 {
-			d.Slot, d.Shelf = slots[0], b.slots[slots[0]].shelf
-		} else {
-			d.Reason = "Different shelves name this drive: " + strings.Join(slices.Sorted(maps.Keys(shelves)), " and ") + "."
-		}
-	}
-	return d
-}
-
-// confirm checks Ceph's device id and by-path name of name against the drive that h presents under it. A value that
-// disagrees is a conflict; one that agrees confirms.
-func confirm(h *hostIndex, drive *driveAcc, m *cephcmd.OSDMeta, name string) (bool, string) {
-	confirmed := false
-	if id := m.DeviceIDs[name]; id != "" && drive.ref.GetSerial() != "" {
-		serial := strings.ReplaceAll(strings.TrimSpace(drive.ref.GetSerial()), " ", "_")
-		if id != serial && !strings.HasSuffix(id, "_"+serial) {
-			return false, "Ceph's device id of " + name + " (" + id + ") names another drive than " + name + " on " + h.name + " now (serial " + drive.ref.GetSerial() + "): the device names changed since the OSD started."
-		}
-		confirmed = true
-	}
-	if p := m.DevicePaths[name]; p != "" {
-		want := strings.TrimPrefix(p, "/dev/disk/by-path/")
-		var have []string
-		for _, path := range h.drives[drive.ref.GetKey()].GetPaths() {
-			if bp := path.GetByPath(); bp != "" {
-				have = append(have, strings.TrimPrefix(bp, "/dev/disk/by-path/"))
-			}
-		}
-		switch {
-		case slices.Contains(have, want):
-			confirmed = true
-		case len(have) > 0:
-			return false, "Ceph's by-path name of " + name + " (" + want + ") is not a path of the drive that " + h.name + " presents as " + name + " now: the device names changed since the OSD started."
-		}
-	}
-	return confirmed, ""
-}
-
-// useSlots says which OSDs use the drive of each occupied slot.
-func (b *builder) useSlots() {
-	users := map[string][]SlotOSD{}
-	for _, id := range slices.Sorted(maps.Keys(b.placed)) {
-		o := b.placed[id]
-		for _, d := range o.Devices {
-			if d.Slot == "" {
-				continue
-			}
-			u := SlotOSD{ID: o.ID, Role: d.Role}
-			if x := b.osds[o.ID]; x != nil {
-				u.Up, u.In, u.Class, u.Utilization = x.Up, x.In, x.Class, x.Utilization
-			}
-			if !slices.ContainsFunc(users[d.Slot], func(s SlotOSD) bool { return s.ID == u.ID && s.Role == u.Role }) {
-				users[d.Slot] = append(users[d.Slot], u)
-			}
-		}
-	}
-	unplaced := b.unplacedByHost()
-	for id := range b.slots {
-		s := b.slotOf(id)
-		if s.State != SlotOccupied {
-			continue
-		}
-		s.OSDs = append(s.OSDs, users[id]...)
-		if len(s.OSDs) > 0 {
-			s.Use = UseOSD
-			continue
-		}
-		var open []string
-		for _, p := range s.Drive.Paths {
-			for _, osd := range unplaced[p.Host] {
-				open = appendOnce(open, "osd."+strconv.Itoa(int(osd)))
-			}
-		}
-		if len(open) == 0 {
-			s.Use = UseNone
-			continue
-		}
-		s.Use = UseUnknown
-		s.UseReason = "No OSD is known to use this drive, but the devices of " + strings.Join(open, ", ") + " on the hosts that present it are not all known."
-	}
-}
-
-// unplacedByHost are the OSDs whose devices are not all known, by host.
-func (b *builder) unplacedByHost() map[string][]int32 {
-	out := map[string][]int32{}
-	for _, id := range slices.Sorted(maps.Keys(b.placed)) {
-		if o := b.placed[id]; !o.Known {
-			out[o.Host] = append(out[o.Host], id)
-		}
-	}
-	return out
+	return strings.Join(words[:len(words)-1], ", ") + " and " + words[len(words)-1]
 }
 
 func (b *builder) report() *Report {
-	r := &Report{Hosts: []Host{}, Shelves: []Shelf{}, OSDs: []OSD{}, Crush: []Bucket{}, Actions: []analysis.Action{}}
-	unplaced := b.unplacedByHost()
+	r := &Report{View: "all", Sensitive: b.opts.Sensitive, Hosts: []Host{}, Shelves: []Shelf{}, Drives: []Drive{}, OSDs: []OSD{},
+		Look: []Look{}, Crush: []Bucket{}, Actions: []analysis.Action{}}
 	byHost := map[string][]int32{}
 	for _, id := range slices.Sorted(maps.Keys(b.placed)) {
 		o := b.placed[id]
@@ -883,81 +555,154 @@ func (b *builder) report() *Report {
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(byHost)) {
-		h := Host{Name: name, OSDs: byHost[name], Shelves: []string{}, State: HostNotRead}
-		if t, ok := b.topo[name]; ok {
-			h.Node, h.Reason, h.Fix, h.NeedsRetry, h.RetryAt = t.Node, t.Reason, t.Fix, t.NeedsRetry, t.RetryAt
-			if t.Drives != nil {
-				h.State, h.Partial, h.Drives = HostRead, t.Drives.Partial(), len(t.Drives.Drives)
-				at := t.ReadAt
-				h.ReadAt = &at
-			} else if t.State != "" {
-				h.State = t.State
-			}
-		} else {
-			h.Reason = "The drives of " + name + " were not read."
-		}
-		if x := b.hosts[name]; x != nil {
-			h.Shelves = append(h.Shelves, slices.Sorted(maps.Keys(x.shelves))...)
-		}
-		h.Behind, h.BehindUnplaced = b.behind(name, h.Shelves, unplaced)
-		r.Hosts = append(r.Hosts, h)
+		r.Hosts = append(r.Hosts, b.hostOut(name, byHost[name]))
 	}
+	for _, key := range slices.SortedFunc(maps.Keys(b.drives), func(x, y string) int { return cmp.Compare(b.drives[x].out, b.drives[y].out) }) {
+		r.Drives = append(r.Drives, b.driveOut(key))
+	}
+	slices.SortFunc(r.Drives, func(x, y Drive) int { return cmp.Compare(refNumber(x.Ref), refNumber(y.Ref)) })
 	for _, id := range slices.Sorted(maps.Keys(b.shelves)) {
-		acc := b.shelves[id]
-		s := acc.shelf
-		s.Hosts = slices.Sorted(maps.Keys(acc.hosts))
-		s.Name = shelfName(&s)
-		s.OSDs = slices.Sorted(maps.Keys(acc.osds))
-		s.Unplaced = []int32{}
-		for _, host := range s.Hosts {
-			for _, osd := range unplaced[host] {
-				if !acc.osds[osd] {
-					s.Unplaced = append(s.Unplaced, osd)
-				}
-			}
-		}
-		slices.Sort(s.Unplaced)
-		s.Slots = make([]Slot, 0, len(acc.slots))
-		for _, slot := range acc.slots {
-			s.Slots = append(s.Slots, *b.slotOf(slot))
-		}
-		slices.SortFunc(s.Slots, compareSlots)
-		if s.Notes == nil {
-			s.Notes = []string{}
-		}
-		for _, host := range s.Hosts {
-			if b.hosts[host].partial {
-				s.Notes = appendOnce(s.Notes, host+" could not see every device: a slot it does not list is not known to be empty.")
-			}
-		}
-		r.Shelves = append(r.Shelves, s)
+		r.Shelves = append(r.Shelves, b.shelfOut(id))
 	}
-	r.Crush, r.Actions = b.compareCrush(r.Shelves)
+	r.Anywhere = anywhere(r)
+	r.Crush, r.Actions, r.actionOSDs = b.compareCrush(r.Shelves)
+	r.Look = b.look(r.Shelves)
 	return r
 }
 
-// behind are the OSDs with a device on a drive that host presents, and the OSDs that may be: those whose devices are
-// not all known, of host and of the hosts that share one of its shelves.
-func (b *builder) behind(host string, shelves []string, unplaced map[string][]int32) ([]int32, []int32) {
-	lost := []int32{}
-	for _, id := range slices.Sorted(maps.Keys(b.osdDrives)) {
-		for _, key := range b.osdDrives[id] {
-			if b.drives[key].hosts[host] {
-				lost = append(lost, id)
-				break
-			}
+// anywhere takes the OSDs that every shelf and every host that was read lists as maybe lost out of those lists. A
+// host not read, or OSDs without device ids, would otherwise repeat them in every list.
+func anywhere(r *Report) []int32 {
+	var lists []*[]int32
+	for i := range r.Shelves {
+		lists = append(lists, &r.Shelves[i].Unplaced)
+	}
+	for i := range r.Hosts {
+		if r.Hosts[i].State == HostRead {
+			lists = append(lists, &r.Hosts[i].BehindUnplaced)
 		}
 	}
-	hosts := map[string]bool{host: true}
-	for _, s := range shelves {
-		maps.Copy(hosts, b.shelves[s].hosts)
+	out := []int32{}
+	if len(lists) == 0 {
+		return out
 	}
-	maybe := []int32{}
-	for h := range hosts {
-		maybe = append(maybe, unplaced[h]...)
+	count := map[int32]int{}
+	for _, l := range lists {
+		for _, id := range *l {
+			count[id]++
+		}
 	}
-	slices.Sort(maybe)
-	return lost, slices.Compact(maybe)
+	for _, id := range slices.Sorted(maps.Keys(count)) {
+		if count[id] == len(lists) {
+			out = append(out, id)
+		}
+	}
+	for _, l := range lists {
+		*l = slices.DeleteFunc(*l, func(id int32) bool { return count[id] == len(lists) })
+	}
+	return out
+}
+
+func refNumber(ref string) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(ref, "d"))
+	return n
+}
+
+func (b *builder) hostOut(name string, osds []int32) Host {
+	h := Host{Name: name, OSDs: osds, Shelves: []string{}, State: HostNotRead, Behind: []int32{}, BehindUnplaced: []int32{}}
+	t, ok := b.topo[name]
+	if !ok {
+		h.Reason = "The drives of " + name + " were not read."
+		return h
+	}
+	h.Node, h.Reason, h.Fix, h.NeedsRetry, h.RetryAt = t.Node, t.Reason, t.Fix, t.NeedsRetry, t.RetryAt
+	if t.State != "" {
+		h.State = t.State
+	}
+	x := b.hosts[name]
+	if x == nil {
+		return h
+	}
+	h.State, h.Partial, h.Drives = HostRead, x.partial, len(x.drives)
+	at := t.ReadAt
+	h.ReadAt = &at
+	h.Shelves = append(h.Shelves, slices.Sorted(maps.Keys(x.shelves))...)
+	h.Behind, h.BehindUnplaced = b.behind(x)
+	return h
+}
+
+func (b *builder) shelfOut(id string) Shelf {
+	acc := b.shelves[id]
+	s := acc.shelf
+	s.Hosts = slices.Sorted(maps.Keys(acc.hosts))
+	s.Name = b.shelfName(acc)
+	s.OSDs = slices.Sorted(maps.Keys(acc.osds))
+	s.Slots = make([]Slot, 0, len(acc.slots))
+	s.States = map[string]int{}
+	for _, slot := range acc.slots {
+		x := *b.slots[slot].slot
+		s.Slots = append(s.Slots, x)
+		s.States[x.State]++
+	}
+	s.SlotCount = len(s.Slots)
+	slices.SortFunc(s.Slots, compareSlots)
+	s.Notes = slices.Clone(acc.shelf.Notes)
+	if s.Notes == nil {
+		s.Notes = []string{}
+	}
+	for _, host := range s.Hosts {
+		if b.hosts[host].partial {
+			s.Notes = appendOnce(s.Notes, host+" could not see every device: a slot it does not list is not known to be empty.")
+		}
+	}
+	s.Unplaced = []int32{}
+	notRead := map[string][]int32{}
+	var noHost []int32
+	for _, osd := range slices.Sorted(maps.Keys(b.placed)) {
+		if acc.osds[osd] || !b.mayBeIn(osd, id) {
+			continue
+		}
+		s.Unplaced = append(s.Unplaced, osd)
+		switch host := b.placed[osd].Host; {
+		case host == "":
+			noHost = append(noHost, osd)
+		case b.hosts[host] == nil:
+			notRead[host] = append(notRead[host], osd)
+		}
+	}
+	if len(notRead) > 0 {
+		hosts := slices.Sorted(maps.Keys(notRead))
+		if len(hosts) > maxNamed {
+			hosts = append(hosts[:maxNamed], strconv.Itoa(len(hosts)-maxNamed)+" more")
+		}
+		s.Notes = append(s.Notes, "The drives of "+and(hosts)+" were not read, so nothing proves that "+
+			pick(len(notRead) == 1, "its", "their")+" OSDs are not in this shelf: losing it may lose them, and a drive they may use is not shown as free.")
+	}
+	if len(noHost) > 0 {
+		s.Notes = append(s.Notes, "Ceph names no host or no devices for "+osdList(noHost)+": they may be in this shelf.")
+	}
+	return s
+}
+
+// shelfName is the product and the end of the logical identifier (with Sensitive) or of the shelf's id, or the host
+// for a host's own enclosure.
+func (b *builder) shelfName(acc *shelfAcc) string {
+	s := &acc.shelf
+	product := strings.TrimSpace(strings.Join([]string{s.Vendor, s.Product}, " "))
+	if product == "" {
+		product = "Enclosure"
+	}
+	if acc.logical == "" && len(acc.hosts) == 1 {
+		return product + " in " + slices.Collect(maps.Keys(acc.hosts))[0]
+	}
+	id := s.ID
+	if b.opts.Sensitive && acc.logical != "" {
+		id = acc.logical
+	}
+	if len(id) > 6 {
+		id = id[len(id)-6:]
+	}
+	return product + " …" + id
 }
 
 func compareSlots(x, y Slot) int {
@@ -970,24 +715,4 @@ func compareSlots(x, y Slot) int {
 		return 1
 	}
 	return cmp.Compare(x.ID, y.ID)
-}
-
-// shelfName is the product and the end of the logical identifier, or the host for a host's own enclosure.
-func shelfName(s *Shelf) string {
-	product := strings.TrimSpace(strings.Join([]string{s.Vendor, s.Product}, " "))
-	if product == "" {
-		product = "Enclosure"
-	}
-	switch {
-	case s.LogicalID != "" && !strings.Contains(s.ID, ":"):
-		id := s.LogicalID
-		if len(id) > 6 {
-			id = id[len(id)-6:]
-		}
-		return product + " …" + id
-	case len(s.Hosts) == 1:
-		return product + " in " + s.Hosts[0]
-	default:
-		return product
-	}
 }

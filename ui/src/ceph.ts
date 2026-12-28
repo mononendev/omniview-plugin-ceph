@@ -440,11 +440,12 @@ export type BrokerState = 'on' | 'off' | 'not_bundled' | 'no_ssh';
 export type SlotState = 'occupied' | 'empty' | 'no_os_device' | 'hidden' | 'unknown';
 export type DeviceRole = 'data' | 'db' | 'wal';
 
-/** One physical drive. Serial numbers and WWNs identify hardware. */
+/** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */
 export type ShelfDrive = {
-  readonly key: string;
+  readonly ref: string;
   readonly wwn?: string;
   readonly serial?: string;
+  readonly vendor?: string;
   readonly model?: string;
   readonly transport?: string;
   readonly paths: ReadonlyArray<{ readonly host: string; readonly device: string }>;
@@ -459,8 +460,11 @@ export type ShelfSlot = {
   /** Why the slot is not known, or what its state means. */
   readonly reason?: string;
   readonly evidence?: 'enclosure' | 'two-readers-agree' | 'one-reader';
-  readonly drive?: ShelfDrive;
-  /** `osd`: `osds` use the drive; `none`: no OSD does; `unknown`: `use_reason`. */
+  /** The `ref` of the drive in an occupied slot, in the answer's `drives`. */
+  readonly drive?: string;
+  /** The slots of the same bay in the shelf's other numberings. */
+  readonly same?: readonly string[];
+  /** `osd`: `osds` use the drive; `none`: no OSD does, and every OSD not placed is proven elsewhere; `unknown`: `use_reason`. */
   readonly use?: 'osd' | 'none' | 'unknown';
   readonly use_reason?: string;
   readonly osds: readonly SlotOSD[];
@@ -474,10 +478,14 @@ export type Shelf = {
   readonly logical_id?: string;
   readonly hosts: readonly string[];
   readonly scale: string;
-  readonly slots: readonly ShelfSlot[];
+  readonly slot_count: number;
+  /** The slots by state; a bay of two numberings counts in each. */
+  readonly states: Readonly<Partial<Record<SlotState, number>>>;
+  /** Absent in the overview: ask for the shelf (`{ shelf: id }`) for its slots. */
+  readonly slots?: readonly ShelfSlot[];
   /** OSDs with a device in the shelf. */
   readonly osds: readonly number[];
-  /** OSDs of the hosts that reach the shelf whose devices are not all known: they may be in it. */
+  /** With the answer's `anywhere`, the other OSDs that may have a device in the shelf: losing it may lose them. */
   readonly unplaced: readonly number[];
   readonly notes: readonly string[];
 };
@@ -497,18 +505,49 @@ export type ShelfHost = {
   readonly drives: number;
   /** OSDs, of any host, with a device on a drive this host presents. */
   readonly behind: readonly number[];
+  /** With the answer's `anywhere`, the OSDs not placed that may have a device on a drive this host presents. */
   readonly behind_unplaced: readonly number[];
 };
-export type OSDDevice = { readonly role: DeviceRole; readonly name: string; readonly drive?: ShelfDrive; readonly shelf?: string; readonly slot?: string; readonly reason?: string };
-export type OSDPlace = { readonly id: number; readonly host?: string; readonly crush_host?: string; readonly known: boolean; readonly reason?: string; readonly devices: readonly OSDDevice[]; readonly shelves: readonly string[] };
+/** One device of an OSD; `drive` is a `ref` in the answer's `drives`. */
+export type OSDDevice = { readonly role: DeviceRole; readonly name: string; readonly drive?: string; readonly shelf?: string; readonly slot?: string; readonly reason?: string };
+/** Where an OSD is. `reason` is set whenever `known` is false. `devices` is absent in the overview. */
+export type OSDPlace = { readonly id: number; readonly host?: string; readonly crush_host?: string; readonly known: boolean; readonly reason?: string; readonly devices?: readonly OSDDevice[]; readonly shelves: readonly string[] };
 export type ShelfBucket = { readonly name: string; readonly type: string; readonly osds: readonly number[]; readonly shelf?: string; readonly reason?: string };
+/** A place worth a look: a data drive of an OSD that is down or out, or a slot whose drive no host presents. `shelf` and `slot` only when the slot rule proves them, else `reason`. */
+export type ShelfLook = {
+  readonly why: 'down' | 'out' | 'not_presented';
+  /** Every OSD on the drive, with its role; none for a slot not presented. */
+  readonly osds: readonly SlotOSD[];
+  readonly host?: string;
+  readonly shelf?: string;
+  readonly shelf_name?: string;
+  readonly slot?: string;
+  readonly slot_number?: number;
+  readonly slot_label?: string;
+  readonly model?: string;
+  /** Only when the answer is `sensitive`. */
+  readonly serial?: string;
+  readonly reason?: string;
+};
+/** One view of the shelves: `overview` (`{}`: shelves without slots, only the OSDs not placed, at most 200, without devices), `shelf` (`{ shelf }`) or `osd` (`{ osd }`). */
 export type Shelves = Dated & {
   readonly broker: BrokerState;
   readonly reason?: string;
   readonly fix?: string;
+  readonly view: 'overview' | 'shelf' | 'osd';
+  /** Serial numbers, WWNs and enclosure ids are in the answer; false: held back (no `sensitive: true` in the cluster file). */
+  readonly sensitive: boolean;
   readonly hosts: readonly ShelfHost[];
   readonly shelves: readonly Shelf[];
+  readonly drives: readonly ShelfDrive[];
   readonly osds: readonly OSDPlace[];
+  /** OSDs not placed that may be in every shelf and behind every host that was read: they belong to every shelf's `unplaced` and every host's `behind_unplaced`, which leave them out. */
+  readonly anywhere: readonly number[];
+  /** OSDs the view leaves out of `osds`. */
+  readonly more_osds?: number;
+  /** Most urgent first, at most 200 in the overview. */
+  readonly look: readonly ShelfLook[];
+  readonly more_look?: number;
   readonly crush: readonly ShelfBucket[];
   readonly actions: readonly NextAction[];
   readonly placed: number;

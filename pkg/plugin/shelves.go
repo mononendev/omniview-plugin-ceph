@@ -5,12 +5,11 @@ import (
 	"errors"
 	"reflect"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
-	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	logging "github.com/omniviewdev/plugin-sdk/log"
+	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/omniviewdev/systems-broker/pkg/client"
@@ -84,31 +83,43 @@ type drivesRead struct {
 	topo shelves.Topology
 }
 
+// shelvesOutput is one view of the shelves (see shelves.Report): an overview without slots, one shelf, or one OSD.
 type shelvesOutput struct {
 	Data cluster.Freshness `json:"data"`
 	FSID string            `json:"fsid"`
 	Seq  uint64            `json:"seq"`
 	// Broker is "on", or why the shelves are not read: "off" (ssh.broker.enabled is not set), "not_bundled" or
 	// "no_ssh"; Reason and Fix say it in words.
-	Broker   string            `json:"broker"`
-	Reason   string            `json:"reason,omitempty"`
-	Fix      string            `json:"fix,omitempty"`
-	Hosts    []shelves.Host    `json:"hosts"`
-	Shelves  []shelves.Shelf   `json:"shelves"`
-	OSDs     []shelves.OSD     `json:"osds"`
-	Crush    []shelves.Bucket  `json:"crush"`
-	Actions  []analysis.Action `json:"actions"`
-	Placed   int               `json:"placed"`
-	Unplaced int               `json:"unplaced"`
+	Broker string `json:"broker"`
+	Reason string `json:"reason,omitempty"`
+	Fix    string `json:"fix,omitempty"`
+	// View is "overview", "shelf" or "osd".
+	View string `json:"view"`
+	// Sensitive: serial numbers, WWNs and enclosure identifiers are in the answer (sensitive: true in the cluster
+	// file); without it they were held back.
+	Sensitive bool              `json:"sensitive"`
+	Hosts     []shelves.Host    `json:"hosts"`
+	Shelves   []shelves.Shelf   `json:"shelves"`
+	Drives    []shelves.Drive   `json:"drives"`
+	OSDs      []shelves.OSD     `json:"osds"`
+	Anywhere  []int32           `json:"anywhere"`
+	MoreOSDs  int               `json:"more_osds,omitempty"`
+	Look      []shelves.Look    `json:"look"`
+	MoreLook  int               `json:"more_look,omitempty"`
+	Crush     []shelves.Bucket  `json:"crush"`
+	Actions   []analysis.Action `json:"actions"`
+	Placed    int               `json:"placed"`
+	Unplaced  int               `json:"unplaced"`
 }
 
 func shelvesDescriptors() []sdkaction.Descriptor {
 	return []sdkaction.Descriptor{
 		descriptor(actionShelves, "Shelves and slots", "server",
-			"Shows the shelf and slot of each OSD's drives. It says which drive and slot each OSD's data, DB and WAL are on, which slots are empty, and which OSDs a shelf or the disks behind a host carry. It also names OSDs that CRUSH puts in another shelf than the one their disk is in. It needs ssh.broker.enabled for the cluster; without it the answer says how to turn it on. The broker reads only the kernel's files and sends no command to a drive or an enclosure.",
+			"Shows the shelf and slot of each OSD's drives. Without osd or shelf it gives an overview: the hosts, the shelves without their slots, the OSDs whose devices are not all known, the OSDs that are down or out with the slot of their data drive, and the OSDs that CRUSH puts in another shelf than the one their disk is in. With shelf it gives that shelf's slots, drives and OSDs; with osd the slots of that OSD's data, DB and WAL. A slot is named only when every host agrees and the drive is in one bay; otherwise the answer says why it is not known. Serial numbers and WWNs are in the answer only with sensitive: true in the cluster file. It needs ssh.broker.enabled for the cluster; without it the answer says how to turn it on. The broker reads only the kernel's files and sends no command to a drive or an enclosure.",
 			&sdkaction.Schema{
 				Properties: map[string]sdkaction.SchemaProperty{
-					"osd":   {Type: sdkaction.SchemaInteger, Description: "Only this OSD, such as 3 for osd.3: its devices and slots, without the shelves.", Minimum: sdkaction.Number("0")},
+					"osd":   {Type: sdkaction.SchemaInteger, Description: "Only this OSD, such as 3 for osd.3: its devices and slots, without the other slots.", Minimum: sdkaction.Number("0")},
+					"shelf": {Type: sdkaction.SchemaString, Description: "Only this shelf, by the id the overview gives it: its slots, drives and OSDs.", MinLength: new(uint64(1))},
 					"since": {Type: sdkaction.SchemaInteger, Description: "Use no read of the drives older than this time, in milliseconds since 1970. Without it a read of the last five minutes is used.", Minimum: sdkaction.Number("0")},
 				},
 				AdditionalProperties: new(false),
@@ -150,7 +161,7 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 		s.drives.forget(host)
 		return answer(retryOutput{Host: host})
 	}
-	params, err := parameters(req.Input, "osd", "since")
+	params, err := parameters(req.Input, "osd", "shelf", "since")
 	if err != nil {
 		return resource.Value{}, err
 	}
@@ -159,6 +170,13 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 		if osd, err = intParam(params, "osd"); err != nil {
 			return resource.Value{}, err
 		}
+	}
+	shelf, err := textParam(params, "shelf", false, maxNameBytes)
+	if err != nil {
+		return resource.Value{}, err
+	}
+	if osd >= 0 && shelf != "" {
+		return resource.Value{}, invalidInput("shelf", "Give osd or shelf, not both.")
 	}
 	var since time.Time
 	if v, ok := params["since"]; ok {
@@ -183,45 +201,29 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 	in := shelves.InputOf(snap)
 	out := shelvesOutput{Data: snap.Freshness(cluster.PartOSDMap, cluster.PartUsage, cluster.PartMetadata), FSID: snap.FSID, Seq: snap.Seq}
 	out.Broker, out.Reason, out.Fix = s.brokerState()
-	hosts := shelves.HostsOf(in)
-	if osd >= 0 {
-		hosts = nil
-		for i := range in.Metadata {
-			if in.Metadata[i].ID == osd {
-				hosts = []string{shelves.PhysicalHost(in.Metadata[i].Hostname)}
-			}
-		}
-	}
+	// Every view reads every host that carries OSDs: a slot is named only when every host that reports it agrees.
 	ctx, cancel := context.WithTimeout(ctx, shelvesTimeout)
 	defer cancel()
-	rep := shelves.Build(in, s.topologies(ctx, hosts, out.Broker, since))
-	out.Hosts, out.Shelves, out.OSDs, out.Crush, out.Actions = rep.Hosts, rep.Shelves, rep.OSDs, rep.Crush, rep.Actions
-	out.Placed, out.Unplaced = rep.Placed, rep.Unplaced
-	if osd >= 0 {
-		i := slices.IndexFunc(out.OSDs, func(o shelves.OSD) bool { return o.ID == osd })
-		if i < 0 {
+	rep := shelves.Build(in, s.topologies(ctx, shelves.HostsOf(in), out.Broker, since), shelves.Options{Sensitive: s.spec.Sensitive})
+	view := rep.Overview()
+	var ok bool
+	switch {
+	case osd >= 0:
+		if view, ok = rep.OSDView(osd); !ok {
 			return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no OSD with that id."}
 		}
-		out.OSDs = out.OSDs[i : i+1]
-		// The OSD's slots, with the state of the drive in them, and nothing else of its shelves.
-		var kept []shelves.Shelf
-		for _, shelf := range out.Shelves {
-			if !slices.Contains(out.OSDs[0].Shelves, shelf.ID) {
-				continue
-			}
-			shelf.Slots = slices.DeleteFunc(shelf.Slots, func(slot shelves.Slot) bool {
-				return !slices.ContainsFunc(slot.OSDs, func(u shelves.SlotOSD) bool { return u.ID == osd })
-			})
-			kept = append(kept, shelf)
+	case shelf != "":
+		if view, ok = rep.ShelfView(shelf); !ok {
+			return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "No host reports a shelf with that id now."}
 		}
-		out.Shelves = append([]shelves.Shelf{}, kept...)
-		out.Actions = slices.DeleteFunc(out.Actions, func(a analysis.Action) bool { return !slices.Contains(a.Subjects, "osd."+itoa(osd)) })
-		out.Crush = []shelves.Bucket{}
 	}
+	out.View, out.Sensitive = view.View, view.Sensitive
+	out.Hosts, out.Shelves, out.Drives, out.OSDs, out.MoreOSDs = view.Hosts, view.Shelves, view.Drives, view.OSDs, view.MoreOSDs
+	out.Anywhere = view.Anywhere
+	out.Look, out.MoreLook, out.Crush, out.Actions = view.Look, view.MoreLook, view.Crush, view.Actions
+	out.Placed, out.Unplaced = view.Placed, view.Unplaced
 	return answer(out)
 }
-
-func itoa(n int32) string { return strconv.FormatInt(int64(n), 10) }
 
 // brokerState says whether the shelf views can read the hosts, and if not why and what to do.
 func (s *session) brokerState() (state, reason, fix string) {

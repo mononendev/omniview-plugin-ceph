@@ -10,7 +10,7 @@ import { ACTIONS, SIMULATE_PAGE } from '../ids';
 import { osdLink, pgLink, poolLink } from '../links';
 import { LEVEL_WORDS, membersState, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
 import { chosenOf, headline, isLossMode, leftIn, poolVerdict, recoversTold, type Chosen } from '../model/loss';
-import { brokerWords, hostState, physicalGroups } from '../model/shelves';
+import { brokerWords, hostState, namesOf, physicalGroups } from '../model/shelves';
 import { levelName, uncertainWords } from '../model/protection';
 import styles from '../parts/parts.module.css';
 import { sentence } from '../parts/ReasonList';
@@ -40,16 +40,20 @@ const SHELF_LEVEL = 'physical:shelf';
 const BEHIND_LEVEL = 'physical:behind';
 const NO_PARAMS = {};
 
-const LEVEL_LABELS: Readonly<Record<string, string>> = { [SHELF_LEVEL]: 'Shelves', [BEHIND_LEVEL]: 'Disks of hosts' };
+const LEVEL_LABELS: Readonly<Record<string, string>> = { [SHELF_LEVEL]: 'Shelves', [BEHIND_LEVEL]: 'Disks of hosts', shelf: 'Shelves in CRUSH' };
 
-const shelfColumns: ReadonlyArray<DataTableColumn<Shelf>> = [
+/** How many OSDs may be lost too, because where their disks are is not known. */
+const maybeCell = (count: number): string => (count === 0 ? '' : formatCount(count));
+
+/** `anywhere` counts the OSDs that may be in every shelf. */
+const shelfColumns = (anywhere: number): ReadonlyArray<DataTableColumn<Shelf>> => [
   { id: 'name', header: 'Shelf', fit: 'id', cell: (shelf) => shelf.name, sortKey: (shelf) => shelf.name, text: (shelf) => shelf.name },
   { id: 'hosts', header: 'Reached by', fit: 'flex', cell: (shelf) => shelf.hosts.join(', '), text: (shelf) => shelf.hosts.join(', ') },
   { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: (shelf) => shelf.osds.length, sortKey: (shelf) => shelf.osds.length, sortKind: 'number' },
-  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (shelf) => (shelf.unplaced.length === 0 ? '' : shelf.unplaced.length) },
+  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (shelf) => maybeCell(shelf.unplaced.length + anywhere) },
 ];
 
-const behindColumns: ReadonlyArray<DataTableColumn<ShelfHost>> = [
+const behindColumns = (anywhere: number): ReadonlyArray<DataTableColumn<ShelfHost>> => [
   { id: 'name', header: 'Host', fit: 'id', cell: (host) => host.name, sortKey: (host) => host.name, text: (host) => host.name },
   {
     id: 'state', header: 'Drives', fit: 'fixed', width: 180,
@@ -59,7 +63,7 @@ const behindColumns: ReadonlyArray<DataTableColumn<ShelfHost>> = [
     },
   },
   { id: 'osds', header: 'OSDs on its disks', fit: 'fixed', width: 132, align: 'end', cell: (host) => (host.state === 'read' ? host.behind.length : ''), sortKey: (host) => host.behind.length, sortKind: 'number' },
-  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (host) => (host.behind_unplaced.length === 0 ? '' : host.behind_unplaced.length) },
+  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (host) => (host.state === 'read' ? maybeCell(host.behind_unplaced.length + anywhere) : '') },
 ];
 
 /** The shelves, or the hosts whose disks can be lost, to choose from; or why there are none. */
@@ -82,14 +86,13 @@ function PhysicalTable({ at, answer, chosen, write }: { readonly at: string; rea
         label="Shelves that can fail"
         rows={data.shelves}
         getRowKey={(shelf) => shelf.id}
-        columns={shelfColumns}
+        columns={shelfColumns(data.anywhere.length)}
         selection={{ selected: chosen.shelves, onToggle: toggle, label: (shelf) => `Simulate the loss of ${shelf.name}` }}
         onRowActivate={toggle}
       />
     );
   }
   const toggle = (host: ShelfHost) => {
-    if (host.state !== 'read') return;
     const behind = new Set(chosen.behind);
     if (!behind.delete(host.name)) behind.add(host.name);
     write({ ...chosen, behind });
@@ -99,7 +102,7 @@ function PhysicalTable({ at, answer, chosen, write }: { readonly at: string; rea
       label="Hosts whose disks can be lost"
       rows={data.hosts}
       getRowKey={(host) => host.name}
-      columns={behindColumns}
+      columns={behindColumns(data.anywhere.length)}
       selection={{ selected: chosen.behind, onToggle: toggle, label: (host) => `Simulate the loss of the disks behind ${host.name}` }}
       onRowActivate={toggle}
     />
@@ -435,7 +438,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
                     <Chip key={name} onRemove={() => without('buckets', name)}>{name}</Chip>
                   ))}
                   {[...chosen.shelves].map((id) => (
-                    <Chip key={`shelf ${id}`} onRemove={() => without('shelves', id)}>{`shelf ${shelves.data?.shelves.find((shelf) => shelf.id === id)?.name ?? id}`}</Chip>
+                    <Chip key={`shelf ${id}`} onRemove={() => without('shelves', id)}>{`shelf ${shelves.data?.shelves.find((shelf) => shelf.id === id)?.name ?? (shelves.data === undefined ? 'that is being read' : id)}`}</Chip>
                   ))}
                   {[...chosen.behind].map((name) => (
                     <Chip key={`behind ${name}`} onRemove={() => without('behind', name)}>{`disks behind ${name}`}</Chip>
@@ -449,13 +452,18 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
             </div>
           </SectionCard>
           {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
+          {physical === undefined ? null : physical.unread.map((host) => (
+            <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is not read. ${host.reason ?? ''}`.trim()}</Notice>
+          ))}
           {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
           {physical === undefined || physical.maybe.length === 0 ? null : (
-            <Notice tone="warning">{`The devices of ${physical.maybe.map((id) => `osd.${id}`).join(', ')} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
+            <Notice tone="warning">{`The devices of ${namesOf(physical.maybe)} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
           )}
           {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
           {waiting ? (
             <EmptyState compact icon="loader" title="Reading the shelves" />
+          ) : none && (physical?.unread.length ?? 0) > 0 ? (
+            <EmptyState compact icon="server" title="Nothing can be computed" hint="Of what is chosen, no OSD is known. Choose something else, or read the drives of the host first." />
           ) : none ? (
             <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, shelves, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
           ) : (

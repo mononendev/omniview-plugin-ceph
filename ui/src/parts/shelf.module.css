@@ -2,64 +2,146 @@
 @layer ov.plugin {
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
-    gap: var(--ov-spacing-8);
-    margin: 0;
-    padding: 0;
-    list-style: none;
+    grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+    gap: var(--ov-spacing-4);
+    border-radius: var(--ov-radius-control);
+  }
+
+  .grid:focus-visible {
+    outline: 2px solid var(--ov-focus-ring);
+    outline-offset: 2px;
   }
 
   .slot {
     display: flex;
-    flex-direction: column;
-    gap: var(--ov-spacing-4);
+    flex-wrap: wrap;
+    align-content: flex-start;
+    justify-content: space-between;
+    gap: 0 var(--ov-spacing-4);
     min-width: 0;
-    padding: var(--ov-spacing-8);
-    border: 1px solid var(--ov-border-subtle);
+    min-block-size: 50px;
+    box-sizing: border-box;
+    padding: var(--ov-spacing-4) var(--ov-spacing-8);
+    border: 1px solid var(--ov-border-control);
     border-radius: var(--ov-radius-control);
     background: var(--ov-bg-editor);
+    cursor: default;
   }
 
-  /* An empty slot is drawn quiet; a slot that is not known is dashed, so that it never looks empty. */
-  .slot[data-state='empty'] {
-    background: transparent;
-    color: var(--ov-fg-muted);
-  }
-
-  .slot[data-state='unknown'],
-  .slot[data-state='no_os_device'] {
-    border-style: dashed;
-  }
-
-  .slot[data-role='error'] {
-    border-color: var(--ov-status-error);
-  }
-
-  .slot[data-role='attention'] {
-    border-color: var(--ov-status-attention);
-  }
-
-  .slotName {
-    font-size: var(--ov-fs-12);
-    line-height: var(--ov-lh-16);
-    color: var(--ov-fg-secondary);
-  }
-
-  .slotOSDs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--ov-spacing-4) var(--ov-spacing-8);
+  /* The number is never cut: "2" for slot 22 would send a person to the wrong disk. What does not fit beside it goes under it. */
+  .number {
     font-size: var(--ov-fs-13);
     line-height: var(--ov-lh-18);
+    font-weight: 600;
+    overflow-wrap: anywhere;
   }
 
-  .slotText {
+  .word {
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-18);
+    white-space: nowrap;
+  }
+
+  .text {
+    flex: 0 0 100%;
     min-width: 0;
     overflow: hidden;
     font-size: var(--ov-fs-12);
     line-height: var(--ov-lh-16);
-    color: var(--ov-fg-muted);
+    color: var(--ov-fg-secondary);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* What a person looks for has a thick frame. */
+  .slot[data-look='down'],
+  .slot[data-look='out'],
+  .slot[data-look='unseen'] {
+    border-width: 2px;
+    padding: calc(var(--ov-spacing-4) - 1px) calc(var(--ov-spacing-8) - 1px);
+  }
+
+  .slot[data-look='down'] {
+    border-color: var(--ov-status-error);
+    background: var(--ov-status-error-tint);
+  }
+
+  .slot[data-look='down'] .text {
+    color: var(--ov-fg);
+  }
+
+  .slot[data-look='out'] {
+    border-color: var(--ov-status-attention);
+  }
+
+  .slot[data-look='unseen'] {
+    border-color: var(--ov-status-attention);
+    border-style: dashed;
+  }
+
+  /* An empty slot is a hole: no ground, a dotted edge. A slot that is not known is struck through with lines. */
+  .slot[data-look='empty'] {
+    border-style: dotted;
+    background: transparent;
+  }
+
+  .slot[data-look='empty'] .number,
+  .slot[data-look='empty'] .word {
+    font-weight: 400;
+    color: var(--ov-fg-muted);
+  }
+
+  .slot[data-look='unknown'],
+  .slot[data-look='unsure'],
+  .slot[data-look='hidden'] {
+    background: repeating-linear-gradient(135deg, var(--ov-bg-editor) 0 6px, var(--ov-bg-inline) 6px 12px);
+  }
+
+  .slot[data-look='unknown'] .word {
+    font-weight: 600;
+  }
+
+  .slot[aria-selected='true'] {
+    outline: 2px solid var(--ov-accent);
+    outline-offset: 1px;
+  }
+
+  /* The disks to look at. */
+  .where {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--ov-spacing-2) var(--ov-spacing-12);
+    min-width: 0;
+  }
+
+  .drive {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ov-spacing-2) var(--ov-spacing-12);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  .mono {
+    font-family: var(--ov-font-code);
+    font-size: var(--ov-fs-12);
+    user-select: all;
+    overflow-wrap: anywhere;
+  }
+
+  .slot,
+  .detail {
+    scroll-margin-block: var(--ov-spacing-12);
+  }
+
+  .detail {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-8);
+    padding-block-start: var(--ov-spacing-8);
+    border-block-start: 1px solid var(--ov-border-subtle);
   }
 }

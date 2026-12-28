@@ -11,9 +11,10 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
-// compareCrush matches each CRUSH bucket of a shelf type to the physical shelf that holds the data of most of its
-// placed OSDs, and names each placed OSD whose data is in another shelf than its bucket's.
-func (b *builder) compareCrush(shelves []Shelf) ([]Bucket, []analysis.Action) {
+// compareCrush matches each CRUSH bucket of a shelf type to the physical shelf that holds the data of most of all its
+// OSDs, placed or not, and names the placed OSDs whose data is in another shelf than its bucket's: one action for each
+// bucket and shelf they are in.
+func (b *builder) compareCrush(shelves []Shelf) ([]Bucket, []analysis.Action, map[string]actionScope) {
 	byID := map[int32]*cluster.CrushBucket{}
 	for i := range b.in.Buckets {
 		byID[b.in.Buckets[i].ID] = &b.in.Buckets[i]
@@ -24,76 +25,116 @@ func (b *builder) compareCrush(shelves []Shelf) ([]Bucket, []analysis.Action) {
 	}
 	buckets := []Bucket{}
 	actions := []analysis.Action{}
+	scopes := map[string]actionScope{}
 	matched := map[string][]string{} // physical shelf to the buckets that match it
-	type member struct {
-		bucket string
-		osd    int32
-		shelf  string
+	type tally struct {
+		count  map[string]int
+		placed int
 	}
-	var members []member
+	tallies := map[string]tally{}
 	for i := range b.in.Buckets {
 		c := &b.in.Buckets[i]
 		if !slices.Contains(ShelfTypes(), c.Type) {
 			continue
 		}
 		bucket := Bucket{Name: c.Name, Type: c.Type, OSDs: osdsBelow(c, byID)}
-		count := map[string]int{}
-		placed := 0
+		t := tally{count: map[string]int{}}
 		for _, id := range bucket.OSDs {
-			shelf := b.dataShelf(id)
-			if shelf == "" {
-				continue
+			if shelf := b.dataShelf(id); shelf != "" {
+				t.placed++
+				t.count[shelf]++
 			}
-			placed++
-			count[shelf]++
-			members = append(members, member{bucket: c.Name, osd: id, shelf: shelf})
 		}
-		switch best := mostOf(count); {
-		case placed == 0:
-			bucket.Reason = "None of its OSDs has a known shelf."
-		case count[best]*2 <= placed:
-			parts := make([]string, 0, len(count))
-			for _, s := range slices.Sorted(maps.Keys(count)) {
-				parts = append(parts, names[s]+" ("+strconv.Itoa(count[s])+")")
+		tallies[c.Name] = t
+		total := len(bucket.OSDs)
+		switch best := mostOf(t.count); {
+		case total == 0:
+			bucket.Reason = "It has no OSD."
+		case t.placed == 0:
+			bucket.Reason = "None of its " + strconv.Itoa(total) + " OSDs has a known shelf."
+		case t.count[best]*2 <= total:
+			parts := make([]string, 0, len(t.count))
+			for _, s := range slices.Sorted(maps.Keys(t.count)) {
+				parts = append(parts, names[s]+" "+strconv.Itoa(t.count[s]))
 			}
-			bucket.Reason = "Its OSDs are in several shelves, none with most of them: " + strings.Join(parts, ", ") + "."
+			bucket.Reason = "No shelf holds most of its " + strconv.Itoa(total) + " OSDs: " + strings.Join(parts, ", ")
+			if t.placed < total {
+				bucket.Reason += "; " + strconv.Itoa(total-t.placed) + " have no known shelf"
+			}
+			bucket.Reason += "."
 		default:
 			bucket.Shelf = best
 			matched[best] = append(matched[best], c.Name)
 		}
 		buckets = append(buckets, bucket)
 	}
-	shelfOf := map[string]string{}
-	for i := range buckets {
-		shelfOf[buckets[i].Name] = buckets[i].Shelf
-	}
-	for _, m := range members {
-		want := shelfOf[m.bucket]
-		if want == "" || m.shelf == want {
+	slices.SortFunc(buckets, func(x, y Bucket) int { return cmp.Compare(x.Name, y.Name) })
+	for _, bucket := range buckets {
+		if bucket.Shelf == "" {
 			continue
 		}
-		osd := "osd." + strconv.Itoa(int(m.osd))
-		a := analysis.Action{
-			ID: "CRUSH_SHELF_MISMATCH:" + osd, Severity: "warning",
-			Title:    osd + " is in another shelf than CRUSH says",
-			Reason:   "CRUSH says shelf " + m.bucket + ", the disk is in shelf " + names[m.shelf] + ". A rule that spreads copies over shelves then puts copies in one shelf without knowing it.",
-			Evidence: []string{},
-			Commands: []string{},
-			Subjects: []string{osd},
-		}
-		if others := matched[m.shelf]; len(others) > 0 {
-			a.Evidence = append(a.Evidence, "The CRUSH bucket of "+names[m.shelf]+" is "+strings.Join(others, " and ")+".")
-		}
-		for _, d := range b.placed[m.osd].Devices {
-			if d.Role == RoleData && d.Slot != "" {
-				a.Evidence = append(a.Evidence, "The data of "+osd+" is on "+d.Name+" of "+b.placed[m.osd].Host+", slot "+b.slots[d.Slot].key+" of "+names[d.Shelf]+".")
+		t := tallies[bucket.Name]
+		total, in := len(bucket.OSDs), t.count[bucket.Shelf]
+		elsewhere := map[string][]int32{}
+		for _, id := range bucket.OSDs {
+			if shelf := b.dataShelf(id); shelf != "" && shelf != bucket.Shelf {
+				elsewhere[shelf] = append(elsewhere[shelf], id)
 			}
 		}
-		a.Evidence = append(a.Evidence, "Most OSDs of "+m.bucket+" are in "+names[shelfOf[m.bucket]]+".")
-		actions = append(actions, a)
+		most := "Most OSDs of " + bucket.Name + " are in " + names[bucket.Shelf] + ": " + strconv.Itoa(in) + " of " + strconv.Itoa(total) +
+			"; " + strconv.Itoa(t.placed-in) + " " + plural(t.placed-in, "is", "are") + " in other shelves"
+		if t.placed < total {
+			most += ", " + strconv.Itoa(total-t.placed) + " have no known shelf"
+		}
+		most += "."
+		for _, shelf := range slices.Sorted(maps.Keys(elsewhere)) {
+			osds := elsewhere[shelf]
+			a := analysis.Action{
+				ID: "CRUSH_SHELF_MISMATCH:" + bucket.Name + ":" + shelf, Severity: "warning",
+				Evidence: []string{most}, Commands: []string{}, Subjects: []string{},
+			}
+			if len(osds) == 1 {
+				osd := "osd." + strconv.Itoa(int(osds[0]))
+				a.Title = osd + " is in another shelf than CRUSH says"
+				a.Reason = "CRUSH says shelf " + bucket.Name + " for " + osd + ", the disk is in shelf " + names[shelf] + "."
+			} else {
+				a.Title = strconv.Itoa(len(osds)) + " OSDs are in another shelf than CRUSH says"
+				a.Reason = "CRUSH says shelf " + bucket.Name + " for " + osdList(osds) + ", their disks are in shelf " + names[shelf] + "."
+			}
+			a.Reason += " A rule that spreads copies over shelves then puts copies in one shelf without knowing it."
+			if others := matched[shelf]; len(others) > 0 {
+				a.Evidence = append(a.Evidence, "The CRUSH bucket of "+names[shelf]+" is "+and(others)+".")
+			}
+			for _, id := range osds {
+				if len(a.Subjects) == analysis.MaxExamples {
+					a.Truncated = true
+					break
+				}
+				a.Subjects = append(a.Subjects, "osd."+strconv.Itoa(int(id)))
+				if len(a.Evidence) < analysis.MaxExamples {
+					a.Evidence = append(a.Evidence, b.dataWords(id, names)...)
+				}
+			}
+			if len(a.Evidence) > analysis.MaxExamples {
+				a.Evidence, a.Truncated = a.Evidence[:analysis.MaxExamples], true
+			}
+			actions = append(actions, a)
+			scopes[a.ID] = actionScope{osds: osds, shelves: []string{bucket.Shelf, shelf}}
+		}
 	}
-	slices.SortFunc(buckets, func(x, y Bucket) int { return cmp.Compare(x.Name, y.Name) })
-	return buckets, actions
+	return buckets, actions, scopes
+}
+
+// dataWords say where the data of a placed OSD is.
+func (b *builder) dataWords(id int32, names map[string]string) []string {
+	var out []string
+	o := b.placed[id]
+	for _, d := range o.Devices {
+		if d.Role == RoleData && d.Slot != "" {
+			out = append(out, "The data of osd."+strconv.Itoa(int(id))+" is on "+d.Name+" of "+o.Host+", slot "+b.slots[d.Slot].key+" of "+names[d.Shelf]+".")
+		}
+	}
+	return out
 }
 
 // dataShelf is the one shelf that holds the data of a placed OSD, or "".

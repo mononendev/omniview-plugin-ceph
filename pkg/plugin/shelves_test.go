@@ -112,4 +112,13 @@ func TestShelvesGiveEveryUnplacedOSDAReason(t *testing.T) {
 			t.Fatalf("osd without a reason: %v", osd)
 		}
 	}
+	// The overview of a cluster file without sensitive: true says that serial numbers are held back.
+	if out["view"] != "overview" || out["sensitive"] != false {
+		t.Fatalf("view %v, sensitive %v", out["view"], out["sensitive"])
+	}
+	for _, input := range []map[string]any{{"osd": 0, "shelf": "shelf-1"}, {"shelf": "shelf-none"}} {
+		if _, err := h.client.Action(pinned, resource.ActionRequest{Route: resource.AccessRoute{Connection: "full"}, Action: actionShelves, Input: mustValue(t, input)}); err == nil {
+			t.Fatalf("%v was answered", input)
+		}
+	}
 }

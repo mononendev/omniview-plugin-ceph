@@ -1,0 +1,338 @@
+package shelves
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+
+	v1 "github.com/omniviewdev/systems-broker/api/v1"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+)
+
+// numbered is a shelf of logical id that this host numbers on one scale: the slot of bay i is prefix and first+i.
+// bays are drive numbers, 0 for an empty bay; with listed, an empty bay is not listed at all (an enclosure known only
+// from the HBA lists only the bays that hold a drive).
+func (h *host) numbered(id uint64, source v1.SlotNumberSource, prefix string, first int, listed bool, bays ...int) *host {
+	suffix := hexOf(id)
+	e := &v1.Enclosure{LogicalIdentifier: new(id), Vendor: new("TESTCO"), Product: new("SHELF24"), SlotNumberSource: source}
+	if !listed {
+		e.Processors = []*v1.EnclosureProcessor{{}}
+	}
+	h.add("enclosure/"+suffix, &v1.Record{Value: &v1.Record_Enclosure{Enclosure: e}})
+	for bay, n := range bays {
+		if n == 0 && listed {
+			continue
+		}
+		s := &v1.DriveSlot{EnclosureId: "enclosure/" + suffix, SlotNumber: new(uint32(first + bay)), SlotNumberSource: source,
+			Occupancy: v1.SlotOccupancy_SLOT_OCCUPANCY_EMPTY}
+		if n > 0 {
+			s.Occupancy, s.DriveKey, s.Join = v1.SlotOccupancy_SLOT_OCCUPANCY_OCCUPIED, new(ref(n).GetKey()), joinOf(source)
+		}
+		h.add("slot/"+suffix+"/"+prefix+itoa(first+bay), &v1.Record{Value: &v1.Record_DriveSlot{DriveSlot: s}})
+	}
+	return h
+}
+
+func joinOf(source v1.SlotNumberSource) v1.SlotJoin {
+	switch source {
+	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES:
+		return v1.SlotJoin_SLOT_JOIN_SAS_ADDRESS
+	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE:
+		return v1.SlotJoin_SLOT_JOIN_FIRMWARE_BAY
+	default:
+		return v1.SlotJoin_SLOT_JOIN_KERNEL_LINK_AND_FIRMWARE_BAY
+	}
+}
+
+// sharedPair is two hosts that both present drives 1 to 4 as sda to sdd.
+func sharedPair() (*host, *host) {
+	a, b := newHost("ceph1"), newHost("ceph2")
+	for n := 1; n <= 4; n++ {
+		dev := "sd" + string(rune('a'+n-1))
+		a.disk(dev, n).drive(n, dev)
+		b.disk(dev, n).drive(n, dev)
+	}
+	return a, b
+}
+
+func dataOSD(id int32, host string, n int) osdSpec {
+	dev := "sd" + string(rune('a'+n-1))
+	return osdSpec{id: id, host: host, data: []string{dev}, ids: map[string]int{dev: n}}
+}
+
+// A device has a slot only when the slot holds exactly its drive: when the hosts name different drives in it, or one
+// names a drive and the other reports it empty, both the slot and the device are not known.
+func TestASlotTheHostsDisagreeOnPlacesNoDevice(t *testing.T) {
+	t.Parallel()
+	for name, other := range map[string][]int{"another drive": {2, 3}, "empty": {0, 3}} {
+		a, b := sharedPair()
+		a.enclosure(0x500a0005, 1, 3)
+		b.enclosure(0x500a0005, other...)
+		r := build(t, []osdSpec{dataOSD(0, "ceph1", 1)}, nil, a, b)
+		if s := slotOf(t, r, "enclosure/500a0005/b0"); s.State != SlotUnknown || s.Reason == "" {
+			t.Fatalf("%s: slot %+v", name, s)
+		}
+		if o := osdOf(t, r, 0); o.Known || o.Devices[0].Slot != "" || o.Devices[0].Reason == "" {
+			t.Fatalf("%s: osd.0 is placed in a slot the hosts disagree on: %+v", name, o)
+		}
+	}
+}
+
+// One drive in two bays of one numbering is a conflict: neither bay, nor the device, has it.
+func TestADriveInTwoBaysOfOneNumberingIsNotKnown(t *testing.T) {
+	t.Parallel()
+	a, b := sharedPair()
+	fw := v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE
+	a.numbered(0x500a0006, fw, "b", 0, true, 1, 0, 3)
+	b.numbered(0x500a0006, fw, "b", 0, true, 0, 1, 3)
+	r := build(t, []osdSpec{dataOSD(0, "ceph1", 1)}, nil, a, b)
+	if o := osdOf(t, r, 0); o.Known || o.Devices[0].Slot != "" || !strings.Contains(o.Devices[0].Reason, "b0") {
+		t.Fatalf("osd.0 %+v", o)
+	}
+	for _, id := range []string{"enclosure/500a0006/b0", "enclosure/500a0006/b1"} {
+		if s := slotOf(t, r, id); s.State != SlotUnknown || s.Drive != "" || s.Reason == "" {
+			t.Fatalf("slot %s %+v", id, s)
+		}
+	}
+	if s := slotOf(t, r, "enclosure/500a0006/b2"); s.State != SlotOccupied {
+		t.Fatalf("an agreed slot %+v", s)
+	}
+}
+
+// Two numberings of one shelf are one bay only when they pair up the same way for every drive.
+func TestTwoNumberingsAreOneBayOnlyWithProof(t *testing.T) {
+	t.Parallel()
+	ses, fw := v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE
+	// SES counts from 0, the HBA from 1: n0 is b1 and n1 is b2.
+	a, b := sharedPair()
+	a.numbered(0x500a0007, ses, "n", 0, false, 1, 2)
+	b.numbered(0x500a0007, fw, "b", 1, true, 1, 2)
+	r := build(t, []osdSpec{dataOSD(0, "ceph1", 1)}, nil, a, b)
+	o := osdOf(t, r, 0)
+	if !o.Known || o.Devices[0].Slot != "enclosure/500a0007/n0" {
+		t.Fatalf("osd.0 %+v", o)
+	}
+	if s := slotOf(t, r, "enclosure/500a0007/b1"); s.State != SlotOccupied || s.Use != UseOSD {
+		t.Fatalf("the same bay in the other numbering %+v", s)
+	}
+	// The HBA swaps them: n0 would be b2 and n1 b1, so no pair is proven.
+	a, b = sharedPair()
+	a.numbered(0x500a0007, ses, "n", 0, false, 1, 2)
+	b.numbered(0x500a0007, fw, "b", 1, true, 2, 1)
+	r = build(t, []osdSpec{dataOSD(0, "ceph1", 1)}, nil, a, b)
+	if o := osdOf(t, r, 0); o.Known || o.Devices[0].Slot != "" {
+		t.Fatalf("osd.0 with numberings that do not pair up %+v", o)
+	}
+	for _, id := range []string{"enclosure/500a0007/n0", "enclosure/500a0007/b2"} {
+		if s := slotOf(t, r, id); s.State != SlotUnknown {
+			t.Fatalf("slot %s %+v", id, s)
+		}
+	}
+}
+
+// One drive named in two shelves is in neither.
+func TestADriveInTwoShelvesIsInNeither(t *testing.T) {
+	t.Parallel()
+	a, b := sharedPair()
+	a.enclosure(0x500a0008, 1)
+	b.enclosure(0x500a0009, 1)
+	r := build(t, []osdSpec{dataOSD(0, "ceph1", 1)}, nil, a, b)
+	if o := osdOf(t, r, 0); o.Known || o.Devices[0].Slot != "" {
+		t.Fatalf("osd.0 %+v", o)
+	}
+	for _, id := range []string{"enclosure/500a0008/b0", "enclosure/500a0009/b0"} {
+		if s := slotOf(t, r, id); s.State != SlotUnknown {
+			t.Fatalf("slot %s %+v", id, s)
+		}
+	}
+}
+
+// A shared shelf of 60 bays, one host refused: the drives its OSDs use are not free, the shelf names its OSDs as
+// maybe in it, and says why.
+func TestAHostNotReadLeavesNoDriveFree(t *testing.T) {
+	t.Parallel()
+	a, b := newHost("host0_2"), newHost("host0_3")
+	bays := make([]int, 60)
+	var osds []osdSpec
+	for n := 1; n <= 60; n++ {
+		dev := "sd" + itoa(n)
+		a.disk(dev, n).drive(n, dev)
+		b.disk(dev, n).drive(n, dev)
+		bays[n-1] = n
+		if n <= 21 {
+			osds = append(osds, osdSpec{id: int32(n), host: "host0_3", data: []string{dev}, noIDs: true})
+		}
+	}
+	a.enclosure(0x500a000a, bays...)
+	in := Input{MetadataRead: true}
+	for _, o := range osds {
+		in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: true, In: true})
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	r := Build(in, map[string]Topology{
+		"host0_2": a.topology(),
+		"host0_3": {State: "failed", Reason: "The login was refused."},
+	}, Options{Sensitive: true})
+	shelf := r.Shelves[0]
+	for _, s := range shelf.Slots {
+		if s.Use == UseNone {
+			t.Fatalf("slot %s is free while the OSDs of host0_3 are not placed: %+v", s.ID, s)
+		}
+	}
+	if len(maybeLost(r, shelf)) != 21 || !slices.ContainsFunc(shelf.Notes, func(n string) bool { return strings.Contains(n, "host0_3") }) {
+		t.Fatalf("unplaced %v, anywhere %v, notes %v", shelf.Unplaced, r.Anywhere, shelf.Notes)
+	}
+	// With Ceph's device ids the OSDs of host0_3 are on drives 1 to 21: those are not free, and the others are.
+	in.Metadata = nil
+	for _, o := range osds {
+		o.noIDs, o.ids = false, map[string]int{o.data[0]: int(o.id)}
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	r = Build(in, map[string]Topology{"host0_2": a.topology(), "host0_3": {State: "failed", Reason: "The login was refused."}}, Options{})
+	for i, s := range r.Shelves[0].Slots {
+		want := UseNone
+		if i < 21 {
+			want = UseUnknown
+		}
+		if s.Use != want || want == UseUnknown && !strings.Contains(s.UseReason, "osd."+itoa(i+1)) {
+			t.Fatalf("slot %d: %s %q, want %s", i, s.Use, s.UseReason, want)
+		}
+	}
+	if len(maybeLost(r, r.Shelves[0])) != 21 {
+		t.Fatalf("unplaced %v", maybeLost(r, r.Shelves[0]))
+	}
+}
+
+// The OSDs of a host not read are proven elsewhere only by Ceph's device ids, and only when an id confirmed a drive of
+// the same model here: then a drive no id names is free; without ids, or without that proof, its use is not known.
+func TestAnOSDOfAHostNotReadIsProvenElsewhereOnlyByItsID(t *testing.T) {
+	t.Parallel()
+	read := func() *host {
+		return newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").enclosure(0x500a000e, 1, 2)
+	}
+	refused := Topology{State: "failed", Reason: "The login was refused."}
+	cases := []struct {
+		name  string
+		osd1  osdSpec
+		osd2  osdSpec
+		wants string
+	}{
+		{"ids", dataOSD(1, "ceph1", 1), osdSpec{id: 2, host: "ceph2", data: []string{"sdx"}, ids: map[string]int{"sdx": 50}}, UseNone},
+		{"no id", dataOSD(1, "ceph1", 1), osdSpec{id: 2, host: "ceph2", data: []string{"sdx"}, noIDs: true}, UseUnknown},
+		{"no proof of the id format", osdSpec{id: 1, host: "ceph1", data: []string{"sda"}, noIDs: true, byPath: map[string]string{"sda": "pci-0000:00:10.0-sas-ceph1-sda"}},
+			osdSpec{id: 2, host: "ceph2", data: []string{"sdx"}, ids: map[string]int{"sdx": 50}}, UseUnknown},
+	}
+	for _, c := range cases {
+		in := Input{MetadataRead: true}
+		for _, o := range []osdSpec{c.osd1, c.osd2} {
+			in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: true, In: true})
+			in.Metadata = append(in.Metadata, o.meta())
+		}
+		r := Build(in, map[string]Topology{"ceph1": read().topology(), "ceph2": refused}, Options{Sensitive: true})
+		if o := osdOf(t, r, 1); !o.Known {
+			t.Fatalf("%s: osd.1 %+v", c.name, o)
+		}
+		if s := slotOf(t, r, "enclosure/500a000e/b1"); s.Use != c.wants {
+			t.Fatalf("%s: the free drive is %s: %+v", c.name, s.Use, s)
+		}
+		if got := slices.Contains(maybeLost(r, r.Shelves[0]), 2); got != (c.wants == UseUnknown) {
+			t.Fatalf("%s: shelf unplaced %v", c.name, r.Shelves[0].Unplaced)
+		}
+	}
+}
+
+// A serial number that is only the end of Ceph's device id does not confirm a drive: "1" is not "..._SN_1".
+func TestAShortSerialDoesNotConfirmADrive(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("vdb", 0)
+	serial := "1"
+	d := &v1.PhysicalDrive{Drive: &v1.DriveRef{Key: "serial:1", Strength: v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_SERIAL,
+		Serial: &serial, Model: new("TEST DISK"), Vendor: new("TESTCO")}, Paths: []*v1.DrivePath{{BlockDevice: "vdb"}}}
+	h.recs[0].GetDiskDetails().Drive = d.GetDrive()
+	h.add("drive/serial:1", &v1.Record{Value: &v1.Record_PhysicalDrive{PhysicalDrive: d}})
+	m := osdSpec{id: 0, host: "ceph1", data: []string{"vdb"}, noIDs: true}.meta()
+	m.DeviceIDs = map[string]string{"vdb": "OTHERCO_OTHER_SN_1"}
+	r := Build(Input{MetadataRead: true, Metadata: []cephcmd.OSDMeta{m}, OSDs: []cluster.OSD{{ID: 0, Host: "ceph1", Exists: true}}},
+		map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true})
+	if o := osdOf(t, r, 0); o.Known || o.Devices[0].Drive != "" {
+		t.Fatalf("osd.0 %+v", o)
+	}
+}
+
+// Ceph's device id names a drive in the forms Ceph writes, or by a serial number of at least six characters after the
+// last separator when vendor and model are written otherwise; an id without the serial number is another drive.
+func TestCephDeviceIDsNameDrivesOnlyByTheirWholeSerial(t *testing.T) {
+	t.Parallel()
+	drive := func(vendor, model, serial string) *v1.DriveRef {
+		return &v1.DriveRef{Vendor: &vendor, Model: &model, Serial: &serial}
+	}
+	for _, c := range []struct {
+		id    string
+		drive *v1.DriveRef
+		want  idMatch
+	}{
+		{"SEAGATE_ST4000NM0035_TESTZC12", drive("SEAGATE", "ST4000NM0035", "TESTZC12"), idSame},
+		{"ST4000NM0035_TESTZC12", drive("ATA", "ST4000NM0035", "TESTZC12"), idSame},       // ATA without the vendor
+		{"TESTVIRT1", drive("", "", "TESTVIRT1"), idSame},                                 // virtio: the serial alone
+		{"Samsung_SSD_870_TESTS6PX", drive("ATA", "Samsung SSD 870", "TESTS6PX"), idSame}, // spaces as "_"
+		{"NETAPP_X412_TESTSN12", drive("SEAGATE", "ST600MM0006", "TESTSN12"), idSame},     // vendor and model written otherwise
+		{"OTHERCO_OTHER_SN_1", drive("TESTCO", "TEST DISK", "1"), idUnknown},              // a short serial ends the id by chance
+		{"OTHERCO_OTHER_TESTSN12", drive("TESTCO", "TEST DISK", "SN12"), idUnknown},       // not after a separator
+		{"SEAGATE_ST4000NM0035_TESTZC99", drive("SEAGATE", "ST4000NM0035", "TESTZC12"), idDifferent},
+		{"SEAGATE_ST4000NM0035_TESTZC12", drive("SEAGATE", "ST4000NM0035", ""), idUnknown},
+	} {
+		if got := compareID(c.id, c.drive); got != c.want {
+			t.Errorf("%s against %v: %d, want %d", c.id, c.drive, got, c.want)
+		}
+	}
+}
+
+// "Most" counts all OSDs of the bucket: 2 of 12 in one shelf is not most of them.
+func TestMostCountsEveryOSDOfTheBucket(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc").
+		enclosure(0x500a000b, 1, 2).enclosure(0x500a000c, 3)
+	osds := []osdSpec{dataOSD(1, "ceph1", 1), dataOSD(2, "ceph1", 2), dataOSD(3, "ceph1", 3)}
+	children := []int32{1, 2, 3}
+	for id := int32(4); id <= 12; id++ {
+		osds = append(osds, osdSpec{id: id, host: "ceph9", data: []string{"sdx"}})
+		children = append(children, id)
+	}
+	r := build(t, osds, []cluster.CrushBucket{{ID: -2, Name: "shelf-a", Type: "shelf", Children: children}}, h)
+	if r.Crush[0].Shelf != "" || !strings.Contains(r.Crush[0].Reason, "12") || len(r.Actions) != 0 {
+		t.Fatalf("crush %+v, actions %+v", r.Crush, r.Actions)
+	}
+}
+
+// Without sensitive: true no serial number, WWN or enclosure identifier is in the answer.
+func TestSerialsAndWWNsNeedSensitive(t *testing.T) {
+	t.Parallel()
+	a, b := sharedPair()
+	a.enclosure(0x500a000d, 1, 2)
+	b.enclosure(0x500a000d, 1, 3)
+	osds := []osdSpec{dataOSD(0, "ceph1", 1), {id: 1, host: "ceph1", data: []string{"sdb"}, badID: "sdb"},
+		{id: 2, host: "ceph1", data: []string{"sdc"}, ids: map[string]int{"sdc": 3}, byPath: map[string]string{"sdc": "pci-0000:00:10.0-sas-ceph1-sdd"}}}
+	r := buildWith(t, Options{}, osds, nil, a, b)
+	if len(r.Drives) == 0 || len(r.Shelves) != 1 || !strings.HasPrefix(r.Shelves[0].ID, "shelf-") {
+		t.Fatalf("drives %+v, shelves %+v", r.Drives, r.Shelves)
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"TESTSN", "naa.", "500a000d", "TESTCO_TEST_DISK", "sas-ceph"} {
+		if strings.Contains(string(data), secret) {
+			t.Fatalf("%q is in the answer without sensitive: true", secret)
+		}
+	}
+}
+
+// maybeLost are the OSDs that losing the shelf may lose besides its own.
+func maybeLost(r *Report, s Shelf) []int32 {
+	out := slices.Concat(s.Unplaced, r.Anywhere)
+	slices.Sort(out)
+	return slices.Compact(out)
+}

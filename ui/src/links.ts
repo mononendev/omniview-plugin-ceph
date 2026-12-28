@@ -17,8 +17,8 @@ export const crushLink = (on: { readonly select?: string; readonly pool?: string
 /** A placement group, by its place: a page of its own is there only for one with a problem. */
 export const pgLink = (id: string): PageLinkTarget => crushLink({ pg: id });
 
-/** The shelves of the cluster. */
-export const shelvesLink = (): PageLinkTarget => ({ page: SHELVES_PAGE });
+/** The shelves of the cluster, with one slot shown. */
+export const shelvesLink = (at?: { readonly shelf: string; readonly slot: string }): PageLinkTarget => ({ page: SHELVES_PAGE, ...(at === undefined ? {} : { params: { shelf: at.shelf, slot: at.slot } }) });
 
 /** The simulator with something chosen already: buckets, OSDs, shelves by id, or hosts whose disks are lost. */
 export const simulateLink = (lost: {
