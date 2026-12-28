@@ -463,7 +463,7 @@ func realJudge(t *testing.T, dir string, detailsAge time.Duration, edit func(*ce
 		j.osds[o.ID] = &cluster.OSD{ID: o.ID, Exists: true, Up: o.Up, In: o.In}
 	}
 	at := time.Date(2026, 12, 28, 3, 20, 0, 0, time.UTC)
-	j.addPGs(brief.PGs, details.PGs, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at})
+	j.addPGs(brief.PGs, details.PGs, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
 	return j
 }
 
@@ -541,7 +541,7 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 			Locations: []cephcmd.PGLocation{{Shards: []cephcmd.PGShard{sh(1, 0), sh(1, 1), sh(2, 2)}, Objects: 6}}}
 		at := time.Now()
 		j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-			cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+			cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
 		if p := j.Judge(context.Background(), []int32{c.osd}, true); p.Verdict != c.want {
 			t.Errorf("%s: %+v", name, p)
 		}
@@ -554,7 +554,7 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 		Located: true, StatsInvalid: true, Objects: 9, AvailNoMissing: []cephcmd.PGShard{}, Locations: []cephcmd.PGLocation{}}
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
 	if p := j.Judge(context.Background(), []int32{5, 6}, true); p.Verdict != PullMaybeLast || strings.Contains(p.Reason, "only on it") ||
 		strings.Contains(p.Reason, "by Ceph's count:") || !strings.Contains(p.Reason, "no member misses") {
 		t.Errorf("invalid count: %+v", p)
@@ -756,7 +756,7 @@ func caseJudge(p pullPool, d cephcmd.PGDetail, osds []int32, out bool) *PullJudg
 	}
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
 	return j
 }
 
@@ -980,6 +980,88 @@ func locateAll(t *testing.T, r *cephcmdtest.Runner, state string, statsInvalid b
 	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": rows}))
 }
 
+// A PG that finishes its backfill between the PG list and the newer pg ls is missing from the details: it then has no
+// token that pg ls lists (CephReader round 18). Before, U1 said "not known" for every disk, and the disks that hold
+// it "may be the last copy".
+//   - Not shown on the drive: it does not make the drive a possible stray holder.
+//   - Shown on the drive, and the list said active: it is judged active+clean on the list's up set.
+//   - Shown on the drive, and the list said not active: not known, its state changed between two reads.
+//   - Details older than the list: not read, as before.
+func TestAPGThatFinishedBetweenTwoReads(t *testing.T) {
+	t.Parallel()
+	at := time.Now()
+	judgeAt := func(briefs []cephcmd.PGBrief, details []cephcmd.PGDetail, detailsAge time.Duration, sameEpoch bool) *PullJudge {
+		j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{1: {k: 1, minSize: 2, known: true}},
+			byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+		for id := range int32(10) {
+			j.osds[id] = &cluster.OSD{ID: id, Exists: true, Up: true, In: true}
+		}
+		j.addPGs(briefs, details, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at}, sameEpoch)
+		return j
+	}
+	judge := func(briefs []cephcmd.PGBrief, detailsAge time.Duration) *PullJudge {
+		return judgeAt(briefs, []cephcmd.PGDetail{}, detailsAge, true)
+	}
+	finished := []cephcmd.PGBrief{
+		{PGID: cephcmd.PGID{Pool: 1, PS: 0}, State: "active+remapped+backfilling", Acting: []int32{3, 0, 2}, Up: []int32{3, 0, 1}},
+		{PGID: cephcmd.PGID{Pool: 1, PS: 1}, State: "active+remapped+backfill_wait", Acting: []int32{4, 5, 6}, Up: []int32{4, 5, 7}},
+	}
+	j := judge(finished, -time.Second)
+	for osd, want := range map[int32]PullVerdict{0: PullInUse, 1: PullInUse, 3: PullInUse, 2: PullElsewhere, 6: PullElsewhere, 9: PullElsewhere} {
+		if p := j.Judge(context.Background(), []int32{osd}, true); p.Verdict != want {
+			t.Errorf("finished between the reads, osd.%d: %+v, want %s", osd, p, want)
+		}
+	}
+	// The simulator decides it the same way: unharmed.
+	if got := j.lossCounts(1, map[int32]bool{1: true}, true, everyPG(j)); len(got.decided) != 2 || got.canLose != 0 {
+		t.Errorf("simulator: %+v", got)
+	}
+	// The list said not active: not known, with the cause.
+	j = judge([]cephcmd.PGBrief{{PGID: cephcmd.PGID{Pool: 1}, State: "undersized+degraded+peered", Acting: []int32{0, 1}, Up: []int32{0, 1}}}, -time.Second)
+	if p := j.Judge(context.Background(), []int32{0}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "between two reads") {
+		t.Errorf("not active, changed: %+v", p)
+	}
+	if p := j.Judge(context.Background(), []int32{9}, true); p.Verdict != PullElsewhere {
+		t.Errorf("not active, changed, osd.9: %+v", p)
+	}
+	// Details older than the list do not tell.
+	j = judge(finished, time.Second)
+	if p := j.Judge(context.Background(), []int32{0}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "read before") {
+		t.Errorf("older details: %+v", p)
+	}
+	// Another OSD map between the reads: by the epochs, or by a PG of both reads whose up set moved. Not judged clean.
+	moved := cephcmd.PGDetail{PGID: cephcmd.PGID{Pool: 1, PS: 2}, State: "active+undersized+degraded", Acting: []int32{8, 9}, Up: []int32{8, 9}}
+	for name, j := range map[string]*PullJudge{
+		"epochs":   judgeAt(finished, nil, -time.Second, false),
+		"up moved": judgeAt(append(slices.Clone(finished), cephcmd.PGBrief{PGID: moved.PGID, State: "active+clean", Acting: []int32{8, 9, 7}, Up: []int32{8, 9, 7}}), []cephcmd.PGDetail{moved}, -time.Second, true),
+	} {
+		if p := j.Judge(context.Background(), []int32{1}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "changed its state between two reads") {
+			t.Errorf("%s, osd.1: %+v", name, p)
+		}
+		if p := j.Judge(context.Background(), []int32{2}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "between two reads") {
+			t.Errorf("%s, osd.2: %+v", name, p)
+		}
+	}
+}
+
+// With nobackfill, norebalance or norecover set, nothing moves off an out OSD, and waiting does not help: the words say
+// so. The verdict follows its PGs: the other acting members are complete, so a pull loses nothing (CephReader round
+// 18). norecover pauses the recovery queue, which runs backfill too.
+func TestNothingMovesOffWhileAFlagIsSet(t *testing.T) {
+	t.Parallel()
+	d := pgCase(caseIDs{100, 200, 700, 99}, false, 3, 1, 2, "active+remapped+backfill_wait", "all")
+	for _, flags := range [][]string{nil, {"noout"}, {"norecover"}, {"nobackfill"}, {"noout", "norebalance"}} {
+		j := caseJudge(pullPool{k: 1, minSize: 2, known: true}, d, []int32{100}, true)
+		j.flags = flags
+		p := j.Judge(context.Background(), []int32{100}, true)
+		stopped := slices.ContainsFunc(flags, func(f string) bool { return f == "nobackfill" || f == "norebalance" || f == "norecover" })
+		if p.Verdict != PullInUse || stopped == strings.Contains(p.Reason, "data is moving off it") ||
+			stopped && !strings.Contains(p.Reason, "osd.100 is out, and Ceph does not move its data off while "+flags[len(flags)-1]+" is set") {
+			t.Errorf("flags %v: %+v", flags, p)
+		}
+	}
+}
+
 // A normal rebalance: every PG moves to new OSDs, and Ceph locates every object on the complete acting set. Nothing is
 // lost or missing: every disk is "in use", with words that data moves, not "wait". Degraded PGs still wait.
 func TestARebalanceIsInUseNotWait(t *testing.T) {
@@ -1009,7 +1091,7 @@ func TestARebalanceIsInUseNotWait(t *testing.T) {
 	d := cephcmd.PGDetail{PGID: cephcmd.PGID{Pool: 1}, State: "active+recovering+degraded", Up: []int32{0, 1, 2}, Acting: []int32{0, 1, 2}, Objects: 4}
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
 	if p := j.Judge(context.Background(), []int32{0}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "gave no object locations") {
 		t.Errorf("without locations: %+v", p)
 	}

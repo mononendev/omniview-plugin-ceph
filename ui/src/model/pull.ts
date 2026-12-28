@@ -58,10 +58,11 @@ function moveOff({ osds, flags }: PullFacts, moving = false): string {
   const inside = up.filter((osd) => osd.in).map((osd) => osd.id);
   const names = namesOf(up.map((osd) => osd.id));
   const many = up.length !== 1;
-  const still = ['nobackfill', 'norebalance'].filter((flag) => flags.includes(flag));
+  // Each of the three holds a backfill, norecover too (measured on the sandbox cluster).
+  const still = ['norecover', 'nobackfill', 'norebalance'].filter((flag) => flags.includes(flag));
   if (up.length > 0 && inside.length === 0 && moving && still.length > 0) {
     const one = still.length === 1;
-    return `${names} ${many ? 'are' : 'is'} out, but Ceph does not move the data off this disk while the ${one ? 'flag' : 'flags'} ${still.join(' and ')} ${one ? 'is' : 'are'} set. Unset ${one ? 'it' : 'them'} first, keep ${many ? 'the OSDs' : 'the OSD'} running, and wait until Ceph holds the data elsewhere.`;
+    return `${names} ${many ? 'are' : 'is'} out, but Ceph does not move the data off this disk while the ${one ? 'flag' : 'flags'} ${still.join(', ').replace(/, ([^,]*)$/, ' and $1')} ${one ? 'is' : 'are'} set. Unset ${one ? 'it' : 'them'} first, keep ${many ? 'the OSDs' : 'the OSD'} running, and wait until Ceph holds the data elsewhere.`;
   }
   // It holds back only data that is not missing a copy, so whether it does here is not known.
   const held = flags.includes('norebalance') ? ' The flag norebalance is set, which can keep the data from moving.' : '';
@@ -116,7 +117,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
         text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd(),
       };
-    // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while nobackfill or norebalance holds it; else it is `missing`.
+    // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while norecover, nobackfill or norebalance holds it; else it is `missing`.
     case 'in_use':
       if (facts.aged) break;
       return {

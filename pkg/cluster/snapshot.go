@@ -271,11 +271,12 @@ type Snapshot struct {
 	// data (the engine refused or could not load the maps).
 	PlacementError string `json:"placement_error,omitempty"`
 
-	placement *placement.Snapshot
-	pgs       []cephcmd.PGBrief
-	pgsEpoch  uint32
-	details   []cephcmd.PGDetail
-	meta      []cephcmd.OSDMeta
+	placement    *placement.Snapshot
+	pgs          []cephcmd.PGBrief
+	pgsEpoch     uint32
+	details      []cephcmd.PGDetail
+	detailsEpoch uint32
+	meta         []cephcmd.OSDMeta
 }
 
 // Placement returns the placement engine snapshot of the OSD map part, or
@@ -288,8 +289,8 @@ func (s *Snapshot) Placement() *placement.Snapshot { return s.placement }
 func (s *Snapshot) PGBriefs() ([]cephcmd.PGBrief, uint32) { return s.pgs, s.pgsEpoch }
 
 // PGDetails returns the PGs of `pg ls` (PartPGDetails), sorted by id: where the objects of each PG in a listed state
-// are. nil when the part has no data. Do not modify.
-func (s *Snapshot) PGDetails() []cephcmd.PGDetail { return s.details }
+// are, and the OSD map epoch current when it was read (as PGBriefs). nil when the part has no data. Do not modify.
+func (s *Snapshot) PGDetails() ([]cephcmd.PGDetail, uint32) { return s.details, s.detailsEpoch }
 
 // OSDMetadata returns the metadata of every OSD of `osd metadata` (PartMetadata), sorted by id, with the devices of
 // each role. Do not modify.

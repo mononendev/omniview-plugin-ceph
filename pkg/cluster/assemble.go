@@ -423,7 +423,7 @@ func assembleMaps(s *Snapshot, st *state) {
 
 	// Problem PGs.
 	if st.pgDetails != nil {
-		s.details = st.pgDetails.PGs
+		s.details, s.detailsEpoch = st.pgDetails.PGs, st.pgDetailsEpoch
 	}
 	if st.pgs != nil {
 		s.pgs, s.pgsEpoch, s.PGsUnconfirmed = st.pgs.PGs, st.pgsEpoch, st.pgsUnconfirmed

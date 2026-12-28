@@ -85,13 +85,16 @@ type pullPG struct {
 	unread bool
 	// unreadWhy says why, for an unread PG.
 	unreadWhy string
+	// changed: the details are newer than the list and no longer list the PG, and it cannot be judged clean (the list
+	// said it was not active, or the two reads may have seen different OSD maps): its state changed between the reads.
+	changed bool
 }
 
 // holdersUnknown: which OSDs hold the objects of the PG is not known, so an OSD that no set of it names may hold its
 // only copy as a stray: Ceph's details were not read for a state pg ls lists, or a state token is not listed and no
 // details say where the objects are.
 func (pg pullPG) holdersUnknown() bool {
-	return pg.unread || pg.kind == kindUnlisted && pg.located == nil
+	return pg.unread || pg.kind == kindUnlisted && pg.located == nil && !pg.changed
 }
 
 // located is where Ceph says the objects of a PG are: the members that miss no object, and each set of members that
@@ -233,11 +236,13 @@ type PullJudge struct {
 	// byOSD are the PGs (indices) whose acting or up set, or whose objects as Ceph locates them, hold an OSD.
 	byOSD map[int32][]int
 	osds  map[int32]*cluster.OSD
+	// flags are the cluster flags.
+	flags []string
 }
 
 // NewPullJudge prepares the judgement of pulls from snap.
 func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
-	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap)}
+	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags}
 	if f := snap.Freshness(cluster.PartOSDMap, cluster.PartPGs); f.Stale {
 		j.stale = "the OSD map or the placement groups are not current"
 	}
@@ -252,13 +257,15 @@ func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 		}
 		j.pools[p.ID] = pp
 	}
-	briefs, _ := snap.PGBriefs()
-	j.addPGs(briefs, snap.PGDetails(), snap.Part(cluster.PartPGDetails), snap.Part(cluster.PartPGs))
+	briefs, listed := snap.PGBriefs()
+	details, read := snap.PGDetails()
+	j.addPGs(briefs, details, snap.Part(cluster.PartPGDetails), snap.Part(cluster.PartPGs), listed == read)
 	return j
 }
 
-// addPGs indexes the PG list with the details of pg ls (part) read for it (listed: the part of the list).
-func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, part, listed cluster.Status) {
+// addPGs indexes the PG list with the details of pg ls (part) read for it (listed: the part of the list). sameEpoch:
+// the list and the details were read at the same OSD map epoch.
+func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, part, listed cluster.Status, sameEpoch bool) {
 	j.read = briefs != nil
 	details := map[cephcmd.PGID]cephcmd.PGDetail{}
 	if part.HasData() {
@@ -268,6 +275,15 @@ func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, par
 	}
 	// The newer read wins: details read before the list count only for a PG they show in the same state and sets.
 	newer := part.HasData() && !part.DataAt.Before(listed.DataAt)
+	// Only an OSD map change moves an up set: a PG of both reads with another up set shows one between them (an OSD
+	// down, up or out, CRUSH, upmap, pool size). pg_temp moves only acting, so a finished backfill does not count, though
+	// it is a new epoch. Ceph marks a dead OSD down only after its heartbeat grace (about 20 s): until then it looks
+	// healthy in both reads, as for any clean PG.
+	for _, b := range briefs {
+		if d, ok := details[b.PGID]; ok && !slices.Equal(d.Up, b.Up) {
+			sameEpoch = false
+		}
+	}
 	for _, b := range briefs {
 		pg := pullPG{id: b.PGID, pool: b.PGID.Pool, state: b.State, acting: b.Acting, up: b.Up, unreadWhy: detailsWhy(part)}
 		d, ok := details[b.PGID]
@@ -278,6 +294,17 @@ func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, par
 			pg.unreadWhy = pick(d.Located, "do not account for every object", "gave no object locations (this Ceph does not report them)")
 		case ok:
 			pg.unreadWhy = "are older than the placement group list and say otherwise"
+		case newer && cephcmd.InPGLs(b.State):
+			// Newer details leave out a PG the list shows in a listed state: by then it had no token that pg ls lists. A
+			// PG that was active then finished (backfilling, then peering with acting = up, then active+clean), so at the
+			// same OSD map epoch it is judged clean on the up set, whose members are complete: an old pg_temp member is
+			// not needed any more. Not judged: one that became active+clean+inconsistent in those seconds (a scrub
+			// that ends between the reads).
+			if sameEpoch && cephcmd.HasState(b.State, "active") {
+				pg.state, pg.acting = "active+clean", slices.Clone(b.Up)
+			} else {
+				pg.changed = true
+			}
 		case part.HasData():
 			pg.unreadWhy = "do not include it: they were read before it was not clean"
 		}
@@ -300,7 +327,7 @@ func detailsWhy(s cluster.Status) string {
 func (j *PullJudge) add(pg pullPG) {
 	pg.kind = kindOf(pg.state, pg.acting, pg.up)
 	pg.down = slices.Contains(strings.Split(pg.state, "+"), "down")
-	pg.unread = pg.located == nil && cephcmd.InPGLs(pg.state)
+	pg.unread = pg.located == nil && cephcmd.InPGLs(pg.state) && !pg.changed
 	if pg.located != nil && pg.located.unfound && pg.kind < kindUnfound && pg.kind != kindUnlisted {
 		pg.kind = kindUnfound // unfound objects without the state recovery_unfound (norecover, or recovery not there yet)
 	}
@@ -437,6 +464,7 @@ const (
 	effRecent                       // fewer than k acting members stay: objects written since Ceph counted have too few copies
 	effUnfoundCounted               // unfound objects, and Ceph counts objects only on the drive: unfound ones, or last copies
 	effDisagree                     // Ceph counts objects only on the drive, and says another member misses no object
+	effChanged                      // its state changed between the PG list and the newer details
 )
 
 // maybeLost are the effects that can lose data, which a pull calls "may be the last copy".
@@ -449,6 +477,9 @@ func (j *PullJudge) effectOf(pg pullPG, gone map[int32]bool) (effect, int64) {
 	p, ok := j.pools[pg.pool]
 	if !ok || !p.known {
 		return effUnknownPool, 0
+	}
+	if pg.changed {
+		return effChanged, 0
 	}
 	members, kept := usableCopies(pg.acting, gone, p.erasure)
 	onDrive := kept < members
@@ -617,17 +648,28 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	}
 	gone := map[int32]bool{}
 	// An OSD that is out and still holds PGs: data moves off it while one of them is backfilling or waits for it;
-	// else Ceph has not moved them off (draining).
-	var draining, movingOff []string
+	// else Ceph has not moved them off (draining). A flag that stops the backfill of an out OSD's PGs stops it
+	// (paused); the verdict then follows its PGs, and waiting does not help. norecover pauses the OSDs' recovery queue,
+	// which also runs backfill.
+	var draining, movingOff, paused []string
+	stop := ""
+	for _, f := range []string{"nobackfill", "norebalance", "norecover"} {
+		if stop == "" && slices.Contains(j.flags, f) {
+			stop = f
+		}
+	}
 	held := map[int]bool{}
 	for _, id := range osds {
 		gone[id] = true
 		if o := j.osds[id]; o != nil && !o.In && len(j.byOSD[id]) > 0 {
-			if slices.ContainsFunc(j.byOSD[id], func(i int) bool {
+			switch {
+			case stop != "":
+				paused = append(paused, osdName(id))
+			case slices.ContainsFunc(j.byOSD[id], func(i int) bool {
 				return cephcmd.HasState(j.pgs[i].state, "backfilling") || cephcmd.HasState(j.pgs[i].state, "backfill_wait")
-			}) {
+			}):
 				movingOff = append(movingOff, osdName(id))
-			} else {
+			default:
 				draining = append(draining, osdName(id))
 			}
 		}
@@ -757,6 +799,11 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		off = and(movingOff) + pick(len(movingOff) == 1, " is out, and data is moving off it", " are out, and data is moving off them")
 		why = append(why, off)
 	}
+	if len(paused) > 0 {
+		off = and(paused) + pick(len(paused) == 1, " is out, and Ceph does not move its data off while ", " are out, and Ceph does not move their data off while ") +
+			stop + " is set"
+		why = append(why, off)
+	}
 	if len(unlisted) > 0 {
 		slices.Sort(unlisted)
 		unlisted = slices.Compact(unlisted)
@@ -815,6 +862,14 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		}
 	case old != "":
 		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+j.stale+"."
+	case count[effChanged] > 0:
+		n := count[effChanged]
+		p.Verdict, p.PGs = PullUnknown, n
+		p.Reason = "Whether data would be lost is not known: " + pgs(n) + " with a copy on it " + pick(n == 1, "changed its", "changed their") +
+			" state between two reads of Ceph (the placement group list and the newer details); the next read tells."
+		if reason != "" {
+			p.Reason += " " + reason
+		}
 	case count[effUnread] > 0:
 		n := count[effUnread]
 		p.Verdict, p.PGs = PullUnknown, n

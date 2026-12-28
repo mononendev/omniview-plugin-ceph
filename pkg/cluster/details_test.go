@@ -17,8 +17,22 @@ func TestPGDetailsFollowThePGList(t *testing.T) {
 	r.Set("pg_ls.json", fixtureRunner(t, "tentacle").File("pg_ls.json"))
 	c, clk := open(t, r, Options{})
 	s := mustSnapshot(t, c, context.Background())
-	if st := s.Parts[PartPGDetails]; st.State != StateOK || len(s.PGDetails()) != 2 || !slices.Contains(r.Calls(), cephcmd.CmdPGLsNotClean) {
-		t.Fatalf("with listed PGs: %+v, %d details", st, len(s.PGDetails()))
+	details, epoch := s.PGDetails()
+	if st := s.Parts[PartPGDetails]; st.State != StateOK || len(details) != 2 || !slices.Contains(r.Calls(), cephcmd.CmdPGLsNotClean) {
+		t.Fatalf("with listed PGs: %+v, %d details", st, len(details))
+	}
+	// The details carry the OSD map epoch of their read, as the PG list: a reader compares the two.
+	if _, listed := s.PGBriefs(); epoch == 0 || epoch != listed || epoch != s.Epoch {
+		t.Fatalf("details at epoch %d, list at %d, OSD map %d", epoch, listed, s.Epoch)
+	}
+	// A new OSD map epoch: both are read again, at the new epoch.
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = epoch + 7 })
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = epoch + 7 })
+	clk.add(6 * time.Minute)
+	r.Calls()
+	s = mustSnapshot(t, c, context.Background())
+	if _, got := s.PGDetails(); got != epoch+7 || !slices.Contains(r.Calls(), cephcmd.CmdPGLsNotClean) {
+		t.Fatalf("after an epoch change: details at epoch %d, want %d", got, epoch+7)
 	}
 	// Every PG becomes active+clean: the next PG list leaves the details empty, and pg ls does not run.
 	editJSON(t, r, "pg_dump_pgs_brief.json", func(m map[string]any) {
@@ -35,8 +49,8 @@ func TestPGDetailsFollowThePGList(t *testing.T) {
 	if calls := r.Calls(); !slices.Contains(calls, cephcmd.CmdPGDumpBrief) || slices.Contains(calls, cephcmd.CmdPGLsNotClean) {
 		t.Fatalf("calls %s", names(calls))
 	}
-	if st := s.Parts[PartPGDetails]; st.State != StateOK || s.PGDetails() == nil || len(s.PGDetails()) != 0 {
-		t.Fatalf("clean: %+v %v; pgs %+v", st, s.PGDetails(), s.Parts[PartPGs])
+	if details, at := s.PGDetails(); s.Parts[PartPGDetails].State != StateOK || details == nil || len(details) != 0 || at != epoch+7 {
+		t.Fatalf("clean: %+v %v at epoch %d; pgs %+v", s.Parts[PartPGDetails], details, at, s.Parts[PartPGs])
 	}
 	r.Calls()
 	clk.add(10 * time.Minute)

@@ -129,6 +129,8 @@ type state struct {
 	// pgsUnconfirmed: the last PG read is the first at a new epoch.
 	pgsUnconfirmed bool
 	pgDetails      *cephcmd.PGDetailReport
+	// pgDetailsEpoch is the OSD map epoch current when pgDetails was read, as pgsEpoch.
+	pgDetailsEpoch uint32
 	df             *cephcmd.DFReport
 	poolIO         []cephcmd.PoolIO
 	autoscale      []cephcmd.AutoscaleRow
@@ -776,14 +778,14 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 		}
 		return simple(opts.SlowInterval, changed, func(ctx context.Context, rel cephcmd.Release) error {
 			if slices.ContainsFunc(pgs.PGs, func(b cephcmd.PGBrief) bool { return cephcmd.InPGLs(b.State) }) {
-				return readOne(c, ctx, rel, p, cephcmd.PGLsNotClean(), func(v *cephcmd.PGDetailReport) { st.pgDetails = v })
+				return readOne(c, ctx, rel, p, cephcmd.PGLsNotClean(), func(v *cephcmd.PGDetailReport) { st.pgDetails, st.pgDetailsEpoch = v, epoch })
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			now := c.now()
 			c.staged = append(c.staged, stagedRead{
 				keep: func() {
-					st.pgDetails = &cephcmd.PGDetailReport{PGs: []cephcmd.PGDetail{}}
+					st.pgDetails, st.pgDetailsEpoch = &cephcmd.PGDetailReport{PGs: []cephcmd.PGDetail{}}, epoch
 					c.ok(p, now, 0, 0)
 					st.parts[p].readStart, st.parts[p].readAfter = began, after
 				},
