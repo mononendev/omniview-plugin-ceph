@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,8 @@ type Toolbox struct {
 	// to the API server.
 	sessions chan struct{}
 	nowFn    func() time.Time
+	// spdy: the API server refused or did not understand an exec over WebSocket; see kubeAPI.executor.
+	spdy atomic.Bool
 
 	mu      sync.Mutex
 	fsid    string
@@ -174,7 +177,7 @@ func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits)
 		out, err := t.exec(ctx, p, remote, limits)
 		// The commands only read: an answer that did not come back, or a pod that went away under the command, is
 		// asked for once more, from the pod that is there now.
-		if attempt == 0 && ctx.Err() == nil && (errors.Is(err, errNoResult) || isPodLost(err)) {
+		if attempt == 0 && ctx.Err() == nil && (errors.Is(err, errNoResult) || isPodLost(err) || isNotToolbox(err)) {
 			continue
 		}
 		if err == nil && out.ExitCode == 0 && !p.verified.Load() {
@@ -192,8 +195,7 @@ func (t *Toolbox) confirm(ctx context.Context, p *toolboxPod) error {
 	verified, err := t.verify(ctx, p)
 	switch {
 	case err != nil:
-		var mismatch *ClusterMismatchError
-		if errors.As(err, &mismatch) && t.lost(p, err) {
+		if isNotToolbox(err) && t.lost(p, err) {
 			return t.fail(err)
 		}
 		return transport(err)
@@ -207,6 +209,17 @@ func (t *Toolbox) confirm(ctx context.Context, p *toolboxPod) error {
 func isPodLost(err error) bool {
 	var te *ToolboxError
 	return errors.As(err, &te) && te.Class == ClassPodLost
+}
+
+func isNotToolbox(err error) bool {
+	var te *ToolboxError
+	return errors.As(err, &te) && te.Class == ClassNotToolbox
+}
+
+// notToolbox says that pod has the labels of the toolbox and cannot be one, and why, in fixed words.
+func (t *Toolbox) notToolbox(pod, why string) *ToolboxError {
+	return &ToolboxError{Class: ClassNotToolbox, Title: "Not a toolbox",
+		Message: "Namespace " + t.rook.Namespace + " has no pod of " + t.rook.Toolbox() + " that can run ceph for this connection: pod " + pod + " is not a toolbox: " + why + "."}
 }
 
 // acquire returns the pod in use, finding and checking one when there is none.
@@ -279,12 +292,10 @@ func (t *Toolbox) fail(err error) error {
 	t.retryAt, t.lastErr = t.nowFn().Add(t.wait), err
 	info := ToolboxInfo{Pod: t.info.Pod, State: "failed", Since: t.nowFn()}
 	var mismatch *ClusterMismatchError
-	switch {
-	case errors.As(err, &mismatch):
+	if errors.As(err, &mismatch) {
 		info.Pod, info.Mismatch = mismatch.Node, mismatch
-	default:
-		errors.As(err, &info.Failure)
 	}
+	errors.As(err, &info.Failure)
 	t.info = info
 	return transport(err)
 }
@@ -304,8 +315,9 @@ func (t *Toolbox) lost(p *toolboxPod, err error) bool {
 	return true
 }
 
-// find reads the kubeconfig again, lists the pods of the toolbox, takes the first one that is ready, by name, and
-// checks that it reaches the cluster of the connection.
+// find reads the kubeconfig again, lists the pods of the toolbox, and takes the first one, by name, that is ready and
+// whose ceph answers for the cluster of the connection: a pod with the labels of the toolbox that is none is passed
+// over.
 func (t *Toolbox) find(ctx context.Context) (*toolboxPod, error) {
 	api, err := loadKube(&t.rook)
 	if err != nil {
@@ -336,6 +348,8 @@ func (t *Toolbox) find(ctx context.Context) (*toolboxPod, error) {
 	}
 	slices.SortFunc(matched, func(a, b *corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
 	var why string
+	// none is the first ready pod that turned out to be no toolbox: what is said when no pod is left.
+	var none error
 	for _, pod := range matched {
 		container, problem := toolboxContainer(pod, t.rook.Container)
 		if problem != "" {
@@ -353,11 +367,21 @@ func (t *Toolbox) find(ctx context.Context) (*toolboxPod, error) {
 		}
 		p := &toolboxPod{api: api, name: pod.Name, uid: pod.UID, container: container, containerID: containerID(pod, container)}
 		verified, err := t.verify(ctx, p)
+		if isNotToolbox(err) {
+			// A pod with the labels of the toolbox that cannot be one: the next ready pod may be.
+			if none == nil {
+				none = err
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		p.verified.Store(verified)
 		return p, nil
+	}
+	if none != nil {
+		return nil, none
 	}
 	return nil, &ToolboxError{Class: ClassNotReady, Title: "Toolbox not ready",
 		Message: "No pod of " + t.rook.Toolbox() + " in namespace " + t.rook.Namespace + " can run ceph now: " + why + "."}
@@ -456,33 +480,47 @@ func containerID(pod *corev1.Pod, container string) string {
 	return ""
 }
 
-// verify reads `status` in the pod and compares its fsid with the one the connection is for, so that the answers of a
-// pod of another cluster are never used. It says false when ceph in the pod answered without the fsid: it refuses the
-// user, or the monitors have no quorum. The commands of the caller then give that answer in their own words, and the
-// first one that succeeds waits for the check.
+// verify reads `status` in the pod: whether the pod can run ceph at all, and whether it reaches the cluster of the
+// connection, so that the answers of a pod of another cluster are never used. A pod that cannot be a toolbox (the
+// command does not start in it, it has no sh or no ceph, its ceph refuses the cephx user or has no key, it reaches
+// another cluster) is a ClassNotToolbox error. It says false when ceph in the pod answered without the fsid for a reason
+// that is not the pod's (the monitors have no quorum): the commands of the caller then give that answer in their own
+// words, and the first one that succeeds waits for the check.
 func (t *Toolbox) verify(ctx context.Context, p *toolboxPod) (bool, error) {
 	t.mu.Lock()
 	want := t.fsid
 	t.mu.Unlock()
-	if want == "" {
-		return true, nil
-	}
 	status, _, err := cephcmd.Run(ctx, onPod{t: t, pod: p}, 0, cephcmd.Status())
-	if err != nil {
-		var cmd *cephcmd.Error
-		if errors.As(err, &cmd) && cmd.Kind != cephcmd.KindTransport && cmd.Kind != cephcmd.KindCanceled && !cmd.TimeLimit {
-			return false, nil
-		}
+	var cmd *cephcmd.Error
+	errors.As(err, &cmd)
+	switch {
+	case err == nil && want != "" && status.FSID != want:
+		e := t.notToolbox(p.name, "it reaches the cluster "+status.FSID+", not "+want)
+		e.Mismatch = &ClusterMismatchError{Node: p.name, Expected: want, Actual: status.FSID}
+		return false, e
+	case err == nil:
+		return true, nil
+	case isNotToolbox(err):
 		var te *ToolboxError
-		if errors.As(err, &te) {
-			return false, te
+		errors.As(err, &te)
+		return false, te
+	case cmd != nil && (cmd.ExitCode == 126 || cmd.ExitCode == 127):
+		return false, t.notToolbox(p.name, "it has no sh or no ceph (exit "+strconv.Itoa(cmd.ExitCode)+")")
+	case cmd != nil && cmd.Kind == cephcmd.KindDenied:
+		user := "client.admin"
+		if t.user != "" {
+			user = "client." + t.user
 		}
-		return false, err
+		return false, t.notToolbox(p.name, "its ceph refused the cephx user "+user+" or found no keyring. Rook's own toolbox holds the key of client.admin only; for another user, run the toolbox of the README that mounts the key of its CephClient (README: Rook, least rights)")
+	case cmd != nil && cmd.Kind != cephcmd.KindTransport && cmd.Kind != cephcmd.KindCanceled && !cmd.TimeLimit:
+		// Without an fsid to compare there is nothing to confirm later.
+		return want == "", nil
 	}
-	if status.FSID != want {
-		return false, &ClusterMismatchError{Node: p.name, Expected: want, Actual: status.FSID}
+	var te *ToolboxError
+	if errors.As(err, &te) {
+		return false, te
 	}
-	return true, nil
+	return false, err
 }
 
 // onPod runs commands in one pod, for the check of a new pod.
@@ -533,7 +571,7 @@ func (t *Toolbox) exec(ctx context.Context, p *toolboxPod, remote []string, limi
 	stdin, input := io.Pipe()
 	defer func() { _ = input.Close() }()
 	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
-	executor, err := p.api.executor(t.rook.Namespace, p.name, p.container, argv)
+	executor, err := p.api.executor(t.rook.Namespace, p.name, p.container, argv, &t.spdy)
 	if err != nil {
 		return cephcmd.Output{}, transport(&ToolboxError{Class: ClassKubeconfig, Title: "Context not usable", Message: "The exec client of the " + where(&t.rook) + " cannot be built."})
 	}
@@ -642,8 +680,14 @@ func (t *Toolbox) ended(ctx context.Context, p *toolboxPod, err error) error {
 		return ctx.Err()
 	}
 	failure := kubeFailure(&t.rook, p.api.server, doing, err)
-	if failure.Class == ClassForbidden || failure.Class == ClassLogin {
+	switch failure.Class {
+	case ClassForbidden, ClassLogin:
 		return t.refused(p, failure)
+	case ClassUnreachable:
+		// The API server answered the read of the pod just now: the exec ended inside the pod, with a failure that is
+		// no exit status of the command (the runtime could not start it).
+		failure = t.notToolbox(p.name, "the command did not start in it, although the API server answers (an image without sh?)")
+		t.lost(p, failure)
 	}
 	return transport(failure)
 }

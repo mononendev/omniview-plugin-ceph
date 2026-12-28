@@ -59,6 +59,9 @@ const (
 	ClassForbidden ToolboxClass = "forbidden"
 	// ClassNoToolbox: no pod of the toolbox exists in the namespace, or it has no such container.
 	ClassNoToolbox ToolboxClass = "no_toolbox"
+	// ClassNotToolbox: the toolbox has ready pods, and none of them can run ceph for the connection: the command does
+	// not start in it, it has no ceph, its ceph has no key, or it reaches another cluster.
+	ClassNotToolbox ToolboxClass = "not_toolbox"
 	// ClassNotReady: the toolbox has pods, and none of them is ready.
 	ClassNotReady ToolboxClass = "not_ready"
 	// ClassUnreachable: the API server did not answer.
@@ -77,9 +80,19 @@ type ToolboxError struct {
 	Class   ToolboxClass
 	Title   string
 	Message string
+	// Mismatch is set when the pod is no toolbox because it reaches another cluster.
+	Mismatch *ClusterMismatchError
 }
 
 func (e *ToolboxError) Error() string { return e.Title + ": " + e.Message }
+
+// Unwrap is the other cluster that a pod reached, which is the plugin's own error; nil otherwise.
+func (e *ToolboxError) Unwrap() error {
+	if e.Mismatch == nil {
+		return nil
+	}
+	return e.Mismatch
+}
 
 func init() {
 	// client-go reports some failures of its streams through klog, to the standard error of the plugin, where the host
@@ -95,8 +108,6 @@ type kubeAPI struct {
 	server string
 	// insecure: the context does not check the certificate of the server.
 	insecure bool
-	// spdy is set once an exec over WebSocket was refused or not understood: the later ones go over SPDY at once.
-	spdy atomic.Bool
 }
 
 // where names the context and the namespace, for messages.
@@ -166,21 +177,24 @@ func (k *kubeAPI) pod(ctx context.Context, namespace, name string) (*corev1.Pod,
 // executor runs argv in the container, with a terminal: over a WebSocket, or over SPDY when the API server does not
 // offer WebSockets for exec or refuses them. argv is passed as the command of the exec request, word by word; the pod
 // runs it without a shell in between.
-func (k *kubeAPI) executor(namespace, pod, container string, argv []string) (remotecommand.Executor, error) {
+//
+// spdy is the choice of the connection: set once an exec over WebSocket was refused or not understood, so that the
+// later ones, also with a new client, go over SPDY at once and the audit log of the cluster holds one refusal only.
+func (k *kubeAPI) executor(namespace, pod, container string, argv []string, spdy *atomic.Bool) (remotecommand.Executor, error) {
 	u := k.client.Post().Namespace(namespace).Resource("pods").Name(pod).SubResource("exec").VersionedParams(&corev1.PodExecOptions{
 		Container: container, Command: argv, Stdin: true, Stdout: true, TTY: true,
 	}, kubeParams).URL()
-	spdy, err := remotecommand.NewSPDYExecutor(k.config, http.MethodPost, u)
-	if err != nil || k.spdy.Load() {
-		return spdy, err
+	overSPDY, err := remotecommand.NewSPDYExecutor(k.config, http.MethodPost, u)
+	if err != nil || spdy.Load() {
+		return overSPDY, err
 	}
 	ws, err := remotecommand.NewWebSocketExecutor(k.config, http.MethodGet, u.String())
 	if err != nil {
 		return nil, err
 	}
-	return remotecommand.NewFallbackExecutor(ws, spdy, func(err error) bool {
+	return remotecommand.NewFallbackExecutor(ws, overSPDY, func(err error) bool {
 		if fallback(err) {
-			k.spdy.Store(true)
+			spdy.Store(true)
 			return true
 		}
 		return false

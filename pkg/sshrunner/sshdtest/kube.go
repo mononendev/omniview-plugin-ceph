@@ -58,19 +58,24 @@ type Kube struct {
 	// Requests counts every request; WebSocketExecs and SPDYExecs the execs that ran, WebSocketRefusals the ones refused.
 	Requests, WebSocketExecs, SPDYExecs, WebSocketRefusals atomic.Int64
 
-	mu       sync.Mutex
-	pods     map[string]*corev1.Pod
-	procs    map[string]map[*exec.Cmd]bool
-	streams  map[string]map[io.Closer]bool
-	commands [][]string
-	serial   int
+	mu   sync.Mutex
+	pods map[string]*corev1.Pod
+	// impostors are pods with the labels of the toolbox that are none, by name: how each fails.
+	impostors map[string]Impostor
+	// impostorDirs are the fake ceph of NoKey and OtherCluster.
+	impostorDirs map[string]string
+	tools        string
+	procs        map[string]map[*exec.Cmd]bool
+	streams      map[string]map[io.Closer]bool
+	commands     [][]string
+	serial       int
 }
 
 // NewKube starts the server with no pod; the fake ceph answers `status` with fsid.
 func NewKube(t *testing.T, fsid string) *Kube {
 	t.Helper()
 	k := &Kube{fake: fake{t: t, dir: fakeDir(t, fsid)}, Token: "token-of-the-test", pods: map[string]*corev1.Pod{},
-		procs: map[string]map[*exec.Cmd]bool{}, streams: map[string]map[io.Closer]bool{}}
+		procs: map[string]map[*exec.Cmd]bool{}, streams: map[string]map[io.Closer]bool{}, impostors: map[string]Impostor{}, impostorDirs: map[string]string{}}
 	k.srv = httptest.NewTLSServer(http.HandlerFunc(k.serve))
 	t.Cleanup(func() {
 		k.mu.Lock()
@@ -203,6 +208,67 @@ func (k *Kube) AddPod(name string) {
 			}},
 		},
 	}
+}
+
+// Impostor is how a pod with the labels of the toolbox fails as one.
+type Impostor int
+
+const (
+	// NoShell: the runtime cannot start the command (an image without sh); the exec ends with a failure status that
+	// is no exit code, as containerd's "OCI runtime exec failed".
+	NoShell Impostor = iota + 1
+	// NoCeph: sh runs, ceph is not there (exit 127).
+	NoCeph
+	// NoKey: ceph runs and finds no keyring.
+	NoKey
+	// OtherCluster: ceph answers with the fsid given to AddImpostor.
+	OtherCluster
+)
+
+// AddImpostor adds a ready pod with the labels and owner of the toolbox that fails as how says. fsid is the cluster
+// of OtherCluster.
+func (k *Kube) AddImpostor(name string, how Impostor, fsid string) {
+	k.AddPod(name)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.impostors[name] = how
+	if how == OtherCluster || how == NoKey {
+		dir := fakeDir(k.t, fsid)
+		if how == NoKey {
+			for file, text := range map[string]string{"exit": "1", "stderr": "monclient: authenticate NOTE: no keyring found; disabled cephx authentication\n[errno 95] error connecting to the cluster\n"} {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o644); err != nil {
+					k.t.Fatal(err)
+				}
+			}
+		}
+		k.impostorDirs[name] = dir
+	}
+}
+
+// MakeImpostor makes an existing pod fail as how says from now on (NoShell or NoCeph).
+func (k *Kube) MakeImpostor(name string, how Impostor) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.impostors[name] = how
+}
+
+// toolsLocked is a directory with the programs the script uses and no ceph. k.mu is held.
+func (k *Kube) toolsLocked() string {
+	if k.tools != "" {
+		return k.tools
+	}
+	dir := k.t.TempDir()
+	for _, name := range []string{"sh", "stty", "mktemp", "rm", "kill", "pkill", "sleep", "head"} {
+		target, err := exec.LookPath(name)
+		if err != nil {
+			k.t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			k.t.Fatal(err)
+		}
+	}
+	k.tools = dir
+	return dir
 }
 
 // SetReady sets the ready condition of a pod.
@@ -459,9 +525,13 @@ func (k *Kube) execWebSocket(w http.ResponseWriter, r *http.Request, pod string,
 		defer mu.Unlock()
 		return conn.WriteMessage(websocket.BinaryMessage, append([]byte{channel}, p...))
 	}
-	code := k.run(pod, argv, stdin, writerFunc(func(p []byte) (int, error) { return len(p), send(1, p) }))
+	if k.impostor(pod) == NoShell {
+		_ = send(3, noShell())
+	} else {
+		code := k.run(pod, argv, stdin, writerFunc(func(p []byte) (int, error) { return len(p), send(1, p) }))
+		_ = send(3, exitStatus(code))
+	}
 	_ = stdin.Close()
-	_ = send(3, exitStatus(code))
 	mu.Lock()
 	_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	mu.Unlock()
@@ -500,10 +570,27 @@ func (k *Kube) execSPDY(w http.ResponseWriter, r *http.Request, pod string, argv
 			return
 		}
 	}
-	code := k.run(pod, argv, stdin, stdout)
-	_, _ = errStream.Write(exitStatus(code))
+	if k.impostor(pod) == NoShell {
+		_, _ = errStream.Write(noShell())
+	} else {
+		code := k.run(pod, argv, stdin, stdout)
+		_, _ = errStream.Write(exitStatus(code))
+	}
 	_ = errStream.Close()
 	_ = stdout.Close()
+}
+
+func (k *Kube) impostor(pod string) Impostor {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.impostors[pod]
+}
+
+// noShell is the failure status of an exec whose command the runtime cannot start.
+func noShell() []byte {
+	raw, _ := json.Marshal(metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonInternalError,
+		Message: `OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH: unknown`})
+	return raw
 }
 
 // run runs argv as the container runtime does, on a terminal, and returns its exit code.
@@ -512,7 +599,18 @@ func (k *Kube) run(pod string, argv []string, stdin io.Reader, stdout io.Writer)
 		return 126
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = []string{"PATH=" + filepath.Join(k.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + k.dir, "HOME=" + k.dir}
+	dir, path := k.dir, filepath.Join(k.dir, "bin")+":/usr/bin:/bin"
+	k.mu.Lock()
+	switch k.impostors[pod] {
+	case NoCeph:
+		// The tools of the script, and no ceph (the machine of the test may have one).
+		path = k.toolsLocked()
+	case NoKey, OtherCluster:
+		dir = k.impostorDirs[pod]
+		path = filepath.Join(dir, "bin") + ":/usr/bin:/bin"
+	}
+	k.mu.Unlock()
+	cmd.Env = []string{"PATH=" + path, "FAKE=" + dir, "HOME=" + dir}
 	ptmx, err := startOnTerminal(cmd)
 	if err != nil {
 		return 127

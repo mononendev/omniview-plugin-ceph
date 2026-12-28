@@ -269,8 +269,8 @@ func notFound(k *kind, id string) error {
 }
 
 // accessError: ceph ran on the node and could not be used by the SSH account: the cluster refused it, or the program is
-// not there. The words say what the account needs, because a user other than root rarely has it. For a Rook cluster
-// the node is the toolbox pod, and the account is the cephx user of the container.
+// not there. The words say what the account needs, because a user other than root rarely has it. A Rook toolbox pod
+// that cannot run ceph is a ToolboxError of the runner instead.
 type accessError struct {
 	cause   error
 	node    string
@@ -278,16 +278,12 @@ type accessError struct {
 	cephx   string // the cephx user, without "client."
 	missing bool   // ceph is not installed or not on the PATH of the account
 	cephadm bool
-	rook    *connections.Rook
 }
 
 func (e *accessError) Error() string { return e.cause.Error() }
 func (e *accessError) Unwrap() error { return e.cause }
 
 func (e *accessError) public() *resource.ResourceOperationError {
-	if e.rook != nil {
-		return e.toolbox()
-	}
 	out := &resource.ResourceOperationError{Err: e.cause, Code: "FORBIDDEN", Title: "ceph refused the SSH account"}
 	if e.missing {
 		out.Code, out.Title = "UNSUPPORTED", "ceph not found on the node"
@@ -308,34 +304,16 @@ func (e *accessError) public() *resource.ResourceOperationError {
 	return out
 }
 
-// toolbox words a toolbox pod whose ceph refused its cephx user or that has no ceph.
-func (e *accessError) toolbox() *resource.ResourceOperationError {
-	user := adminAccount
-	if e.cephx != "" {
-		user = "client." + e.cephx
-	}
-	if e.missing {
-		return &resource.ResourceOperationError{Err: e.cause, Code: "UNSUPPORTED", Title: "ceph not found in the toolbox",
-			Message:     "The toolbox pod " + e.node + " in namespace " + e.rook.Namespace + " has no `sh` or no `ceph` command: the container does not run the Ceph image.",
-			Suggestions: []string{"Point run.rook at the toolbox of the cluster (" + e.rook.Toolbox() + " now), or name its container with run.rook.container (README: Rook)."}}
-	}
-	return &resource.ResourceOperationError{Err: e.cause, Code: "FORBIDDEN", Title: "ceph refused the toolbox's user",
-		Message:     "ceph ran in the toolbox pod " + e.node + " as " + user + " and was refused, or could not read its configuration or keyring.",
-		Suggestions: []string{"The toolbox of Rook holds the keyring of client.admin only. For a read-only user, create a CephClient with the capabilities of the README and run the plugin's own toolbox that mounts its keyring, then set `run: {user: <name>}` (README: Rook, least rights). The plugin never reads or shows a keyring."}}
-}
-
 // startFailure adds to the failure of the first command what a person needs when the account cannot use ceph.
 func startFailure(spec connections.Spec, runner cephcmd.Runner, err error) error {
 	var command *cephcmd.Error
-	if !errors.As(err, &command) {
+	if !errors.As(err, &command) || spec.Run.Mode == connections.RunRook {
+		// The toolbox runner checks each pod for these failures itself, and names the pod.
 		return err
 	}
 	node := ""
-	switch r := runner.(type) {
-	case *sshrunner.Runner:
+	if r, ok := runner.(*sshrunner.Runner); ok {
 		node = r.Info().Node
-	case *sshrunner.Toolbox:
-		node = r.Info().Pod
 	}
 	user := ""
 	if spec.SSH != nil {
@@ -343,9 +321,9 @@ func startFailure(spec connections.Spec, runner cephcmd.Runner, err error) error
 	}
 	switch {
 	case command.Kind == cephcmd.KindDenied:
-		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, cephadm: spec.Run.Mode == connections.RunCephadm, rook: spec.Run.Rook}
-	case command.ExitCode == 127 || (spec.Run.Rook != nil && command.ExitCode == 126):
-		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, missing: true, cephadm: spec.Run.Mode == connections.RunCephadm, rook: spec.Run.Rook}
+		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, cephadm: spec.Run.Mode == connections.RunCephadm}
+	case command.ExitCode == 127:
+		return &accessError{cause: err, node: node, sshUser: user, cephx: spec.Run.User, missing: true, cephadm: spec.Run.Mode == connections.RunCephadm}
 	}
 	return err
 }
@@ -362,7 +340,7 @@ func toolboxFailure(failure *sshrunner.ToolboxError) *resource.ResourceOperation
 		code = "FORBIDDEN"
 	case sshrunner.ClassNoToolbox:
 		code = "NOT_FOUND"
-	case sshrunner.ClassNotReady, sshrunner.ClassPodLost:
+	case sshrunner.ClassNotReady, sshrunner.ClassPodLost, sshrunner.ClassNotToolbox:
 		code = "UNAVAILABLE"
 	}
 	return &resource.ResourceOperationError{Err: failure, Code: code, Title: failure.Title, Message: failure.Message}

@@ -81,6 +81,16 @@ func TestToolboxFallsBackToSPDY(t *testing.T) {
 	if k.SPDYExecs.Load() != 2 || k.WebSocketRefusals.Load() != 1 {
 		t.Fatalf("SPDY execs %d after %d refused WebSockets: the refusal is remembered", k.SPDYExecs.Load(), k.WebSocketRefusals.Load())
 	}
+	// A new search for a pod (another pod, a new API client) keeps the choice: no more refused requests in the audit
+	// log of the cluster.
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-b")
+	k.Delete("rook-ceph-tools-5f7d8c9b6-a")
+	if out, err := r.Run(context.Background(), statusArgv, limits); err != nil || string(out.Stdout) != sshdtest.Status(fsidA) {
+		t.Fatalf("%v %q", err, out.Stdout)
+	}
+	if k.WebSocketRefusals.Load() != 1 {
+		t.Fatalf("%d refused WebSockets after a new pod", k.WebSocketRefusals.Load())
+	}
 	k.Set("exit", "2")
 	k.Set("stderr", "Error ENOENT: no such profile")
 	out, err = r.Run(context.Background(), statusArgv, limits)
@@ -583,5 +593,78 @@ func TestToolboxQuotesNothingOfAHostileKubeconfig(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A ready pod with the labels of the toolbox that cannot be one is passed over for the next ready pod, and when none is
+// left the error names it and why: a command that fails in a pod is never an API server that does not answer.
+func TestToolboxPassesOverPodsThatAreNone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		how   sshdtest.Impostor
+		words string
+	}{
+		{"image without sh", sshdtest.NoShell, "the command did not start in it"},
+		{"no ceph", sshdtest.NoCeph, "has no sh or no ceph"},
+		{"no keyring", sshdtest.NoKey, "refused the cephx user client.admin or found no keyring"},
+		{"another cluster", sshdtest.OtherCluster, "reaches the cluster " + fsidB},
+	} {
+		for _, run := range []struct {
+			selector bool
+			fsid     string
+		}{{true, fsidA}, {false, fsidA}, {true, ""}} {
+			selector, fsid := run.selector, run.fsid
+			if fsid == "" && tc.how == sshdtest.OtherCluster {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, selector %v, fsid %q", tc.name, selector, fsid), func(t *testing.T) {
+				k := sshdtest.NewKube(t, fsidA)
+				k.AddImpostor("aaa-impostor", tc.how, fsidB)
+				spec := k.Spec(k.Kubeconfig(sshdtest.KubeconfigOptions{}), "")
+				if selector {
+					spec.Run.Rook.Deployment, spec.Run.Rook.Selector = "", "app="+sshdtest.KubeDeployment
+				}
+				r, err := NewToolbox(ToolboxOptions{Spec: spec, FSID: fsid, Backoff: Backoff{Min: time.Millisecond, Max: time.Millisecond}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = r.Close() }()
+
+				_, err = r.Run(context.Background(), statusArgv, limits)
+				if !errors.Is(err, cephcmd.ErrTransport) || toolboxClass(err) != ClassNotToolbox || !strings.Contains(err.Error(), "pod aaa-impostor is not a toolbox: ") ||
+					!strings.Contains(err.Error(), tc.words) || strings.Contains(err.Error(), "did not answer") {
+					t.Fatalf("alone, the impostor is named: %v (class %q)", err, toolboxClass(err))
+				}
+				if info := r.Info(); info.State != "failed" || info.Failure == nil || info.Failure.Class != ClassNotToolbox {
+					t.Fatalf("info %+v", info)
+				}
+
+				k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+				time.Sleep(2 * time.Millisecond)
+				out, err := r.Run(context.Background(), statusArgv, limits)
+				if err != nil || string(out.Stdout) != sshdtest.Status(fsidA) {
+					t.Fatalf("the toolbox after the impostor: %v %q", err, out.Stdout)
+				}
+				if info := r.Info(); info.Pod != "rook-ceph-tools-5f7d8c9b6-a" || info.State != "connected" {
+					t.Fatalf("info %+v", info)
+				}
+			})
+		}
+	}
+}
+
+// The pod in use whose exec stops working, while the API server answers, is given up for the next ready pod.
+func TestToolboxLeavesAPodWhoseExecFails(t *testing.T) {
+	k := sshdtest.NewKube(t, fsidA)
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+	r := newToolbox(t, k, sshdtest.KubeconfigOptions{}, "", fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-b")
+	k.MakeImpostor("rook-ceph-tools-5f7d8c9b6-a", sshdtest.NoShell)
+	out, err := r.Run(context.Background(), statusArgv, limits)
+	if err != nil || string(out.Stdout) != sshdtest.Status(fsidA) || r.Info().Pod != "rook-ceph-tools-5f7d8c9b6-b" {
+		t.Fatalf("%v %q %+v", err, out.Stdout, r.Info())
 	}
 }
