@@ -270,6 +270,8 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 								Required:             []string{"name", "osds"},
 								AdditionalProperties: new(false),
 							}},
+						"other_osds_may_be_on_the_disks": {Type: sdkaction.SchemaBoolean,
+							Description: "true when other OSDs than those named may be on the lost disks, such as OSDs of a shelf that are not placed. For permanent, placement groups that are not active then count as possibly needing them (down_may_need)."},
 					},
 					Required:             []string{"mode"},
 					AdditionalProperties: new(false),
@@ -399,9 +401,14 @@ func groupItem(v any, key string) (analysis.LossGroup, error) {
 
 func lossRequest(input resource.Value) (analysis.LossRequest, error) {
 	var req analysis.LossRequest
-	params, err := parameters(input, "mode", "osds", "buckets", "groups")
+	params, err := parameters(input, "mode", "osds", "buckets", "groups", "other_osds_may_be_on_the_disks")
 	if err != nil {
 		return req, err
+	}
+	if v, present := params["other_osds_may_be_on_the_disks"]; present {
+		if req.OtherOSDsMayBeOnTheDisks, present = v.(bool); !present {
+			return req, invalidInput("other_osds_may_be_on_the_disks", "Must be true or false.")
+		}
 	}
 	mode, err := textParam(params, "mode", true, maxNameBytes)
 	if err != nil {

@@ -186,23 +186,73 @@ func ids(users []SlotOSD) []int32 {
 }
 
 // pullOf says what pulling a drive does when the OSDs known are on it and those of maybe may be. complete: no other
-// OSD is on it. A pull that would lose the last copy if one of maybe is on it may lose it.
+// OSD is on it. When the verdict is worse than that of the known OSDs alone, it rests on OSDs not known to be on the
+// drive: it names them in Assumed (those of maybe, else the OSDs with a device on no known drive, down ones first),
+// and a last copy is only a maybe.
 func (b *builder) pullOf(known, maybe []int32, complete bool) *analysis.Pull {
 	if b.opts.Pull == nil {
 		return nil
 	}
-	p := b.opts.Pull(known, complete && len(maybe) == 0)
-	if len(maybe) > 0 {
-		if q := b.opts.Pull(slices.Concat(known, maybe), complete); lastRank(&q) < 3 && lastRank(&q) < lastRank(&p) {
-			verdict := analysis.PullMaybeLast
-			if q.Verdict == analysis.PullStopsIO {
-				verdict = analysis.PullStopsIO
-			}
-			p = analysis.Pull{Verdict: verdict, OSDs: p.OSDs, PGs: q.PGs, StopsIO: q.StopsIO, Assumed: slices.Clone(maybe),
-				Reason: "If " + osdList(maybe) + " also " + pick(len(maybe) == 1, "uses", "use") + " this drive: " + q.Reason}
+	known = slices.Compact(slices.Sorted(slices.Values(known)))
+	if complete && len(maybe) == 0 {
+		p := b.opts.Pull(known, true)
+		return &p
+	}
+	assumed := slices.Clone(maybe)
+	if len(assumed) == 0 && !complete {
+		assumed = b.openOSDs(known)
+	}
+	if len(assumed) == 0 {
+		// No other OSD has a device that could be on the drive: the known ones are all of them.
+		p := b.opts.Pull(known, true)
+		p.OSDs, p.Partial = append([]int32{}, known...), true
+		return &p
+	}
+	p := b.opts.Pull(slices.Concat(known, maybe), complete)
+	p.OSDs, p.Partial = append([]int32{}, known...), true
+	if alone := b.opts.Pull(known, true); verdictRank[p.Verdict] < verdictRank[alone.Verdict] {
+		p.Assumed = assumed
+		if p.Verdict == analysis.PullLastCopy {
+			p.Verdict = analysis.PullMaybeLast
+		}
+		if len(maybe) > 0 {
+			p.Reason = "If " + osdList(maybe) + " also " + pick(len(maybe) == 1, "uses", "use") + " this drive: " + lowerFirst(p.Reason)
 		}
 	}
 	return &p
+}
+
+// lowerFirst lowers the first letter of a sentence that goes on after a colon; a word in capitals (PG, OSD) stays.
+func lowerFirst(s string) string {
+	if len(s) > 1 && 'A' <= s[0] && s[0] <= 'Z' && 'a' <= s[1] && s[1] <= 'z' {
+		return string(s[0]+'a'-'A') + s[1:]
+	}
+	return s
+}
+
+// verdictRank orders pull verdicts, worst first.
+var verdictRank = map[analysis.PullVerdict]int{analysis.PullLastCopy: 0, analysis.PullMaybeLast: 1, analysis.PullStopsIO: 2,
+	analysis.PullMissing: 3, analysis.PullUnknown: 4, analysis.PullInUse: 5, analysis.PullElsewhere: 6}
+
+// maxAssumed bounds the OSDs named in Assumed when no OSD of a drive can be named.
+const maxAssumed = 20
+
+// openOSDs are the OSDs, other than known, with a device on no known drive: they may be on a drive whose OSDs are
+// not known. Down OSDs first, at most maxAssumed.
+func (b *builder) openOSDs(known []int32) []int32 {
+	var down, up []int32
+	for _, id := range slices.Sorted(maps.Keys(b.devs)) {
+		if slices.Contains(known, id) || !slices.ContainsFunc(b.devs[id], func(d devRef) bool { return d.drive == "" }) {
+			continue
+		}
+		if x := b.osds[id]; x != nil && x.Exists && !x.Up {
+			down = append(down, id)
+		} else {
+			up = append(up, id)
+		}
+	}
+	all := slices.Concat(down, up)
+	return all[:min(len(all), maxAssumed)]
 }
 
 // drivePull is the pull of a joined drive.

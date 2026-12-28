@@ -10,7 +10,8 @@ import { useCrush } from '../data/useCrush';
 import { ACTIONS, SIMULATE_PAGE } from '../ids';
 import { osdLink, pgLink, poolLink } from '../links';
 import { LEVEL_WORDS, membersState, noUseWord, osdState, usedPercent, type CrushModel, type CrushNode } from '../model/crush';
-import { chosenOf, headline, isLossMode, leftIn, poolVerdict, recoversTold, type Chosen } from '../model/loss';
+import { chosenOf, headline, isLossMode, leftIn, needWords, poolVerdict, recoversTold, type Chosen, type Gaps } from '../model/loss';
+import { ageOf, isSettled } from '../model/freshness';
 import { brokerWords, hostState, namesOf, physicalGroups } from '../model/shelves';
 import { levelName, uncertainWords } from '../model/protection';
 import styles from '../parts/parts.module.css';
@@ -138,17 +139,18 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
 function tipOf(pool: PoolLoss): { readonly tip?: string } {
   if (pool.error !== undefined) return { tip: pool.error };
   const bare = pool.uncertain_all_lost === 0 ? '' : ` ${formatCount(pool.uncertain_all_lost)} of them would keep no copy, or too few chunks.`;
-  if (pool.uncertain > 0 || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}` };
+  const waits = pool.down_may_need === undefined ? '' : ` ${needWords(pool.down_may_need.pgs, pool.down_may_need.osds)}.`;
+  if (pool.uncertain > 0 || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}${waits}` };
   return pool.approximate_reason === undefined ? {} : { tip: `Approximate: ${pool.approximate_reason}.` };
 }
 
-function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean, stopped: Stopped | undefined): ReadonlyArray<DataTableColumn<PoolLoss>> {
+function poolColumns(mode: LossMode, uncertain: boolean, verified: boolean, stopped: Stopped | undefined, gaps: Gaps): ReadonlyArray<DataTableColumn<PoolLoss>> {
   const number = (id: string, header: string, width: number, value: (pool: PoolLoss) => number): DataTableColumn<PoolLoss> => ({
     id, header, fit: 'fixed', width, align: 'end', cell: (pool) => (pool.error === undefined ? formatCount(value(pool)) : <CellView cell={{ kind: 'none', reason: pool.error }} />), sortKey: value, sortKind: 'number',
   });
   return [
     { id: 'pool', header: 'Pool', fit: 'id', cell: (pool) => <Link to={poolLink(pool.name)}>{pool.name}</Link>, sortKey: (pool) => pool.name, text: (pool) => pool.name },
-    { id: 'result', header: 'Result', fit: 'fixed', width: verified && stopped === undefined ? 196 : 268, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode, stopped), ...tipOf(pool) }} />, sortKey: (pool) => (pool.pgs_lose_data + pool.uncertain_all_lost) * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
+    { id: 'result', header: 'Result', fit: 'fixed', width: verified && stopped === undefined ? 196 : 268, cell: (pool) => <CellView cell={{ kind: 'status', ...poolVerdict(pool, mode, stopped, gaps), ...tipOf(pool) }} />, sortKey: (pool) => (pool.pgs_lose_data + pool.uncertain_all_lost + (pool.down_may_need?.pgs ?? 0)) * 1e6 + pool.pgs_lose_availability, sortKind: 'number' },
     number('pgs', 'PGs', 64, (pool) => pool.pgs),
     number('continue', stopped === undefined ? 'With I/O' : 'At min_size', 80, (pool) => pool.pgs_continue),
     number('stop', stopped === undefined ? 'I/O stops' : 'Below it', 72, (pool) => pool.pgs_lose_availability),
@@ -171,6 +173,7 @@ const recoveryColumns = (approximate: boolean, missing: string | undefined): Rea
       const { recovery } = pool;
       if (recovery === undefined) return <CellView cell={{ kind: 'none', reason: pool.error ?? 'Not computed' }} />;
       if (pool.uncertain_all_lost > 0) return <CellView cell={{ kind: 'status', label: 'Data can be lost', role: 'error', ...tipOf(pool) }} />;
+      if (pool.down_may_need !== undefined) return <CellView cell={{ kind: 'status', label: 'Data may be lost', role: 'error', ...tipOf(pool) }} />;
       if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
       if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio, by the estimated sizes` }} />;
       if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;
@@ -231,15 +234,17 @@ function MarkOut({ report }: { readonly report: LossReport }) {
 }
 
 /** What a loss does. Exported for its test. */
-export function Result({ report, cluster }: { readonly report: LossReport; readonly cluster: ClusterBody | undefined }) {
+export function Result({ report, cluster, others = false }: { readonly report: LossReport; readonly cluster: ClusterBody | undefined; /** Other OSDs may be lost too, and the report leaves them out. */ readonly others?: boolean }) {
   const ratios = cluster?.ratios;
   const stopped = useMemo(() => stoppedOf(cluster?.flags, report.io_stopped), [cluster?.flags, report.io_stopped]);
-  const top = headline(report, stopped);
+  const aged = !isSettled(ageOf(report.data, cluster));
+  const gaps = useMemo(() => ({ others, aged }), [others, aged]);
+  const top = headline(report, stopped, gaps);
   const { recovery } = report;
   const estimated = recovery?.approximate === true || recovery?.sizes_approximate === true;
-  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.uncertain_all_lost - a.uncertain_all_lost || b.pgs_lose_availability - a.pgs_lose_availability || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
-  const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified', stopped), [report.mode, report.pools, report.check.reliability, stopped]);
-  const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true, recovery?.missing), [recovery?.approximate, recovery?.missing]);
+  const hit = useMemo(() => [...report.pools].sort((a, b) => b.pgs_lose_data - a.pgs_lose_data || b.uncertain_all_lost - a.uncertain_all_lost || (b.down_may_need?.pgs ?? 0) - (a.down_may_need?.pgs ?? 0) || b.pgs_lose_availability - a.pgs_lose_availability || b.pgs_affected - a.pgs_affected || a.name.localeCompare(b.name)), [report.pools]);
+  const columns = useMemo(() => poolColumns(report.mode, report.pools.some((pool) => pool.uncertain > 0), report.check.reliability === 'verified' && !others && !aged, stopped, gaps), [report.mode, report.pools, report.check.reliability, stopped, others, aged, gaps]);
+  const rebuilt = useMemo(() => recoveryColumns(recovery?.approximate === true || others || aged, recovery?.missing), [recovery?.approximate, recovery?.missing, others, aged]);
   const fills = useMemo(() => fillColumns(ratios), [ratios]);
   const items: readonly StatItem[] =
     recovery === undefined
@@ -305,6 +310,9 @@ function levelsOf(model: CrushModel): readonly string[] {
 /** The longest list of names that is kept in the address of the page. A longer choice is kept while the page is open. */
 const MAX_PARAM = 1000;
 
+/** The chosen OSDs whose disks may hold other OSDs too, as the page that asks knows it. */
+const partialOf = (params: Readonly<Record<string, string>>): readonly number[] => (params.partial ?? '').split(',').filter((part) => /^\d+$/.test(part)).map(Number);
+
 /**
  * What is chosen, and the way to change it. The choice starts from the address of the page and is written back to it, so that Back, a saved window and a link give the same question; an address that something else changed is
  * the new choice.
@@ -321,7 +329,9 @@ function useChosen(params: Readonly<Record<string, string>>, setParams: CustomPa
     const lists = { buckets: [...next.buckets].join(','), osds: [...next.osds].join(','), shelves: [...next.shelves].join(','), behind: [...next.behind].join(',') };
     const fits = Object.values(lists).every((text) => text.length <= MAX_PARAM);
     setHeld({ seen: asked, wrote: fits ? `${lists.buckets}|${lists.osds}|${lists.shelves}|${lists.behind}` : '|||', chosen: next });
-    setParams({ mode: nextMode, ...(fits ? Object.fromEntries(Object.entries(lists).filter(([, text]) => text !== '')) : {}) });
+    // Said of the disks that are still chosen.
+    const partial = partialOf(params).filter((id) => next.osds.has(id)).slice(0, 100).join(',');
+    setParams({ mode: nextMode, ...(partial === '' ? {} : { partial }), ...(fits ? Object.fromEntries(Object.entries(lists).filter(([, text]) => text !== '')) : {}) });
   };
   return [chosen, write] as const;
 }
@@ -354,6 +364,8 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
   const words = query.trim().toLowerCase();
   const rows = useMemo(() => (words === '' ? targets : targets.filter(({ node }) => node.name.toLowerCase().includes(words) || node.osd?.class === words || node.path.some((name) => name.toLowerCase() === words))), [targets, words]);
 
+  const partial = partialOf(params).filter((id) => chosen.osds.has(id));
+
   // A name in the address that the cluster does not have is told and left out of the question.
   const known = useMemo(() => {
     if (model === undefined) return undefined;
@@ -367,11 +379,13 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
   // Shelves that are chosen wait for the shelves to be read: a question without them would be another question.
   const waiting = physicalChosen && physical === undefined;
   const none = known === undefined || (known.buckets.length === 0 && known.osds.length === 0 && known.groups.length === 0);
+  // The backend must know it too: a placement group that does not work may need an OSD that nobody can name.
+  const others = partial.length > 0 || (physical !== undefined && physical.maybe.length > 0);
   const many = known !== undefined && known.osds.length > MAX_OSDS;
   const answer = useAnswer<LossReport>(
     connection,
     ACTIONS.simulateLoss,
-    none || many || waiting || known === undefined ? undefined : { mode, buckets: known.buckets, osds: known.osds, ...(known.groups.length === 0 ? {} : { groups: known.groups }) },
+    none || many || waiting || known === undefined ? undefined : { mode, buckets: known.buckets, osds: known.osds, ...(known.groups.length === 0 ? {} : { groups: known.groups }), ...(others ? { other_osds_may_be_on_the_disks: true } : {}) },
   );
 
   const paused = stoppedOf(cluster?.flags, answer.data?.io_stopped) !== undefined;
@@ -462,6 +476,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
           {physical === undefined || physical.maybe.length === 0 ? null : (
             <Notice tone="warning">{`The devices of ${namesOf(physical.maybe)} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
           )}
+          {partial.length === 0 ? null : <Notice tone="warning">{`Other OSDs may be on these disks (${namesOf(partial)}); this result leaves them out.`}</Notice>}
           {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
           {waiting ? (
             <EmptyState compact icon="loader" title="Reading the shelves" />
@@ -471,7 +486,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
             <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, shelves, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
           ) : (
             <Answered answer={answer} cluster={cluster} aged={false} what="The result" notFound="What is chosen does not exist any more.">
-              {(report) => <Result report={report} cluster={cluster} />}
+              {(report) => <Result report={report} cluster={cluster} others={others || report.other_osds_may_be_on_the_disks === true} />}
             </Answered>
           )}
         </div>

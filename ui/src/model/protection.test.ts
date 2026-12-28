@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 
 import type { LossReport } from '../ceph';
-import { chosenOf, headline, leftIn, poolVerdict } from './loss';
+import { type Gaps, chosenOf, headline, leftIn, poolVerdict } from './loss';
 import { lossWords, poolWarnings, protectionSummary } from './protection';
 import { level, loss, pool, survival } from './testing';
 
@@ -49,9 +49,9 @@ const report = (over: Partial<LossReport>): LossReport => ({ mode: 'permanent', 
 
 test('the headline of a simulation is good only when every pool is sure', () => {
   expect(headline(report({})).tone).toBe('success');
-  expect(headline(report({ pools: [loss(), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] })).tone).toBe('info');
+  expect(headline(report({ pools: [loss(), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] }))).toMatchObject({ tone: 'warning', title: 'What happens to 2 placement groups is not known' });
   expect(headline(report({ pools: [loss(), loss({ name: 'x', reliability: 'unverified' })] })).tone).toBe('info');
-  expect(headline(report({ pools: [loss(), loss({ name: 'x', error: 'refused', verdict: 'uncertain' })] })).tone).toBe('info');
+  expect(headline(report({ pools: [loss(), loss({ name: 'x', error: 'refused', verdict: 'uncertain' })] }))).toMatchObject({ tone: 'warning', title: 'What happens to 1 pool is not known' });
   expect(headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] }))).toMatchObject({ tone: 'warning', title: 'I/O stops in 1 pool' });
   expect(headline(report({ pools: [loss({ verdict: 'uncertain', uncertain: 32 })] }))).toMatchObject({ tone: 'warning', title: 'It is not known what happens' });
   const both = headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 }), loss({ name: 'x', verdict: 'uncertain', uncertain: 2 })] }));
@@ -88,4 +88,25 @@ test('a choice is read from the address and what names nothing is left out', () 
   const chosen = chosenOf({ buckets: 'hostA,,hostB', osds: '1,x,-2,3' });
   expect([...chosen.buckets]).toEqual(['hostA', 'hostB']);
   expect([...chosen.osds]).toEqual([1, 3]);
+});
+
+test('a result without harm is good only when everything it needs is known, and else says first what is not', () => {
+  const gaps = (over: Partial<Gaps>): Gaps => ({ others: false, aged: false, ...over });
+  expect(headline(report({}), undefined, gaps({}))).toMatchObject({ tone: 'success' });
+  expect(headline(report({}), undefined, gaps({ others: true }))).toMatchObject({ tone: 'warning', title: 'What happens to other OSDs on these disks is not known' });
+  expect(headline(report({}), undefined, gaps({ aged: true })).title).toMatch(/the data is old/);
+  expect(headline(report({ pools: [loss({ reliability: 'unreliable' })] })).title).toMatch(/the prediction differs from the cluster/);
+  expect(headline(report({ pools: [loss({ approximate: true })] })).title).toMatch(/an estimate/);
+  expect(poolVerdict(loss(), 'permanent', undefined, gaps({ others: true }))).toEqual({ label: 'I/O continues (not all known)', role: 'info' });
+  const stops = headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 })] }), undefined, gaps({ others: true }));
+  expect(stops.text).toMatch(/Whether data is lost too is not certain/);
+});
+
+test('placement groups that are down and may need a chosen OSD make a loss for good red', () => {
+  const pool = loss({ verdict: 'uncertain', uncertain: 9, down_may_need: { pgs: 3, osds: [3, 61] } });
+  expect(headline(report({ pools: [pool] }))).toMatchObject({ tone: 'error', title: 'Data may be lost: 3 placement groups are not active or miss objects, and may need osd.3, osd.61' });
+  expect(headline(report({ pools: [loss({ verdict: 'uncertain', uncertain: 1, down_may_need: { pgs: 1, osds: [] } })] })).title).toBe('Data may be lost: 1 placement group is not active or misses objects, and may need an OSD on these disks that is not known');
+  expect(poolVerdict(pool, 'permanent')).toEqual({ label: 'Data may be lost', role: 'error' });
+  // The firmer case leads, and this one is still told.
+  expect(headline(report({ pools: [{ ...pool, uncertain_all_lost: 2 }] }))).toMatchObject({ title: 'Data can be lost in 1 pool', text: expect.stringContaining('3 placement groups are not active or miss objects, and may need osd.3, osd.61') });
 });

@@ -48,6 +48,14 @@ func TestPlacementActionsThroughTheSDKTransport(t *testing.T) {
 	if fmt.Sprint(loss["osds"]) != "8" || len(loss["targets"].([]any)) != 3 || len(loss["pools"].([]any)) != 11 || loss["recovery"] == nil {
 		t.Errorf("loss: osds %v targets %v", loss["osds"], loss["targets"])
 	}
+	// The caller says that other OSDs may be on the disks: the answer repeats it.
+	partial, err := call(actionSimulateLoss, map[string]any{"mode": "permanent", "groups": []any{shelf}, "other_osds_may_be_on_the_disks": true})
+	if err != nil || partial["other_osds_may_be_on_the_disks"] != true {
+		t.Errorf("other OSDs may be on the disks: %v %v", partial["other_osds_may_be_on_the_disks"], err)
+	}
+	if loss["other_osds_may_be_on_the_disks"] != nil {
+		t.Errorf("not asked: %v", loss["other_osds_may_be_on_the_disks"])
+	}
 	outage, err := call(actionSimulateLoss, map[string]any{"mode": "outage", "buckets": []string{"host00"}})
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +102,7 @@ func TestPlacementActionsThroughTheSDKTransport(t *testing.T) {
 		"unknown pool":      {actionPoolPlacement, map[string]any{"pool": "nope"}, "NOT_FOUND"},
 		"mode not known":    {actionSimulateLoss, map[string]any{"mode": "fire", "osds": []int{1}}, "INVALID_REQUEST"},
 		"group without osd": {actionSimulateLoss, map[string]any{"mode": "outage", "groups": []any{map[string]any{"name": "x"}}}, "INVALID_REQUEST"},
+		"others not a bool": {actionSimulateLoss, map[string]any{"mode": "outage", "osds": []int{1}, "other_osds_may_be_on_the_disks": "yes"}, "INVALID_REQUEST"},
 	} {
 		if _, err := call(c.action, c.input); codeOf(err) != c.code {
 			t.Errorf("%s: %v (%s), want %s", name, err, codeOf(err), c.code)

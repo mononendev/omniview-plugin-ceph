@@ -15,17 +15,15 @@ const FIRST = 8;
 /** One disk of the list, by its slot and its OSDs: the ids of entries can change with each answer. */
 const diskOf = (look: ShelfLook): string => `${look.slot ?? ''} ${(look.pull?.osds ?? []).join(',')}`;
 
-/** Whether OSDs that are not known may be on the disk too. */
-const maybeMore = (look: ShelfLook): boolean => look.pull?.verdict === 'unknown' || (look.pull?.assumed ?? []).length > 0;
-
 /** The disks that a person may have to pull, most urgent first: the slot, the drive that must be in it, and whom it hits besides. */
-export function LookList({ looks, more, sensitive, aged, flags, onTogether, onShow }: { readonly looks: readonly ShelfLook[]; readonly more: number; readonly sensitive: boolean; readonly aged: boolean; readonly flags: readonly string[]; readonly onTogether: ((osds: readonly number[]) => void) | undefined; readonly onShow: (shelf: string, slot: string) => void }) {
+export function LookList({ looks, more, sensitive, aged, flags, onTogether, onShow }: { readonly looks: readonly ShelfLook[]; readonly more: number; readonly sensitive: boolean; readonly aged: boolean; readonly flags: readonly string[]; readonly onTogether: ((osds: readonly number[], partial: readonly number[]) => void) | undefined; readonly onShow: (shelf: string, slot: string) => void }) {
   const [every, setEvery] = useState(false);
   const { listed, folded } = useMemo(() => foldLooks(looks), [looks]);
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set());
   // Only what is still in the list counts.
   const chosen = listed.filter((look) => marked.has(diskOf(look)));
   const osds = [...new Set(chosen.flatMap((look) => look.pull?.osds ?? []))].sort((a, b) => a - b);
+  const partial = [...new Set(chosen.filter((look) => look.pull?.partial === true).flatMap((look) => look.pull?.osds ?? []))].sort((a, b) => a - b);
   const stay = chosen.filter((look) => mustStay(look.pull)).length;
   const mark = (look: ShelfLook) =>
     setMarked((now) => {
@@ -41,9 +39,9 @@ export function LookList({ looks, more, sensitive, aged, flags, onTogether, onSh
       {onTogether === undefined ? null : (
         <div className={shelf.together}>
           <span className={styles.prose}>
-            {chosen.length === 0 ? 'Every verdict is for one disk alone. To pull more than one, choose them first.' : `${counted(chosen.length, 'disk')} chosen, with ${namesOf(osds, 8)}.${chosen.some(maybeMore) ? ' Other OSDs may be on them too: the result leaves those out.' : ''}${stay === 0 ? '' : ` ${stay === 1 ? 'One of them' : `${stay} of them`} must not be pulled even alone: see below.`}`}
+            {chosen.length === 0 ? 'Every verdict is for one disk alone. To pull more than one, choose them first.' : `${counted(chosen.length, 'disk')} chosen, with ${namesOf(osds, 8)}.${partial.length > 0 ? ' Other OSDs may be on these disks; the result leaves them out.' : ''}${stay === 0 ? '' : ` ${stay === 1 ? 'One of them' : `${stay} of them`} must not be pulled even alone: see below.`}`}
           </span>
-          <Button size="row" {...(chosen.length < 2 ? { disabledReason: 'Choose two or more disks in the list.' } : {})} onClick={() => onTogether(osds)}>What if I pull these together</Button>
+          <Button size="row" {...(chosen.length < 2 ? { disabledReason: 'Choose two or more disks in the list.' } : {})} onClick={() => onTogether(osds, partial)}>What if I pull these together</Button>
           {chosen.length < 2 ? null : (
             <span className={shelf.ask}>
               <span className={styles.muted}>To check them together with Ceph:</span>

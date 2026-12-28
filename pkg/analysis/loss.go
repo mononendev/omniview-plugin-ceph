@@ -44,6 +44,9 @@ type LossRequest struct {
 	OSDs    []int32
 	Buckets []string // names of CRUSH buckets of any type, hosts included
 	Groups  []LossGroup
+	// OtherOSDsMayBeOnTheDisks: the caller does not know every OSD on the lost disks (a shelf with OSDs not placed),
+	// so other OSDs may be lost too.
+	OtherOSDsMayBeOnTheDisks bool
 }
 
 // LossTarget is one thing that is lost.
@@ -79,9 +82,13 @@ type PoolLoss struct {
 	// UncertainAllLost are PGs that are not known to be clean and keep too few copies or chunks to read the data without
 	// the lost OSDs: none for replicas, fewer than k for erasure coding (counted by position). They are not in
 	// the counts above, and they can lose their data, or their I/O stops.
-	UncertainAllLost int         `json:"uncertain_all_lost"`
-	Examples         []string    `json:"examples"` // PGs with the worst effect, at most MaxExamples
-	Reliability      Reliability `json:"reliability"`
+	UncertainAllLost int `json:"uncertain_all_lost"`
+	// DownMayNeed: when the disks are lost, PGs of the pool that may need a lost OSD their shown sets do not name (the
+	// same rule as a pull). They stay in Uncertain, and are not in UncertainAllLost. The pool's verdict is then
+	// never Survives.
+	DownMayNeed *DownMayNeed `json:"down_may_need,omitempty"`
+	Examples    []string     `json:"examples"` // PGs with the worst effect, at most MaxExamples
+	Reliability Reliability  `json:"reliability"`
 	Doubt
 	Approximate bool `json:"approximate"`
 	// ApproximateReason says why.
@@ -162,10 +169,13 @@ type LossReport struct {
 	Mode      LossMode        `json:"mode"`
 	Check     *PlacementCheck `json:"check"`
 	Targets   []LossTarget    `json:"targets"`
-	OSDs      int             `json:"osds"`         // distinct OSDs lost
-	Down      int             `json:"already_down"` // of which are down now
-	Verdict   Verdict         `json:"verdict"`      // the worst of the pools
-	Pools     []PoolLoss      `json:"pools"`
+	// OtherOSDsMayBeOnTheDisks repeats the request: other OSDs than those counted may be on the lost disks, so the
+	// result can be worse.
+	OtherOSDsMayBeOnTheDisks bool       `json:"other_osds_may_be_on_the_disks,omitempty"`
+	OSDs                     int        `json:"osds"`         // distinct OSDs lost
+	Down                     int        `json:"already_down"` // of which are down now
+	Verdict                  Verdict    `json:"verdict"`      // the worst of the pools
+	Pools                    []PoolLoss `json:"pools"`
 	// Recovery is present only when the disks are lost.
 	Recovery *LossRecovery `json:"recovery,omitempty"`
 }
@@ -263,8 +273,8 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	if req.Mode == LossPermanent {
 		parts = lossParts
 	}
-	out := &LossReport{Data: snap.Freshness(parts...), IOStopped: ClientIOStopped(snap.Flags), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets, OSDs: len(gone),
-		Verdict: Survives, Pools: []PoolLoss{}}
+	out := &LossReport{Data: snap.Freshness(parts...), IOStopped: ClientIOStopped(snap.Flags), FSID: snap.FSID, Seq: snap.Seq, Mode: req.Mode, Check: check, Targets: targets,
+		OtherOSDsMayBeOnTheDisks: req.OtherOSDsMayBeOnTheDisks, OSDs: len(gone), Verdict: Survives, Pools: []PoolLoss{}}
 	reliability := Unverified
 	if check != nil {
 		reliability = check.Reliability
@@ -285,11 +295,13 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	}
 	protect := placement.ProtectOptions{Mode: placement.Outage, PGStates: pgStates(snap)}
 	var after *recovered
+	var need waiting
 	if req.Mode == LossPermanent {
 		protect.Mode = placement.PermanentLoss
 		if after, err = recoverFrom(ctx, snap, ps, gone); err != nil {
 			return nil, err
 		}
+		need = NewPullJudge(snap, check).mayNeed(gone, !req.OtherOSDsMayBeOnTheDisks)
 	}
 	uncertain := 0
 	for _, p := range snap.Pools {
@@ -309,6 +321,9 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 			continue
 		}
 		row.PGs, row.Doubt = pr.PGs, doubtOf(pr)
+		if n := need.byPool[p.ID]; n > 0 {
+			row.DownMayNeed = &DownMayNeed{PGs: n, OSDs: slices.Clone(need.down)}
+		}
 		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, protect.PGStates, gone); err != nil {
 			return nil, err
 		}
@@ -355,6 +370,9 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		}
 		// A PG that is not clean can depend on a lost OSD that its acting set does not name, so every one of them counts.
 		row.Verdict = row.verdict(noData, max(row.PGsLoseAvailability, row.PGsLoseData))
+		if row.DownMayNeed != nil && row.Verdict == Survives {
+			row.Verdict = Uncertain
+		}
 		if pr.AvailabilityErr == nil {
 			for _, s := range stopped {
 				if !s {
@@ -382,8 +400,8 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 }
 
 // uncertainAllLost counts the uncertain PGs whose acting set, as the cluster reports it or else as the engine computes
-// it, has members and keeps fewer than k of them without the lost OSDs: distinct OSDs for replicas (k = 1), positions
-// for erasure coding.
+// it, has a lost member and keeps fewer than k members without the lost OSDs: distinct OSDs for replicas (k = 1),
+// positions for erasure coding. A PG that loses no member is not made worse by the loss.
 func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, k int, erasure bool, uncertain []placement.PGUncertainty,
 	states map[placement.PGID]placement.PGStatus, gone map[int32]bool) (int, error) {
 	if len(uncertain) == 0 {
@@ -410,7 +428,7 @@ func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, k
 			}
 			acting = m.Acting
 		}
-		if members, kept := usableCopies(acting, gone, erasure); members > 0 && kept < max(k, 1) {
+		if members, kept := usableCopies(acting, gone, erasure); kept < members && kept < max(k, 1) {
 			n++
 		}
 	}

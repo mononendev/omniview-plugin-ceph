@@ -26,6 +26,8 @@ export const simulateLink = (lost: {
   readonly osds?: readonly number[];
   readonly shelves?: readonly string[];
   readonly behind?: readonly string[];
+  /** Of `osds`, those whose disk may hold other OSDs too. */
+  readonly partial?: readonly number[];
   readonly mode?: LossMode;
 }): PageLinkTarget => ({
   page: SIMULATE_PAGE,
@@ -34,6 +36,7 @@ export const simulateLink = (lost: {
     ...(lost.osds === undefined || lost.osds.length === 0 ? {} : { osds: lost.osds.join(',') }),
     ...(lost.shelves === undefined || lost.shelves.length === 0 ? {} : { shelves: lost.shelves.join(',') }),
     ...(lost.behind === undefined || lost.behind.length === 0 ? {} : { behind: lost.behind.join(',') }),
+    ...(lost.partial === undefined || lost.partial.length === 0 ? {} : { partial: lost.partial.join(',') }),
     ...(lost.mode === undefined ? {} : { mode: lost.mode }),
   },
 });

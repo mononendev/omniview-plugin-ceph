@@ -471,17 +471,92 @@ func TestAnUnplacedOSDWithTheLastCopyIsNamedOnceNotOnEveryDrive(t *testing.T) {
 	}
 	pull := func(known []int32, complete bool) analysis.Pull {
 		if slices.Contains(known, 50) || slices.Contains(known, 2) {
-			return analysis.Pull{Verdict: analysis.PullLastCopy, OSDs: known, PGs: 2}
+			return analysis.Pull{Verdict: analysis.PullLastCopy, OSDs: known, PGs: 2, Partial: !complete, Repair: []string{"ceph pg repair 1.0"}}
 		}
-		return analysis.Pull{Verdict: analysis.PullMissing, OSDs: known}
+		return analysis.Pull{Verdict: analysis.PullMissing, OSDs: known, Partial: !complete}
 	}
 	r := Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true, Pull: pull})
 	// The out OSD with its own last copy goes before the down one whose last copy is only assumed.
 	if len(r.Look) != 3 || r.Look[0].Why != LookLastCopy || r.Look[0].OSDs[0].ID != 50 || r.Look[1].Why != LookOut || r.Look[2].Why != LookDown {
 		t.Fatalf("look %+v", r.Look)
 	}
-	if p := r.Look[2].Pull; p == nil || p.Verdict != analysis.PullMaybeLast || !slices.Equal(p.Assumed, []int32{50}) {
+	// That pull rests on OSDs that are not known to be on the drive: it is partial, and keeps the PGs to repair.
+	if p := r.Look[2].Pull; p == nil || p.Verdict != analysis.PullMaybeLast || !slices.Equal(p.Assumed, []int32{50}) || !p.Partial ||
+		!slices.Equal(p.Repair, []string{"ceph pg repair 1.0"}) {
 		t.Fatalf("the pull of osd.1's drive %+v", p)
+	}
+}
+
+// Down PGs and OSDs that are not placed: only a drive with a known down OSD says "may be the last copy" on its own;
+// every other drive and every running OSD that is not placed says it only as assumed, naming who may be on it.
+func TestDownPGsMarkOnlyTheDrivesOfKnownDownOSDs(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc").enclosure(0x500a0015, 1, 2, 3)
+	in := Input{MetadataRead: true}
+	// osd.1 is down and placed; osd.50 is down, osd.51 up and in, both on a host that was not read.
+	for _, o := range []osdSpec{dataOSD(0, "ceph1", 1), dataOSD(1, "ceph1", 2), dataOSD(2, "ceph1", 3),
+		{id: 50, host: "ceph9", data: []string{"sdx"}, noIDs: true}, {id: 51, host: "ceph9", data: []string{"sdy"}, noIDs: true}} {
+		in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: o.id != 1 && o.id != 50, In: true})
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	// The judge of a cluster with down PGs: they may need a down OSD, or any OSD when the set is not complete.
+	pull := func(known []int32, complete bool) analysis.Pull {
+		if !complete || slices.Contains(known, 1) || slices.Contains(known, 50) {
+			return analysis.Pull{Verdict: analysis.PullMaybeLast, OSDs: known, PGs: 3, Partial: !complete}
+		}
+		return analysis.Pull{Verdict: analysis.PullInUse, OSDs: known, PGs: 9}
+	}
+	r := Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true, Pull: pull})
+	if len(r.Shelves) != 1 {
+		t.Fatalf("shelves %+v", r.Shelves)
+	}
+	view, _ := r.ShelfView(r.Shelves[0].ID)
+	var alone []int32
+	for _, s := range view.Shelves[0].Slots {
+		if p := s.Pull; p == nil || lastRank(p) < 3 {
+			alone = append(alone, s.OSDs[0].ID)
+		} else if p.Verdict == analysis.PullMaybeLast && (!p.Partial || !slices.Equal(p.Assumed, []int32{50, 51})) {
+			t.Errorf("slot %s: %+v", s.ID, p)
+		}
+	}
+	if !slices.Equal(alone, []int32{1}) {
+		t.Fatalf("drives that may hold the last copy without assumed OSDs: %v", alone)
+	}
+	// osd.51 runs and is not placed: its pull rests on OSDs not known, so it is no "last copy" entry of its own.
+	for _, l := range r.Look {
+		if l.Why == LookLastCopy {
+			t.Fatalf("look %+v", l)
+		}
+	}
+	if o, ok := r.OSDView(51); !ok || o.OSDs[0].Pull == nil || len(o.OSDs[0].Pull.Assumed) == 0 || !o.OSDs[0].Pull.Partial {
+		t.Fatalf("osd.51: %+v", o.OSDs)
+	}
+}
+
+// A drive without a known OSD, whose pull rests on OSDs that may be on it, says so with an empty list of OSDs, never
+// null, and the reason it quotes reads on after "If osd.N also uses this drive:".
+func TestAPullWithoutKnownOSDsHasAnEmptyList(t *testing.T) {
+	t.Parallel()
+	pull := func(known []int32, complete bool) analysis.Pull {
+		if !complete || slices.Contains(known, 50) {
+			return analysis.Pull{Verdict: analysis.PullMaybeLast, OSDs: known, Reason: "Data may be lost: 3 placement groups are down and may need osd.50."}
+		}
+		return analysis.Pull{Verdict: analysis.PullElsewhere, OSDs: known}
+	}
+	b := &builder{opts: Options{Pull: pull}, osds: map[int32]*cluster.OSD{50: {ID: 50, Exists: true}},
+		devs: map[int32][]devRef{50: {{role: RoleData, name: "sdx"}}}}
+	for name, p := range map[string]*analysis.Pull{"not presented": b.pullOf(nil, nil, false), "maybe": b.pullOf(nil, []int32{50}, true)} {
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"osds":[]`) || !slices.Equal(p.Assumed, []int32{50}) || strings.Contains(p.Reason, ": Data") {
+			t.Errorf("%s: %s", name, raw)
+		}
+	}
+	// An OSD's own pull counts it once among the users of its drive, sorted, for one safe-to-destroy command.
+	if p := b.pullOf([]int32{22, 5, 22}, nil, false); !slices.Equal(p.OSDs, []int32{5, 22}) {
+		t.Errorf("osds %v", p.OSDs)
 	}
 }
 

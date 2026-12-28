@@ -166,7 +166,7 @@ test('a disk that must stay and has no known slot is told once, before the list'
 
 test('two chosen disks are asked about together, with every OSD that stops with them', () => {
   const opened: PageLinkTarget[] = [];
-  const look = (id: number, osds: readonly number[]): ShelfLook => ({ id: `l${id}`, why: 'down', osds: [osd(id, { up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: `s${id}`, slot_number: id, pull: { verdict: 'missing', osds } });
+  const look = (id: number, osds: readonly number[]): ShelfLook => ({ id: `l${id}`, why: 'down', osds: [osd(id, { up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: `s${id}`, slot_number: id, pull: { verdict: 'missing', osds, ...(id === 2 ? { partial: true as const } : {}) } });
   const unseen: ShelfLook = { id: 'n', why: 'not_presented', osds: [], shelf: shelf.id, shelf_name: shelf.name, slot: 's9', slot_number: 9, pull: { verdict: 'unknown', osds: [] } };
   show(answer({ look: [look(1, [1]), look(2, [2, 7]), unseen] }), undefined, false, (target) => opened.push(target));
   const boxes = screen.getAllByRole('checkbox', { name: 'Choose' });
@@ -178,5 +178,6 @@ test('two chosen disks are asked about together, with every OSD that stops with 
   fireEvent.click(boxes[1]!);
   fireEvent.click(ask);
   expect(screen.getByText('ceph osd safe-to-destroy osd.1 osd.2 osd.7')).toBeInTheDocument();
-  expect(opened).toEqual([{ page: 'simulate', params: { osds: '1,2,7', mode: 'permanent' } }]);
+  expect(opened).toEqual([{ page: 'simulate', params: { osds: '1,2,7', partial: '2,7', mode: 'permanent' } }]);
+  expect(screen.getByText(/Other OSDs may be on these disks; the result leaves them out/)).toBeInTheDocument();
 });

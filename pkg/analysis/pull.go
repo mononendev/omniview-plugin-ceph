@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -43,15 +44,23 @@ type Pull struct {
 	Verdict PullVerdict `json:"verdict"`
 	// OSDs stop when the drive is pulled; with an unknown set, those known.
 	OSDs []int32 `json:"osds"`
+	// Partial: which OSDs use the drive is not completely known, so the verdict covers only those known.
+	Partial bool `json:"partial,omitempty"`
 	// PGs are the placement groups the verdict counts.
 	PGs int `json:"pgs,omitempty"`
 	// StopsIO are the placement groups that also stop I/O, with a verdict of lost data.
 	StopsIO int    `json:"stops_io,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// Repair are the commands that repair placement groups whose copies differ, at most MaxRepairs; Reason says how
+	// many more there are.
+	Repair []string `json:"repair,omitempty"`
 	// Assumed are OSDs that are not known to be on the drive and whose presence alone gives the verdict: for OSDs
 	// alone it would be better.
 	Assumed []int32 `json:"assumed,omitempty"`
 }
+
+// MaxRepairs bounds Pull.Repair.
+const MaxRepairs = 10
 
 // pullPool is what a pull needs of a pool: copies or chunks to read the data (k, 1 for replicas) and min_size.
 type pullPool struct {
@@ -62,12 +71,88 @@ type pullPool struct {
 }
 
 type pullPG struct {
+	id         cephcmd.PGID
 	pool       int64
 	state      string
 	acting, up []int32
-	inactive   bool // not active, or objects unfound
-	clean      bool
+	kind       pgKind
+	down       bool // the state has the token down
 }
+
+// pgKind is what Ceph's documentation (placement group states, peering) says of the members of a PG's reported acting
+// set, as far as a pull is concerned. The first kind whose tokens the state has wins, in this order.
+type pgKind int
+
+const (
+	// kindClean: active+clean, with only tokens that do not touch the copies: every acting member holds a complete copy.
+	kindClean pgKind = iota
+	// kindComplete: not clean, but the acting members hold complete copies: a member is missing (undersized), or data
+	// moves to members of the up set (backfill, remapped with pg_temp).
+	kindComplete
+	// kindRecovering: log recovery is pending, so some acting members miss objects; which ones is not known.
+	kindRecovering
+	// kindDiffering: a scrub found copies that differ; recovery does not fix it, a repair does.
+	kindDiffering
+	// kindUnlisted: a token that Ceph's list of states does not have: nothing is assumed.
+	kindUnlisted
+	// kindUnfound: objects that no OSD that was asked holds.
+	kindUnfound
+	// kindInactive: no I/O, and the acting set is not the full story: down, incomplete, peering, activating, peered.
+	kindInactive
+	// kindUnreported: stale or unknown: the acting set shown is not current, or empty.
+	kindUnreported
+)
+
+// stateTokens are the tokens of Ceph's list of PG states that are not decided by kindOf before the default.
+var stateTokens = map[string]bool{
+	"active": true, "clean": true, "scrubbing": true, "deep": true, "snaptrim": true, "snaptrim_wait": true, "snaptrim_error": true,
+	"laggy": true, "wait": true, "premerge": true, "degraded": true, "undersized": true, "remapped": true, "backfilling": true,
+	"backfill_wait": true, "backfill_toofull": true, "forced_backfill": true, "creating": true, "migrating": true,
+	"migration_wait": true, "migration_toofull": true, "migration_error": true, "recovering": true, "recovery_wait": true,
+	"recovery_toofull": true, "forced_recovery": true,
+}
+
+// notClean are the tokens of kindComplete: a member is missing or data moves, and every acting member is complete.
+var notClean = []string{"degraded", "undersized", "remapped", "backfilling", "backfill_wait", "backfill_toofull", "forced_backfill",
+	"creating", "migrating", "migration_wait", "migration_toofull", "migration_error"}
+
+// kindOf reads a state as Ceph's documentation describes its tokens.
+func kindOf(state string, acting, up []int32) pgKind {
+	tokens := map[string]bool{}
+	unlisted := false
+	for tok := range strings.SplitSeq(state, "+") {
+		tokens[tok] = true
+		unlisted = unlisted || !stateTokens[tok] && !slices.Contains(decided, tok)
+	}
+	has := func(list ...string) bool { return slices.ContainsFunc(list, func(t string) bool { return tokens[t] }) }
+	switch {
+	case has("stale", "unknown"):
+		return kindUnreported
+	case has("down", "incomplete", "peering", "activating", "peered") || !tokens["active"]:
+		return kindInactive
+	case has("recovery_unfound", "backfill_unfound", "migration_unfound"):
+		return kindUnfound
+	case has("inconsistent", "failed_repair", "repair"):
+		return kindDiffering
+	case unlisted:
+		return kindUnlisted
+	// Degraded with no member missing: the objects not yet copied enough times sit on acting members. A backfill whose
+	// target is in the acting set has acting equal to up.
+	case has("recovering", "recovery_wait", "recovery_toofull", "forced_recovery"), tokens["degraded"] && !tokens["undersized"],
+		has("backfilling", "backfill_wait", "backfill_toofull", "forced_backfill") && slices.Equal(acting, up):
+		return kindRecovering
+	case tokens["clean"] && !has(notClean...):
+		return kindClean
+	}
+	return kindComplete
+}
+
+// decided are the tokens kindOf decides before it asks whether a token is listed.
+var decided = []string{"stale", "unknown", "down", "incomplete", "peering", "activating", "peered", "recovery_unfound",
+	"backfill_unfound", "migration_unfound", "inconsistent", "failed_repair", "repair"}
+
+// waits: the PG may wait for an OSD that is not in its shown sets: not active, objects unfound, or no current state.
+func (k pgKind) waits() bool { return k == kindInactive || k == kindUnfound || k == kindUnreported }
 
 // PullJudge judges pulls from one snapshot: the acting set and state of each placement group as the cluster reports
 // it, counted by hand.
@@ -103,15 +188,15 @@ func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 	briefs, _ := snap.PGBriefs()
 	j.read = briefs != nil
 	for _, b := range briefs {
-		j.add(pullPG{pool: b.PGID.Pool, state: b.State, acting: b.Acting, up: b.Up})
+		j.add(pullPG{id: b.PGID, pool: b.PGID.Pool, state: b.State, acting: b.Acting, up: b.Up})
 	}
 	return j
 }
 
 // add indexes one placement group.
 func (j *PullJudge) add(pg pullPG) {
-	pg.inactive = inactive(pg.state)
-	pg.clean, _ = placementClean(pg.state)
+	pg.kind = kindOf(pg.state, pg.acting, pg.up)
+	pg.down = slices.Contains(strings.Split(pg.state, "+"), "down")
 	i := len(j.pgs)
 	j.pgs = append(j.pgs, pg)
 	for _, o := range slices.Concat(pg.acting, pg.up) {
@@ -121,47 +206,64 @@ func (j *PullJudge) add(pg pullPG) {
 	}
 }
 
-// inactive: the state does not serve I/O, or has objects that no copy is known to hold.
-func inactive(state string) bool {
-	active := false
-	for tok := range strings.SplitSeq(state, "+") {
-		switch tok {
-		case "active":
-			active = true
-		case "down", "incomplete", "stale", "peering", "unknown", "inactive", "recovery_unfound", "backfill_unfound":
-			return true
-		}
-	}
-	return !active
+// DownMayNeed are placement groups that may need a lost OSD although their shown sets do not name it: they are not
+// active, have unfound objects or have no current state, while a lost OSD is down or other OSDs may be lost too. The
+// PG list does not say which OSD a PG waits for.
+type DownMayNeed struct {
+	PGs int `json:"pgs"`
+	// OSDs are the lost OSDs that are down, sorted; empty when only the set of lost OSDs is not completely known.
+	OSDs []int32 `json:"osds"`
 }
 
-// placementClean is the engine's rule of a clean state: every acting member holds a complete copy.
-func placementClean(state string) (bool, string) {
-	clean, active := false, false
-	for tok := range strings.SplitSeq(state, "+") {
-		switch tok {
-		case "active":
-			active = true
-		case "clean":
-			clean = true
-		case "degraded", "undersized", "inconsistent", "recovering", "recovery_wait", "backfilling", "backfill_wait",
-			"backfill_toofull", "recovery_toofull", "remapped", "repair", "failed_repair", "creating":
-			return false, tok
+// waiting are the placement groups of DownMayNeed, by pool.
+type waiting struct {
+	byPool  map[int64]int
+	pgs     int
+	down    []int32 // the lost OSDs that are down
+	allDown bool    // every PG counted has the token down
+}
+
+// mayNeed is the one rule for a pull and for a permanent loss: the PGs that may need the OSDs of gone without naming
+// them. complete: no other OSD is lost.
+func (j *PullJudge) mayNeed(gone map[int32]bool, complete bool) waiting {
+	w := waiting{byPool: map[int64]int{}, down: []int32{}, allDown: true}
+	for id := range gone {
+		if o := j.osds[id]; o != nil && !o.Up {
+			w.down = append(w.down, id)
 		}
 	}
-	return clean && active && !inactive(state), ""
+	slices.Sort(w.down)
+	if complete && len(w.down) == 0 {
+		return w
+	}
+	for _, pg := range j.pgs {
+		if !pg.kind.waits() || slices.ContainsFunc(slices.Concat(pg.acting, pg.up), func(o int32) bool { return gone[o] }) {
+			continue
+		}
+		w.byPool[pg.pool]++
+		w.pgs++
+		w.allDown = w.allDown && pg.down
+	}
+	return w
 }
 
 // effect of a pull on one placement group that has a copy on the drive.
 type effect int
 
 const (
-	effIntact  effect = iota // clean, and keeps min_size
-	effMissing               // not clean: keeps k and min_size, but copies are missing or data moves
-	effStops                 // keeps k, falls below min_size
-	effMaybe                 // not active, or has unfound objects
-	effLost                  // fewer than k left
-	effUnknown               // its pool is not known
+	effIntact      effect = iota // clean, and keeps min_size
+	effMissing                   // keeps more than k and min_size, but copies are missing or data moves
+	effRecovering                // keeps more than k and min_size, but recovery is not done
+	effStops                     // keeps k, falls below min_size
+	effUnlisted                  // a state token that is not listed
+	effUnreported                // no current state
+	effInactive                  // not active
+	effUnfound                   // objects unfound
+	effDiffering                 // copies differ
+	effRecoveringK               // recovery is not done and exactly k are left
+	effShownLast                 // fewer than k by the shown set, which is not the full story
+	effLost                      // fewer than k left
+	effUnknownPool               // its pool is not known
 )
 
 // effectOf is the effect of losing gone on one placement group, counted from its acting set: positions for erasure
@@ -169,17 +271,40 @@ const (
 func (j *PullJudge) effectOf(pg pullPG, gone map[int32]bool) effect {
 	p, ok := j.pools[pg.pool]
 	if !ok || !p.known {
-		return effUnknown
+		return effUnknownPool
 	}
-	_, kept := usableCopies(pg.acting, gone, p.erasure)
+	members, kept := usableCopies(pg.acting, gone, p.erasure)
+	onDrive := kept < members
 	switch {
+	case !onDrive && pg.kind == kindUnreported:
+		return effUnreported
+	case !onDrive && pg.kind == kindInactive:
+		return effInactive
+	case !onDrive && pg.kind == kindUnlisted:
+		return effUnlisted
+	case !onDrive:
+		return effMissing // only in the up set: a backfill target, data moves to it
+	case pg.kind == kindUnreported:
+		return effUnreported
+	case kept < p.k && (pg.kind == kindInactive || pg.kind == kindUnlisted):
+		return effShownLast
 	case kept < p.k:
 		return effLost
-	case pg.inactive:
-		return effMaybe
+	case pg.kind == kindUnlisted:
+		return effUnlisted
+	case pg.kind == kindInactive:
+		return effInactive
+	case pg.kind == kindUnfound:
+		return effUnfound
+	case pg.kind == kindDiffering:
+		return effDiffering
+	case pg.kind == kindRecovering && kept == p.k:
+		return effRecoveringK
 	case kept < p.minSize:
 		return effStops
-	case !pg.clean:
+	case pg.kind == kindRecovering:
+		return effRecovering
+	case pg.kind == kindComplete:
 		return effMissing
 	}
 	return effIntact
@@ -188,21 +313,17 @@ func (j *PullJudge) effectOf(pg pullPG, gone map[int32]bool) effect {
 // Judge says what pulling a drive does when osds are on it. complete: no other OSD is on it.
 func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	osds = slices.Compact(slices.Sorted(slices.Values(osds)))
-	p := Pull{OSDs: append([]int32{}, osds...)}
+	p := Pull{OSDs: append([]int32{}, osds...), Partial: !complete}
 	if !j.read {
 		p.Verdict, p.Reason = PullUnknown, "The placement groups are not read, so whether data would be lost is not known."
 		return p
 	}
 	gone := map[int32]bool{}
-	var down, draining []string
+	var draining []string
 	held := map[int]bool{}
 	for _, id := range osds {
 		gone[id] = true
-		o := j.osds[id]
-		if o != nil && !o.Up {
-			down = append(down, osdName(id))
-		}
-		if o != nil && !o.In && len(j.byOSD[id]) > 0 {
+		if o := j.osds[id]; o != nil && !o.In && len(j.byOSD[id]) > 0 {
 			draining = append(draining, osdName(id))
 		}
 		for _, i := range j.byOSD[id] {
@@ -210,59 +331,109 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		}
 	}
 	count := map[effect]int{}
-	var unknownPools []string
+	var unknownPools, unlisted []string
+	var repair []cephcmd.PGID
 	for i := range held {
-		e := j.effectOf(j.pgs[i], gone)
+		pg := j.pgs[i]
+		e := j.effectOf(pg, gone)
 		count[e]++
-		if e == effUnknown {
-			unknownPools = append(unknownPools, j.pools[j.pgs[i].pool].reason)
+		switch e {
+		case effUnknownPool:
+			unknownPools = append(unknownPools, j.pools[pg.pool].reason)
+		case effDiffering:
+			repair = append(repair, pg.id)
+		case effUnlisted:
+			unlisted = append(unlisted, pg.state)
 		}
 	}
-	// The PGs of the cluster that the drive may matter to: a down OSD of it, or OSDs not known, may hold what PGs that
-	// are not active need, and what degraded PGs miss.
-	otherMaybe, otherMissing, notClean := 0, 0, 0
+	need := j.mayNeed(gone, complete)
+	// The PGs without a copy on the drive that it may still matter to.
+	otherMissing, unclean, unreported := 0, 0, 0
 	for i, pg := range j.pgs {
-		if !pg.clean {
-			notClean++
-		}
-		if held[i] {
-			continue
+		if pg.kind != kindClean {
+			unclean++
 		}
 		switch {
-		case pg.inactive && (len(down) > 0 || !complete):
-			otherMaybe++
-		case !pg.clean && len(down) > 0:
+		case held[i]:
+		case pg.kind == kindUnreported:
+			unreported++
+		case !pg.kind.waits() && pg.kind != kindClean && len(need.down) > 0:
 			otherMissing++
 		}
 	}
-	lost, maybe, stops, missing := count[effLost], count[effMaybe]+otherMaybe, count[effStops], count[effMissing]+otherMissing
 	var why []string
-	if maybe > 0 {
-		why = append(why, pgs(maybe)+where(otherMaybe, maybe)+" "+pick(maybe == 1, "is not active or has", "are not active or have")+" unfound objects")
-		if len(down) > 0 {
-			why = append(why, and(down)+" "+pick(len(down) == 1, "is", "are")+" down and may hold what they need")
-		}
-		if !complete {
-			why = append(why, pick(len(osds) == 0, "which OSDs use this drive is not known", "whether other OSDs also use this drive is not known"))
+	part := func(n int, one, many string) {
+		if n > 0 {
+			why = append(why, pgs(n)+" with a copy on it "+pick(n == 1, one, many))
 		}
 	}
+	part(count[effUnreported], "has no current state (stale or unknown): it may hold the only copy",
+		"have no current state (stale or unknown): it may hold the only copy")
+	part(count[effShownLast], "keeps too few copies or chunks without it by the set shown, and that PG is not active",
+		"keep too few copies or chunks without it by the sets shown, and those PGs are not active")
+	part(count[effInactive], "is not active: it may hold what that PG needs", "are not active: it may hold what they need")
+	part(count[effUnfound], "has unfound objects: it may hold them", "have unfound objects: it may hold them")
+	if n := count[effDiffering]; n > 0 {
+		slices.SortFunc(repair, func(a, b cephcmd.PGID) int { return cmp.Or(cmp.Compare(a.Pool, b.Pool), cmp.Compare(a.PS, b.PS)) })
+		for _, id := range repair[:min(len(repair), MaxRepairs)] {
+			p.Repair = append(p.Repair, "ceph pg repair "+id.String())
+		}
+		words := "a scrub found copies that differ in " + pgs(n) + " with a copy on it; the copy on this drive may be the good one: repair " +
+			pick(n == 1, "it", "them") + " first"
+		if n > MaxRepairs {
+			words += " (" + strconv.Itoa(MaxRepairs) + " are listed, and " + strconv.Itoa(n-MaxRepairs) + " more)"
+		}
+		why = append(why, words)
+	}
+	part(count[effRecoveringK], "is still recovering and keeps exactly the copies or chunks it needs without it: one of them may be the member still recovering",
+		"are still recovering and keep exactly the copies or chunks they need without it: one of them may be the member still recovering")
+	if need.pgs > 0 {
+		words := "data may be lost: " + pgs(need.pgs) + " of the cluster " + pick(need.pgs == 1, "is", "are") + " " +
+			pick(need.allDown, "down", "not active, have unfound objects or have no current state") + " and may need "
+		if len(need.down) > 0 {
+			words += and(names(need.down))
+		} else {
+			words += "an OSD on this drive that is not known"
+		}
+		why = append(why, words)
+	}
+	if !complete && need.pgs > 0 {
+		why = append(why, pick(len(osds) == 0, "which OSDs use this drive is not known", "whether other OSDs also use this drive is not known"))
+	}
+	maybe := count[effUnreported] + count[effShownLast] + count[effInactive] + count[effUnfound] + count[effDiffering] + count[effRecoveringK] + need.pgs
+	if count[effRecovering] > 0 {
+		n := count[effRecovering]
+		why = append(why, "recovery of "+pgs(n)+" with a copy on it is not done: wait; a pull now can lose objects that only this drive holds")
+	}
+	missing := count[effMissing] + otherMissing
 	if missing > 0 {
-		why = append(why, pgs(missing)+where(otherMissing, missing)+" "+pick(missing == 1, "misses copies or moves", "miss copies or move")+" data")
-		if len(down) > 0 && maybe == 0 {
-			why = append(why, and(down)+" "+pick(len(down) == 1, "is", "are")+" down: Ceph has not rebuilt everything without "+pick(len(down) == 1, "it", "them")+" yet")
+		why = append(why, pgs(missing)+pick(otherMissing > 0, " of the cluster", " with a copy on it")+" "+pick(missing == 1, "misses copies or moves", "miss copies or move")+" data")
+		if len(need.down) > 0 && maybe == 0 {
+			why = append(why, and(names(need.down))+" "+pick(len(need.down) == 1, "is", "are")+" down: Ceph has not rebuilt everything without "+pick(len(need.down) == 1, "it", "them")+" yet")
 		}
 	}
 	if len(draining) > 0 {
 		why = append(why, and(draining)+" "+pick(len(draining) == 1, "is", "are")+" out and still "+pick(len(draining) == 1, "holds", "hold")+" placement groups: data still moves off")
 	}
+	if len(unlisted) > 0 {
+		slices.Sort(unlisted)
+		unlisted = slices.Compact(unlisted)
+		why = append(why, pgs(count[effUnlisted])+" with a copy on it "+pick(count[effUnlisted] == 1, "has a state", "have states")+" that this plugin does not know ("+
+			strings.Join(unlisted[:min(len(unlisted), 3)], ", ")+pick(len(unlisted) > 3, ", …", "")+")")
+	}
+	lost, stops, recovering := count[effLost], count[effStops], count[effRecovering]
 	stopsWords := ""
 	if stops > 0 {
 		stopsWords = pgs(stops) + " " + pick(stops == 1, "falls", "fall") + " below min_size and " + pick(stops == 1, "stops", "stop") + " I/O"
 	}
 	reason := sentence(strings.Join(why, "; "))
+	old := ""
+	if j.stale != "" {
+		old = "The data is not current (" + j.stale + "); when it was read: "
+	}
 	clean := "every placement group is clean"
-	if notClean > 0 {
-		clean = "the placement groups on it are clean; " + pgs(notClean) + " of the cluster " + pick(notClean == 1, "is", "are") + " not, without a copy here"
+	if unclean > 0 {
+		clean = "the placement groups on it are clean; " + pgs(unclean) + " of the cluster " + pick(unclean == 1, "is", "are") + " not, without a copy here"
 	}
 	switch {
 	case lost > 0:
@@ -272,28 +443,36 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 			p.Reason += "; " + stopsWords
 		}
 		p.Reason += "."
-		if j.stale != "" {
-			p.Verdict, p.Reason = PullMaybeLast, "The data is not current ("+j.stale+"); when it was read, "+p.Reason
+		if reason != "" {
+			p.Reason += " " + reason
+		}
+		if old != "" {
+			p.Verdict, p.Reason = PullMaybeLast, old+p.Reason
 		}
 	case maybe > 0:
-		p.Verdict, p.PGs, p.StopsIO, p.Reason = PullMaybeLast, maybe, stops, reason
+		p.Verdict, p.PGs, p.StopsIO, p.Reason = PullMaybeLast, maybe, stops, old+reason
 		if stopsWords != "" {
 			p.Reason += " " + sentence(stopsWords)
 		}
 	case stops > 0:
-		p.Verdict, p.PGs, p.Reason = PullStopsIO, stops, sentence(stopsWords)
-		if j.stale != "" {
-			p.Reason = "The data is not current (" + j.stale + "); when it was read, " + stopsWords + "."
+		p.Verdict, p.PGs, p.Reason = PullStopsIO, stops, old+sentence(stopsWords)
+		if reason != "" {
+			p.Reason += " " + reason
 		}
-	case j.stale != "":
+	case old != "":
 		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+j.stale+"."
-	case missing > 0 || len(draining) > 0:
-		p.Verdict, p.PGs, p.Reason = PullMissing, missing, reason
+	case missing > 0 || recovering > 0 || len(draining) > 0:
+		p.Verdict, p.PGs, p.Reason = PullMissing, missing+recovering, reason
 	case len(unknownPools) > 0:
 		slices.Sort(unknownPools)
 		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+strings.Join(slices.Compact(unknownPools), "; ")+"."
+	case len(unlisted) > 0:
+		p.Verdict, p.PGs, p.Reason = PullUnknown, count[effUnlisted], "Whether data would be lost is not known: "+strings.TrimSuffix(reason, ".")+"."
 	case !complete:
 		p.Verdict, p.Reason = PullUnknown, pick(len(osds) == 0, "Which OSDs use this drive", "Whether other OSDs also use this drive")+" is not known, so whether data would be lost is not known."
+	case unreported > 0:
+		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+pgs(unreported)+" of the cluster "+
+			pick(unreported == 1, "has", "have")+" no current state (stale or unknown), and the set shown may leave out this drive."
 	case j.check == nil || j.check.Reliability != Verified:
 		p.Verdict, p.Reason = PullUnknown, sentence(clean)+", but the placement is not verified against the cluster"+checkWhy(j.check)+"."
 	case len(held) > 0:
@@ -303,15 +482,19 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	default:
 		p.Verdict, p.Reason = PullElsewhere, "No placement group has a copy on this drive; "+clean+". "+Alone
 	}
+	if p.Verdict != PullMaybeLast {
+		p.Repair = nil
+	}
 	return p
 }
 
-// where says whether a count includes PGs without a copy on the drive.
-func where(others, _ int) string {
-	if others > 0 {
-		return " of the cluster"
+// names are OSD names.
+func names(ids []int32) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = osdName(id)
 	}
-	return " with a copy on it"
+	return out
 }
 
 // pgs counts placement groups in words.

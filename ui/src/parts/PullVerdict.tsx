@@ -21,14 +21,24 @@ export function PullVerdict({ pull, facts }: PullVerdictProps) {
   );
 }
 
-/** Ceph's own answer to the same question, for the person to ask. */
+/** Commands for the person: how the data is repaired, and Ceph's own answer to the same question. */
 export function AskCeph({ pull, facts }: PullVerdictProps) {
   const commands = askCeph(pull);
-  if (commands.length === 0) return null;
+  const repair = pull?.repair ?? [];
   return (
-    <div className={shelf.ask}>
-      <span className={styles.muted}>{askWords(pullTold(pull, facts))}</span>
-      <CommandList commands={commands} />
-    </div>
+    <>
+      {repair.length === 0 ? null : (
+        <div className={shelf.ask}>
+          <span className={styles.muted}>To let Ceph repair the copies that differ:</span>
+          <CommandList commands={repair} />
+        </div>
+      )}
+      {commands.length === 0 ? null : (
+        <div className={shelf.ask}>
+          <span className={styles.muted}>{askWords(pullTold(pull, facts))}</span>
+          <CommandList commands={commands} />
+        </div>
+      )}
+    </>
   );
 }

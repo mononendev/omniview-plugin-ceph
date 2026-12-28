@@ -217,7 +217,7 @@ export function ShelvesBody({ data, aged, flags, openPage, onRetry, busy, error,
             sensitive={data.sensitive}
             aged={aged}
             flags={flags}
-            onTogether={openPage === undefined ? undefined : (osds) => openPage(simulateLink({ osds, mode: 'permanent' }))}
+            onTogether={openPage === undefined ? undefined : (osds, partial) => openPage(simulateLink({ osds, partial, mode: 'permanent' }))}
             onShow={(shelfID, slot) => {
               turn(shelfID, true);
               setAsked((count) => count + 1);

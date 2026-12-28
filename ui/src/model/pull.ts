@@ -65,6 +65,8 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
   const down = facts.osds.filter((osd) => !osd.up).map((osd) => osd.id);
   const up = facts.osds.filter((osd) => osd.up).map((osd) => osd.id);
   const pgs = pull?.pgs ?? 0;
+  // The verdict already counts the OSDs that may be there as if they were.
+  const others = pull?.partial === true ? ' Other OSDs may be on this disk too; those that Ceph knows and nobody can place are counted as if they were.' : '';
   switch (assumed ? 'unknown' : pull?.verdict) {
     case 'last_copy':
       return {
@@ -74,7 +76,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : `First take ${up.length === 0 ? 'its OSDs' : namesOf(up)} out of the cluster, keep ${up.length === 1 ? 'it' : 'them'} running, and wait until Ceph holds the data elsewhere.${stopped(facts.flags)}`}`,
       };
     case 'maybe_last':
-      return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}${alsoStops(pull).trimStart()}${alsoStops(pull) === '' ? '' : ' '}Treat the disk as the last copy until this is settled.` };
+      return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}Treat the disk as the last copy until this is settled.` };
     case 'stops_io':
       return {
         keep: true, alone: false, state: { label: 'Not now', role: 'error' },
@@ -91,13 +93,13 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
       if (facts.aged) break;
       return {
         keep: false, alone: true, state: { label: 'In use', role: 'info' }, title: 'In use: a pull takes one copy of its data away',
-        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. To be safe, take ${facts.osds.length > 1 ? 'its OSDs' : 'the OSD'} out of the cluster first and wait until Ceph holds the data elsewhere.`,
+        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. To be safe, take ${facts.osds.length > 1 ? 'its OSDs' : 'the OSD'} out of the cluster first and wait until Ceph holds the data elsewhere.${others}`,
       };
     case 'elsewhere':
       if (facts.aged) break;
       return {
-        keep: false, alone: true, state: { label: 'Data is safe', role: 'healthy' }, title: 'Ceph holds all its data elsewhere',
-        text: `${up.length === 0 ? 'No placement group needs this disk.' : `No placement group needs this disk, but ${namesOf(up)} still ${up.length === 1 ? 'runs' : 'run'} on it: stop ${up.length === 1 ? 'it' : 'them'} before you pull the disk.`}`,
+        keep: false, alone: true, state: { label: 'Data is safe', role: pull?.partial === true ? 'info' : 'healthy' }, title: 'Ceph holds all its data elsewhere',
+        text: `${up.length === 0 ? 'No placement group needs this disk.' : `No placement group needs this disk, but ${namesOf(up)} still ${up.length === 1 ? 'runs' : 'run'} on it: stop ${up.length === 1 ? 'it' : 'them'} before you pull the disk.`}${others}`,
       };
     default:
       break;

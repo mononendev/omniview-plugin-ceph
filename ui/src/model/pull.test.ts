@@ -86,5 +86,13 @@ test('every verdict that a person may act on is told to be for one disk alone', 
 
 test('a last copy also says how many placement groups stop with it', () => {
   expect(pullTold(pull('last_copy', { pgs: 1, stops_io: 9 }), facts()).text).toMatch(/lost for good\. 9 placement groups stop I\/O too\. First get/);
-  expect(pullTold(pull('maybe_last', { reason: 'It is down', stops_io: 1 }), facts()).text).toBe('It is down. 1 placement group stops I/O too. Treat the disk as the last copy until this is settled.');
+  // The reason of `maybe_last` says it already.
+  expect(pullTold(pull('maybe_last', { reason: 'It is down. 1 placement group falls below min_size and stops I/O.', stops_io: 1 }), facts()).text).toBe('It is down. 1 placement group falls below min_size and stops I/O. Treat the disk as the last copy until this is settled.');
+});
+
+test('good news about a disk whose OSDs are not all known is not told as sure', () => {
+  const told = pullTold(pull('elsewhere', { partial: true }), facts());
+  expect(told).toMatchObject({ state: { role: 'info' }, alone: true, text: expect.stringMatching(/Other OSDs may be on this disk/) });
+  expect(askWords(told)).not.toMatch(/pull/);
+  expect(pullTold(pull('in_use', { partial: true, pgs: 3 }), facts()).text).toMatch(/Other OSDs may be on this disk/);
 });
