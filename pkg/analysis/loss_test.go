@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
@@ -70,10 +71,19 @@ func TestLossAgreesWithSurvivalForEveryHost(t *testing.T) {
 				hosts = hosts[:12]
 			}
 			compared := 0
+			check, err := CheckPlacement(ctx, snap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			judge := NewPullJudge(snap, check)
 			for _, h := range hosts {
 				loss := simulate(t, snap, LossRequest{Mode: LossPermanent, Buckets: []string{h.Name}})
 				if loss.OSDs != len(h.OSDs) {
 					t.Fatalf("host %s: %d OSDs lost, want %d", h.Name, loss.OSDs, len(h.OSDs))
+				}
+				gone := map[int32]bool{}
+				for _, id := range h.OSDs {
+					gone[id] = true
 				}
 				for i, p := range snap.Pools {
 					got := loss.Pools[i]
@@ -90,14 +100,22 @@ func TestLossAgreesWithSurvivalForEveryHost(t *testing.T) {
 							want = g
 						}
 					}
-					if got.PGsAffected != want.PGs+want.UncertainPGs || got.Uncertain != len(pr.Uncertain) || got.PGsLoseData != len(want.Lost) || got.PGsLoseAvailability != len(want.Unavailable) ||
+					// Survival counts the clean PGs and leaves the others uncertain; the simulator also counts those that the
+					// judge of a pull decides.
+					engine := map[cephcmd.PGID]bool{}
+					for _, u := range pr.Uncertain {
+						engine[cephcmd.PGID(u.PG)] = true
+					}
+					judged := judge.lossCounts(p.ID, gone, true, engine)
+					if got.PGsAffected != want.PGs+want.UncertainPGs || got.Uncertain != len(pr.Uncertain)-len(judged.decided) ||
+						got.PGsLoseData != len(want.Lost)+len(judged.lost) || got.PGsLoseAvailability != len(want.Unavailable)+len(judged.lost)+len(judged.stops) ||
 						got.AlreadyUnavailable != len(pr.AlreadyUnavailable) || got.AlreadyNoData != len(pr.AlreadyNoCopyReachable) {
-						t.Errorf("host %s pool %s: simulator %+v, survival %d/%d/%d", h.Name, p.Name, got, want.PGs, len(want.Unavailable), len(want.Lost))
+						t.Errorf("host %s pool %s: simulator %+v, survival %d/%d/%d, judged %+v", h.Name, p.Name, got, want.PGs, len(want.Unavailable), len(want.Lost), judged)
 					}
 					compared++
-					// The row of the survival report for its worst host.
+					// The row of the survival report for its worst host, which does not judge PGs that are not clean.
 					for _, ps := range rep.Survival.Pools {
-						if ps.Pool != p.ID {
+						if ps.Pool != p.ID || len(judged.decided) > 0 {
 							continue
 						}
 						for _, x := range ps.Protections {

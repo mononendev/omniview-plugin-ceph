@@ -57,8 +57,9 @@ type LossTarget struct {
 	OSDs int    `json:"osds"`
 }
 
-// PoolLoss is the effect on one pool. The counts have the meaning of Protection: for the OSDs of one host they are
-// those of the survival report.
+// PoolLoss is the effect on one pool. The counts have the meaning of Protection, for the clean PGs: for the OSDs of one
+// host they are those of the survival report. The PGs that are not clean are judged as a pull judges them: those whose
+// data is lost or whose I/O stops are counted too, and those the judge decides (also unharmed) leave Uncertain.
 type PoolLoss struct {
 	Pool    int64  `json:"pool"`
 	Name    string `json:"name"`
@@ -262,6 +263,12 @@ func (r LossRequest) resolve(snap *cluster.Snapshot, ps *placement.Snapshot) (ma
 // the same count as the survival report (placement.Protects) with one group for everything that is lost; the state
 // after recovery uses the engine with the OSDs marked down and out.
 func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, req LossRequest) (*LossReport, error) {
+	return simulateLoss(ctx, snap, check, req, nil)
+}
+
+// simulateLoss is SimulateLoss with the judge of the placement groups the engine leaves uncertain: nil is the judge of
+// snap, as for a pull.
+func simulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck, req LossRequest, judge *PullJudge) (*LossReport, error) {
 	ps := snap.Placement()
 	if ps == nil {
 		return nil, ErrNoMaps
@@ -298,7 +305,9 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	var after *recovered
 	var need waiting
 	// The same judge as a pull: Ceph's own account of where objects are proves a loss the engine leaves uncertain.
-	judge := NewPullJudge(snap, check)
+	if judge == nil {
+		judge = NewPullJudge(snap, check)
+	}
 	if req.Mode == LossPermanent {
 		protect.Mode = placement.PermanentLoss
 		if after, err = recoverFrom(ctx, snap, ps, gone); err != nil {
@@ -323,15 +332,24 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 			out.Pools = append(out.Pools, row)
 			continue
 		}
-		row.PGs, row.Doubt = pr.PGs, doubtOf(pr)
+		// The engine counts the clean PGs it is sure of; the judge decides the others where it can, with the same effect
+		// per PG as a pull. Those it decides are not uncertain.
+		engine := make(map[cephcmd.PGID]bool, len(pr.Uncertain))
+		for _, u := range pr.Uncertain {
+			engine[cephcmd.PGID(u.PG)] = true
+		}
+		judged := judge.lossCounts(p.ID, gone, !req.OtherOSDsMayBeOnTheDisks, engine)
+		decided := *pr
+		decided.Uncertain = slices.DeleteFunc(slices.Clone(pr.Uncertain), func(u placement.PGUncertainty) bool { return judged.decided[cephcmd.PGID(u.PG)] })
+		row.PGs, row.Doubt = pr.PGs, doubtOf(&decided)
 		if n := need.byPool[p.ID]; n > 0 {
 			row.DownMayNeed = &DownMayNeed{PGs: n, OSDs: slices.Clone(need.down)}
 		}
-		proven, stops, canLose, judged := judge.lossCounts(p.ID, gone)
-		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, gone, judged); err != nil {
+		proven, stops := judged.lost, judged.stops
+		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, gone, judged.known); err != nil {
 			return nil, err
 		}
-		row.UncertainAllLost += canLose
+		row.UncertainAllLost += judged.canLose
 		if row.ApproximateReason, err = approximateWhy(ctx, ps, pr); err != nil {
 			return nil, err
 		}
@@ -345,7 +363,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		}
 		mark(pr.AlreadyUnavailable)
 		mark(pr.AlreadyNoCopyReachable)
-		for _, u := range pr.Uncertain {
+		for _, u := range decided.Uncertain {
 			stopped[u.PG.PS] = true
 		}
 		noData := 0
@@ -413,7 +431,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		}
 		if after != nil {
 			row.Recovery = after.pool(snap, p.ID)
-			uncertain += row.Uncertain
+			uncertain += len(pr.Uncertain)
 		}
 		out.Pools = append(out.Pools, row)
 	}
