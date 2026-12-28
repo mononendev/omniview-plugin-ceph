@@ -448,7 +448,7 @@ func (j *PullJudge) effectOf(pg pullPG, gone map[int32]bool) (effect, int64) {
 		return effUnfound, 0
 	case pg.kind == kindDiffering:
 		return effDiffering, 0
-	case (pg.unread || pg.kind == kindRecovering) && kept == p.k:
+	case (pg.kind == kindRecovering || pg.unread && !undersizedOnly(pg.state)) && kept == p.k:
 		return effRecoveringK, 0
 	case kept < p.minSize:
 		return effStops, 0
@@ -462,17 +462,35 @@ func (j *PullJudge) effectOf(pg pullPG, gone map[int32]bool) (effect, int64) {
 	return effIntact, 0
 }
 
+// undersizedOnly: the state is undersized with no recovery pending, so the members left are complete.
+func undersizedOnly(state string) bool {
+	return cephcmd.HasState(state, "undersized") && !cephcmd.HasState(state, "recovering") && !cephcmd.HasState(state, "recovery_wait") &&
+		!cephcmd.HasState(state, "recovery_toofull") && !cephcmd.HasState(state, "forced_recovery")
+}
+
+// backfillTarget: the member is in the up set and not in the acting set (for erasure coding, at its shard's position).
+func backfillTarget(pg pullPG, m cephcmd.PGShard, erasure bool) bool {
+	if erasure {
+		at := func(set []int32) bool { return m.Shard >= 0 && m.Shard < len(set) && set[m.Shard] == m.OSD }
+		return at(pg.up) && !at(pg.acting)
+	}
+	return slices.Contains(pg.up, m.OSD) && !slices.Contains(pg.acting, m.OSD)
+}
+
 // locatedEffect is the effect on an active PG whose objects Ceph locates: objects whose every location with enough
 // members is on the drive are lost; Ceph's own rule of `ok-to-stop` (members that miss no object) decides min_size.
 func (j *PullJudge) locatedEffect(pg pullPG, p pullPool, gone map[int32]bool) (effect, int64) {
 	l := pg.located
+	// A backfill target (only in the up set) may be counted as missing nothing near the end of its backfill: it is not a
+	// copy that stays. Strays, in no set, stay.
+	target := func(m cephcmd.PGShard) bool { return backfillTarget(pg, m, p.erasure) }
 	var lost int64
 	for _, set := range l.sets {
-		if len(set.Shards) > 0 && touches(set.Shards, gone) && distinct(set.Shards, gone, p.erasure) < p.k {
+		if len(set.Shards) > 0 && touches(set.Shards, gone) && distinct(slices.DeleteFunc(slices.Clone(set.Shards), target), gone, p.erasure) < p.k {
 			lost += set.Objects
 		}
 	}
-	avail := distinct(l.avail, gone, p.erasure)
+	avail := distinct(slices.DeleteFunc(slices.Clone(l.avail), target), gone, p.erasure)
 	// Statistics that are not valid: the objects that no member misses are on every acting member, whatever their count.
 	_, kept := usableCopies(pg.acting, gone, p.erasure)
 	switch {

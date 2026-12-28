@@ -55,7 +55,9 @@ func TestAPullOfADegradedClusterIsNeverSafe(t *testing.T) {
 	// Size 2: a recovering PG keeps one copy without osd.0, which may be the one still recovering.
 	// Without pg ls (the fixture has none), which members are complete is not known: a PG that keeps exactly one copy may
 	// lose it.
-	for state, want := range map[string]PullVerdict{"active+recovering+degraded": PullMaybeLast, "active+undersized+degraded": PullMaybeLast, "down": PullMaybeLast, "incomplete": PullMaybeLast} {
+	// Undersized without pending recovery: never "may be the last copy" for the complete member left; without pg ls,
+	// whether a pull loses anything else is not known.
+	for state, want := range map[string]PullVerdict{"active+recovering+degraded": PullMaybeLast, "active+undersized+degraded": PullUnknown, "down": PullMaybeLast, "incomplete": PullMaybeLast} {
 		r := buildCluster(t, designCase(), designPools(), designRules())
 		r.Set("pg_dump_pgs_brief.json", bytes.ReplaceAll(r.File("pg_dump_pgs_brief.json"), []byte("active+clean"), []byte(state)))
 		if p := judge(t, r, []int32{0}, true); p.Verdict != want || p.Reason == "" {
@@ -166,12 +168,13 @@ func TestPullTruthTable(t *testing.T) {
 	}
 	// model is the verdict by the table as the reviewer judged it, and the row that gives it. unread: the state is one
 	// that pg ls lists, and no details were read (D5).
-	model := func(p pool, g pgGroup, onDrive, kept int, inUp, unread bool) (PullVerdict, string) {
+	model := func(p pool, g pgGroup, onDrive, kept int, inUp, unread, undersizedOnly bool) (PullVerdict, string) {
 		active := g != gInactive && g != gUnreported && g != gUnlisted
 		switch {
 		case unread && active && onDrive > 0 && kept < p.k:
 			return PullMaybeLast, "D5a too few by the sets shown, and which members are complete was not read"
-		case unread && active && onDrive > 0 && g != gUnfound && g != gDiffering && kept == p.k:
+		// A backfill whose target is in the acting set is recovery pending, whatever the state says of undersized.
+		case unread && active && onDrive > 0 && g != gUnfound && g != gDiffering && (g == gRecovering || !undersizedOnly) && kept == p.k:
 			return PullMaybeLast, "D5b exactly k by the sets shown, and which members are complete was not read"
 		case unread && active && onDrive > 0 && g != gUnfound && g != gDiffering && kept >= p.minSize:
 			return PullUnknown, "D5c which members are complete was not read"
@@ -262,7 +265,12 @@ func TestPullTruthTable(t *testing.T) {
 							j.osds[id] = &cluster.OSD{ID: id, Exists: true, Up: true, In: true}
 						}
 						j.add(pullPG{id: cephcmd.PGID{Pool: 1, PS: 10}, pool: 1, state: state, acting: acting, up: up})
-						want, row := model(p, g, onDrive, elsewhere, layout == upTargetOnDrive, cephcmd.InPGLs(state))
+						// Undersized without pending recovery: the members left are complete (CephReader round 16).
+						tokens := strings.Split(state, "+")
+						undersizedOnly := slices.Contains(tokens, "undersized") && !slices.ContainsFunc(tokens, func(w string) bool {
+							return w == "recovering" || w == "recovery_wait" || w == "recovery_toofull" || w == "forced_recovery"
+						})
+						want, row := model(p, g, onDrive, elsewhere, layout == upTargetOnDrive, cephcmd.InPGLs(state), undersizedOnly)
 						rows[row] = true
 						got := j.Judge(context.Background(), drive, true)
 						if got.Verdict != want || got.Reason == "" || got.Partial {
@@ -521,7 +529,7 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 	}{
 		"the OSD of two shards":   {objects: 6, osd: 1, want: PullLastCopy},
 		"the OSD of one shard":    {objects: 6, osd: 2, want: PullStopsIO},
-		"counts do not add up":    {objects: 7, osd: 2, want: PullMaybeLast},
+		"counts do not add up":    {objects: 7, osd: 2, want: PullStopsIO}, // undersized: the members left are complete
 		"counts do not add up, 1": {objects: 7, osd: 1, want: PullMaybeLast},
 	} {
 		j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{3: {erasure: true, k: 2, minSize: 3, known: true}},
@@ -570,6 +578,70 @@ func TestTheSimulatorCountsTheLossCephLocates(t *testing.T) {
 	if lost, _, _ := j.lossCounts(26, map[int32]bool{2: true}); len(lost) != 0 {
 		t.Fatalf("osd.2: %v", lost)
 	}
+}
+
+// A backfill target near its end can be in avail_no_missing and in the set of objects that no member misses: it is
+// not a copy that stays. Every OSD that is only in the up set is left out of those counts; a stray (in no set) stays.
+// Replicas of size 1 to 3 and erasure coding 2+1, the target in the place of each member.
+func TestABackfillTargetIsNotACopyThatStays(t *testing.T) {
+	t.Parallel()
+	for _, p := range []pullPool{{k: 1, minSize: 1}, {k: 1, minSize: 2}, {erasure: true, k: 2, minSize: 2}} {
+		p.known = true
+		sizes := []int{1, 2, 3}
+		if p.erasure {
+			sizes = []int{3}
+		}
+		for _, size := range sizes {
+			if p.minSize > size {
+				continue
+			}
+			for target := range size {
+				shard := func(o int32, i int) cephcmd.PGShard {
+					return cephcmd.PGShard{OSD: o, Shard: map[bool]int{true: i, false: -1}[p.erasure]}
+				}
+				var acting, up []int32
+				var all []cephcmd.PGShard
+				for i := range size {
+					acting = append(acting, int32(10+i))
+					up = append(up, int32(10+i))
+				}
+				up[target] = 99 // the backfill target in the up set; acting keeps the old member (pg_temp)
+				for i, o := range acting {
+					all = append(all, shard(o, i))
+				}
+				all = append(all, shard(99, target))
+				j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{1: p}, read: true, byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+				j.add(pullPG{id: cephcmd.PGID{Pool: 1}, pool: 1, state: "active+remapped+backfilling", acting: acting, up: up,
+					located: &located{avail: all, sets: []cephcmd.PGLocation{{Shards: all, Objects: 5}}, counted: true}})
+				// Every acting member pulled together: the target alone does not keep the data.
+				if got := j.Judge(context.Background(), acting, true); got.Verdict != PullLastCopy {
+					t.Errorf("%+v size %d, target for %d, every acting member: %+v", p, size, target, got)
+				}
+				// The target alone is pulled: nothing is lost, the PG keeps its acting set.
+				if got := j.Judge(context.Background(), []int32{99}, true); got.Verdict == PullLastCopy || got.Verdict == PullMaybeLast || got.Verdict == PullStopsIO {
+					t.Errorf("%+v size %d, the target alone: %+v", p, size, got)
+				}
+				// The old member of the target's place is pulled: the others decide, never the target.
+				members := size - 1
+				want := PullMoving(members, p)
+				if got := j.Judge(context.Background(), []int32{acting[target]}, true); got.Verdict != want {
+					t.Errorf("%+v size %d, the member the target replaces: %s (%s), want %s", p, size, got.Verdict, got.Reason, want)
+				}
+			}
+		}
+	}
+}
+
+// PullMoving is the verdict of a moving PG that keeps members complete members: too few for k is a last copy, too
+// few for min_size stops I/O, else in use.
+func PullMoving(members int, p pullPool) PullVerdict {
+	switch {
+	case members < p.k:
+		return PullLastCopy
+	case members < p.minSize:
+		return PullStopsIO
+	}
+	return PullInUse
 }
 
 // locateAll gives every PG of the runner the state, and a pg ls in which Ceph locates its objects on its acting set.
@@ -646,7 +718,7 @@ func TestTheListAndTheSimulatorAgree(t *testing.T) {
 		for state := range pullTable {
 			for onDrive := 1; onDrive <= size; onDrive++ {
 				for elsewhere := 0; onDrive+elsewhere <= size; elsewhere++ {
-					for _, mode := range []string{"state", "located", "invalid", "unfound"} {
+					for _, mode := range []string{"state", "located", "invalid", "unfound", "target"} {
 						if pullTable[state] == gClean && onDrive+elsewhere != size {
 							continue
 						}
@@ -672,6 +744,12 @@ func TestTheListAndTheSimulatorAgree(t *testing.T) {
 							drive = append(drive, int32(100+i))
 						}
 						pg := pullPG{id: cephcmd.PGID{Pool: 1, PS: 3}, pool: 1, state: state, acting: acting, up: acting}
+						if mode == "target" {
+							// A backfill target that Ceph counts as missing nothing, in the place of the first member.
+							pg.up = slices.Clone(acting)
+							pg.up[0] = 99
+							shards = append(slices.Clone(shards), cephcmd.PGShard{OSD: 99, Shard: map[bool]int{true: 0, false: -1}[p.erasure]})
+						}
 						if mode != "state" {
 							pg.located = &located{avail: shards, sets: []cephcmd.PGLocation{{Shards: shards, Objects: 4}}, counted: mode != "invalid", unfound: mode == "unfound"}
 						}
