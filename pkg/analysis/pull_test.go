@@ -605,11 +605,12 @@ func TestAStrayHolderGetsNoWrites(t *testing.T) {
 		acting := []int32{2, 4}[:size]
 		j.add(pullPG{id: cephcmd.PGID{Pool: 1}, pool: 1, state: "active+recovering+degraded", acting: acting, up: acting,
 			located: &located{avail: []cephcmd.PGShard{{OSD: 3, Shard: -1}}, sets: []cephcmd.PGLocation{{Shards: []cephcmd.PGShard{{OSD: 3, Shard: -1}}, Objects: 19}}, counted: true}})
-		if got := j.Judge(context.Background(), acting, true); got.Verdict != PullMaybeLast || !strings.Contains(got.Reason, "written since Ceph last counted") {
+		if got := j.Judge(context.Background(), acting, true); got.Verdict != PullMaybeLast || got.StopsIO != 1 || !strings.Contains(got.Reason, "written since Ceph last counted") {
 			t.Errorf("size %d, the acting members: %+v", size, got)
 		}
 		gone := map[int32]bool{2: true, 4: true}
-		if got := j.lossCounts(1, gone, true, everyPG(j)); got.canLose != 1 || len(got.stops) != 0 || len(got.lost) != 0 {
+		// Its I/O stops too, in both (PullRunner F1 on 1d65132: the simulator counted no stopped I/O).
+		if got := j.lossCounts(1, gone, true, everyPG(j)); got.canLose != 1 || len(got.stops) != 1 || len(got.lost) != 0 {
 			t.Errorf("size %d, simulator: %+v", size, got)
 		}
 		if got := j.Judge(context.Background(), []int32{3}, true); got.Verdict != PullLastCopy || !strings.Contains(got.Reason, "19 objects") {
@@ -1131,7 +1132,8 @@ func onePGSnapshot(t *testing.T, p pullPool) *cluster.Snapshot {
 // the located rows, for one OSD and for sets of them, in both directions:
 //   - last_copy in the list ⇔ the simulator loses data;
 //   - maybe_last ⇔ the simulator can lose data (uncertain_all_lost) and proves no loss;
-//   - stops_io ⇔ pgs_lose_availability > 0 and the verdict io_stops;
+//   - stops_io ⇔ the verdict io_stops with nothing that can lose data;
+//   - I/O stops in the list (stops_io, last_copy, or stops_io counted with maybe_last) ⇔ pgs_lose_availability > 0;
 //   - in_use ⇔ the simulator is certain that the pool survives.
 func TestTheListAndTheSimulatorAgree(t *testing.T) {
 	t.Parallel()
@@ -1166,7 +1168,8 @@ func TestTheListAndTheSimulatorAgree(t *testing.T) {
 						row := rep.Pools[0]
 						if (list.Verdict == PullLastCopy) != (row.PGsLoseData > 0) ||
 							(list.Verdict == PullMaybeLast) != (row.PGsLoseData == 0 && row.UncertainAllLost > 0) ||
-							(list.Verdict == PullStopsIO) != (row.PGsLoseAvailability > 0 && row.Verdict == IOStops) ||
+							(list.Verdict == PullStopsIO) != (row.Verdict == IOStops && row.UncertainAllLost == 0) ||
+							(list.Verdict == PullLastCopy || list.Verdict == PullStopsIO || list.StopsIO > 0) != (row.PGsLoseAvailability > 0) ||
 							(list.Verdict == PullInUse) != (row.Verdict == Survives) {
 							t.Errorf("%+v %s %s, %d on the drive, %d elsewhere: list %s (%s); simulator %s, lose data %d, lose availability %d, can lose %d, uncertain %d",
 								p, state, mode, onDrive, elsewhere, list.Verdict, list.Reason, row.Verdict, row.PGsLoseData, row.PGsLoseAvailability, row.UncertainAllLost, row.Uncertain)
@@ -1219,7 +1222,7 @@ func settleCase() settleFacts {
 	states := []cluster.StateCount{{State: "active+clean", Count: 40}, {State: "active+remapped+backfilling", Count: 2}}
 	return settleFacts{at: at, conn: true, status: cluster.Status{State: cluster.StateOK, DataAt: at.Add(-time.Second)},
 		parts: []cluster.Status{changed, changed}, now: mark(130, states...), atMap: mark(120), atPGs: mark(120, states...),
-		up: 4, in: 4, osds: 4}
+		atDetails: mark(120, states...), mapEpoch: 125, up: 4, in: 4, osds: 4}
 }
 
 // Data that status reports as changed since their read still give a verdict, with their age, when nothing failed in
@@ -1236,18 +1239,29 @@ func TestSettledDataStillGiveAVerdict(t *testing.T) {
 		"PG list failed": func(f *settleFacts) {
 			f.parts[1] = cluster.Status{State: cluster.StateFailed, DataAt: f.parts[1].DataAt}
 		},
-		"OSD map interrupted":     func(f *settleFacts) { f.parts[0].Cause = cluster.CauseInterrupted },
-		"an OSD down":             func(f *settleFacts) { *f.now.Up = 3 },
-		"an OSD out":              func(f *settleFacts) { *f.now.In = 3 },
-		"the map shows fewer up":  func(f *settleFacts) { f.up = 3 },
-		"one down and one up":     func(f *settleFacts) { *f.now.UpSince += 31 },
-		"one out and one in":      func(f *settleFacts) { *f.now.InSince += 5 },
-		"up_since not reported":   func(f *settleFacts) { f.now.UpSince = nil },
-		"no mark of the map read": func(f *settleFacts) { f.atMap = nil },
-		"OSD_DOWN now":            func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_DOWN") },
-		"OSD_RACK_DOWN now":       func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_RACK_DOWN") },
-		"PG_AVAILABILITY now":     func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "PG_AVAILABILITY") },
-		"OBJECT_UNFOUND now":      func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OBJECT_UNFOUND") },
+		"OSD map interrupted":    func(f *settleFacts) { f.parts[0].Cause = cluster.CauseInterrupted },
+		"an OSD down":            func(f *settleFacts) { *f.now.Up = 3 },
+		"an OSD out":             func(f *settleFacts) { *f.now.In = 3 },
+		"the map shows fewer up": func(f *settleFacts) { f.up = 3 },
+		"one down and one up":    func(f *settleFacts) { *f.now.UpSince += 31 },
+		"one out and one in":     func(f *settleFacts) { *f.now.InSince += 5 },
+		// A second OSD goes down after the PG list read and before the OSD map read (CephReader round 20): the map and
+		// status agree, but the PG list is from before; OSD_DOWN was there already.
+		"down between the PG list and the map": func(f *settleFacts) {
+			for _, m := range []*cluster.StatusMark{f.now, f.atMap, f.atPGs, f.atDetails} {
+				m.Checks = append(m.Checks, "OSD_DOWN")
+			}
+			*f.now.Up, *f.atMap.Up, f.up = 3, 3, 3
+			*f.now.UpSince, *f.atMap.UpSince = 1798440500, 1798440500
+		},
+		"down before the details":   func(f *settleFacts) { *f.atDetails.UpSince -= 40 },
+		"status older than the map": func(f *settleFacts) { f.now.Epoch = 124 },
+		"up_since not reported":     func(f *settleFacts) { f.now.UpSince = nil },
+		"no mark of the map read":   func(f *settleFacts) { f.atMap = nil },
+		"OSD_DOWN now":              func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_DOWN") },
+		"OSD_RACK_DOWN now":         func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_RACK_DOWN") },
+		"PG_AVAILABILITY now":       func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "PG_AVAILABILITY") },
+		"OBJECT_UNFOUND now":        func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OBJECT_UNFOUND") },
 		"a degraded PG now": func(f *settleFacts) {
 			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 1})
 		},
@@ -1278,15 +1292,18 @@ func TestSettledDataStillGiveAVerdict(t *testing.T) {
 	// it is the residual risk). A PG that peers after its backfill is not a failure.
 	for name, edit := range map[string]func(*settleFacts){
 		"the same failure and count": func(f *settleFacts) {
-			f.now.Checks = append(f.now.Checks, "OSD_DOWN")
-			f.atPGs.Checks = append(f.atPGs.Checks, "OSD_DOWN")
-			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 3})
-			f.atPGs.PGStates = append(f.atPGs.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 3})
+			for _, m := range []*cluster.StatusMark{f.now, f.atMap, f.atPGs, f.atDetails} {
+				m.Checks = append(m.Checks, "OSD_DOWN")
+				m.PGStates = append(m.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 3})
+			}
 		},
 		"a falling count": func(f *settleFacts) {
 			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 2})
-			f.atPGs.PGStates = append(f.atPGs.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 5})
+			for _, m := range []*cluster.StatusMark{f.atMap, f.atPGs, f.atDetails} {
+				m.PGStates = append(m.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 5})
+			}
 		},
+		"details never read": func(f *settleFacts) { f.atDetails = nil },
 		"a peering PG": func(f *settleFacts) {
 			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "peering", Count: 1})
 		},

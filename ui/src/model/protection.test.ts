@@ -78,6 +78,15 @@ test('placement groups that keep no copy known to be complete are the headline o
   expect(poolVerdict(loss({ verdict: 'uncertain', error: 'refused' }), 'outage').label).toBe('Not computed');
 });
 
+test('placement groups that stop I/O and can also lose their data are not counted as others', () => {
+  const both = loss({ name: 'x', verdict: 'io_stops', pgs_lose_availability: 3, uncertain: 3, uncertain_all_lost: 3 });
+  const { title, text } = headline(report({ mode: 'outage', pools: [both] }));
+  expect(title).toBe('I/O stops in 1 pool');
+  expect(text).toContain('Without these disks, nothing shows that the data of 3 placement groups is complete.');
+  expect(poolVerdict(both, 'outage').label).toBe('I/O stops until they return');
+  expect(poolVerdict(both, 'permanent')).toEqual({ label: 'Data can be lost', role: 'error' });
+});
+
 test('a recovery that Ceph does not start is not promised', () => {
   const recovery = (automatic: number) => ({ mark_out: { in: 6, automatic, reasons: [], assumed: [] } }) as unknown as LossReport['recovery'];
   const stopped = [loss({ verdict: 'io_stops', pgs_lose_availability: 3 })];

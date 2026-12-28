@@ -461,6 +461,9 @@ func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool, complete bool, e
 			out.decided[pg.id] = true
 		case slices.Contains(maybeLost, e):
 			out.canLose++
+			if e == effRecent {
+				out.stops = append(out.stops, pg.id) // fewer than k acting members: its I/O stops as well
+			}
 		case e == effIntact || e == effNone || e == effMoving:
 			out.decided[pg.id] = true
 		}
@@ -767,8 +770,8 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		"keep too few copies or chunks without it by the sets shown, which may not be the full story (the PGs are not active, or which members are complete is not known)")
 	part(count[effUncounted], "keeps too few acting members without it for the objects that no member misses (Ceph's count of them is not valid)",
 		"keep too few acting members without it for the objects that no member misses (Ceph's count of them is not valid)")
-	part(count[effRecent], "keeps fewer acting members without it than it needs to read its data: its I/O stops, and objects written since Ceph last counted (its counts can be about a minute old) have too few copies or chunks",
-		"keep fewer acting members without it than they need to read their data: their I/O stops, and objects written since Ceph last counted (its counts can be about a minute old) have too few copies or chunks")
+	part(count[effRecent], "keeps fewer acting members without it than it needs to read its data: objects written since Ceph last counted (its counts can be about a minute old) have too few copies or chunks",
+		"keep fewer acting members without it than they need to read their data: objects written since Ceph last counted (its counts can be about a minute old) have too few copies or chunks")
 	part(count[effUnfoundCounted], "has unfound objects, and Ceph counts objects of it only on this drive: they may be the unfound ones, which this drive does not hold, or last copies",
 		"have unfound objects, and Ceph counts objects of them only on this drive: they may be the unfound ones, which this drive does not hold, or last copies")
 	if n := count[effDisagree]; n > 0 {
@@ -840,7 +843,8 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		why = append(why, pgs(count[effUnlisted])+" with a copy on it "+pick(count[effUnlisted] == 1, "has a state", "have states")+" that this plugin does not know ("+
 			strings.Join(unlisted[:min(len(unlisted), 3)], ", ")+pick(len(unlisted) > 3, ", …", "")+")")
 	}
-	lost, stops, recovering := count[effLost], count[effStops], count[effRecovering]
+	// A PG with fewer than k acting members left stops I/O too.
+	lost, stops, recovering := count[effLost], count[effStops]+count[effRecent], count[effRecovering]
 	stopsWords := ""
 	if stops > 0 {
 		stopsWords = pgs(stops) + " " + pick(stops == 1, "falls", "fall") + " below min_size and " + pick(stops == 1, "stops", "stop") + " I/O"
@@ -959,9 +963,11 @@ type settleFacts struct {
 	// status is the status part; parts are the OSD map and the PG list.
 	status cluster.Status
 	parts  []cluster.Status
-	// now is the newest status; atMap and atPGs what status said before the OSD map and the PG list were read.
-	now, atMap, atPGs *cluster.StatusMark
-	// osds, up and in count the OSDs of the OSD map read.
+	// now is the newest status; atMap, atPGs and atDetails what status said before the OSD map, the PG list and the
+	// details were read (atDetails nil when the details were never read).
+	now, atMap, atPGs, atDetails *cluster.StatusMark
+	// mapEpoch is the epoch of the OSD map read; osds, up and in count its OSDs.
+	mapEpoch     uint32
 	osds, up, in int
 }
 
@@ -969,7 +975,8 @@ type settleFacts struct {
 func settleOf(snap *cluster.Snapshot) settleFacts {
 	f := settleFacts{at: snap.Time, conn: snap.Conn.State == cluster.ConnOK, status: snap.Part(cluster.PartStatus),
 		parts: []cluster.Status{snap.Part(cluster.PartOSDMap), snap.Part(cluster.PartPGs)}, now: snap.StatusMark(cluster.PartStatus),
-		atMap: snap.StatusMark(cluster.PartOSDMap), atPGs: snap.StatusMark(cluster.PartPGs)}
+		atMap: snap.StatusMark(cluster.PartOSDMap), atPGs: snap.StatusMark(cluster.PartPGs), atDetails: snap.StatusMark(cluster.PartPGDetails),
+		mapEpoch: snap.Epoch}
 	for _, o := range snap.OSDs {
 		if o.Exists {
 			f.osds++
@@ -999,10 +1006,10 @@ var badStates = []string{"degraded", "undersized", "peered", "down", "incomplete
 	"inconsistent", "repair"}
 
 // settled says whether the data still give a verdict, and their age: the data are current, or (Main, CephReader round
-// 19) every part is current or only behind a newer version in status, the newest status is current, it shows the OSDs,
-// up and in, of the OSD map read, and no OSD went up, down, in or out since (osd_up_since, osd_in_since), it has no
-// failure check that it did not have before the PG list read, no count of a bad PG state grew, and the data are at
-// most settleWithin old. Not seen: a swap within a count that did not grow (a drive with read errors raises a check),
+// 19 and 20) every part is current or only behind a newer version in status, the newest status is current, at least at
+// the epoch of the OSD map read, it shows the OSDs, up and in, of the OSD map read, and compared with the status before
+// each read (OSD map, PG list, details) no OSD went up, down, in or out (osd_up_since, osd_in_since), there is no new
+// failure check, no count of a bad PG state grew, and the data are at most settleWithin old. Not seen: a swap within a count that did not grow (a drive with read errors raises a check),
 // and a pool setting changed since the read (the words say that pool settings are as read). Ceph marks a dead OSD down
 // only after its heartbeat grace.
 func (f settleFacts) settled() (time.Duration, bool) {
@@ -1027,24 +1034,42 @@ func (f settleFacts) settled() (time.Duration, bool) {
 	if !f.conn || f.status.State != cluster.StateOK || f.now == nil || f.atMap == nil || f.atPGs == nil || f.at.Sub(oldest) > settleWithin {
 		return 0, false
 	}
-	n, m := f.now, f.atMap
+	n := f.now
 	same := func(a *int, b int) bool { return a != nil && *a == b }
-	since := func(a, b *int64) bool { return a != nil && b != nil && *a == *b }
-	if !same(n.OSDs, f.osds) || !same(n.Up, f.up) || !same(n.In, f.in) || !since(n.UpSince, m.UpSince) || !since(n.InSince, m.InSince) {
+	if n.Epoch < f.mapEpoch || !same(n.OSDs, f.osds) || !same(n.Up, f.up) || !same(n.In, f.in) {
 		return 0, false
 	}
-	for _, c := range n.Checks {
-		failure := slices.Contains(failureChecks, c) || strings.HasPrefix(c, "OSD_") && strings.HasSuffix(c, "_DOWN")
-		if failure && !slices.Contains(f.atPGs.Checks, c) {
-			return 0, false
-		}
-	}
-	for _, bad := range badStates {
-		if badCount(n.PGStates, bad) > badCount(f.atPGs.PGStates, bad) {
+	// Each read is compared with now, not only the OSD map's: an OSD that goes down after the PG list read and before the
+	// OSD map read changes the map and status alike (CephReader round 20). The change times count seconds: a down and
+	// an up of two OSDs within the second of the last change before a read, with the same counts, are not seen.
+	for _, m := range []*cluster.StatusMark{f.atMap, f.atPGs, f.atDetails} {
+		if m != nil && !unchanged(n, m) {
 			return 0, false
 		}
 	}
 	return f.at.Sub(oldest), true
+}
+
+// unchanged: status now shows the OSDs of status before a read, up and in, with the same last change times; no failure
+// check it did not have, and no count of a bad PG state that grew.
+func unchanged(n, m *cluster.StatusMark) bool {
+	same := func(a, b *int) bool { return a != nil && b != nil && *a == *b }
+	since := func(a, b *int64) bool { return a != nil && b != nil && *a == *b }
+	if !same(n.OSDs, m.OSDs) || !same(n.Up, m.Up) || !same(n.In, m.In) || !since(n.UpSince, m.UpSince) || !since(n.InSince, m.InSince) {
+		return false
+	}
+	for _, c := range n.Checks {
+		failure := slices.Contains(failureChecks, c) || strings.HasPrefix(c, "OSD_") && strings.HasSuffix(c, "_DOWN")
+		if failure && !slices.Contains(m.Checks, c) {
+			return false
+		}
+	}
+	for _, bad := range badStates {
+		if badCount(n.PGStates, bad) > badCount(m.PGStates, bad) {
+			return false
+		}
+	}
+	return true
 }
 
 func minTime(a, b time.Time) time.Time {

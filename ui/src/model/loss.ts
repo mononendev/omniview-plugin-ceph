@@ -88,7 +88,8 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
   const vague = report.pools.filter((pool) => pool.error === undefined && (pool.uncertain > 0 || pool.verdict === 'uncertain'));
   const bare = report.pools.filter((pool) => pool.error === undefined && pool.uncertain_all_lost > 0);
   const naked = bare.reduce((sum, pool) => sum + pool.uncertain_all_lost, 0);
-  const more = naked === 0 ? '' : ` Without these disks, nothing shows that the data of ${counted(naked, 'more placement group')} is complete.`;
+  // None of these is among those that lose their data; they can be among those that stop I/O.
+  const more = naked === 0 ? '' : ` Without these disks, nothing shows that the data of ${counted(naked, lost.length > 0 ? 'more placement group' : 'placement group')} is complete.`;
   const worse = `${vague.length === 0 ? '' : ` It can be worse: ${names(vague)} ${vague.length === 1 ? 'has' : 'have'} placement groups that are uncertain.`}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`;
   const waiting = report.mode === 'permanent' ? report.pools.flatMap((pool) => (pool.error === undefined && pool.down_may_need !== undefined ? [pool.down_may_need] : [])) : [];
   const downPGs = waiting.reduce((sum, part) => sum + part.pgs, 0);

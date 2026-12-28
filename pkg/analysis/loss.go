@@ -406,10 +406,15 @@ func simulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 				}
 			}
 		}
-		// PGs that are not clean and keep their data, but whose acting members that stay are fewer than min_size: their
-		// I/O stops (a stray that holds the data serves none).
+		// PGs that are not clean and whose acting members that stay are fewer than min_size: their I/O stops (a stray that
+		// holds the data serves none), also when the judge cannot say whether their data are kept; not those that serve
+		// no I/O already.
+		already := map[uint32]bool{}
+		for _, pg := range slices.Concat(pr.AlreadyUnavailable, pr.AlreadyNoCopyReachable) {
+			already[pg.PS] = true
+		}
 		for _, pg := range stops {
-			if !stopped[pg.PS] {
+			if !already[pg.PS] {
 				stopped[pg.PS] = true
 				row.PGsLoseAvailability++
 			}
