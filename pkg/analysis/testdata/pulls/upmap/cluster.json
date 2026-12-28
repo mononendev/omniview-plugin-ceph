@@ -1,0 +1,53 @@
+{
+ "pools": [
+  {
+   "id": 1,
+   "name": ".mgr",
+   "type": "replicated",
+   "size": 3,
+   "min_size": 2,
+   "k": 1
+  },
+  {
+   "id": 2,
+   "name": "sbpool",
+   "type": "replicated",
+   "size": 3,
+   "min_size": 2,
+   "k": 1
+  },
+  {
+   "id": 24,
+   "name": "prtest",
+   "type": "replicated",
+   "size": 2,
+   "min_size": 1,
+   "k": 1
+  },
+  {
+   "id": 25,
+   "name": "prone",
+   "type": "replicated",
+   "size": 1,
+   "min_size": 1,
+   "k": 1
+  }
+ ],
+ "osds": [
+  {
+   "id": 0,
+   "up": true,
+   "in": true
+  },
+  {
+   "id": 1,
+   "up": true,
+   "in": true
+  },
+  {
+   "id": 2,
+   "up": true,
+   "in": true
+  }
+ ]
+}

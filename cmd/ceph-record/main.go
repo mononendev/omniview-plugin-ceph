@@ -158,6 +158,7 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 	add(cephcmd.OSDTree(epoch))
 	add(cephcmd.OSDDFTree())
 	add(cephcmd.PGDumpBrief())
+	add(cephcmd.PGLsNotClean())
 	add(cephcmd.PoolLsDetail())
 	add(cephcmd.DFDetail())
 	add(cephcmd.PoolStats())

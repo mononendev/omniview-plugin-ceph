@@ -13,11 +13,14 @@ type Part string
 
 // Parts of a snapshot, with the commands that fill them.
 const (
-	PartStatus    Part = "status"     // status
-	PartHealth    Part = "health"     // health detail
-	PartOSDMap    Part = "osdmap"     // osd dump, osd crush dump, osd tree (one epoch)
-	PartUsage     Part = "usage"      // osd df tree
-	PartPGs       Part = "pgs"        // pg dump pgs_brief
+	PartStatus Part = "status" // status
+	PartHealth Part = "health" // health detail
+	PartOSDMap Part = "osdmap" // osd dump, osd crush dump, osd tree (one epoch)
+	PartUsage  Part = "usage"  // osd df tree
+	PartPGs    Part = "pgs"    // pg dump pgs_brief
+	// PartPGDetails: pg ls of the PGs in a state that pgs shows where objects may sit outside the sets (cephcmd.InPGLs);
+	// read only when the newest pgs has such a PG, else an empty list.
+	PartPGDetails Part = "pg_details"
 	PartPoolUsage Part = "pool_usage" // df detail
 	PartPoolIO    Part = "pool_io"    // osd pool stats
 	PartAutoscale Part = "autoscale"  // osd pool autoscale-status
@@ -35,7 +38,7 @@ const (
 
 // Parts lists every part in a fixed order.
 func Parts() []Part {
-	return []Part{PartStatus, PartHealth, PartOSDMap, PartUsage, PartPGs, PartPoolUsage, PartPoolIO,
+	return []Part{PartStatus, PartHealth, PartOSDMap, PartUsage, PartPGs, PartPGDetails, PartPoolUsage, PartPoolIO,
 		PartAutoscale, PartBalancer, PartProgress, PartConfig, PartMetadata, PartMons, PartMgrs, PartFS,
 		PartVersions, PartDevices, PartCrashes}
 }
@@ -271,6 +274,7 @@ type Snapshot struct {
 	placement *placement.Snapshot
 	pgs       []cephcmd.PGBrief
 	pgsEpoch  uint32
+	details   []cephcmd.PGDetail
 	meta      []cephcmd.OSDMeta
 }
 
@@ -282,6 +286,10 @@ func (s *Snapshot) Placement() *placement.Snapshot { return s.placement }
 // PGBriefs returns every PG of `pg dump pgs_brief` (PartPGs), sorted by id,
 // and the OSD map epoch current when it was read. Do not modify.
 func (s *Snapshot) PGBriefs() ([]cephcmd.PGBrief, uint32) { return s.pgs, s.pgsEpoch }
+
+// PGDetails returns the PGs of `pg ls` (PartPGDetails), sorted by id: where the objects of each PG in a listed state
+// are. nil when the part has no data. Do not modify.
+func (s *Snapshot) PGDetails() []cephcmd.PGDetail { return s.details }
 
 // OSDMetadata returns the metadata of every OSD of `osd metadata` (PartMetadata), sorted by id, with the devices of
 // each role. Do not modify.

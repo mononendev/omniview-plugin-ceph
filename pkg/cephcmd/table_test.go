@@ -18,6 +18,7 @@ var allowlist = []string{
 	"osd tree",
 	"osd df tree",
 	"pg dump pgs_brief",
+	"pg ls degraded undersized remapped peered recovering recovery_wait recovery_toofull forced_recovery backfilling backfill_wait backfill_toofull forced_backfill recovery_unfound backfill_unfound",
 	"osd pool ls detail",
 	"df detail",
 	"osd pool stats",
@@ -93,7 +94,7 @@ func allCommands(t *testing.T) []AnyCommand {
 		t.Fatal(err)
 	}
 	return []AnyCommand{Status(), HealthDetail(), OSDDump(), OSDCrushDump(), OSDTree(0), OSDTree(41), OSDDFTree(),
-		PGDumpBrief(), PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
+		PGDumpBrief(), PGLsNotClean(), PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
 		BalancerStatus(), Progress(), ConfigDump(), OSDMetadata(), MonDump(), MgrDump(), FSDump(), Versions(),
 		DeviceLs(), CrashLs()}
 }
@@ -145,7 +146,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 	}{
 		CmdStatus: {"status", ServiceMon}, CmdHealthDetail: {"health", ServiceMon}, CmdOSDDump: {"osd dump", ServiceMon},
 		CmdOSDCrushDump: {"osd crush dump", ServiceMon}, CmdOSDTree: {"osd tree", ServiceMon}, CmdOSDDFTree: {"osd df", ServiceMgr},
-		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
+		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPGLsNotClean: {"pg ls", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
 		CmdDFDetail: {"df", ServiceMgr}, CmdPoolStats: {"osd pool stats", ServiceMgr},
 		CmdECProfileLs: {"osd erasure-code-profile ls", ServiceMon}, CmdECProfileGet: {"osd erasure-code-profile get", ServiceMon},
 		CmdAutoscaleStatus: {"osd pool autoscale-status", ServiceMgr}, CmdBalancerStatus: {"balancer status", ServiceMgr},
@@ -174,7 +175,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 		!strings.HasSuffix(mon, `, allow service mon r`) || strings.Contains(mon, "allow r") {
 		t.Errorf("mon caps %s", mon)
 	}
-	if !strings.Contains(mgr, `allow command "pg dump"`) || !strings.Contains(mgr, `allow command "osd df"`) || strings.Contains(mgr, `"status"`) {
+	if !strings.Contains(mgr, `allow command "pg dump"`) || !strings.Contains(mgr, `allow command "pg ls"`) || !strings.Contains(mgr, `allow command "osd df"`) || strings.Contains(mgr, `"status"`) {
 		t.Errorf("mgr caps %s", mgr)
 	}
 }

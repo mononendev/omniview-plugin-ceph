@@ -540,7 +540,7 @@ export type ShelfBucket = { readonly name: string; readonly type: string; readon
 /** A place worth a look: a data drive of an OSD that is down or out, or a slot whose drive no host presents. `shelf` and `slot` only when the slot rule proves them, else `reason`. */
 export type ShelfLook = {
   readonly id: string;
-  /** `last_copy`: an OSD that is up and in, not placed, whose own pull is `last_copy` or `maybe_last`; `db_down`: a DB or WAL drive of two or more OSDs, all down. */
+  /** `last_copy`: an OSD that is up and in, not placed, whose own pull is `last_copy` or `maybe_last`; `db_down`: a DB or WAL drive whose OSDs are all down (with one OSD, either of its drives may have failed: `reason` says so). */
   readonly why: 'last_copy' | 'db_down' | 'down' | 'out' | 'not_presented';
   /** The `id` of the `db_down` entry this OSD is down because of. */
   readonly cause?: string;
@@ -652,6 +652,7 @@ const PART_NAMES: Readonly<Record<string, string>> = {
   pool_io: 'Pool I/O',
   autoscale: 'PG autoscaler',
   pgs: 'Placement groups',
+  pg_details: 'Details of placement groups that are not clean',
   metadata: 'OSD metadata',
   mons: 'Monitors',
   mgrs: 'Managers',

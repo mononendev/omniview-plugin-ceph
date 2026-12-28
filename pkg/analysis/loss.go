@@ -269,7 +269,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	if err != nil {
 		return nil, err
 	}
-	parts := capacityParts
+	parts := outageParts
 	if req.Mode == LossPermanent {
 		parts = lossParts
 	}
@@ -296,12 +296,14 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	protect := placement.ProtectOptions{Mode: placement.Outage, PGStates: pgStates(snap)}
 	var after *recovered
 	var need waiting
+	// The same judge as a pull: Ceph's own account of where objects are proves a loss the engine leaves uncertain.
+	judge := NewPullJudge(snap, check)
 	if req.Mode == LossPermanent {
 		protect.Mode = placement.PermanentLoss
 		if after, err = recoverFrom(ctx, snap, ps, gone); err != nil {
 			return nil, err
 		}
-		need = NewPullJudge(snap, check).mayNeed(gone, !req.OtherOSDsMayBeOnTheDisks)
+		need = judge.mayNeed(gone, !req.OtherOSDsMayBeOnTheDisks)
 	}
 	uncertain := 0
 	for _, p := range snap.Pools {
@@ -324,7 +326,8 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		if n := need.byPool[p.ID]; n > 0 {
 			row.DownMayNeed = &DownMayNeed{PGs: n, OSDs: slices.Clone(need.down)}
 		}
-		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, protect.PGStates, gone); err != nil {
+		proven, located := judge.provenLoss(p.ID, gone)
+		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, protect.PGStates, gone, located); err != nil {
 			return nil, err
 		}
 		if row.ApproximateReason, err = approximateWhy(ctx, ps, pr); err != nil {
@@ -368,6 +371,21 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 				row.Examples = append(row.Examples, pg.String())
 			}
 		}
+		// PGs that are not clean and keep too few copies or chunks by Ceph's own account (or by an acting set that is
+		// complete): their data cannot be read without the lost OSDs. The engine leaves them uncertain.
+		if len(proven) > 0 {
+			row.PGsLoseData += len(proven)
+			row.PGsLoseAvailability += len(proven)
+			if req.Mode == LossPermanent {
+				noData += len(proven)
+			}
+			for _, pg := range proven {
+				stopped[pg.PS] = true
+				if len(row.Examples) < MaxExamples {
+					row.Examples = append(row.Examples, pg.String())
+				}
+			}
+		}
 		// A PG that is not clean can depend on a lost OSD that its acting set does not name, so every one of them counts.
 		row.Verdict = row.verdict(noData, max(row.PGsLoseAvailability, row.PGsLoseData))
 		if row.DownMayNeed != nil && row.Verdict == Survives {
@@ -401,15 +419,19 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 
 // uncertainAllLost counts the uncertain PGs whose acting set, as the cluster reports it or else as the engine computes
 // it, has a lost member and keeps fewer than k members without the lost OSDs: distinct OSDs for replicas (k = 1),
-// positions for erasure coding. A PG that loses no member is not made worse by the loss.
+// positions for erasure coding. A PG that loses no member is not made worse by the loss. A PG whose objects Ceph
+// locates (located) is not counted: the judge decides it.
 func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, k int, erasure bool, uncertain []placement.PGUncertainty,
-	states map[placement.PGID]placement.PGStatus, gone map[int32]bool) (int, error) {
+	states map[placement.PGID]placement.PGStatus, gone map[int32]bool, located map[cephcmd.PGID]bool) (int, error) {
 	if len(uncertain) == 0 {
 		return 0, nil
 	}
 	var pm *placement.PoolMapping
 	n := 0
 	for _, u := range uncertain {
+		if located[cephcmd.PGID(u.PG)] {
+			continue
+		}
 		st, reported := states[u.PG]
 		acting := st.Acting
 		if !reported {

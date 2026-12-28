@@ -1,5 +1,5 @@
-import { counted, type AnswerData, type ClusterBody, type Pull } from '../ceph';
-import { ageOf, isSettled } from './freshness';
+import { counted, isUpdating, type AnswerData, type ClusterBody, type Pull } from '../ceph';
+import { ageOf, isSettled, isWaiting, partOf } from './freshness';
 import { namesOf, type Told } from './shelves';
 
 /** What else changes the advice: `aged` when the data behind the verdict is old or could not be renewed, the flags of the cluster, and the state of the OSDs on the drive. */
@@ -52,6 +52,25 @@ function waits({ flags, osds }: PullFacts): string {
     : ` Ceph starts to rebuild the copies when it marks ${held.length > 2 ? 'them' : namesOf(held)} out.`;
 }
 
+/** How the data gets off a disk whose OSDs run. An OSD that is out already is only waited for. */
+function moveOff({ osds, flags }: PullFacts): string {
+  const up = osds.filter((osd) => osd.up);
+  const inside = up.filter((osd) => osd.in).map((osd) => osd.id);
+  const names = namesOf(up.map((osd) => osd.id));
+  const many = up.length !== 1;
+  const wait = `wait until Ceph holds the data elsewhere.${stopped(flags)}`;
+  if (up.length > 0 && inside.length === 0) return `${names} ${many ? 'are' : 'is'} out already: keep ${many ? 'them' : 'it'} running, and ${wait} If nothing moves, Ceph has found no place for it.`;
+  return `Take ${up.length === 0 ? 'its OSDs' : namesOf(inside)} out of the cluster, keep ${inside.length < up.length ? names : many ? 'them' : 'it'} running, and ${wait}`;
+}
+
+/** Why verdicts are more careful than they need to be: Ceph's account of where the objects are was not read, though the placement groups were. */
+export function carefulWords(cluster: ClusterBody | undefined): string | undefined {
+  const details = partOf(cluster, 'pg_details');
+  if (details === undefined || details.state === 'ok' || isWaiting(details) || isUpdating(details) || partOf(cluster, 'pgs')?.state !== 'ok') return undefined;
+  const why = details.state === 'denied' ? 'The key of this connection may not run ceph pg ls, so' : 'The answer of ceph pg ls was not read, so';
+  return `${why} it is not known where Ceph has the objects of placement groups that are not clean. Some disks are then told as “Do not pull” or “Not known” that could be pulled.`;
+}
+
 /** The placement groups that stand still besides those that can be lost. */
 const alsoStops = (pull: Pull | undefined): string => ((pull?.stops_io ?? 0) === 0 ? '' : ` ${counted(pull?.stops_io ?? 0, 'placement group')} ${pull?.stops_io === 1 ? 'stops' : 'stop'} I/O too.`);
 
@@ -73,7 +92,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         keep: true, alone: false, state: { label: 'Do not pull', role: 'error' },
         title: `Do not pull: ${pgs === 0 ? 'some placement groups have' : `${counted(pgs, 'placement group')} ${pgs === 1 ? 'has' : 'have'}`} no other complete copy`,
         // A pool with one copy never gets another by waiting: the data must move off.
-        text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : `First take ${up.length === 0 ? 'its OSDs' : namesOf(up)} out of the cluster, keep ${up.length === 1 ? 'it' : 'them'} running, and wait until Ceph holds the data elsewhere.${stopped(facts.flags)}`}`,
+        text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : moveOff(facts)}`,
       };
     case 'maybe_last':
       return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}Treat the disk as the last copy until this is settled.` };
@@ -82,7 +101,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         keep: true, alone: false, state: { label: 'Not now', role: 'error' },
         title: `Do not pull now: ${pgs === 0 ? 'some placement groups stop' : `${counted(pgs, 'placement group')} ${pgs === 1 ? 'stops' : 'stop'}`} I/O until recovery ends`,
         // Waiting is no way out for a pool that needs all its copies: the data must move off.
-        text: `Too few copies would be left, so clients that use this data stand still. To avoid that, take ${up.length === 0 ? 'its OSDs' : namesOf(up)} out of the cluster, keep ${up.length === 1 ? 'it' : 'them'} running, and wait until Ceph holds the data elsewhere.${stopped(facts.flags) || (facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : '')}`,
+        text: `Too few copies would be left, so clients that use this data stand still. ${moveOff(facts)}${stopped(facts.flags) === '' && facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : ''}`,
       };
     case 'missing':
       return {
@@ -93,7 +112,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
       if (facts.aged) break;
       return {
         keep: false, alone: true, state: { label: 'In use', role: 'info' }, title: 'In use: a pull takes one copy of its data away',
-        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. To be safe, take ${facts.osds.length > 1 ? 'its OSDs' : 'the OSD'} out of the cluster first and wait until Ceph holds the data elsewhere.${others}`,
+        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. To be safe, empty it first. ${moveOff(facts)}${others}`,
       };
     case 'elsewhere':
       if (facts.aged) break;

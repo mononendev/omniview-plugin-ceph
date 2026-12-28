@@ -41,7 +41,7 @@ export function slotTold(slot: ShelfSlot, noDB: ReadonlySet<number> = NONE): Slo
         const ids = new Set(helped.map((osd) => osd.id));
         const down = new Set(helped.filter((osd) => !osd.up).map((osd) => osd.id)).size;
         const roles = [...new Set(helped.map((osd) => ROLE_WORDS[osd.role]))].join(', ');
-        if (ids.size > 1 && down === ids.size) return { look: 'down', word: `${roles} down`, role: 'error', text: `All ${ids.size} OSDs` };
+        if (down === ids.size) return { look: 'down', word: `${roles} down`, role: 'error', text: ids.size === 1 ? `osd.${[...ids][0]}` : `All ${ids.size} OSDs` };
         return { look: 'shared', word: roles, role: 'info', text: down === 0 ? counted(ids.size, 'OSD') : `${down} of ${ids.size} down` };
       }
       const text = few([...data.map((osd) => `osd.${osd.id}`), ...(helped.length === 0 ? [] : [`DB of ${new Set(helped.map((osd) => osd.id)).size}`])]);
@@ -73,7 +73,7 @@ export function helpedWords(osds: readonly SlotOSD[]): string | undefined {
   const keep = `${counted(all, 'OSD')} ${all === 1 ? 'keeps' : 'keep'} the DB or WAL on this disk`;
   if (up === all) return `${keep} and ${all === 1 ? 'stops' : 'stop'} when it is pulled.`;
   if (up > 0) return `${keep}. ${up} of them still ${up === 1 ? 'runs' : 'run'} and ${up === 1 ? 'stops' : 'stop'} when it is pulled.`;
-  return all === 1 ? `${keep} and is down.` : `${keep}, and all of them are down: this disk may have failed, not their own disks.`;
+  return all === 1 ? `${keep} and is down: this disk or its own disk may have failed.` : `${keep}, and all of them are down: this disk may have failed, not their own disks.`;
 }
 
 /** The number of a slot as it is read on a tile, and its name in a sentence. */
@@ -104,12 +104,15 @@ const LOOK_TOLD: Readonly<Record<ShelfLook['why'], Told>> = {
   down: { label: 'Down', role: 'error' }, last_copy: { label: 'Keep', role: 'error' }, db_down: { label: 'DB down', role: 'error' }, not_presented: { label: 'Not seen', role: 'attention' }, out: { label: 'Out', role: 'attention' },
 };
 
+/** Whether the drive is the likely cause for its OSDs. With one OSD, its data disk is as suspect as its DB drive. */
+export const isCause = (look: ShelfLook): boolean => look.why === 'db_down' && new Set(look.osds.map((osd) => osd.id)).size > 1;
+
 /** The OSDs that are down because the drive with their DB has failed. */
-export const withoutDB = (looks: readonly ShelfLook[]): ReadonlySet<number> => new Set(looks.flatMap((look) => (look.why === 'db_down' ? look.osds.map((osd) => osd.id) : [])));
+export const withoutDB = (looks: readonly ShelfLook[]): ReadonlySet<number> => new Set(looks.flatMap((look) => (isCause(look) ? look.osds.map((osd) => osd.id) : [])));
 
 /** The entries to list, and under each failed DB drive the disks of its OSDs: they are down because of it, so they are no suspects of their own. */
 export function foldLooks(looks: readonly ShelfLook[]): { readonly listed: readonly ShelfLook[]; readonly folded: ReadonlyMap<string, readonly ShelfLook[]> } {
-  const causes = new Set(looks.flatMap((look) => (look.why === 'db_down' ? [look.id] : [])));
+  const causes = new Set(looks.flatMap((look) => (isCause(look) ? [look.id] : [])));
   const folded = new Map<string, ShelfLook[]>();
   const listed = looks.filter((look) => {
     if (look.cause === undefined || !causes.has(look.cause)) return true;
@@ -131,7 +134,7 @@ export function lookTold(look: ShelfLook): { readonly state: Told; readonly wher
     const all = ids(look.osds);
     return {
       state, place, where: slot ?? 'A shared DB drive: the slot is not known', named: all, what: undefined,
-      also: `This drive keeps the DB or WAL of ${counted(all.length, 'OSD')}, and all of them are down: it may have failed, not their own disks. Leave those in place.`,
+      also: all.length === 1 ? `This drive keeps the DB or WAL of ${namesOf(all)}, which is down: this drive or the disk with its data may have failed: look at both.` : `This drive keeps the DB or WAL of ${counted(all.length, 'OSD')}, and all of them are down: it may have failed, not their own disks. Leave those in place.`,
     };
   }
   // Only an OSD that runs can stop.

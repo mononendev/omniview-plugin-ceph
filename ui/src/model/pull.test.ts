@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 
-import type { Pull } from '../ceph';
-import { askCeph, askWords, holdsLast, mustStay, pullTold, stayWords, type PullFacts } from './pull';
+import type { ClusterBody, Pull } from '../ceph';
+import { askCeph, askWords, carefulWords, holdsLast, mustStay, pullTold, stayWords, type PullFacts } from './pull';
 
 const facts = (over: Partial<PullFacts> = {}): PullFacts => ({ aged: false, flags: [], osds: [{ id: 4, up: false, in: true }], ...over });
 const pull = (verdict: Pull['verdict'], over: Partial<Pull> = {}): Pull => ({ verdict, osds: [4], ...over });
@@ -14,7 +14,7 @@ test('the last copy is told as an order, with how many placement groups', () => 
 
 test('an OSD that is down must run again; one that runs must first give its data away, since a pool with one copy never gets another by waiting', () => {
   expect(pullTold(pull('last_copy', { pgs: 1 }), facts()).text).toMatch(/First get osd\.4 to run again/);
-  expect(pullTold(pull('last_copy', { pgs: 1 }), facts({ osds: [{ id: 4, up: true, in: true }] })).text).toMatch(/First take osd\.4 out of the cluster, keep it running/);
+  expect(pullTold(pull('last_copy', { pgs: 1 }), facts({ osds: [{ id: 4, up: true, in: true }] })).text).toMatch(/Take osd\.4 out of the cluster, keep it running/);
 });
 
 test('what may be the last copy is told as an order too', () => {
@@ -69,7 +69,7 @@ const UP = { osds: [{ id: 4, up: true, in: true }] };
 
 test('a pull that stops clients is an order for now, in other words than a loss of data', () => {
   const told = pullTold(pull('stops_io', { pgs: 5 }), facts(UP));
-  expect(told).toMatchObject({ keep: true, state: { role: 'error' }, title: 'Do not pull now: 5 placement groups stop I/O until recovery ends', text: expect.stringMatching(/take osd\.4 out of the cluster, keep it running/) });
+  expect(told).toMatchObject({ keep: true, state: { role: 'error' }, title: 'Do not pull now: 5 placement groups stop I/O until recovery ends', text: expect.stringMatching(/Take osd\.4 out of the cluster, keep it running/) });
   expect(told.text).not.toMatch(/lost/);
   expect(pullTold(pull('stops_io', { pgs: 1 }), facts(UP)).title).toMatch(/1 placement group stops I\/O/);
   expect([stayWords(pull('stops_io')), stayWords(pull('last_copy')), stayWords(pull('missing')), stayWords(pull('stops_io', { assumed: [50] }))]).toEqual(['Not now', 'Do not pull', undefined, undefined]);
@@ -95,4 +95,22 @@ test('good news about a disk whose OSDs are not all known is not told as sure', 
   expect(told).toMatchObject({ state: { role: 'info' }, alone: true, text: expect.stringMatching(/Other OSDs may be on this disk/) });
   expect(askWords(told)).not.toMatch(/pull/);
   expect(pullTold(pull('in_use', { partial: true, pgs: 3 }), facts()).text).toMatch(/Other OSDs may be on this disk/);
+});
+
+test('an OSD that is out already is not asked to be taken out', () => {
+  const out = facts({ osds: [{ id: 4, up: true, in: false }] });
+  for (const verdict of ['last_copy', 'stops_io', 'in_use'] as const) {
+    const { text } = pullTold(pull(verdict, { pgs: 2 }), out);
+    expect(text).not.toMatch(/take (osd\.4|the OSD) out/i);
+    expect(text).toMatch(/osd\.4 is out already: keep it running, and wait until Ceph holds the data elsewhere/);
+  }
+  const both = facts({ osds: [{ id: 4, up: true, in: false }, { id: 5, up: true, in: true }] });
+  expect(pullTold(pull('last_copy', { pgs: 2, osds: [4, 5] }), both).text).toMatch(/Take osd\.5 out of the cluster, keep osd\.4, osd\.5 running, and wait/);
+});
+
+test('verdicts that are careful only because Ceph does not say where the objects are say so', () => {
+  const cluster = (details: string, pgs = 'ok') => ({ parts: [{ part: 'pgs', state: pgs }, { part: 'pg_details', state: details, ...(details === 'failed' ? { cause: 'timeout' } : {}) }] }) as unknown as ClusterBody;
+  expect(carefulWords(cluster('denied'))).toMatch(/^The key of this connection may not run ceph pg ls/);
+  expect(carefulWords(cluster('failed'))).toMatch(/was not read/);
+  expect([carefulWords(cluster('ok')), carefulWords(cluster('pending')), carefulWords(cluster('denied', 'failed')), carefulWords(undefined)]).toEqual([undefined, undefined, undefined, undefined]);
 });

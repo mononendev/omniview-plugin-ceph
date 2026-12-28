@@ -181,3 +181,15 @@ test('two chosen disks are asked about together, with every OSD that stops with 
   expect(opened).toEqual([{ page: 'simulate', params: { osds: '1,2,7', partial: '2,7', mode: 'permanent' } }]);
   expect(screen.getByText(/Other OSDs may be on these disks; the result leaves them out/)).toBeInTheDocument();
 });
+
+test('with one OSD on a DB drive both of its disks stay suspects', () => {
+  const db: ShelfLook = { id: 'db', why: 'db_down', osds: [osd(1, { role: 'db', up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: 's1', slot_number: 1 };
+  const own: ShelfLook = { id: 'own', why: 'down', cause: 'db', osds: [osd(1, { up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: 's6', slot_number: 6, reason: 'Look at both.' };
+  show(answer({ look: [db, own] }));
+  expect(screen.getAllByRole('button', { name: 'Show the slot' })).toHaveLength(2);
+  expect(screen.getByText(/this drive or the disk with its data may have failed: look at both/)).toBeInTheDocument();
+  expect(screen.queryByText(/Leave those in place/)).not.toBeInTheDocument();
+  expect(slotTold(slot(6, { state: 'occupied', use: 'osd', osds: own.osds }), withoutDB([db])).look).toBe('down');
+  expect(slotTold(slot(1, { state: 'occupied', use: 'osd', osds: db.osds }))).toMatchObject({ look: 'down', word: 'DB down', text: 'osd.1' });
+  expect(helpedWords(db.osds)).toMatch(/is down: this disk or its own disk may have failed/);
+});

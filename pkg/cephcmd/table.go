@@ -19,13 +19,15 @@ type Name string
 
 // The table.
 const (
-	CmdStatus          Name = "status"
-	CmdHealthDetail    Name = "health detail"
-	CmdOSDDump         Name = "osd dump"
-	CmdOSDCrushDump    Name = "osd crush dump"
-	CmdOSDTree         Name = "osd tree"
-	CmdOSDDFTree       Name = "osd df tree"
-	CmdPGDumpBrief     Name = "pg dump pgs_brief"
+	CmdStatus       Name = "status"
+	CmdHealthDetail Name = "health detail"
+	CmdOSDDump      Name = "osd dump"
+	CmdOSDCrushDump Name = "osd crush dump"
+	CmdOSDTree      Name = "osd tree"
+	CmdOSDDFTree    Name = "osd df tree"
+	CmdPGDumpBrief  Name = "pg dump pgs_brief"
+	// CmdPGLsNotClean lists the PGs in one of pgLsStates, with where their objects are.
+	CmdPGLsNotClean    Name = "pg ls degraded undersized remapped peered recovering recovery_wait recovery_toofull forced_recovery backfilling backfill_wait backfill_toofull forced_backfill recovery_unfound backfill_unfound"
 	CmdPoolLsDetail    Name = "osd pool ls detail"
 	CmdDFDetail        Name = "df detail"
 	CmdPoolStats       Name = "osd pool stats"
@@ -144,6 +146,7 @@ var table = []Spec{
 	{Name: CmdOSDTree, Prefix: []string{"osd", "tree"}, Params: []string{"epoch (optional, uint32 > 0)"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdOSDDFTree, Prefix: []string{"osd", "df"}, Args: []string{"tree"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdPGDumpBrief, Prefix: []string{"pg", "dump"}, Args: []string{"pgs_brief"}, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
+	{Name: CmdPGLsNotClean, Prefix: []string{"pg", "ls"}, Args: pgLsStates, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
 	{Name: CmdPoolLsDetail, Prefix: []string{"osd", "pool", "ls"}, Args: []string{"detail"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdDFDetail, Prefix: []string{"df"}, Args: []string{"detail"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
 	{Name: CmdPoolStats, Prefix: []string{"osd", "pool", "stats"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},

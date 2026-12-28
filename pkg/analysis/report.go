@@ -18,8 +18,10 @@ var (
 	reportParts    = []cluster.Part{cluster.PartStatus, cluster.PartHealth, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage, cluster.PartBalancer, cluster.PartCrashes, cluster.PartMons, cluster.PartDevices}
 	placementParts = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs}
 	capacityParts  = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage}
+	// outageParts: a simulated loss also reads where Ceph locates the objects of PGs that are not clean.
+	outageParts = append(slices.Clone(capacityParts), cluster.PartPGDetails)
 	// lossParts: the permanent mode also reads the stored configuration (whether Ceph marks OSDs out).
-	lossParts        = append(slices.Clone(capacityParts), cluster.PartConfig)
+	lossParts        = append(slices.Clone(outageParts), cluster.PartConfig)
 	explanationParts = []cluster.Part{cluster.PartStatus, cluster.PartHealth, cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartMetadata, cluster.PartConfig, cluster.PartDevices, cluster.PartCrashes}
 )
 

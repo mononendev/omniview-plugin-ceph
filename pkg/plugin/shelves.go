@@ -218,7 +218,7 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 		return resource.Value{}, err
 	}
 	in := shelves.InputOf(snap)
-	out := shelvesOutput{Data: snap.Freshness(cluster.PartOSDMap, cluster.PartUsage, cluster.PartMetadata), FSID: snap.FSID, Seq: snap.Seq}
+	out := shelvesOutput{Data: snap.Freshness(cluster.PartOSDMap, cluster.PartPGs, cluster.PartPGDetails, cluster.PartUsage, cluster.PartMetadata), FSID: snap.FSID, Seq: snap.Seq}
 	out.Broker, out.Reason, out.Fix = s.brokerState()
 	// The hosts and the placement check of the snapshot (for what a pull does) are read together, at most shelvesWait.
 	waitCtx, cancel := context.WithTimeout(ctx, shelvesWait)
@@ -249,7 +249,7 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 	switch {
 	case osd >= 0:
 		if view, ok = rep.OSDView(osd); !ok {
-			return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no OSD with that id."}
+			return resource.Value{}, noSuchOSD(snap)
 		}
 	case shelf != "":
 		if view, ok = rep.ShelfView(shelf); !ok {
@@ -428,9 +428,14 @@ func (d *drives) read(ctx context.Context, host string, since time.Time, read fu
 	defer timer.Stop()
 	select {
 	case <-r.done:
-		return r.topo
 	case <-timer.C:
 	case <-ctx.Done():
+	}
+	// A read that has finished wins over a wait that ended at the same time: select picks among ready cases at random.
+	select {
+	case <-r.done:
+		return r.topo
+	default:
 	}
 	return shelves.Topology{Node: host, State: shelves.HostReading,
 		Reason: "The drives of " + host + " are still being read; the next view uses the read."}
@@ -483,4 +488,13 @@ func (d *drives) forget(host string) {
 		default:
 		}
 	}
+}
+
+// noSuchOSD answers for an OSD id that the report does not have: "not found" only once the OSD map was read, so that
+// the first seconds of a connection do not deny an OSD that exists.
+func noSuchOSD(snap *cluster.Snapshot) error {
+	if st := snap.Part(cluster.PartOSDMap); !st.HasData() {
+		return unreadError(&analysis.UnreadError{Part: cluster.PartOSDMap, Status: st})
+	}
+	return &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no OSD with that id."}
 }

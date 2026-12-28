@@ -68,7 +68,7 @@ const (
 // Why a place is worth a look.
 const (
 	LookLastCopy     = "last_copy"     // an OSD that is up and in, not placed, whose disk may hold the last copy of data
-	LookDBDown       = "db_down"       // a DB or WAL drive of two or more OSDs, all of them down
+	LookDBDown       = "db_down"       // a DB or WAL drive whose OSDs are all down
 	LookDown         = "down"          // an OSD that exists and is down
 	LookOut          = "out"           // an OSD that exists, is up and is out
 	LookNotPresented = "not_presented" // a slot in state no_os_device

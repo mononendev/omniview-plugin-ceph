@@ -2,9 +2,9 @@ import { Notice, SectionCard, Stack, Status } from '@omniviewdev/kit';
 
 import { formatPercent, type ClusterBody, type OSDExplanation, type Shelves } from '../ceph';
 import type { Answer } from '../data/useAnswer';
-import { ageOf, lackingOf } from '../model/freshness';
+import { ageOf, isWaiting, lackingOf, partOf } from '../model/freshness';
 import { isAged } from '../model/pull';
-import { lookTold, namesOf } from '../model/shelves';
+import { isCause, lookTold, namesOf } from '../model/shelves';
 import { ActionList } from './ActionList';
 import { nothingWrong, notKnown, ReasonList, sentence, type ReasonItem } from './ReasonList';
 import { AskCeph, PullVerdict } from './PullVerdict';
@@ -76,14 +76,15 @@ function PullCard({ osd, answer, cluster }: { readonly osd: OSDExplanation['osd'
   const pull = data?.osds.find((place) => place.id === osd.id)?.pull;
   // The slot knows the state of the others on the disk.
   const on = data?.shelves.flatMap((shelf) => shelf.slots ?? []).find((slot) => slot.osds.some((user) => user.id === osd.id && user.role === 'data'))?.osds ?? [osd];
-  if (data === undefined && answer.state !== 'failed') return <SectionCard title="If its disk is pulled" pad><Status role="progress">Reading what is on its disk</Status></SectionCard>;
+  // Before the OSD map is there, the question fails only for now.
+  if (data === undefined && (answer.state !== 'failed' || (answer.code === 'UNAVAILABLE' && isWaiting(partOf(cluster, 'osdmap'))))) return <SectionCard title="If its disk is pulled" pad><Status role="progress">Reading what is on its disk</Status></SectionCard>;
   const facts = { aged: isAged(answer, cluster), flags: cluster?.flags ?? [], osds: on };
   const cause = data?.look.find((look) => look.why === 'db_down' && look.osds.some((user) => user.id === osd.id));
   const others = (pull?.osds ?? []).filter((id) => id !== osd.id);
   return (
     <SectionCard title="If its disk is pulled" pad>
       <Stack gap={8}>
-        {cause === undefined ? null : <Notice tone="warning">{`Look at its DB drive first (${lookTold(cause).where}): every OSD that uses it is down, so that drive may have failed, not this disk.`}</Notice>}
+        {cause === undefined ? null : <Notice tone="warning">{isCause(cause) ? `Look at its DB drive first (${lookTold(cause).where}): every OSD that uses it is down, so that drive may have failed, not this disk.` : `Look at its DB drive too (${lookTold(cause).where}): that drive or this disk may have failed.`}</Notice>}
         <PullVerdict pull={pull} facts={facts} />
         {others.length === 0 ? null : <p className={styles.prose}>{`${namesOf(others)} also ${others.length === 1 ? 'needs' : 'need'} this disk.`}</p>}
         <AskCeph pull={pull} facts={facts} />

@@ -9,7 +9,7 @@ import { useCluster } from '../data/useCluster';
 import { useShelves } from '../data/useShelves';
 import { ACTIONS, SHELVES_PAGE } from '../ids';
 import { osdLink, simulateLink } from '../links';
-import { holdsLast, isAged } from '../model/pull';
+import { carefulWords, holdsLast, isAged } from '../model/pull';
 import { brokerWords, byReason, canRetry, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
@@ -153,8 +153,10 @@ type Press = { readonly host: string; readonly at: number };
 const OPEN = 3;
 
 /** What the page shows of an answer. Exported for its test. */
-export function ShelvesBody({ data, aged, flags, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
+export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
   readonly data: Shelves;
+  /** Why the verdicts are more careful than they need to be. */
+  readonly careful?: string | undefined;
   readonly aged: boolean;
   readonly flags: readonly string[];
   readonly openPage: CustomPageContextV1['openPage'];
@@ -204,6 +206,7 @@ export function ShelvesBody({ data, aged, flags, openPage, onRetry, busy, error,
       )}
       <Unread hosts={data.hosts} />
       {roaming.length === 0 ? null : <Notice tone="warning">{`Where the disks of ${namesOf(roaming)} are is not known: they may be in any shelf, and a slot can be used by one of them without showing it.`}</Notice>}
+      {careful === undefined ? null : <Notice tone="warning">{careful}</Notice>}
       {error === undefined ? null : <Notice tone="warning">{`The broker could not be asked to start again: ${error}`}</Notice>}
       <SectionCard title="Disks to look at" count={looks}>
         {looks === 0 ? (
@@ -276,7 +279,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   } else {
     body = (
       <Answered answer={answer} cluster={cluster} what="The shelves">
-        {(data) => <ShelvesBody data={data} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
+        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
       </Answered>
     );
   }

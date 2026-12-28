@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -49,7 +52,9 @@ func TestAPullSaysWhatItDoesToTheData(t *testing.T) {
 func TestAPullOfADegradedClusterIsNeverSafe(t *testing.T) {
 	t.Parallel()
 	// Size 2: a recovering PG keeps one copy without osd.0, which may be the one still recovering.
-	for state, want := range map[string]PullVerdict{"active+recovering+degraded": PullMaybeLast, "active+undersized+degraded": PullMissing, "down": PullMaybeLast, "incomplete": PullMaybeLast} {
+	// Without pg ls (the fixture has none), which members are complete is not known: a PG that keeps exactly one copy may
+	// lose it.
+	for state, want := range map[string]PullVerdict{"active+recovering+degraded": PullMaybeLast, "active+undersized+degraded": PullMaybeLast, "down": PullMaybeLast, "incomplete": PullMaybeLast} {
 		r := buildCluster(t, designCase(), designPools(), designRules())
 		r.Set("pg_dump_pgs_brief.json", bytes.ReplaceAll(r.File("pg_dump_pgs_brief.json"), []byte("active+clean"), []byte(state)))
 		if p := judge(t, r, []int32{0}, true); p.Verdict != want || p.Reason == "" {
@@ -158,8 +163,18 @@ func TestPullTruthTable(t *testing.T) {
 	backfill := func(state string) bool {
 		return strings.Contains(state, "backfilling") || strings.Contains(state, "backfill_wait") || strings.Contains(state, "backfill_toofull")
 	}
-	// model is the verdict by the table as the reviewer judged it, and the row that gives it.
-	model := func(p pool, g pgGroup, onDrive, kept int, inUp bool) (PullVerdict, string) {
+	// model is the verdict by the table as the reviewer judged it, and the row that gives it. unread: the state is one
+	// that pg ls lists, and no details were read (D5).
+	model := func(p pool, g pgGroup, onDrive, kept int, inUp, unread bool) (PullVerdict, string) {
+		active := g != gInactive && g != gUnreported && g != gUnlisted
+		switch {
+		case unread && active && onDrive > 0 && kept < p.k:
+			return PullMaybeLast, "D5a too few by the sets shown, and which members are complete was not read"
+		case unread && active && onDrive > 0 && g != gUnfound && g != gDiffering && kept == p.k:
+			return PullMaybeLast, "D5b exactly k by the sets shown, and which members are complete was not read"
+		case unread && active && onDrive > 0 && g != gUnfound && g != gDiffering && kept >= p.minSize:
+			return PullUnknown, "D5c which members are complete was not read"
+		}
 		switch {
 		case onDrive == 0 && !inUp && g == gUnreported:
 			return PullUnknown, "R4b a PG without a current state may have a copy on the drive"
@@ -246,7 +261,7 @@ func TestPullTruthTable(t *testing.T) {
 							j.osds[id] = &cluster.OSD{ID: id, Exists: true, Up: true, In: true}
 						}
 						j.add(pullPG{id: cephcmd.PGID{Pool: 1, PS: 10}, pool: 1, state: state, acting: acting, up: up})
-						want, row := model(p, g, onDrive, elsewhere, layout == upTargetOnDrive)
+						want, row := model(p, g, onDrive, elsewhere, layout == upTargetOnDrive, cephcmd.InPGLs(state))
 						rows[row] = true
 						got := j.Judge(context.Background(), drive, true)
 						if got.Verdict != want || got.Reason == "" || got.Partial {
@@ -286,7 +301,7 @@ func TestPullTruthTable(t *testing.T) {
 			}
 		}
 	}
-	for _, row := range []string{"R0", "R1", "R2", "R3", "R4", "R4b", "R5", "R5b", "R6", "R7", "R8", "R9a", "R9b", "R11", "R12", "R13", "R17"} {
+	for _, row := range []string{"R0", "R1", "R2", "R3", "R4", "R4b", "R5b", "R6", "R7", "R8", "R13", "R17", "D5a", "D5b", "D5c"} {
 		if !slices.ContainsFunc(slices.Collect(maps.Keys(rows)), func(r string) bool {
 			return strings.HasPrefix(r, row+" ") || strings.HasPrefix(r, row+"/") || strings.Contains(r, "/"+row+" ")
 		}) {
@@ -389,6 +404,170 @@ func TestDownPGsMayNeedADownOSDInTheListAndTheSimulator(t *testing.T) {
 	rep := simulate(t, &snap, LossRequest{Mode: LossPermanent, OSDs: []int32{1}, OtherOSDsMayBeOnTheDisks: true})
 	if n, osds := need(rep); n != without1 || len(osds) != 0 || !rep.OtherOSDsMayBeOnTheDisks {
 		t.Fatalf("simulator, osd.1 and maybe others: %d %v %+v", n, osds, rep)
+	}
+}
+
+// realJudge judges pulls on a state recorded on the sandbox (tentacle 20.2.5): pgs_brief, pg ls and the pools and OSDs
+// of osd dump. detailsAge is how much older the details are than the PG list (negative: newer).
+func realJudge(t *testing.T, dir string, detailsAge time.Duration, edit func(*cephcmd.PGBriefReport)) *PullJudge {
+	t.Helper()
+	read := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join("testdata", "pulls", dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	var c struct {
+		Pools []struct {
+			ID      int64
+			Type    string
+			MinSize int `json:"min_size"`
+			K       int `json:"k"`
+		}
+		OSDs []struct {
+			ID     int32
+			Up, In bool
+		}
+	}
+	if err := json.Unmarshal(read("cluster.json"), &c); err != nil {
+		t.Fatal(err)
+	}
+	brief, err := cephcmd.PGDumpBrief().Decode(read("pg_dump_pgs_brief.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edit != nil {
+		edit(brief)
+	}
+	details, err := cephcmd.PGLsNotClean().Decode(read("pg_ls.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+	for _, p := range c.Pools {
+		j.pools[p.ID] = pullPool{erasure: p.Type == "erasure", k: p.K, minSize: p.MinSize, known: true}
+	}
+	for _, o := range c.OSDs {
+		j.osds[o.ID] = &cluster.OSD{ID: o.ID, Exists: true, Up: o.Up, In: o.In}
+	}
+	at := time.Date(2026, 12, 28, 3, 20, 0, 0, time.UTC)
+	j.addPGs(brief.PGs, details.PGs, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at})
+	return j
+}
+
+// PullRunner's P1 states, recorded on the sandbox: Ceph's own count of where each object is decides, not the state
+// name. The truth of each row was seen there: `ok-to-stop` and the objects that went unfound when the OSD stopped.
+func TestAPullFollowsWhereCephLocatesTheObjects(t *testing.T) {
+	t.Parallel()
+	judge := func(j *PullJudge, osd int32) Pull { return j.Judge(context.Background(), []int32{osd}, true) }
+	// Size 2 / min_size 1, osd.2 behind under norecover: osd.1 alone holds 10 objects of 6 PGs, osd.0 4 objects of 2.
+	// Before, both said "Wait"; ok-to-stop named exactly these PGs.
+	j := realJudge(t, "norecover", -time.Second, nil)
+	if p := judge(j, 1); p.Verdict != PullLastCopy || p.PGs != 6 || !strings.Contains(p.Reason, "10 objects") {
+		t.Errorf("norecover, osd.1: %+v", p)
+	}
+	if p := judge(j, 0); p.Verdict != PullLastCopy || p.PGs != 2 || !strings.Contains(p.Reason, "4 objects") {
+		t.Errorf("norecover, osd.0: %+v", p)
+	}
+	// osd.2 is behind and holds nothing alone: wait, never "Do not pull".
+	if p := judge(j, 2); p.Verdict != PullMissing {
+		t.Errorf("norecover, osd.2: %+v", p)
+	}
+	// Size 1 with an upmap under norecover: the stray osd.1 holds all 9 objects of 25.0 and 25.3, which name only
+	// osd.0 and osd.2. Before, osd.1 said "In use: no data is lost".
+	j = realJudge(t, "upmap", -time.Second, nil)
+	if p := judge(j, 1); p.Verdict != PullLastCopy || !strings.Contains(p.Reason, "9 objects") {
+		t.Errorf("upmap, osd.1: %+v", p)
+	}
+	// osd.0 is the acting set of 25.0 but holds none of it: only its own PG of the size 1 pool counts.
+	if p := judge(j, 0); p.Verdict != PullLastCopy || p.PGs != 1 {
+		t.Errorf("upmap, osd.0: %+v", p)
+	}
+	// Erasure coding 2+1 with osd.2 down: losing osd.0 leaves one chunk of each PG of the pool.
+	j = realJudge(t, "ec", -time.Second, nil)
+	if p := judge(j, 0); p.Verdict != PullLastCopy || p.PGs < 8 {
+		t.Errorf("ec, osd.0: %+v", p)
+	}
+	// Details older than the PG list that say otherwise do not count: then which members are complete is not known,
+	// and osd.1 keeps exactly one copy of each PG it shares with osd.2.
+	j = realJudge(t, "norecover", time.Second, func(b *cephcmd.PGBriefReport) {
+		for i := range b.PGs {
+			if b.PGs[i].PGID.Pool == 24 && b.PGs[i].State != "active+clean" {
+				b.PGs[i].State += "+forced_recovery"
+			}
+		}
+	})
+	if p := judge(j, 1); p.Verdict != PullMaybeLast || strings.Contains(p.Reason, "objects") {
+		t.Errorf("older details: %+v", p)
+	}
+	// Older details that agree still count.
+	j = realJudge(t, "norecover", time.Second, nil)
+	if p := judge(j, 1); p.Verdict != PullLastCopy {
+		t.Errorf("older details that agree: %+v", p)
+	}
+}
+
+// Erasure coding: one OSD can hold two shards; shards are counted, OSDs are matched. Counts that do not add up to
+// the objects of the PG are not used.
+func TestLocatedShardsAreCountedByShard(t *testing.T) {
+	t.Parallel()
+	sh := func(osd int32, shard int) cephcmd.PGShard { return cephcmd.PGShard{OSD: osd, Shard: shard} }
+	for name, c := range map[string]struct {
+		objects int64
+		osd     int32
+		want    PullVerdict
+	}{
+		"the OSD of two shards":   {objects: 6, osd: 1, want: PullLastCopy},
+		"the OSD of one shard":    {objects: 6, osd: 2, want: PullStopsIO},
+		"counts do not add up":    {objects: 7, osd: 2, want: PullMaybeLast},
+		"counts do not add up, 1": {objects: 7, osd: 1, want: PullMaybeLast},
+	} {
+		j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{3: {erasure: true, k: 2, minSize: 3, known: true}},
+			byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+		d := cephcmd.PGDetail{PGID: cephcmd.PGID{Pool: 3}, State: "active+undersized+degraded", Up: []int32{1, 1, 2}, Acting: []int32{1, 1, 2},
+			Located: true, Objects: c.objects, AvailNoMissing: []cephcmd.PGShard{sh(1, 0), sh(1, 1), sh(2, 2)},
+			Locations: []cephcmd.PGLocation{{Shards: []cephcmd.PGShard{sh(1, 0), sh(1, 1), sh(2, 2)}, Objects: 6}}}
+		at := time.Now()
+		j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
+			cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+		if p := j.Judge(context.Background(), []int32{c.osd}, true); p.Verdict != c.want {
+			t.Errorf("%s: %+v", name, p)
+		}
+	}
+	// Statistics that are not valid: the tracked sets are used, and the objects that no member misses are on every
+	// acting member. Every pulled OSD is in acting and in no tracked set: may be the last copy, with no object count.
+	j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{4: {k: 1, minSize: 1, known: true}},
+		byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+	d := cephcmd.PGDetail{PGID: cephcmd.PGID{Pool: 4}, State: "active+recovering+degraded", Up: []int32{5, 6}, Acting: []int32{5, 6},
+		Located: true, StatsInvalid: true, Objects: 9, AvailNoMissing: []cephcmd.PGShard{}, Locations: []cephcmd.PGLocation{}}
+	at := time.Now()
+	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+	if p := j.Judge(context.Background(), []int32{5, 6}, true); p.Verdict != PullMaybeLast || strings.Contains(p.Reason, "object only") ||
+		strings.Contains(p.Reason, "objects only") || !strings.Contains(p.Reason, "no member misses") {
+		t.Errorf("invalid count: %+v", p)
+	}
+}
+
+// The simulator counts what Ceph locates: erasure coding 2+1 with one OSD down, recorded on the sandbox. Losing osd.0
+// leaves one chunk of each PG of the pool: data is lost, not uncertain (PullRunner F3).
+func TestTheSimulatorCountsTheLossCephLocates(t *testing.T) {
+	t.Parallel()
+	j := realJudge(t, "ec", -time.Second, nil)
+	lost, located := j.provenLoss(26, map[int32]bool{0: true})
+	n := 0
+	for _, pg := range j.pgs {
+		if pg.pool == 26 {
+			n++
+		}
+	}
+	if len(lost) != n || n < 8 || !located[cephcmd.PGID{Pool: 26}] {
+		t.Fatalf("%d of %d PGs proven lost, located %v", len(lost), n, located)
+	}
+	// osd.2 is down and in no set: it proves nothing lost.
+	if lost, _ := j.provenLoss(26, map[int32]bool{2: true}); len(lost) != 0 {
+		t.Fatalf("osd.2: %v", lost)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	v1 "github.com/omniviewdev/systems-broker/api/v1"
 	"github.com/omniviewdev/systems-broker/pkg/client"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/shelves"
 )
 
@@ -45,6 +46,29 @@ func TestAHostStillReadingDoesNotHoldTheAnswer(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("the read that went on was not kept")
+}
+
+// A read that has finished is used every time, also after its wait ended: an ended timer does not race the result.
+func TestAFinishedReadIsNeverStillReading(t *testing.T) {
+	t.Parallel()
+	d := &drives{wait: time.Millisecond}
+	read := func() shelves.Topology {
+		time.Sleep(20 * time.Millisecond)
+		return shelves.Topology{Drives: &client.DriveTopology{Batch: &v1.Batch{}}, ReadAt: time.Now()}
+	}
+	d.read(context.Background(), "ceph1", time.Time{}, read)
+	time.Sleep(50 * time.Millisecond)
+	for i := range 200 {
+		if got := d.read(context.Background(), "ceph1", time.Time{}, read); got.Drives == nil {
+			t.Fatalf("view %d: %+v", i, got)
+		}
+	}
+	// A call whose context has ended also gets a read that has finished.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := d.read(ctx, "ceph1", time.Time{}, read); got.Drives == nil {
+		t.Fatalf("ended context: %+v", got)
+	}
 }
 
 // At most maxDriveReads hosts are read at once, whatever the number of hosts.
@@ -91,5 +115,18 @@ func TestAnOSDViewReadsTheHostsThatMayShareItsShelves(t *testing.T) {
 	}
 	if got := d.peers("ceph5", []string{"ceph1", "ceph5"}); !slices.Equal(got, []string{"ceph1"}) {
 		t.Fatalf("peers of a host never read %v", got)
+	}
+}
+
+// An OSD id asked for before the OSD map is read is "being read", not "not found" (PullRunner F5).
+func TestAnOSDAskedForBeforeTheMapIsReadIsNotDenied(t *testing.T) {
+	t.Parallel()
+	early := &cluster.Snapshot{Parts: map[cluster.Part]cluster.Status{cluster.PartOSDMap: {State: cluster.StatePending}}}
+	if codeOf(noSuchOSD(early)) != "UNAVAILABLE" {
+		t.Fatalf("before the map: %v", noSuchOSD(early))
+	}
+	read := &cluster.Snapshot{Parts: map[cluster.Part]cluster.Status{cluster.PartOSDMap: {State: cluster.StateOK, DataAt: time.Now()}}}
+	if codeOf(noSuchOSD(read)) != "NOT_FOUND" {
+		t.Fatalf("after the map: %v", noSuchOSD(read))
 	}
 }

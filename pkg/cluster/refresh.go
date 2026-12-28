@@ -30,10 +30,10 @@ import (
 //	status                                                6
 //	status after a pass, at most 2 per pass              12
 //	OSD map on change: < 24 + one read of 10 commands    33
-//	PGs and health on change: 6 reads each               12
+//	PGs, PG details and health on change: 6 reads each   18
 //	14 other parts, at most 2 reads each                 28
 //	                                                     --
-//	WorstCaseCommandsPerMinute                           91
+//	WorstCaseCommandsPerMinute                           97
 //
 // Nothing else runs: there are no on-demand queries.
 const (
@@ -53,13 +53,13 @@ const (
 	// each command it ran, after a read that needed another attempt.
 	mapCommandSpacing = changeFloor / 4
 
-	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 2*6 + 14*2
+	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 3*6 + 14*2
 )
 
 // fastOnChange are the parts read after changeFloor when status reports a
 // change: what shows an OSD that just failed.
 func fastOnChange(p Part) bool {
-	return p == PartOSDMap || p == PartPGs || p == PartHealth
+	return p == PartOSDMap || p == PartPGs || p == PartPGDetails || p == PartHealth
 }
 
 // changeGap is the time before a part of fastOnChange that was read is read
@@ -128,6 +128,7 @@ type state struct {
 	pgsEpoch uint32
 	// pgsUnconfirmed: the last PG read is the first at a new epoch.
 	pgsUnconfirmed bool
+	pgDetails      *cephcmd.PGDetailReport
 	df             *cephcmd.DFReport
 	poolIO         []cephcmd.PoolIO
 	autoscale      []cephcmd.AutoscaleRow
@@ -500,7 +501,7 @@ func (c *Cluster) readParts(ctx context.Context) error {
 	defer cancel()
 	defer func() {
 		c.mu.Lock()
-		c.staged = nil
+		c.staged, c.stagedPGs = nil, nil
 		c.mu.Unlock()
 	}()
 	// mgrTimedOut: a manager command of this pass timed out; the other
@@ -581,7 +582,7 @@ func (c *Cluster) commit(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	staged := c.staged
-	c.staged = nil
+	c.staged, c.stagedPGs = nil, nil
 	if err != nil || c.st.conn.State != ConnOK || c.st.parts[PartStatus].State != StateOK {
 		for _, r := range staged {
 			r.drop()
@@ -616,6 +617,9 @@ func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part
 	now := c.now()
 	if err != nil {
 		return c.failed(p, now, err)
+	}
+	if pgs, ok := any(v).(*cephcmd.PGBriefReport); ok {
+		c.stagedPGs, c.stagedPGsStart, c.stagedPGsAfter = pgs, began, after
 	}
 	c.staged = append(c.staged, stagedRead{
 		keep: func() {
@@ -707,6 +711,9 @@ func (s *state) changed(p Part) bool {
 		return before(in.healthCodes) || aged(in.healthText, at.healthText)
 	case PartPGs:
 		return before(in.epoch) || aged(in.pgStates, at.pgStates)
+	case PartPGDetails:
+		// Also when the PGs were read after the details.
+		return before(in.epoch) || aged(in.pgStates, at.pgStates) || s.parts[PartPGs].readStart.After(ps.readStart)
 	case PartUsage, PartPoolUsage:
 		return aged(in.epoch, at.epoch)
 	case PartProgress:
@@ -756,6 +763,33 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 				st.pgsUnconfirmed = st.pgs != nil && st.pgsEpoch != epoch
 				st.pgs, st.pgsEpoch = v, epoch
 			})
+		})
+	case PartPGDetails:
+		// Only from a good PG list, the one of this pass first: without a PG in a listed state no command runs, and
+		// the list is empty from the moment of that PG list.
+		pgs, began, after, changed := c.stagedPGs, c.stagedPGsStart, c.stagedPGsAfter, true
+		if pgs == nil {
+			pgs, began, after, changed = st.pgs, st.parts[PartPGs].readStart, st.parts[PartPGs].readAfter, st.changed(p)
+			if pgs == nil || st.parts[PartPGs].State != StateOK {
+				return step{}, false
+			}
+		}
+		return simple(opts.SlowInterval, changed, func(ctx context.Context, rel cephcmd.Release) error {
+			if slices.ContainsFunc(pgs.PGs, func(b cephcmd.PGBrief) bool { return cephcmd.InPGLs(b.State) }) {
+				return readOne(c, ctx, rel, p, cephcmd.PGLsNotClean(), func(v *cephcmd.PGDetailReport) { st.pgDetails = v })
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			now := c.now()
+			c.staged = append(c.staged, stagedRead{
+				keep: func() {
+					st.pgDetails = &cephcmd.PGDetailReport{PGs: []cephcmd.PGDetail{}}
+					c.ok(p, now, 0, 0)
+					st.parts[p].readStart, st.parts[p].readAfter = began, after
+				},
+				drop: func() { c.gap(p, now, 0, 0) },
+			})
+			return nil
 		})
 	case PartUsage:
 		return simple(opts.UsageInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {

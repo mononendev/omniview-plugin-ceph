@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -696,5 +697,29 @@ func TestErasureCodingLosesDataBelowKChunks(t *testing.T) {
 	ec := poolLoss(t, simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}}), "ec22")
 	if ec.UncertainAllLost != want {
 		t.Fatalf("%d PGs keep fewer than k chunks, want %d (%+v)", ec.UncertainAllLost, want, ec)
+	}
+	// With pg ls, Ceph locates each chunk on the two members left: the loss is proven, data is lost (PullRunner F3).
+	var rows []any
+	for _, raw := range brief["pg_stats"].([]any) {
+		pg := raw.(map[string]any)
+		var shards []string
+		for i, o := range pg["acting"].([]any) {
+			if o.(float64) != noOSD {
+				shards = append(shards, fmt.Sprintf("%d(%d)", int(o.(float64)), i))
+			}
+		}
+		rows = append(rows, map[string]any{"pgid": pg["pgid"], "state": pg["state"], "up": pg["up"], "up_primary": pg["up_primary"], "acting": pg["acting"],
+			"acting_primary": pg["acting_primary"], "stats_invalid": false, "stat_sum": map[string]any{"num_objects": 3, "num_objects_unfound": 0},
+			"avail_no_missing": shards, "object_location_counts": []any{map[string]any{"shards": strings.Join(shards, ","), "objects": 3}}})
+	}
+	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": rows}))
+	snap = snapshotOf(t, r, designFSID)
+	for _, mode := range []LossMode{LossPermanent, LossOutage} {
+		rep := simulate(t, snap, LossRequest{Mode: mode, OSDs: []int32{0}})
+		ec = poolLoss(t, rep, "ec22")
+		wantVerdict := map[LossMode]Verdict{LossPermanent: DataLost, LossOutage: IOStops}[mode]
+		if ec.PGsLoseData != want || ec.UncertainAllLost != 0 || ec.Verdict != wantVerdict || !slices.Contains(rep.Data.Parts, cluster.PartPGDetails) {
+			t.Fatalf("%s with pg ls: %+v", mode, ec)
+		}
 	}
 }

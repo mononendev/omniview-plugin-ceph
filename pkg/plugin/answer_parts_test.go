@@ -29,7 +29,7 @@ func TestAnswersNameThePartsTheyUse(t *testing.T) {
 		actionSurvival:      {map[string]any{}, []string{"osdmap", "pgs"}},
 		actionLocatePG:      {map[string]any{"pg": "1.0"}, []string{"osdmap", "pgs"}},
 		actionPoolPlacement: {map[string]any{"pool": "rep_host"}, []string{"osdmap", "pgs"}},
-		actionSimulateLoss:  {map[string]any{"mode": "outage", "osds": []any{0}}, []string{"osdmap", "pgs", "usage", "pool_usage"}},
+		actionSimulateLoss:  {map[string]any{"mode": "outage", "osds": []any{0}}, []string{"osdmap", "pgs", "pg_details", "usage", "pool_usage"}},
 		// The monitors (MON_DOWN) and the devices too.
 		actionNextActions: {map[string]any{}, []string{"status", "health", "osdmap", "pgs", "usage", "pool_usage", "balancer", "crashes", "mons", "devices"}},
 		// The reasons of an OSD come from the health checks and the crash reports too.

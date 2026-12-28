@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,7 +27,7 @@ func fixture(t testing.TB, rel, file string) []byte {
 func commands(t testing.TB) []cephcmd.AnyCommand {
 	ecg, _ := cephcmd.ECProfileGet("default")
 	return []cephcmd.AnyCommand{cephcmd.Status(), cephcmd.HealthDetail(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(),
-		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
+		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
 		cephcmd.PoolStats(), cephcmd.ECProfileLs(), ecg, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(),
 		cephcmd.Progress(), cephcmd.ConfigDump(), cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(),
 		cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(), cephcmd.CrashLs()}
@@ -246,6 +247,38 @@ func TestPythonModuleNumbers(t *testing.T) {
 
 // TestRealTentacleShapes: shapes seen on a real Tentacle cluster.
 func TestRealTentacleShapes(t *testing.T) {
+	// pg ls of the states: where each object is. The sandbox's stray holder: acting [0] holds nothing, osd.1 all.
+	stray, err := cephcmd.PGLsNotClean().Decode(fixture(t, "tentacle-live", "pg_ls.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pg := stray.PGs[0]; pg.PGID.String() != "25.0" || !pg.Located || pg.Objects != 5 || !slices.Equal(pg.Acting, []int32{0}) ||
+		!slices.Equal(pg.AvailNoMissing, []cephcmd.PGShard{{OSD: 1, Shard: -1}}) || len(pg.Locations) != 1 ||
+		!slices.Equal(pg.Locations[0].Shards, []cephcmd.PGShard{{OSD: 1, Shard: -1}}) || pg.Locations[0].Objects != 5 {
+		t.Errorf("stray holder %+v", pg)
+	}
+	ec, err := cephcmd.PGLsNotClean().Decode(fixture(t, "tentacle", "pg_ls.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pg := ec.PGs[0]; !slices.Equal(pg.Locations[0].Shards, []cephcmd.PGShard{{OSD: 0, Shard: 2}, {OSD: 1, Shard: 0}}) || pg.Acting[1] != cephcmd.NoOSD {
+		t.Errorf("erasure coding %+v", pg)
+	}
+	// No PG in those states: Ceph leaves out pg_stats. A release without the location fields is not located.
+	if r, err := cephcmd.PGLsNotClean().Decode([]byte(`{"pg_ready":true}`)); err != nil || len(r.PGs) != 0 || r.PGs == nil {
+		t.Errorf("no PG: %+v %v", r, err)
+	}
+	old, err := cephcmd.PGLsNotClean().Decode([]byte(`{"pg_ready":true,"pg_stats":[{"pgid":"1.a","state":"active+recovering","up":[1,2],"up_primary":1,` +
+		`"acting":[1,2],"acting_primary":1,"stat_sum":{"num_objects":3,"num_objects_unfound":1}}]}`))
+	if err != nil || old.PGs[0].Located || old.PGs[0].Unfound != 1 {
+		t.Errorf("without locations: %+v %v", old, err)
+	}
+	for _, bad := range []string{`"1(x)"`, `"a"`, `"1(0"`, `"99999999"`} {
+		if _, err := cephcmd.PGLsNotClean().Decode([]byte(`{"pg_stats":[{"pgid":"1.a","state":"active","up":[1],"up_primary":1,"acting":[1],"acting_primary":1,` +
+			`"stat_sum":{"num_objects":1,"num_objects_unfound":0},"avail_no_missing":[],"object_location_counts":[{"shards":` + bad + `,"objects":1}]}]}`)); !errors.Is(err, cephcmd.ErrMalformed) {
+			t.Errorf("shards %s: %v", bad, err)
+		}
+	}
 	// pg dump pgs_brief always has pg_stats: without it the answer is malformed.
 	if _, err := cephcmd.PGDumpBrief().Decode([]byte(`{"pg_ready":true}`)); !errors.Is(err, cephcmd.ErrMalformed) {
 		t.Errorf("pgs_brief without pg_stats: %v", err)

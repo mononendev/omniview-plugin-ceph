@@ -150,8 +150,13 @@ type Cluster struct {
 	// staged keep the reads of a pass whose answers carry no fsid until
 	// status confirms the fsid after them; guarded by mu, used in the parts lane.
 	staged []stagedRead
-	latest atomic.Pointer[Snapshot]
-	subs   map[chan *Snapshot]struct{}
+	// stagedPGs is the PG list staged in this pass, not kept yet, with the start of its read: the PG details of the
+	// same pass are chosen from it and kept with it.
+	stagedPGs      *cephcmd.PGBriefReport
+	stagedPGsStart time.Time
+	stagedPGsAfter uint64
+	latest         atomic.Pointer[Snapshot]
+	subs           map[chan *Snapshot]struct{}
 
 	statusLane sync.Mutex // the status command
 	partsLane  sync.Mutex // every other command, one at a time
@@ -405,6 +410,7 @@ var partCommands = map[Part][]cephcmd.Name{
 	PartOSDMap:    {cephcmd.CmdOSDDump, cephcmd.CmdOSDCrushDump, cephcmd.CmdOSDTree},
 	PartUsage:     {cephcmd.CmdOSDDFTree},
 	PartPGs:       {cephcmd.CmdPGDumpBrief},
+	PartPGDetails: {cephcmd.CmdPGLsNotClean},
 	PartPoolUsage: {cephcmd.CmdDFDetail},
 	PartPoolIO:    {cephcmd.CmdPoolStats},
 	PartAutoscale: {cephcmd.CmdAutoscaleStatus},

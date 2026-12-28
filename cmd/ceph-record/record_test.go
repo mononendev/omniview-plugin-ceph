@@ -37,8 +37,8 @@ func TestRecordFromFixtures(t *testing.T) {
 		}
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
-	// 23 table entries (the EC profile once per profile), record.json and unconfirmed.json.
-	if len(files) < 25 {
+	// 24 table entries (the EC profile once per profile), record.json and unconfirmed.json.
+	if len(files) < 26 {
 		t.Fatalf("only %d files written", len(files))
 	}
 	for _, f := range files {

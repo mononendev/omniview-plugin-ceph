@@ -42,10 +42,13 @@ func Resolve(argv []string) (cephcmd.Spec, []string, error) {
 }
 
 // FileName is the fixture file of a command: the prefix joined by "_",
-// plus the profile name for `osd erasure-code-profile get`. Other
-// parameters do not change the file.
+// plus the profile name for `osd erasure-code-profile get`; `pg ls` with
+// its list of states is pg_ls.json. Other parameters do not change the file.
 func FileName(spec cephcmd.Spec, params []string) string {
 	name := strings.ReplaceAll(string(spec.Name), " ", "_")
+	if spec.Name == cephcmd.CmdPGLsNotClean {
+		name = "pg_ls"
+	}
 	if spec.Name == cephcmd.CmdECProfileGet && len(params) == 1 {
 		name += "." + params[0]
 	}

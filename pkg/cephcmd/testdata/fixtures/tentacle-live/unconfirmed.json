@@ -228,6 +228,11 @@
    "source": "recorded by cmd/ceph-record 2026-12-27T17:18:56Z, redacted",
    "unconfirmed": []
   },
+  "pg ls degraded undersized remapped peered recovering recovery_wait recovery_toofull forced_recovery backfilling backfill_wait backfill_toofull forced_backfill recovery_unfound backfill_unfound": {
+   "edited": [],
+   "source": "recorded on the sandbox (tentacle 20.2.5) 2026-12-28 with an upmap under norecover: a stray OSD holds every object; the answer has no fsid, host or device",
+   "unconfirmed": []
+  },
   "pg dump pgs_brief": {
    "edited": [
     "fsid replaced",

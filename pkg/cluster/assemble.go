@@ -100,6 +100,18 @@ func (c *Cluster) assemble(now time.Time) *Snapshot {
 	for p, ps := range st.parts {
 		s.Parts[p] = effective(p, ps, st, now)
 	}
+	// The details are only as good as the PG list they are chosen from: without a good list they are not ok, and when
+	// the list was tried and has no data, they failed with it.
+	if pgs, d := s.Parts[PartPGs], s.Parts[PartPGDetails]; pgs.State != StateOK && (d.State == StateOK || d.State == StatePending) {
+		switch {
+		case d.State == StateOK:
+			d.State = StateStale
+		case pgs.State != StatePending && !pgs.HasData():
+			d.State = StateFailed
+		}
+		d.Cause, d.Detail = pgs.Cause, "the placement group list is "+string(pgs.State)+": "+pgs.Detail
+		s.Parts[PartPGDetails] = d
+	}
 	s.Manager = Manager{State: ManagerUnknown}
 	if st.status != nil && st.status.MgrMap != nil {
 		s.Manager.State = ManagerOK
@@ -410,6 +422,9 @@ func assembleMaps(s *Snapshot, st *state) {
 	}
 
 	// Problem PGs.
+	if st.pgDetails != nil {
+		s.details = st.pgDetails.PGs
+	}
 	if st.pgs != nil {
 		s.pgs, s.pgsEpoch, s.PGsUnconfirmed = st.pgs.PGs, st.pgsEpoch, st.pgsUnconfirmed
 		for _, pg := range st.pgs.PGs {

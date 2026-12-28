@@ -487,6 +487,26 @@ func TestAnUnplacedOSDWithTheLastCopyIsNamedOnceNotOnEveryDrive(t *testing.T) {
 	}
 }
 
+// A down OSD whose only DB drive failed: the DB drive is listed, and the data entry says that either may have failed;
+// a DB drive that no host presents any more is named in the data entry (PullRunner F4: the healthy data drive was
+// the only entry).
+func TestADownOSDWithItsOwnDBDriveNamesBothDrives(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("nvme0n1", 9).drive(9, "nvme0n1").enclosure(0x500a0016, 1)
+	o := osdSpec{id: 0, host: "ceph1", data: []string{"sda"}, db: []string{"nvme0n1"}, ids: map[string]int{"sda": 1, "nvme0n1": 9}}
+	in := Input{MetadataRead: true, OSDs: []cluster.OSD{{ID: 0, Host: "ceph1", Exists: true, In: true}}, Metadata: []cephcmd.OSDMeta{o.meta()}}
+	r := Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true})
+	if len(r.Look) != 2 || r.Look[0].Why != LookDBDown || r.Look[1].Cause != r.Look[0].ID || !strings.Contains(r.Look[1].Reason, "instead of this data drive") {
+		t.Fatalf("look %+v", r.Look)
+	}
+	// The DB drive is gone from the host.
+	h = newHost("ceph1").disk("sda", 1).drive(1, "sda").enclosure(0x500a0016, 1)
+	r = Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true})
+	if len(r.Look) != 1 || r.Look[0].Why != LookDown || !strings.Contains(r.Look[0].Reason, "DB device nvme0n1") {
+		t.Fatalf("look without the DB drive %+v", r.Look)
+	}
+}
+
 // Down PGs and OSDs that are not placed: only a drive with a known down OSD says "may be the last copy" on its own;
 // every other drive and every running OSD that is not placed says it only as assumed, naming who may be on it.
 func TestDownPGsMarkOnlyTheDrivesOfKnownDownOSDs(t *testing.T) {

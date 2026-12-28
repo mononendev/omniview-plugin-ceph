@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 )
@@ -301,6 +302,7 @@ func (b *builder) look(shelves []Shelf) []Look {
 	}
 	var lastCopy, dbDown, down, out, absent []Look
 	cause := map[int32]string{} // OSD to the entry of its failed DB or WAL drive
+	alone := map[int32]bool{}   // and that drive serves only this OSD: either of its drives may have failed
 	for _, key := range slices.Sorted(maps.Keys(b.users)) {
 		users := b.users[key]
 		shared := 0
@@ -312,13 +314,17 @@ func (b *builder) look(shelves []Shelf) []Look {
 			x := b.osds[u.ID]
 			allDown = allDown && x != nil && x.Exists && !x.Up
 		}
-		if shared < 2 || !allDown {
+		if shared < 1 || !allDown {
 			continue
 		}
 		e := b.lookDrive(Look{ID: "db:" + b.drives[key].out, Why: LookDBDown, OSDs: users}, key, names)
-		e.Reason = cmp.Or(e.Reason, "The OSDs that keep their DB or WAL on this drive are all down: it is likely the failed drive.")
+		if shared == 1 {
+			e.Reason = joinReasons(e.Reason, "The only OSD that keeps its DB or WAL on this drive is down: this drive or its data drive may have failed.")
+		} else {
+			e.Reason = joinReasons(e.Reason, "The OSDs that keep their DB or WAL on this drive are all down: it is likely the failed drive.")
+		}
 		for _, u := range users {
-			cause[u.ID] = e.ID
+			cause[u.ID], alone[u.ID] = e.ID, shared == 1
 		}
 		dbDown = append(dbDown, e)
 	}
@@ -344,8 +350,17 @@ func (b *builder) look(shelves []Shelf) []Look {
 				out = append(out, e)
 				continue
 			}
-			if e.Cause = cause[id]; e.Cause != "" {
-				e.Reason = cmp.Or(e.Reason, "Its DB or WAL is on a drive whose OSDs are all down: look at that drive first.")
+			switch e.Cause = cause[id]; {
+			case e.Cause != "" && alone[id]:
+				e.Reason = joinReasons(e.Reason, "Its DB or WAL drive may have failed instead of this data drive: look at both before pulling one.")
+			case e.Cause != "":
+				e.Reason = joinReasons(e.Reason, "Its DB or WAL is on a drive whose OSDs are all down: look at that drive first.")
+			}
+			for _, dev := range b.devs[id] {
+				if dev.role != RoleData && dev.drive == "" {
+					e.Reason = joinReasons(e.Reason, "Its "+strings.ToUpper(dev.role)+" device "+dev.name+
+						" is on no drive that a host presents now: that drive may have failed instead of this data drive; look at it before pulling this one.")
+				}
 			}
 			down = append(down, e)
 		}
@@ -361,6 +376,14 @@ func (b *builder) look(shelves []Shelf) []Look {
 	all := append([]Look{}, slices.Concat(lastCopy, dbDown, down, absent, out)...)
 	slices.SortStableFunc(all, func(x, y Look) int { return cmp.Compare(lastRank(x.Pull), lastRank(y.Pull)) })
 	return all
+}
+
+// joinReasons adds a sentence to a reason.
+func joinReasons(reason, more string) string {
+	if reason == "" {
+		return more
+	}
+	return reason + " " + more
 }
 
 // lastRank puts the pulls to keep first: last copy, maybe the last copy, then I/O that stops; a verdict that only
