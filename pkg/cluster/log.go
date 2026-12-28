@@ -22,13 +22,22 @@ func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 	c.mu.Lock()
 	began, after, mark := c.now(), c.st.statusReads, c.st.statusMark()
 	codes, flags := c.st.raised()
+	// What the long read did not date is not looked up again until it clears (CephReader, checks round 1).
+	undated := map[string]bool{}
+	for k := range c.st.undated {
+		undated[k] = true
+	}
 	c.mu.Unlock()
+	codes = slices.DeleteFunc(codes, func(c string) bool { return undated["check:"+c] })
+	flags = slices.DeleteFunc(flags, func(f string) bool { return undated["flag:"+f] })
 	start := time.Now()
 	v, raw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.LogLast(cephcmd.LogShort))
 	size := len(raw)
+	long := false
 	if err == nil && !dates(v, codes, flags) {
 		v, raw, err = cephcmd.Run(ctx, c.r, rel, cephcmd.LogLast(cephcmd.LogLong))
 		size += len(raw)
+		long = true
 	}
 	took := time.Since(start)
 	c.mu.Lock()
@@ -44,6 +53,21 @@ func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 	c.staged = append(c.staged, stagedRead{
 		keep: func() {
 			c.st.log, c.st.logFlags = v, read
+			if long {
+				if c.st.undated == nil {
+					c.st.undated = map[string]bool{}
+				}
+				for _, code := range codes {
+					if _, ok := v.Raised[code]; !ok {
+						c.st.undated["check:"+code] = true
+					}
+				}
+				for _, f := range flags {
+					if _, ok := v.Flags[f]; !ok {
+						c.st.undated["flag:"+f] = true
+					}
+				}
+			}
 			c.ok(PartLog, now, took, size)
 			c.st.parts[PartLog].readStart, c.st.parts[PartLog].readAfter, c.st.parts[PartLog].mark = began, after, mark
 		},
@@ -114,10 +138,12 @@ func (st *state) times(s *Snapshot, now time.Time) Times {
 	if st.firstSeen == nil {
 		st.firstSeen = map[string]time.Time{}
 	}
-	// What is no longer so is seen anew when it comes back. A part that has no data now says nothing of it.
+	// What is no longer so is seen anew when it comes back, and looked up in the log again. A part that has no data now
+	// says nothing of it.
 	for k := range st.firstSeen {
 		if !slices.Contains(keys, k) && st.knows(k) {
 			delete(st.firstSeen, k)
+			delete(st.undated, k)
 		}
 	}
 	for _, k := range keys {
@@ -126,6 +152,7 @@ func (st *state) times(s *Snapshot, now time.Time) Times {
 		}
 		t.Seen[k] = st.firstSeen[k]
 	}
+	t.DegradedFell = st.degradedFell
 	return t
 }
 

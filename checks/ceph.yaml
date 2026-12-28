@@ -162,6 +162,35 @@ checks:
     docs: docs/checks/cannot-place.md
     tests: {fires: [fixtures/ceph.one-host.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
+  - id: ceph/cluster.redundancy-reduced
+    version: 1.0.0
+    title: Data stays with fewer copies
+    description: For an hour, Ceph has reported placement groups with fewer copies or chunks than their pool wants (PG_DEGRADED), with every OSD up or out for an hour, no full OSD in the way and a rule that places every copy, and the count of degraded objects has not fallen for an hour. A recovery that is stuck, a peering that hangs or a recovery throttled to nothing does that. A recovery that makes progress is left alone, as is degraded data that a down OSD that is still in (or was marked out less than an hour ago), a full OSD or the rule explains (osd.down, cluster.recovery-blocked, cluster.cannot-place).
+    category: reliability
+    class: ceph.pgs.redundancy-reduced
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 10080}, default: 60}
+    when: >-
+      self.facts.redundancyReduced.state == 'fault'
+      && now - timestamp('since' in self.facts.redundancyReduced ? self.facts.redundancyReduced.since : self.facts.redundancyReduced.seen) > duration(string(params.waitMinutes) + 'm')
+      && (!('progress' in self.facts.redundancyReduced) || now - timestamp(self.facts.redundancyReduced.progress) > duration(string(params.waitMinutes) + 'm'))
+      && (!('downOut' in self.facts.redundancyReduced) || now - timestamp(self.facts.redundancyReduced.downOut) > duration(string(params.waitMinutes) + 'm'))
+    evidence:
+      message: self.facts.redundancyReduced.message
+      since: "'since' in self.facts.redundancyReduced ? self.facts.redundancyReduced.since : self.facts.redundancyReduced.seen"
+      dated: "'since' in self.facts.redundancyReduced ? 'since' : 'first seen by this connection at'"
+      progress: "'progress' in self.facts.redundancyReduced ? ' The count of degraded objects last fell at ' + self.facts.redundancyReduced.progress + '.' : ' This connection has not seen the count of degraded objects fall.'"
+      osds: "'downOut' in self.facts.redundancyReduced ? 'every OSD up or out since ' + self.facts.redundancyReduced.downOut : 'every OSD up'"
+    message: '{evidence.message}, with {evidence.osds} ({evidence.dated} {evidence.since}).{evidence.progress}'
+    fixes:
+      - {id: find-stuck, title: 'Find why recovery does not go on', steps: docs/checks/redundancy-reduced.md}
+    docs: docs/checks/redundancy-reduced.md
+    tests: {fires: [fixtures/ceph.redundancy.yaml, fixtures/ceph.redundancy-out.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.fires.yaml, fixtures/ceph.redundancy-rebuilds.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
   - id: ceph/cluster.health-error
     version: 1.0.0
     title: Ceph reports an error

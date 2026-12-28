@@ -10,5 +10,5 @@ The host is off, cut off from the network, or all its OSDs stopped. Its OSDs are
 
 ## Then
 
-- Start the host, or its network, or its OSDs (`systemctl start ceph-osd@ID` on the host, or your orchestrator's way).
+- Start the host, or its network, or its OSDs: `systemctl start ceph-osd@ID` on the host; with cephadm `systemctl start ceph-FSID@osd.ID.service` or `ceph orch daemon restart osd.ID`, or `systemctl start ceph-FSID.target` for every daemon of the host.
 - When the host is gone for good, let Ceph rebuild its data: without `noout`, Ceph marks its OSDs out after `mon_osd_down_out_interval`.

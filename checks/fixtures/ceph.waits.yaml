@@ -76,6 +76,9 @@ subjects:
         osds: ""
         seen: "2026-12-27T08:52:40Z"
         state: fault
+      redundancyReduced:
+        by: osd.down
+        state: explained
       upmapLeftover:
         count: "1"
         state: fault
@@ -168,9 +171,13 @@ types:
         kind: stringMap
         description: 'Placement groups that the CRUSH rule cannot place: state, count, pools, since or seen.'
         track: ""
+      - name: redundancyReduced
+        kind: stringMap
+        description: 'Ceph''s PG_DEGRADED that no down OSD that is in, full OSD or rule explains: state (ok, explained, fault), by, message, since or seen, progress (when the count of degraded objects last fell), downOut (when Ceph marked out the last down OSD, taken as mon_osd_down_out_interval after it went down).'
+        track: ""
       - name: healthOther
         kind: strings
-        description: The raised health checks of Ceph that no other check judges.
+        description: The raised health checks of Ceph that no other check judges, or whose check finds nothing that explains them; past 64, the last entry MORE says how many more.
         track: ""
       - name: healthSeverity
         kind: stringMap

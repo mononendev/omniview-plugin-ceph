@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
@@ -37,6 +38,18 @@ func monOption(snap *cluster.Snapshot, name string) (text string, set bool, unkn
 		}
 	}
 	return text, rank > 0, ""
+}
+
+// downOutInterval is how long after an OSD goes down Ceph marks it out: mon_osd_down_out_interval, or its default when
+// the stored configuration does not tell or holds no number of seconds.
+func downOutInterval(snap *cluster.Snapshot) time.Duration {
+	if text, set, _ := monOption(snap, "mon_osd_down_out_interval"); set {
+		if v, ok := siInt(text); ok && v >= 0 && v <= math.MaxInt64/int64(time.Second) {
+			return time.Duration(v) * time.Second
+		}
+	}
+	v, _ := siInt(markOutDefaults["mon_osd_down_out_interval"])
+	return time.Duration(v) * time.Second
 }
 
 // siInt parses an integer option as Ceph's strict_si_cast does: digits with

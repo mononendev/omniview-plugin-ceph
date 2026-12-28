@@ -37,7 +37,7 @@ type session struct {
 	entries entryCache
 	// problems are the facts that the checks read (facts.go).
 	problems problemCache
-	reports reportCache
+	reports  reportCache
 	// placements remembers the last full placement check of this connection, for a pull of settled data.
 	placements analysis.PlacementMemory
 	// simulations holds one token while a simulated failure is computed.

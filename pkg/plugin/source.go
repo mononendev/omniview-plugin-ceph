@@ -249,7 +249,8 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 				return err
 			}
 			next[e.ID] = seenRecord{raw: e.Raw, facts: e.FactsRaw, ref: rec.Reference}
-			observation := resource.SourceObservation{Record: resource.CompactSourceRecord(rec)}
+			// The facts go with the record: the host's checks read those of the stream (CephChecksProof).
+			observation := resource.SourceObservation{Record: resource.CompactSourceRecord(rec), Derived: rec.Derived}
 			observations = append(observations, observation)
 			changes = append(changes, resource.SourceChange{Kind: resource.SourceChangeUpsert, Observation: &observation})
 		}

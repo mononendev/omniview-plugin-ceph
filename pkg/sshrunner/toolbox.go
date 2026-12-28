@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,7 +149,8 @@ func (t *Toolbox) Close() error {
 // command is the argument vector of ceph in the pod. argv must be the complete vector of a command of the table.
 func (t *Toolbox) command(argv []string) ([]string, error) {
 	if !validVector(argv) {
-		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", os.ErrInvalid)
+		// The plugin built it: its fault, never a reason to doubt the connection.
+		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
 	}
 	out := []string{"ceph"}
 	if t.user != "" {

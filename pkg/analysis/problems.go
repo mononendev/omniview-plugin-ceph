@@ -65,7 +65,9 @@ var Covered = []string{
 var reBucketDown = regexp.MustCompile(`^OSD_[A-Z]+_DOWN$`)
 
 // IsCovered says that a check of the plugin judges the health check code by its own facts.
-func IsCovered(code string) bool { return slices.Contains(Covered, code) || reBucketDown.MatchString(code) }
+func IsCovered(code string) bool {
+	return slices.Contains(Covered, code) || reBucketDown.MatchString(code)
+}
 
 // PausedFlags and LeftFlags are the cluster flags that cluster.client-io-paused and cluster.flag-left-set judge.
 var (
@@ -137,6 +139,45 @@ func (f *facts) fresh(parts ...cluster.Part) bool {
 	return true
 }
 
+// ready says that the parts are fresh, or settled: behind only because Ceph reports a newer version, such as an OSD map
+// epoch that every finished backfill makes, with nothing changed since that matters (the rule of a pull: the same OSDs,
+// up and in, with the same last change times, no new failure check, no more PGs in a bad state, at most a minute old).
+// In a rebalance the OSD map is behind most of the time (CephReader, checks round 1).
+func (f *facts) ready(parts ...cluster.Part) bool {
+	if f.fresh(parts...) {
+		return true
+	}
+	if f.snap.Conn.State != cluster.ConnOK {
+		return false
+	}
+	s := settleOf(f.snap)
+	s.parts, s.extra = nil, nil
+	pgs := false
+	for _, p := range parts {
+		st := f.snap.Part(p)
+		s.parts = append(s.parts, st)
+		switch p {
+		case cluster.PartPGs:
+			pgs = true
+		case cluster.PartOSDMap:
+		default:
+			m := f.snap.StatusMark(p)
+			if m == nil && st.State != cluster.StateOK {
+				return false
+			}
+			s.extra = append(s.extra, m)
+		}
+	}
+	if !slices.Contains(parts, cluster.PartOSDMap) {
+		s.parts = append(s.parts, f.snap.Part(cluster.PartOSDMap)) // the counts of OSDs are those of the map read
+	}
+	if !pgs {
+		s.atPGs, s.atDetails = s.atMap, nil
+	}
+	_, ok := s.settled()
+	return ok
+}
+
 // raised says that Ceph raises the check and nobody muted it.
 func (f *facts) raised(code string) bool {
 	c, ok := f.checks[code]
@@ -167,7 +208,7 @@ func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
 
 // dated adds since, or seen, to m: when the cluster says the problem began, or when this connection first saw it.
 func (f *facts) dated(m map[string]string, key string, cluster *time.Time) {
-	at, seen, ok := f.snap.Times.Since(key, cluster)
+	at, seen, ok := f.snap.Times.Since(key, cluster, f.snap.Time)
 	switch {
 	case !ok:
 	case seen:
@@ -194,8 +235,8 @@ func ProblemsOf(ctx context.Context, snap *cluster.Snapshot, design *Design) *Pr
 		}
 	}
 	f.healthy = snap.Health != nil && f.fresh(cluster.PartStatus)
-	f.osdmap = f.fresh(cluster.PartOSDMap)
-	if f.fresh(cluster.PartPGs) {
+	f.osdmap = f.ready(cluster.PartOSDMap)
+	if f.ready(cluster.PartOSDMap, cluster.PartPGs) {
 		f.pgs = PGCauses(ctx, snap)
 	}
 	out := &Problems{Cluster: Facts{}, Hosts: map[string]Facts{}, OSDs: map[int32]Facts{}, Pools: map[int64]Facts{}}
@@ -203,6 +244,9 @@ func ProblemsOf(ctx context.Context, snap *cluster.Snapshot, design *Design) *Pr
 	f.hosts(out)
 	f.osdFacts(out)
 	f.pools(out)
+	if f.healthy {
+		f.other(out)
+	}
 	return out
 }
 
@@ -219,7 +263,6 @@ func (f *facts) cluster(c Facts) {
 			}
 		}
 		c["dataDamaged"] = damaged
-		f.other(c)
 	}
 	if f.healthy && f.osdmap {
 		f.flags(c)
@@ -313,23 +356,22 @@ func (f *facts) hostDown(name string) bool {
 	return n > 0
 }
 
-// other lists the health checks that no other check of the plugin judges, with their severity, text and time.
-func (f *facts) other(c Facts) {
+// other lists the raised health checks that no other check of the plugin judges, with their severity, text and time:
+// those that are not covered, and those that are covered but whose check finds nothing that explains them, so that a
+// raised code is never silent (CephReader, checks round 1). Past maxFactEntries codes, the last entry, MORE, says how
+// many more there are.
+func (f *facts) other(out *Problems) {
+	var codes []string
+	for _, code := range slices.Sorted(maps.Keys(f.checks)) {
+		if f.raised(code) && !f.explained(out, code) {
+			codes = append(codes, code)
+		}
+	}
 	list := []string{}
 	severity, text, since, seen := map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}
-	for _, code := range slices.Sorted(maps.Keys(f.checks)) {
-		if IsCovered(code) || !f.raised(code) || len(list) == maxFactEntries {
-			continue
-		}
-		hc := f.checks[code]
+	add := func(code, sev, msg string, m map[string]string) {
 		list = append(list, code)
-		severity[code] = severityOf(hc.Severity)
-		if severity[code] == "info" {
-			severity[code] = "warning"
-		}
-		text[code] = cut(hc.Message)
-		m := map[string]string{}
-		f.dated(m, "check:"+code, f.checkTime(code))
+		severity[code], text[code] = sev, cut(msg)
 		if m["since"] != "" {
 			since[code] = m["since"]
 		}
@@ -337,6 +379,40 @@ func (f *facts) other(c Facts) {
 			seen[code] = m["seen"]
 		}
 	}
+	dated := func(code string) map[string]string {
+		m := map[string]string{}
+		f.dated(m, "check:"+code, f.checkTime(code))
+		return m
+	}
+	sev := func(code string) string {
+		if s := severityOf(f.checks[code].Severity); s != "info" {
+			return s
+		}
+		return "warning"
+	}
+	shown := codes
+	if len(codes) > maxFactEntries {
+		shown = codes[:maxFactEntries-1]
+	}
+	for _, code := range shown {
+		add(code, sev(code), f.checks[code].Message, dated(code))
+	}
+	if rest := codes[len(shown):]; len(rest) > 0 {
+		// The worst severity of the rest, from the earliest time of the rest.
+		worst, first := "warning", map[string]string{}
+		for _, code := range rest {
+			if sev(code) == "error" {
+				worst = "error"
+			}
+			for _, k := range []string{"since", "seen"} {
+				if v := dated(code)[k]; v != "" && (first["since"]+first["seen"] == "" || v < first["since"]+first["seen"]) {
+					first = map[string]string{k: v}
+				}
+			}
+		}
+		add("MORE", worst, strconv.Itoa(len(rest))+" more health checks of Ceph are raised that this list leaves out: see `ceph health detail`", first)
+	}
+	c := out.Cluster
 	c["healthOther"] = Fact{List: list}
 	c["healthSeverity"] = Fact{Map: severity}
 	c["healthText"] = Fact{Map: text}
@@ -344,12 +420,79 @@ func (f *facts) other(c Facts) {
 	c["healthSeen"] = Fact{Map: seen}
 }
 
+// explained says that a check of the plugin reports what a raised health check says, or cannot tell now (its fact is
+// absent, so it is unknown): a covered code whose check finds nothing is listed in healthOther instead.
+func (f *facts) explained(out *Problems, code string) bool {
+	if !IsCovered(code) {
+		return false
+	}
+	state := func(facts Facts, name string) (string, bool) {
+		fact, ok := facts[name]
+		return fact.Map["state"], ok
+	}
+	judged := func(name string) bool {
+		s, ok := state(out.Cluster, name)
+		return !ok || s != StateOK
+	}
+	// some says that some object's fact has one of the states, or that no object has the fact (not known).
+	some := func(objects []Facts, name string, states ...string) bool {
+		known := false
+		for _, facts := range objects {
+			s, ok := state(facts, name)
+			known = known || ok
+			if ok && slices.Contains(states, s) {
+				return true
+			}
+		}
+		return !known
+	}
+	osds, pools := slices.Collect(maps.Values(out.OSDs)), slices.Collect(maps.Values(out.Pools))
+	switch {
+	case code == "PG_AVAILABILITY":
+		return judged("pgsInactive")
+	case code == "OBJECT_UNFOUND":
+		return judged("objectsUnfound")
+	case code == "OSD_SCRUB_ERRORS", code == "PG_DAMAGED":
+		return judged("dataDamaged")
+	case code == "OSDMAP_FLAGS":
+		// Every flag that it names is judged: the pause flags and those that a maintenance sets.
+		if _, ok := out.Cluster["ioPaused"]; !ok {
+			return true
+		}
+		flag := func(fl string) bool { return slices.Contains(PausedFlags, fl) || slices.Contains(LeftFlags, fl) }
+		return slices.ContainsFunc(f.snap.Flags, flag) && !slices.ContainsFunc(f.snap.Flags, func(fl string) bool {
+			return slices.Contains(cluster.LoggedFlags, fl) && !flag(fl)
+		})
+	case code == "PG_BACKFILL_FULL", code == "PG_RECOVERY_FULL":
+		return judged("recoveryBlocked")
+	case code == "PG_DEGRADED":
+		return judged("redundancyReduced")
+	case code == "OSD_DOWN", reBucketDown.MatchString(code):
+		return some(osds, "osdDown", stateFault)
+	case code == "OSD_FULL":
+		return some(osds, "osdUsage", FindingFull)
+	case code == "OSD_BACKFILLFULL":
+		return some(osds, "osdUsage", FindingFull, FindingBackfillFull)
+	case code == "OSD_NEARFULL":
+		return some(osds, "osdUsage", FindingFull, FindingBackfillFull, FindingNearFull)
+	case code == "POOL_FULL":
+		return some(pools, "poolFull", "full")
+	case code == "POOL_NEARFULL", code == "POOL_BACKFILLFULL":
+		return some(pools, "poolFull", "full", "nearfull")
+	case code == "POOL_NO_REDUNDANCY":
+		return some(pools, "poolRedundancy", "one-copy")
+	}
+	return true // OBJECT_MISPLACED: a normal rebalance
+}
+
 func (f *facts) flags(c Facts) {
 	muted := f.muted("OSDMAP_FLAGS")
 	paused := map[string]string{"state": StateOK}
 	var on []string
+	// A mute of OSDMAP_FLAGS is for flags meant to stay (docs/checks/flag-left-set.md): it never hides that client I/O
+	// stops (CephReader, checks round 1).
 	for _, fl := range PausedFlags {
-		if slices.Contains(f.snap.Flags, fl) && !muted {
+		if slices.Contains(f.snap.Flags, fl) {
 			on = append(on, fl)
 		}
 	}
@@ -431,6 +574,49 @@ func (f *facts) recovery(c Facts) {
 	}
 	c["recoveryBlocked"] = Fact{Map: blocked}
 	c["cannotPlace"] = Fact{Map: place}
+	// Redundancy reduced with nothing that explains it: every OSD up, no full OSD in the way, a rule that places every
+	// copy. A recovery that is stuck, a peering that hangs, or one throttled to nothing (CephReader, checks round 1).
+	red := map[string]string{"state": StateOK}
+	if f.raised("PG_DEGRADED") {
+		// A down OSD explains the degraded data while it is in, and for waitMinutes of the check after Ceph marked it out:
+		// then Ceph has rebuilt its data, and one that waits weeks for a new disk must not hide a recovery that is stuck
+		// (CephReader, checks round 1). Its out time is taken as mon_osd_down_out_interval after it went down: one marked
+		// out by hand earlier explains for at most that interval longer.
+		downIn := false
+		var outAt *time.Time
+		interval := downOutInterval(f.snap)
+		for _, o := range f.snap.OSDs {
+			if !o.Exists || o.Up || o.Destroyed {
+				continue
+			}
+			at, _, ok := f.snap.Times.Since(cluster.DownKey(o.ID), o.DownSince, f.snap.Time)
+			if o.In || !ok {
+				downIn = true
+				continue
+			}
+			if at = at.Add(interval); outAt == nil || at.After(*outAt) {
+				outAt = &at
+			}
+		}
+		switch {
+		case downIn:
+			red["state"], red["by"] = "explained", "osd.down"
+		case blocked["state"] != StateOK:
+			red["state"], red["by"] = "explained", "cluster.recovery-blocked"
+		case place["state"] != StateOK:
+			red["state"], red["by"] = "explained", "cluster.cannot-place"
+		default:
+			red["state"], red["message"] = stateFault, cut(f.checks["PG_DEGRADED"].Message)
+			f.dated(red, "check:PG_DEGRADED", f.checkTime("PG_DEGRADED"))
+			if at := f.snap.Times.DegradedFell; at != nil {
+				red["progress"] = stamp(*at)
+			}
+			if outAt != nil {
+				red["downOut"] = stamp(*outAt)
+			}
+		}
+	}
+	c["redundancyReduced"] = Fact{Map: red}
 }
 
 // hostLoss is, for each host, the pools that lose data if its disks are lost.
@@ -547,7 +733,7 @@ func (f *facts) osdFacts(out *Problems) {
 	if !f.osdmap {
 		return
 	}
-	usage := f.fresh(cluster.PartUsage) && f.snap.Ratios != nil
+	usage := f.ready(cluster.PartOSDMap, cluster.PartUsage) && f.snap.Ratios != nil
 	for i := range f.snap.OSDs {
 		o := &f.snap.OSDs[i]
 		if !o.Exists {
@@ -619,7 +805,7 @@ var ActionChecks = map[string]string{
 	"OSDMAP_FLAGS":       "ceph/cluster.flag-left-set",
 	"PG_BACKFILL_FULL":   "ceph/cluster.recovery-blocked",
 	"PG_RECOVERY_FULL":   "ceph/cluster.recovery-blocked",
-	"PG_DEGRADED":        "ceph/osd.down",
+	"PG_DEGRADED":        "ceph/cluster.redundancy-reduced",
 	"OSD_DOWN":           "ceph/osd.down",
 	"OSD_HOST_DOWN":      "ceph/host.down",
 	"OSD_ROOT_DOWN":      "ceph/osd.down",

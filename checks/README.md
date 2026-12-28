@@ -26,6 +26,7 @@ Where neither says it, the check counts from when the connection first saw the f
 | `cluster.flag-left-set` (each flag) | warning | the flag set | 2 h |
 | `cluster.recovery-blocked` | warning | `PG_BACKFILL_FULL` or `PG_RECOVERY_FULL` raised | 10 min |
 | `cluster.cannot-place` | warning | `PG_DEGRADED` raised | 10 min |
+| `cluster.redundancy-reduced` | warning | the latest of `PG_DEGRADED` raised, the last fall of the degraded objects and the out of the last down OSD | 60 min |
 | `cluster.health-error` (each code) | error | the code raised | 1 min |
 | `cluster.health-warning` (each code) | warning | the code raised | 5 min |
 | `cluster.one-host` | info | no time: the design | – |
@@ -44,13 +45,13 @@ Every wait is a param of the check that a person can change for a connection.
 ## What causes what
 
 - `host.down` explains the `osd.down` of its OSDs: those name the host as their owner (`ownerKind: Host`) while the whole host is down, so the list shows one problem with its OSDs under it, and both wait the same time.
-- An OSD that is down explains the placement groups that are degraded because of it: no finding is made for them. `cluster.cannot-place` tells only those that are short of copies with every OSD up. A rebalance or a recovery that goes on (`OBJECT_MISPLACED`, backfilling) is no problem.
+- An OSD that is down and still in explains the placement groups that are degraded because of it: no finding is made for them. Once Ceph marks it out (taken as `mon_osd_down_out_interval` after it went down), it explains them for an hour more, while Ceph rebuilds its data; an OSD that waits weeks for a disk hides nothing. `cluster.cannot-place` tells those that the rule cannot place, `cluster.recovery-blocked` those that wait for room. `cluster.redundancy-reduced` tells the rest: `PG_DEGRADED` with every OSD up or out and nothing of those in the way, when the count of degraded objects has not fallen for an hour (a recovery stuck, a peering that hangs, recovery throttled to nothing). A rebalance (`OBJECT_MISPLACED`) or a recovery that makes progress is no problem. Progress is what this connection saw: after it starts, a stuck recovery counts from when `PG_DEGRADED` was raised. On a busy cluster, new writes can hold the count level while recovery works, and the check can fire although recovery runs.
 - `cluster.data-unavailable` stays a problem of its own, because clients wait now: its message names the cause that the plugin found, such as "host host00 is down".
 - `cluster.one-host` and `host.single-point` are never both judged: a cluster of one host is a limit of the design, a note; a pool that depends on one host of many is a warning. `host.single-point` is judged only while nothing is down or moving, so that a failure does not show as a design fault.
 
 ## Which health check goes where
 
-`analysis.Covered` lists the health checks of Ceph that a check of its own judges; `analysis.ActionChecks` maps each next action of the Overview to its check, or says why none judges it. Every other code that Ceph raises, a code of a later release among them, is judged by `cluster.health-error` or `cluster.health-warning` by its severity. `TestEveryActionIsACheckOrLeftOut` holds every id of `pkg/analysis/actions.go` to this.
+`analysis.Covered` lists the health checks of Ceph that a check of its own judges. A covered code whose check finds nothing that explains it, such as `OSD_NEARFULL` while no OSD is above the ratio by the plugin's count, or `OSDMAP_FLAGS` for a flag that no check judges (`full`, `notieragent`), is judged by `cluster.health-error` or `cluster.health-warning` instead, so that no raised code is silent (`TestNoRaisedCodeIsSilent`). Past 64 codes, the last entry `MORE` says how many more are raised. `analysis.ActionChecks` maps each next action of the Overview to its check, or says why none judges it. Every other code that Ceph raises, a code of a later release among them, is judged by `cluster.health-error` or `cluster.health-warning` by its severity. `TestEveryActionIsACheckOrLeftOut` holds every id of `pkg/analysis/actions.go` to this.
 
 Left out, with why:
 
@@ -62,6 +63,12 @@ Left out, with why:
 - Placement groups one by one: up to 10,000 rows for one failure; their causes are told on the host and the OSD.
 - The "Disks to look at" of the Shelves page: it needs the broker on the hosts, which runs only while the page is open.
 
+## Data that is not current
+
+During a rebalance every finished backfill makes a new OSD map epoch, so the OSD map is behind most of the time. The facts of OSDs, hosts and pools still come from it when it is behind only because Ceph reports a newer version, and nothing changed since that matters: the rule of a pull (the same OSDs, up and in, with the same last change times, no new failure check, no more placement groups in a bad state, at most a minute old). An OSD that goes down makes the map unsettled until it is read again, which happens at once on such a change.
+
+`since` is never later than when this connection first saw a fault, nor later than now: the monitors' clock can differ from the host's. A code that the long read of the log did not date is not looked up again until it clears.
+
 ## Fixtures
 
 `fixtures/` is made by `TestChecks` of `pkg/plugin` from the plugin's own records: the clusters of `pkg/cephcmd/testdata` and the generator of 1,000 OSDs, read by the cluster package, with edits of what Ceph answers (never of a fact). Run `go test ./pkg/plugin -run TestChecks -update` after a change of a check or of the facts. The clock of a test is not the fixture's: a time that the connection first saw is set to a fixed time of the scenario.
@@ -71,3 +78,4 @@ Left out, with why:
 - A monitor that restarts can log a raised check again: the check then counts from the restart, later than the fault began.
 - A flag that was set before the oldest line of the log, and was changed only by update lines since, counts from when the connection first saw it.
 - `osd.nearfull` does not say when the OSD will be full: the plugin keeps no history of its use.
+- "First seen by this connection", and the progress of a recovery, start again with the plugin: it keeps no state across a restart. Keeping it would need a file of the plugin's own per cluster, read and written as the checks run; the cluster log dates most faults anyway.

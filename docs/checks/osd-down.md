@@ -10,7 +10,7 @@ Its placement groups run with fewer copies. Without `noout`, Ceph marks it out a
 
 ## Then
 
-- Start it again: `systemctl start ceph-osd@ID` on its host, or your orchestrator's way.
+- Start it again: `systemctl start ceph-osd@ID` on its host. With cephadm the unit is `ceph-FSID@osd.ID.service` (`systemctl start ceph-$(ceph fsid)@osd.ID.service`), or run `ceph orch daemon restart osd.ID`; with Rook, the OSD's pod restarts by itself.
 - When its disk failed, replace it. `ceph osd safe-to-destroy osd.ID` says whether the data is safe elsewhere.
 
 > **Warning:** `ceph osd destroy` and `ceph osd purge` remove the OSD. Run them only after `safe-to-destroy` says it is safe.

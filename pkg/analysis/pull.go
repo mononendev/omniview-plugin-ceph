@@ -993,6 +993,8 @@ type settleFacts struct {
 	// now is the newest status; atMap, atPGs and atDetails what status said before the OSD map, the PG list and the
 	// details were read (atDetails nil when the details were never read).
 	now, atMap, atPGs, atDetails *cluster.StatusMark
+	// extra are the marks of other parts that the data use (the usage of the OSDs).
+	extra []*cluster.StatusMark
 	// mapEpoch is the epoch of the OSD map read; osds, up and in count its OSDs.
 	mapEpoch     uint32
 	osds, up, in int
@@ -1069,7 +1071,7 @@ func (f settleFacts) settled() (time.Duration, bool) {
 	// Each read is compared with now, not only the OSD map's: an OSD that goes down after the PG list read and before the
 	// OSD map read changes the map and status alike (CephReader round 20). The change times count seconds: a down and
 	// an up of two OSDs within the second of the last change before a read, with the same counts, are not seen.
-	for _, m := range []*cluster.StatusMark{f.atMap, f.atPGs, f.atDetails} {
+	for _, m := range append([]*cluster.StatusMark{f.atMap, f.atPGs, f.atDetails}, f.extra...) {
 		if m != nil && !unchanged(n, m) {
 			return 0, false
 		}

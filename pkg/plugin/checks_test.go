@@ -32,8 +32,8 @@ import (
 var update = flag.Bool("update", false, "write checks/fixtures from the fixtures of the clusters")
 
 const (
-	packFile    = "../../checks/ceph.yaml"
-	checksDir   = "../../checks"
+	packFile     = "../../checks/ceph.yaml"
+	checksDir    = "../../checks"
 	fixturesFSID = "d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10"
 )
 
@@ -122,7 +122,9 @@ func snapshotOf(t *testing.T, r *cephcmdtest.Runner, fsid string) *cluster.Snaps
 	return s
 }
 
-func fixtureDir(rel string) string { return filepath.Join("..", "cephcmd", "testdata", "fixtures", rel) }
+func fixtureDir(rel string) string {
+	return filepath.Join("..", "cephcmd", "testdata", "fixtures", rel)
+}
 
 func healthCheck(severity, message string) doc {
 	return doc{"severity": severity, "summary": doc{"message": message, "count": 1}, "muted": false}
@@ -285,6 +287,63 @@ func squidSettled(t *testing.T) *cluster.Snapshot {
 	return snapshotOf(t, r, fixturesFSID)
 }
 
+// squidStuck is the settled Squid cluster with a recovery that does not go on: PG_DEGRADED raised, every OSD up, a few
+// placement groups that wait for recovery.
+func squidStuck(t *testing.T) *cluster.Snapshot { return stuckWithOut(t, "") }
+
+// squidOut is squidStuck with osd.3 down and out since down: down for a while, or waiting for a new disk.
+func squidOut(down string) func(t *testing.T) *cluster.Snapshot {
+	return func(t *testing.T) *cluster.Snapshot { return stuckWithOut(t, down) }
+}
+
+func stuckWithOut(t *testing.T, down string) *cluster.Snapshot {
+	r := squidRunner(t)
+	checks := doc{"PG_DEGRADED": healthCheck("HEALTH_WARN", "Degraded data redundancy: 12/169004 objects degraded (0.007%), 3 pgs degraded")}
+	if down != "" {
+		checks["OSD_DOWN"] = healthCheck("HEALTH_WARN", "1 osds down")
+	}
+	edit(t, r, "status.json", func(d doc) {
+		d["health"] = doc{"status": "HEALTH_WARN", "checks": checks, "mutes": []any{}}
+	})
+	edit(t, r, "osd_dump.json", func(d doc) {
+		d["flags_set"], d["flags"] = []any{}, ""
+		for _, p := range list(d, "pools") {
+			if p.(doc)["pool"] == 6.0 {
+				p.(doc)["crush_rule"] = 8.0
+			}
+		}
+	})
+	all := func(id float64) (bool, bool) { return down == "" || id != 3, true }
+	setOSDs(t, r, all, all)
+	if down != "" {
+		edit(t, r, "osd_dump.json", func(d doc) {
+			for _, x := range list(d, "osd_xinfo") {
+				if x.(doc)["osd"] == 3.0 {
+					x.(doc)["down_stamp"] = down
+				}
+			}
+		})
+	}
+	ps := snapshotOf(t, r, fixturesFSID).Placement()
+	n := 0
+	edit(t, r, "pg_dump_pgs_brief.json", func(d doc) {
+		for _, pg := range list(d, "pg_stats") {
+			id, _ := cephcmd.ParsePGID(pg.(doc)["pgid"].(string))
+			m, err := ps.MapPG(context.Background(), placement.PGID{Pool: id.Pool, PS: id.PS})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pg.(doc)["state"] = "active+clean"
+			if n < 3 && id.Pool == 1 {
+				pg.(doc)["state"], n = "active+recovery_wait+degraded", n+1
+			}
+			pg.(doc)["up"], pg.(doc)["acting"] = m.Up, m.Acting
+			pg.(doc)["up_primary"], pg.(doc)["acting_primary"] = m.UpPrimary, m.ActingPrimary
+		}
+	})
+	return snapshotOf(t, r, fixturesFSID)
+}
+
 // lost is the snapshot as it is when the connection to the cluster is lost: the parts keep their data, which is old.
 func lost(s *cluster.Snapshot) *cluster.Snapshot {
 	c := *s
@@ -329,12 +388,12 @@ func scenarios() []scenario {
 				"ceph/pool.one-copy": {"pool-1"}, "ceph/pool.min-size-one": {"pool-6"}, "ceph/pool.full": {"pool-3"}, "ceph/pool.nearfull": {"pool-4"},
 			},
 			messages: map[string]string{
-				"ceph/osd.down osd.0":                     "osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs.",
-				"ceph/host.down host00":                   "All 6 OSDs of host host00 are down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild their data on other OSDs.",
-				"ceph/cluster.flag-left-set cluster/noout": "The noout flag is set (since 2026-12-27T08:39:00Z).",
+				"ceph/osd.down osd.0":                            "osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs.",
+				"ceph/host.down host00":                          "All 6 OSDs of host host00 are down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild their data on other OSDs.",
+				"ceph/cluster.flag-left-set cluster/noout":       "The noout flag is set (since 2026-12-27T08:39:00Z).",
 				"ceph/cluster.health-error cluster/FUTURE_CHECK": "A check of a later release (FUTURE_CHECK).",
-				"ceph/cluster.client-io-paused cluster":    "No client reads and writes are served: the pauserd and pausewr flags are set.",
-				"ceph/pool.full pool-3":                    "Pool rep_rack_npow2 takes no writes: it has reached its quota.",
+				"ceph/cluster.client-io-paused cluster":          "No client reads and writes are served: the pauserd and pausewr flags are set.",
+				"ceph/pool.full pool-3":                          "Pool rep_rack_npow2 takes no writes: it has reached its quota.",
 			},
 		},
 		{
@@ -353,7 +412,7 @@ func scenarios() []scenario {
 		},
 		{
 			file: "ceph.one-host.yaml", now: at("2026-12-28T20:00:00Z"), seen: at("2026-12-28T16:00:00Z"),
-			snap: func(t *testing.T) *cluster.Snapshot { s, _ := oneHost(t); return s },
+			snap:     func(t *testing.T) *cluster.Snapshot { s, _ := oneHost(t); return s },
 			subjects: []subject{{"cluster", typeCluster, ""}, {"host-1", typeHost, "host-1"}},
 			fire:     map[string][]string{"ceph/cluster.one-host": {"cluster"}, "ceph/cluster.cannot-place": {"cluster"}},
 		},
@@ -362,6 +421,25 @@ func scenarios() []scenario {
 			subjects: []subject{{"host00", typeHost, "host00"}, {"host21", typeHost, "host21"}},
 			fire:     map[string][]string{"ceph/host.single-point": {"host21"}},
 			messages: map[string]string{"ceph/host.single-point host21": "Pools rep_ssd lose data if the disks of host host21 are lost."},
+		},
+		{
+			// A recovery that is stuck: degraded data for three hours by the log, every OSD up, nothing in the way.
+			file: "ceph.redundancy.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T10:00:00Z"), snap: squidStuck,
+			subjects: []subject{{"cluster", typeCluster, fixturesFSID}},
+			fire:     map[string][]string{"ceph/cluster.redundancy-reduced": {"cluster"}},
+			messages: map[string]string{"ceph/cluster.redundancy-reduced cluster": "Degraded data redundancy: 12/169004 objects degraded (0.007%), 3 pgs degraded, with every OSD up (since 2026-12-27T08:41:07Z). This connection has not seen the count of degraded objects fall."},
+		},
+		{
+			// An OSD that waits for a new disk, down and out since the morning: it no longer explains degraded data.
+			file: "ceph.redundancy-out.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T10:00:00Z"), snap: squidOut("2026-12-27T09:00:00.000000+0000"),
+			subjects: []subject{{"cluster", typeCluster, fixturesFSID}},
+			fire:     map[string][]string{"ceph/cluster.redundancy-reduced": {"cluster"}},
+			messages: map[string]string{"ceph/cluster.redundancy-reduced cluster": "Degraded data redundancy: 12/169004 objects degraded (0.007%), 3 pgs degraded, with every OSD up or out since 2026-12-27T09:10:00Z (since 2026-12-27T08:41:07Z). This connection has not seen the count of degraded objects fall."},
+		},
+		{
+			// Marked out twenty minutes ago (down for thirty): Ceph is rebuilding its data, the check waits.
+			file: "ceph.redundancy-rebuilds.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T10:00:00Z"), snap: squidOut("2026-12-27T11:30:00.000000+0000"),
+			subjects: []subject{{"cluster", typeCluster, fixturesFSID}},
 		},
 		{
 			file: "ceph.unknown.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T08:30:00Z"),

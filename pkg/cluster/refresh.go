@@ -156,6 +156,13 @@ type state struct {
 	logFlags string
 	// firstSeen are the keys of Times.Seen: when this connection first saw each check, flag and down OSD.
 	firstSeen map[string]time.Time
+	// undated are the raised checks and set flags ("check:CODE", "flag:NAME") that the long read of the log did not
+	// date: it is not read again for them until they clear.
+	undated map[string]bool
+	// degraded is the count of degraded objects of the last status while PG_DEGRADED is raised, and degradedFell when
+	// it last fell: whether a recovery makes progress.
+	degraded     *uint64
+	degradedFell *time.Time
 
 	// interval is the status cadence: values that change all the time are
 	// current while they are less than one interval older than a change.
@@ -438,6 +445,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	refused := st.refusal != ""
 	st.refusal = ""
 	st.status, st.statusAt = status, now
+	st.noteProgress(now)
 	st.see(now)
 	st.conn = Connection{State: ConnOK}
 	switch {
@@ -1149,4 +1157,22 @@ func (st *state) remember(v *cephcmd.PGDetailReport) {
 		}
 	}
 	st.located = located
+}
+
+// noteProgress notes when the count of degraded objects last fell while PG_DEGRADED is raised. It starts again when the
+// check clears, and with the connection: before a second status, nothing is known of progress.
+func (st *state) noteProgress(now time.Time) {
+	s := st.status
+	raised := slices.ContainsFunc(s.Health.Checks, func(c cephcmd.HealthCheck) bool { return c.Code == "PG_DEGRADED" })
+	n := s.PGMap.DegradedObjects
+	if !raised || n == nil {
+		st.degraded, st.degradedFell = nil, nil
+		return
+	}
+	if st.degraded != nil && *n < *st.degraded {
+		at := now.UTC().Truncate(time.Second)
+		st.degradedFell = &at
+	}
+	v := *n
+	st.degraded = &v
 }
