@@ -1,4 +1,4 @@
-import { Button, CellView, DataTable, EmptyState, ListRows, Meter, Notice, PageHeader, ProgressBar, SectionCard, SectionGrid, StatStrip, Stack, Status, ViewFrame, type DataTableColumn, type MeterMark, type PageHeaderState, type StatItem } from '@omniviewdev/kit';
+import { Button, CellView, DataTable, EmptyState, Link, ListRows, Meter, Notice, PageHeader, ProgressBar, SectionCard, SectionGrid, StatStrip, Stack, Status, ViewFrame, type DataTableColumn, type MeterMark, type PageHeaderState, type StatItem } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo, useState } from 'react';
 
@@ -11,7 +11,8 @@ import { stoppedOf } from '../model/stopped';
 import { ActionList } from '../parts/ActionList';
 import { sshLink } from '../links';
 import { Aged, Banner, Paused } from '../parts/Banner';
-import { pgRole } from '../kinds/pgs';
+import { OSDS } from '../kinds/osds';
+import { PGS, pgRole } from '../kinds/pgs';
 import { NotOpen } from '../parts/NotOpen';
 import styles from '../parts/parts.module.css';
 import { Answered } from '../parts/Shared';
@@ -87,6 +88,28 @@ export const countItems = (cluster: ClusterBody): readonly StatItem[] => {
     { label: 'Managers', value: mgrs ?? noCount(cluster, 'mgrs'), ...(cluster.manager?.state === 'none' ? { tone: 'error' as const, note: 'None is active' } : {}) },
   ];
 };
+
+/** The lists that hold what is wrong, each by what is in it. Every list opens with what needs a person first, so a link to it is the filter. */
+export function problemLinks(cluster: ClusterBody): ReadonlyArray<{ readonly page: string; readonly text: string }> {
+  const { osds, problem_pgs: problems } = cluster.counts;
+  const down = osds === undefined ? 0 : osds.total - osds.up;
+  const out = osds === undefined ? 0 : osds.total - osds.in;
+  return [
+    ...(down + out === 0 ? [] : [{ page: OSDS.listPage, text: `OSDs: ${[...(down === 0 ? [] : [`${formatCount(down)} down`]), ...(out === 0 ? [] : [`${formatCount(out)} out`])].join(', ')}` }]),
+    ...((problems?.total ?? 0) === 0 ? [] : [{ page: PGS.listPage, text: counted(problems!.total, 'placement group with a problem', 'placement groups with problems') }]),
+  ];
+}
+
+function ProblemLinks({ cluster }: { readonly cluster: ClusterBody }) {
+  const links = problemLinks(cluster);
+  if (links.length === 0) return null;
+  return (
+    <div className={styles.subjects}>
+      <span className={styles.muted}>Lists that start with the worst:</span>
+      {links.map(({ page, text }) => <Link key={page} to={{ page }}>{text}</Link>)}
+    </div>
+  );
+}
 
 const ioItems = (cluster: ClusterBody): readonly StatItem[] => {
   const client = cluster.io?.client;
@@ -253,6 +276,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
         <Banner trouble={trouble} />
         {cluster.transport !== undefined && cluster.transport.state !== 'connected' ? <SSHCard transport={cluster.transport} onOpen={ssh} /> : null}
         <StatStrip label="Cluster" items={countItems(cluster)} />
+        <ProblemLinks cluster={cluster} />
         <SectionCard
           title="Next actions"
           count={next.data === undefined ? undefined : urgent.length}

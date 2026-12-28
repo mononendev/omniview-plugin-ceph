@@ -50,22 +50,22 @@ const maybeCell = (count: number): string => (count === 0 ? '' : formatCount(cou
 /** `anywhere` counts the OSDs that may be in every shelf. */
 const shelfColumns = (anywhere: number): ReadonlyArray<DataTableColumn<Shelf>> => [
   { id: 'name', header: 'Shelf', fit: 'id', cell: (shelf) => shelf.name, sortKey: (shelf) => shelf.name, text: (shelf) => shelf.name },
-  { id: 'hosts', header: 'Reached by', fit: 'flex', cell: (shelf) => shelf.hosts.join(', '), text: (shelf) => shelf.hosts.join(', ') },
   { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: (shelf) => shelf.osds.length, sortKey: (shelf) => shelf.osds.length, sortKind: 'number' },
-  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (shelf) => maybeCell(shelf.unplaced.length + anywhere) },
+  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 84, align: 'end', cell: (shelf) => maybeCell(shelf.unplaced.length + anywhere) },
+  { id: 'hosts', header: 'Reached by', fit: 'flex', cell: (shelf) => shelf.hosts.join(', '), text: (shelf) => shelf.hosts.join(', ') },
 ];
 
 const behindColumns = (anywhere: number): ReadonlyArray<DataTableColumn<ShelfHost>> => [
   { id: 'name', header: 'Host', fit: 'id', cell: (host) => host.name, sortKey: (host) => host.name, text: (host) => host.name },
   {
-    id: 'state', header: 'Drives', fit: 'fixed', width: 180,
+    id: 'state', header: 'Drives', fit: 'fixed', width: 128,
     cell: (host) => {
       const state = hostState(host);
       return <Status role={state.role}>{state.label}</Status>;
     },
   },
-  { id: 'osds', header: 'OSDs on its disks', fit: 'fixed', width: 132, align: 'end', cell: (host) => (host.state === 'read' ? host.behind.length : ''), sortKey: (host) => host.behind.length, sortKind: 'number' },
-  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 96, align: 'end', cell: (host) => (host.state === 'read' ? maybeCell(host.behind_unplaced.length + anywhere) : '') },
+  { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: (host) => (host.state === 'read' ? host.behind.length : ''), sortKey: (host) => host.behind.length, sortKind: 'number' },
+  { id: 'unplaced', header: 'Not placed', fit: 'fixed', width: 84, align: 'end', cell: (host) => (host.state === 'read' ? maybeCell(host.behind_unplaced.length + anywhere) : '') },
 ];
 
 /** The shelves, or the hosts whose disks can be lost, to choose from; or why there are none. */
@@ -111,12 +111,10 @@ function PhysicalTable({ at, answer, chosen, write }: { readonly at: string; rea
   );
 }
 
-const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
+const columnsOf = (osds: boolean): ReadonlyArray<DataTableColumn<Target>> => [
   { id: 'name', header: 'Name', fit: 'id', cell: ({ node }) => node.name, sortKey: ({ node }) => node.name, text: ({ node }) => node.name },
-  { id: 'place', header: 'In', fit: 'flex', cell: ({ node }) => node.path[node.path.length - 1] ?? '', sortKey: ({ node }) => node.path[node.path.length - 1], text: ({ node }) => node.path[node.path.length - 1] ?? '' },
-  { id: 'osds', header: 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: ({ node }) => (node.osd === undefined ? node.osds.length : (node.osd.class ?? '')), sortKey: ({ node }) => (node.osd === undefined ? node.osds.length : undefined), sortKind: 'number' },
   {
-    id: 'state', header: 'State', fit: 'fixed', width: 188,
+    id: 'state', header: 'State', fit: 'fixed', width: 132,
     cell: ({ node }) => {
       if (node.osd !== undefined) {
         const state = osdState(node.osd);
@@ -125,8 +123,10 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
       return <CellView cell={{ kind: 'status', ...membersState(node.osds) }} />;
     },
   },
+  { id: 'osds', header: osds ? 'Class' : 'OSDs', fit: 'fixed', width: 64, align: 'end', cell: ({ node }) => (node.osd === undefined ? node.osds.length : (node.osd.class ?? '')), sortKey: ({ node }) => (node.osd === undefined ? node.osds.length : undefined), sortKind: 'number' },
+  { id: 'place', header: 'In', fit: 'flex', cell: ({ node }) => node.path[node.path.length - 1] ?? '', sortKey: ({ node }) => node.path[node.path.length - 1], text: ({ node }) => node.path[node.path.length - 1] ?? '' },
   {
-    id: 'used', header: 'Used', fit: 'fixed', width: 104, align: 'end',
+    id: 'used', header: 'Used', fit: 'fixed', width: 88, align: 'end',
     cell: ({ node }) => {
       const percent = usedPercent(node);
       return percent === undefined ? noUseWord(node) : formatPercent(percent);
@@ -134,6 +134,8 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
     sortKey: ({ node }) => usedPercent(node), sortKind: 'number',
   },
 ];
+const BUCKET_COLUMNS = columnsOf(false);
+const OSD_COLUMNS = columnsOf(true);
 
 /** Why a result is not there or not certain. */
 function tipOf(pool: PoolLoss): { readonly tip?: string } {
@@ -410,85 +412,87 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
     body = <EmptyState icon="loader" title="Reading the CRUSH map" />;
   } else {
     body = (
-      <div className={styles.splitWide}>
-        <div className={styles.pane}>
-          <div className={styles.toolbar} role="group" aria-label="What fails">
-            <SegmentedControl label="What fails" value={at} onValueChange={setLevel} options={levels.map((type) => ({ value: type, label: LEVEL_LABELS[type] ?? pluralOf(levelName(type)).replace(/^./, (first) => first.toUpperCase()) }))} />
+      <div className={styles.levels}>
+        <div>
+          <SegmentedControl label="What fails" value={at} onValueChange={setLevel} options={levels.map((type) => ({ value: type, label: LEVEL_LABELS[type] ?? pluralOf(levelName(type)).replace(/^./, (first) => first.toUpperCase()) }))} />
+        </div>
+        <div className={styles.splitWide}>
+          <div className={styles.pane}>
             {physicalAt ? null : (
               <div className={styles.field}>
                 <SearchField label="Filter by name, place or class" placeholder="Filter by name, place or class" value={query} onValueChange={setQuery} />
               </div>
             )}
-          </div>
-          <div className={styles.grow}>
-            {physicalAt ? (
-              <PhysicalTable at={at} answer={shelves} chosen={chosen} write={write} />
-            ) : (
-              <DataTable
-                label="What can fail"
-                rows={rows}
-                getRowKey={(target) => target.key}
-                columns={targetColumns}
-                selection={{ selected, onToggle: toggle, label: ({ node }) => `Simulate the failure of ${node.name}` }}
-                onRowActivate={toggle}
-              />
-            )}
-          </div>
-          {physicalAt ? (
-            <p className={`${styles.prose} ${styles.muted}`}>
-              {at === BEHIND_LEVEL
-                ? 'The disks behind a host are every drive it reaches, in its own bays and in shelves it shares: the OSDs of every host that use them are lost. A server that fails without its disks is the host in CRUSH.'
-                : 'Shelves come from the drives each host reports. A shelf that two hosts share is one shelf: its loss takes the OSDs of both.'}
-            </p>
-          ) : null}
-        </div>
-        <div className={styles.scroll}>
-          <SectionCard title="What happens to them" pad>
-            <div className={styles.pane}>
-              <div>
-                <SegmentedControl label="What happens to them" value={mode} onValueChange={(next) => write(chosen, next)} options={[{ value: 'outage', label: 'Short outage' }, { value: 'permanent', label: 'Lost for good' }]} />
-              </div>
-              <p className={styles.prose}>{MODES[mode]}</p>
-              {none && !physicalChosen ? null : (
-                <div className={styles.chips}>
-                  {[...chosen.buckets].map((name) => (
-                    <Chip key={name} onRemove={() => without('buckets', name)}>{name}</Chip>
-                  ))}
-                  {[...chosen.shelves].map((id) => (
-                    <Chip key={`shelf ${id}`} onRemove={() => without('shelves', id)}>{`shelf ${shelves.data?.shelves.find((shelf) => shelf.id === id)?.name ?? (shelves.data === undefined ? 'that is being read' : id)}`}</Chip>
-                  ))}
-                  {[...chosen.behind].map((name) => (
-                    <Chip key={`behind ${name}`} onRemove={() => without('behind', name)}>{`disks behind ${name}`}</Chip>
-                  ))}
-                  {[...chosen.osds].sort((a, b) => a - b).map((id) => (
-                    <Chip key={id} onRemove={() => without('osds', id)}>{`osd.${id}`}</Chip>
-                  ))}
-                  <Button size="row" variant="ghost" onClick={() => write({ buckets: new Set(), osds: new Set(), shelves: new Set(), behind: new Set() })}>Clear</Button>
-                </div>
+            <div className={styles.grow}>
+              {physicalAt ? (
+                <PhysicalTable at={at} answer={shelves} chosen={chosen} write={write} />
+              ) : (
+                <DataTable
+                  label="What can fail"
+                  rows={rows}
+                  getRowKey={(target) => target.key}
+                  columns={at === 'osd' ? OSD_COLUMNS : BUCKET_COLUMNS}
+                  selection={{ selected, onToggle: toggle, label: ({ node }) => `Simulate the failure of ${node.name}` }}
+                  onRowActivate={toggle}
+                />
               )}
             </div>
-          </SectionCard>
-          {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
-          {physical === undefined ? null : physical.unread.map((host) => (
-            <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is ${host.state === 'reading' ? 'still being read. The result updates by itself.' : `not read. ${host.reason ?? ''}`}`.trim()}</Notice>
-          ))}
-          {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
-          {physical === undefined || physical.maybe.length === 0 ? null : (
-            <Notice tone="warning">{`The devices of ${namesOf(physical.maybe)} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
-          )}
-          {partial.length === 0 ? null : <Notice tone="warning">{`Other OSDs may be on these disks (${namesOf(partial)}); this result leaves them out.`}</Notice>}
-          {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
-          {waiting ? (
-            <EmptyState compact icon="loader" title="Reading the shelves" />
-          ) : none && (physical?.unread.length ?? 0) > 0 ? (
-            <EmptyState compact icon="server" title="Nothing can be computed" hint="Of what is chosen, no OSD is known. Choose something else, or read the drives of the host first." />
-          ) : none ? (
-            <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, shelves, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
-          ) : (
-            <Answered answer={answer} cluster={cluster} aged={false} what="The result" notFound="What is chosen does not exist any more.">
-              {(report) => <Result report={report} cluster={cluster} others={others || report.other_osds_may_be_on_the_disks === true} />}
-            </Answered>
-          )}
+            {physicalAt ? (
+              <p className={`${styles.prose} ${styles.muted}`}>
+                {at === BEHIND_LEVEL
+                  ? 'The disks behind a host are every drive it reaches, in its own bays and in shelves it shares: the OSDs of every host that use them are lost. A server that fails without its disks is the host in CRUSH.'
+                  : 'Shelves come from the drives each host reports. A shelf that two hosts share is one shelf: its loss takes the OSDs of both.'}
+              </p>
+            ) : null}
+          </div>
+          <div className={styles.scroll}>
+            <SectionCard title="What happens to them" pad>
+              <div className={styles.pane}>
+                <div>
+                  <SegmentedControl label="What happens to them" value={mode} onValueChange={(next) => write(chosen, next)} options={[{ value: 'outage', label: 'Short outage' }, { value: 'permanent', label: 'Lost for good' }]} />
+                </div>
+                <p className={styles.prose}>{MODES[mode]}</p>
+                {none && !physicalChosen ? null : (
+                  <div className={styles.chips}>
+                    {[...chosen.buckets].map((name) => (
+                      <Chip key={name} onRemove={() => without('buckets', name)}>{name}</Chip>
+                    ))}
+                    {[...chosen.shelves].map((id) => (
+                      <Chip key={`shelf ${id}`} onRemove={() => without('shelves', id)}>{`shelf ${shelves.data?.shelves.find((shelf) => shelf.id === id)?.name ?? (shelves.data === undefined ? 'that is being read' : id)}`}</Chip>
+                    ))}
+                    {[...chosen.behind].map((name) => (
+                      <Chip key={`behind ${name}`} onRemove={() => without('behind', name)}>{`disks behind ${name}`}</Chip>
+                    ))}
+                    {[...chosen.osds].sort((a, b) => a - b).map((id) => (
+                      <Chip key={id} onRemove={() => without('osds', id)}>{`osd.${id}`}</Chip>
+                    ))}
+                    <Button size="row" variant="ghost" onClick={() => write({ buckets: new Set(), osds: new Set(), shelves: new Set(), behind: new Set() })}>Clear</Button>
+                  </div>
+                )}
+              </div>
+            </SectionCard>
+            {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
+            {physical === undefined ? null : physical.unread.map((host) => (
+              <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is ${host.state === 'reading' ? 'still being read. The result updates by itself.' : `not read. ${host.reason ?? ''}`}`.trim()}</Notice>
+            ))}
+            {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
+            {physical === undefined || physical.maybe.length === 0 ? null : (
+              <Notice tone="warning">{`The devices of ${namesOf(physical.maybe)} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
+            )}
+            {partial.length === 0 ? null : <Notice tone="warning">{`Other OSDs may be on these disks (${namesOf(partial)}); this result leaves them out.`}</Notice>}
+            {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
+            {waiting ? (
+              <EmptyState compact icon="loader" title="Reading the shelves" />
+            ) : none && (physical?.unread.length ?? 0) > 0 ? (
+              <EmptyState compact icon="server" title="Nothing can be computed" hint="Of what is chosen, no OSD is known. Choose something else, or read the drives of the host first." />
+            ) : none ? (
+              <EmptyState compact icon="mouse-pointer-click" title="Choose what fails" hint="Select one or more hosts, shelves, other buckets or OSDs. They all fail at the same time. Nothing is changed in the cluster." />
+            ) : (
+              <Answered answer={answer} cluster={cluster} aged={false} what="The result" notFound="What is chosen does not exist any more.">
+                {(report) => <Result report={report} cluster={cluster} others={others || report.other_osds_may_be_on_the_disks === true} />}
+              </Answered>
+            )}
+          </div>
         </div>
       </div>
     );

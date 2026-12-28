@@ -397,8 +397,17 @@
 
   .splitWide {
     display: grid;
-    grid-template-columns: minmax(320px, 2fr) minmax(0, 3fr);
+    grid-template-columns: minmax(436px, 2fr) minmax(0, 3fr);
     gap: var(--ov-spacing-12);
+    block-size: 100%;
+    min-block-size: 0;
+  }
+
+  /* The levels of the simulator stand over both halves: seven of them do not fit over the left one in the smallest window. */
+  .levels {
+    display: grid;
+    grid-template-rows: max-content minmax(0, 1fr);
+    gap: var(--ov-spacing-8);
     block-size: 100%;
     min-block-size: 0;
   }

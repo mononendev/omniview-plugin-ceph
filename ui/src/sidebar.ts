@@ -7,9 +7,11 @@ import { SERVICE_KINDS, STORAGE_KINDS, type KindEntry } from './kinds';
 
 const leaf = (kind: KindEntry): SidebarNodeV1 => ({ id: kind.listPage, label: kind.label, icon: kind.icon, visual: typeVisualKey(PROVIDER, kind.type) });
 
-/** The sidebar of a connection: how the cluster stands, how its data is protected, what a failure does, and then the services. */
+/** The sidebar of a connection: the way back to the clusters, how the cluster stands, how its data is protected, what a failure does, and then the services. */
 export function sidebarNodes(): readonly SidebarNodeV1[] {
   return [
+    // The way back: the window has none on a page of a cluster.
+    { id: CLUSTERS_PAGE, label: 'Clusters', icon: 'house' },
     { id: OVERVIEW_PAGE, label: 'Overview', icon: 'layout-template' },
     { id: CRUSH_PAGE, label: 'CRUSH map', icon: 'network', keywords: ['topology', 'rule', 'placement', 'object'] },
     { id: SIMULATE_PAGE, label: 'Failure simulator', icon: 'flask-conical', keywords: ['shelf', 'outage', 'host', 'loss'] },

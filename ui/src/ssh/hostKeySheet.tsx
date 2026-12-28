@@ -18,8 +18,8 @@ export type HostKeySheetProps = {
   /** What a person calls the connection. */
   readonly name?: string | undefined;
   readonly onClose: () => void;
-  /** Told after a key was approved, so that the page can connect again. */
-  readonly onTrusted?: (() => void) | undefined;
+  /** Told after a key was approved. A page that connects at once answers whether the connection started, and the sheet then says so; a page that answers nothing leaves it to the person. */
+  readonly onTrusted?: (() => Promise<boolean> | void) | undefined;
 };
 
 type Read = { readonly state: 'loading' } | { readonly state: 'ready'; readonly ssh: SSHState } | { readonly state: 'failed'; readonly message: string };
@@ -74,9 +74,20 @@ export function HostKeySheet({ connection, name, onClose, onTrusted }: HostKeySh
     const outcome = await runAction({ pluginID: PROVIDER, request: pluginRequest(ACTION.trust, input({ fingerprint: key.fingerprint })) });
     setBusy(undefined);
     if (outcome.status === 'ok') {
-      setTrusted(`The ${key.algorithm} key ${key.fingerprint} of ${key.hop} was added to ${key.knownHostsFile}. Connect again.`);
-      setRead((previous) => (previous.state === 'ready' && previous.ssh.configured ? { state: 'ready', ssh: { ...previous.ssh, state: 'idle', hostKey: undefined, failure: undefined } } : previous));
-      onTrusted?.();
+      const added = `The ${key.algorithm} key ${key.fingerprint} of ${key.hop} was added to ${key.knownHostsFile}.`;
+      const connecting = onTrusted?.();
+      const settled = (state: string) => setRead((previous) => (previous.state === 'ready' && previous.ssh.configured ? { state: 'ready', ssh: { ...previous.ssh, state, hostKey: undefined, failure: undefined } } : previous));
+      settled(connecting === undefined ? 'idle' : 'connecting');
+      setTrusted(`${added} ${connecting === undefined ? 'Connect now.' : 'Connecting…'}`);
+      if (connecting === undefined) return;
+      const started = await connecting.catch(() => false);
+      setTrusted(`${added} ${started ? 'The cluster is connected.' : 'The cluster did not start. The page behind this dialog says why.'}`);
+      // The backend says how the node is reached now; it can also offer the next key, of another node.
+      try {
+        setRead({ state: 'ready', ssh: sshStateOf(valueToJSON(await callAction({ pluginID: PROVIDER, request: pluginRequest(ACTION.state, input()) }))) });
+      } catch {
+        settled(started ? 'connected' : 'failed');
+      }
     } else if (outcome.status === 'error') {
       setError(outcome.message);
     }

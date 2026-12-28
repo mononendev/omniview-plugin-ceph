@@ -100,3 +100,26 @@ test('a page of a connection opened with none says so and leads to the Clusters 
   fireEvent.click(screen.getByRole('button', { name: 'Open the Clusters page' }));
   expect(openPage).toHaveBeenCalledWith({ page: 'clusters' });
 });
+
+test('a start that failed is told once, in the plugin’s words, also after Open', async () => {
+  const open = vi.fn(() => Promise.resolve({ ok: false, reason: 'The source is unavailable.' }));
+  render(pageOf([connection({ key: 'old', name: 'Old' }), connection({ key: 'up', name: 'Up', state: 'connected', word: 'Connected', role: 'healthy', reason: undefined })], { open }));
+  expect(await screen.findByText('Old: Unsafe SSH file')).toBeInTheDocument();
+  fireEvent.click(screen.getAllByRole('button', { name: 'Open' })[0]!);
+  await waitFor(() => expect(open).toHaveBeenCalled());
+  expect(screen.queryByText("Couldn't open Old")).not.toBeInTheDocument();
+  // Without a reason of its own, the window's answer is all there is.
+  fireEvent.click(screen.getAllByRole('button', { name: 'Open' })[1]!);
+  expect(await screen.findByText("Couldn't open Up")).toBeInTheDocument();
+});
+
+test.each([[true, 'connected', /The cluster is connected\./], [false, 'failed', /The cluster did not start\. The page behind this dialog says why\./]])('after an approved key the dialog says how the connection went (%s)', async (ok, state, words) => {
+  render(pageOf([connection({})], { connect: () => Promise.resolve({ ok, reason: 'x' }) }));
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Check host key' }))[0]!);
+  const trust = await screen.findByRole('button', { name: 'Trust this key' });
+  vi.mocked(runtime.callAction).mockImplementation(({ request }) => Promise.resolve(answer(request.action === 'start-failures' ? failures : { ...waiting, state, hostKey: undefined })));
+  fireEvent.click(trust);
+  expect(await screen.findByText(words)).toBeInTheDocument();
+  expect(screen.queryByText(/Connect again/)).not.toBeInTheDocument();
+  expect(screen.queryByText('Not connected')).not.toBeInTheDocument();
+});

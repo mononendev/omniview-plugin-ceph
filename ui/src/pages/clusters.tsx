@@ -13,7 +13,7 @@ import { HostKeySheet } from '../ssh/hostKeySheet';
 // failed in more than the window's one line. The host's list is the state of the connections; the plugin keeps none of its own.
 
 /** What a verb came to when the window has nothing to add: a start that failed is said by the reason of its cluster. */
-type Answer = { readonly title: string; readonly text: string };
+type Answer = { readonly key: string; readonly title: string; readonly text: string };
 
 const sshOf = (connection: ConnectionV1): boolean => connection.labels.ssh === 'configured';
 
@@ -53,13 +53,13 @@ function Card({ connection, failure, connections, say, checkKey }: CardProps) {
   const connected = connection.state === 'connected';
   const open = () => {
     say(undefined);
-    void connections.open(connection.key).then((result) => say(result.ok ? undefined : { title: `Couldn't open ${connection.name}`, text: result.reason }));
+    void connections.open(connection.key).then((result) => say(result.ok ? undefined : { key: connection.key, title: `Couldn't open ${connection.name}`, text: result.reason }));
   };
   const connect = () => {
     say(undefined);
-    void connections.connect(connection.key).then((result) => say(result.ok || result.cancelled === true ? undefined : { title: `Couldn't connect ${connection.name}`, text: result.reason }));
+    void connections.connect(connection.key).then((result) => say(result.ok || result.cancelled === true ? undefined : { key: connection.key, title: `Couldn't connect ${connection.name}`, text: result.reason }));
   };
-  const disconnect = () => void connections.disconnect(connection.key).then((result) => say(result.ok || result.cancelled === true ? undefined : { title: `Couldn't disconnect ${connection.name}`, text: result.reason }));
+  const disconnect = () => void connections.disconnect(connection.key).then((result) => say(result.ok || result.cancelled === true ? undefined : { key: connection.key, title: `Couldn't disconnect ${connection.name}`, text: result.reason }));
   const failed = !connected && busy === undefined && (failure !== undefined || connection.role === 'error');
   return (
     <ResourceCard
@@ -118,10 +118,13 @@ function Clusters({ context }: { readonly context: CustomPageContextV1 }) {
   const [keyOf, setKeyOf] = useState<ConnectionV1>();
   const refresh = () => void connections.refresh();
 
+  // What a verb came to is told only of a cluster that has no reason of its own on the page: else the same failure stood there twice, the second time in the window's words.
+  const told = new Set<string>();
   const reasons = view.connections.flatMap((connection) => {
     const failure = starts.failures?.get(connection.key);
     const why = whyOf(connection, failure);
     if (why === undefined) return [];
+    told.add(connection.key);
     const offerKey = sshOf(connection) && (failure === undefined || failure.class === '' || HOST_KEY_CLASSES.has(failure.class));
     return [
       <Notice
@@ -156,7 +159,7 @@ function Clusters({ context }: { readonly context: CustomPageContextV1 }) {
       ) : null}
       {starts.failed === undefined ? null : <Notice tone="warning" title="Why a cluster did not start could not be read">{starts.failed}</Notice>}
       {reasons}
-      {answer === undefined ? null : (
+      {answer === undefined || told.has(answer.key) ? null : (
         <Notice tone="warning" title={answer.title} live="status" dismiss={{ label: 'Dismiss', onDismiss: () => setAnswer(undefined) }}>
           {answer.text}
         </Notice>
@@ -183,7 +186,7 @@ function Clusters({ context }: { readonly context: CustomPageContextV1 }) {
           name={keyOf.name}
           onClose={() => setKeyOf(undefined)}
           // An approved key is used at once: the cluster connects, and its card and reason say how that went.
-          onTrusted={() => void connections.connect(keyOf.key)}
+          onTrusted={() => connections.connect(keyOf.key).then((result) => result.ok)}
         />
       )}
     </>
