@@ -32,8 +32,9 @@ import (
 //	OSD map on change: < 24 + one read of 10 commands    33
 //	PGs, PG details and health on change: 6 reads each   18
 //	14 other parts, at most 2 reads each                 28
+//	cluster log, at most 2 reads of 2 commands each       4
 //	                                                     --
-//	WorstCaseCommandsPerMinute                           97
+//	WorstCaseCommandsPerMinute                          101
 //
 // Nothing else runs: there are no on-demand queries.
 const (
@@ -53,7 +54,7 @@ const (
 	// each command it ran, after a read that needed another attempt.
 	mapCommandSpacing = changeFloor / 4
 
-	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 3*6 + 14*2
+	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 3*6 + 14*2 + 2*2
 )
 
 // fastOnChange are the parts read after changeFloor when status reports a
@@ -150,6 +151,11 @@ type state struct {
 	versions  *cephcmd.VersionsReport
 	devices   []cephcmd.Device
 	crashes   []cephcmd.Crash
+	log       *cephcmd.LogReport
+	// logFlags are the flags of the OSD map when the log was read: the log is read again when they change.
+	logFlags string
+	// firstSeen are the keys of Times.Seen: when this connection first saw each check, flag and down OSD.
+	firstSeen map[string]time.Time
 
 	// interval is the status cadence: values that change all the time are
 	// current while they are less than one interval older than a change.
@@ -741,6 +747,9 @@ func (s *state) changed(p Part) bool {
 	case PartDevices, PartCrashes:
 		// A new crash or device warning raises a health check.
 		return before(in.checkCodes)
+	case PartLog:
+		// A check that is raised or cleared, and a flag that is set or cleared, is a line of the log.
+		return before(in.checkCodes) || (s.osd != nil && s.logFlags != strings.Join(s.osd.Flags, ","))
 	}
 	return false
 }
@@ -854,6 +863,9 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.CrashLs(), func(v []cephcmd.Crash) { st.crashes = v })
 		})
+	case PartLog:
+		// Read at the start and when something changes, never by age: the log says nothing new of what did not change.
+		return simple(0, st.changed(p), c.readLog)
 	}
 	return step{}, false
 }

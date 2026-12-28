@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ---- osd dump -------------------------------------------------------------------
@@ -52,6 +53,8 @@ type OSDState struct {
 	DownAt          *uint64
 	LostAt          *uint64
 	State           []string // "exists", "up", "destroyed", ...
+	// DownStamp is when the monitors last marked the OSD down (osd_xinfo down_stamp); nil when the map gives no time.
+	DownStamp *time.Time
 }
 
 // PoolType is the type of a pool.
@@ -100,6 +103,7 @@ type osdDumpJSON struct {
 	MaxOSD            *int32                       `json:"max_osd"`
 	Pools             json.RawMessage              `json:"pools"`
 	OSDs              json.RawMessage              `json:"osds"`
+	XInfo             []json.RawMessage            `json:"osd_xinfo"`
 	PGUpmap           []json.RawMessage            `json:"pg_upmap"`
 	PGUpmapItems      []json.RawMessage            `json:"pg_upmap_items"`
 	PGUpmapPrimaries  []json.RawMessage            `json:"pg_upmap_primaries"`
@@ -110,6 +114,12 @@ type osdDumpJSON struct {
 	StretchMode       *struct {
 		Enabled *flexBool `json:"stretch_mode_enabled"`
 	} `json:"stretch_mode"`
+}
+
+// osdXInfoJSON is the part of an entry of osd_xinfo that the plugin reads.
+type osdXInfoJSON struct {
+	OSD       *int64  `json:"osd"`
+	DownStamp *string `json:"down_stamp"`
 }
 
 type osdStateJSON struct {
@@ -239,6 +249,21 @@ func decodeOSDDump(b []byte) (*OSDDumpReport, error) {
 		return nil, err
 	}
 	slices.SortFunc(out.OSDs, func(a, b OSDState) int { return int(a.ID) - int(b.ID) })
+	// The time is an addition: an entry that cannot be read leaves its OSD without one, and the map is read all the same.
+	for _, raw := range d.XInfo {
+		var x osdXInfoJSON
+		if json.Unmarshal(raw, &x) != nil || x.OSD == nil || x.DownStamp == nil {
+			continue
+		}
+		at, err := time.Parse(logStamp, *x.DownStamp)
+		if err != nil || at.Unix() <= 0 {
+			continue // "0.000000": never marked down
+		}
+		at = at.UTC()
+		if i, ok := slices.BinarySearchFunc(out.OSDs, int32(*x.OSD), func(o OSDState, id int32) int { return int(o.ID) - int(id) }); ok && *x.OSD == int64(int32(*x.OSD)) {
+			out.OSDs[i].DownStamp = &at
+		}
+	}
 	return out, nil
 }
 

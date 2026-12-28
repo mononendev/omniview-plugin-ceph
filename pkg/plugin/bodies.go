@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -23,6 +24,9 @@ import (
 type entry struct {
 	ID  string
 	Raw []byte
+	// Facts are what the checks read of the object (facts.go), and FactsRaw their bytes, to tell a change.
+	Facts    map[string]resource.FactValue
+	FactsRaw []byte
 }
 
 // partNote says that a part that fills a record is not fresh.

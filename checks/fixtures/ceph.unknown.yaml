@@ -1,0 +1,382 @@
+# Made by TestChecks of pkg/plugin from the records of a fixture cluster: do not edit, run it with -update.
+expect:
+  - subject: cluster
+    check: ceph/cluster.data-unavailable
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.objects-unfound
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.data-damaged
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.client-io-paused
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.flag-left-set
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.recovery-blocked
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.cannot-place
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.health-error
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.health-warning
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.one-host
+    outcome: unknown
+  - subject: cluster
+    check: ceph/cluster.upmap-leftover
+    outcome: unknown
+  - subject: host00
+    check: ceph/host.down
+    outcome: unknown
+  - subject: host10
+    check: ceph/host.down
+    outcome: unknown
+  - subject: host00
+    check: ceph/host.single-point
+    outcome: unknown
+  - subject: host10
+    check: ceph/host.single-point
+    outcome: unknown
+  - subject: osd.0
+    check: ceph/osd.down
+    outcome: unknown
+  - subject: osd.14
+    check: ceph/osd.down
+    outcome: unknown
+  - subject: osd.12
+    check: ceph/osd.down
+    outcome: unknown
+  - subject: osd.13
+    check: ceph/osd.down
+    outcome: unknown
+  - subject: osd.8
+    check: ceph/osd.down
+    outcome: unknown
+  - subject: osd.0
+    check: ceph/osd.full
+    outcome: unknown
+  - subject: osd.14
+    check: ceph/osd.full
+    outcome: unknown
+  - subject: osd.12
+    check: ceph/osd.full
+    outcome: unknown
+  - subject: osd.13
+    check: ceph/osd.full
+    outcome: unknown
+  - subject: osd.8
+    check: ceph/osd.full
+    outcome: unknown
+  - subject: osd.0
+    check: ceph/osd.nearfull
+    outcome: unknown
+  - subject: osd.14
+    check: ceph/osd.nearfull
+    outcome: unknown
+  - subject: osd.12
+    check: ceph/osd.nearfull
+    outcome: unknown
+  - subject: osd.13
+    check: ceph/osd.nearfull
+    outcome: unknown
+  - subject: osd.8
+    check: ceph/osd.nearfull
+    outcome: unknown
+  - subject: pool-1
+    check: ceph/pool.one-copy
+    outcome: unknown
+  - subject: pool-3
+    check: ceph/pool.one-copy
+    outcome: unknown
+  - subject: pool-4
+    check: ceph/pool.one-copy
+    outcome: unknown
+  - subject: pool-6
+    check: ceph/pool.one-copy
+    outcome: unknown
+  - subject: pool-7
+    check: ceph/pool.one-copy
+    outcome: unknown
+  - subject: pool-1
+    check: ceph/pool.min-size-one
+    outcome: unknown
+  - subject: pool-3
+    check: ceph/pool.min-size-one
+    outcome: unknown
+  - subject: pool-4
+    check: ceph/pool.min-size-one
+    outcome: unknown
+  - subject: pool-6
+    check: ceph/pool.min-size-one
+    outcome: unknown
+  - subject: pool-7
+    check: ceph/pool.min-size-one
+    outcome: unknown
+  - subject: pool-1
+    check: ceph/pool.full
+    outcome: unknown
+  - subject: pool-3
+    check: ceph/pool.full
+    outcome: unknown
+  - subject: pool-4
+    check: ceph/pool.full
+    outcome: unknown
+  - subject: pool-6
+    check: ceph/pool.full
+    outcome: unknown
+  - subject: pool-7
+    check: ceph/pool.full
+    outcome: unknown
+  - subject: pool-1
+    check: ceph/pool.nearfull
+    outcome: unknown
+  - subject: pool-3
+    check: ceph/pool.nearfull
+    outcome: unknown
+  - subject: pool-4
+    check: ceph/pool.nearfull
+    outcome: unknown
+  - subject: pool-6
+    check: ceph/pool.nearfull
+    outcome: unknown
+  - subject: pool-7
+    check: ceph/pool.nearfull
+    outcome: unknown
+now: "2026-12-27T12:00:00Z"
+subjects:
+  - id: cluster
+    type: ceph::v1::Cluster
+    provider: ceph
+    address:
+      id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+      scope: {}
+    facts: {}
+  - id: host00
+    type: ceph::v1::Host
+    provider: ceph
+    address:
+      id: host00
+      scope: {}
+    facts: {}
+  - id: host10
+    type: ceph::v1::Host
+    provider: ceph
+    address:
+      id: host10
+      scope: {}
+    facts: {}
+  - id: osd.0
+    type: ceph::v1::OSD
+    provider: ceph
+    address:
+      id: osd.0
+      scope: {}
+    facts: {}
+  - id: osd.14
+    type: ceph::v1::OSD
+    provider: ceph
+    address:
+      id: osd.14
+      scope: {}
+    facts: {}
+  - id: osd.12
+    type: ceph::v1::OSD
+    provider: ceph
+    address:
+      id: osd.12
+      scope: {}
+    facts: {}
+  - id: osd.13
+    type: ceph::v1::OSD
+    provider: ceph
+    address:
+      id: osd.13
+      scope: {}
+    facts: {}
+  - id: osd.8
+    type: ceph::v1::OSD
+    provider: ceph
+    address:
+      id: osd.8
+      scope: {}
+    facts: {}
+  - id: pool-1
+    type: ceph::v1::Pool
+    provider: ceph
+    address:
+      id: "1"
+      scope: {}
+    facts: {}
+  - id: pool-3
+    type: ceph::v1::Pool
+    provider: ceph
+    address:
+      id: "3"
+      scope: {}
+    facts: {}
+  - id: pool-4
+    type: ceph::v1::Pool
+    provider: ceph
+    address:
+      id: "4"
+      scope: {}
+    facts: {}
+  - id: pool-6
+    type: ceph::v1::Pool
+    provider: ceph
+    address:
+      id: "6"
+      scope: {}
+    facts: {}
+  - id: pool-7
+    type: ceph::v1::Pool
+    provider: ceph
+    address:
+      id: "7"
+      scope: {}
+    facts: {}
+types:
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: Cluster
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: pgsInactive
+        kind: stringMap
+        description: 'Ceph''s PG_AVAILABILITY: state, message, cause, since or seen.'
+        track: ""
+      - name: objectsUnfound
+        kind: stringMap
+        description: 'Ceph''s OBJECT_UNFOUND: state, message, since or seen.'
+        track: ""
+      - name: dataDamaged
+        kind: stringMap
+        description: 'Ceph''s OSD_SCRUB_ERRORS or PG_DAMAGED: state, message, since or seen.'
+        track: ""
+      - name: ioPaused
+        kind: stringMap
+        description: 'The pause flags: state, flags, what, since or seen.'
+        track: ""
+      - name: flagsSet
+        kind: strings
+        description: The cluster flags that are set and that are usually cleared after a maintenance.
+        track: ""
+      - name: flagSince
+        kind: stringMap
+        description: When each flag of flagsSet was set, by the cluster log.
+        track: ""
+      - name: flagSeen
+        kind: stringMap
+        description: When this connection first saw each flag of flagsSet that the log does not date.
+        track: ""
+      - name: recoveryBlocked
+        kind: stringMap
+        description: 'Placement groups whose recovery stops at an OSD that is too full: state, count, osds, since or seen.'
+        track: ""
+      - name: cannotPlace
+        kind: stringMap
+        description: 'Placement groups that the CRUSH rule cannot place: state, count, pools, since or seen.'
+        track: ""
+      - name: healthOther
+        kind: strings
+        description: The raised health checks of Ceph that no other check judges.
+        track: ""
+      - name: healthSeverity
+        kind: stringMap
+        description: 'The severity of each code of healthOther: error or warning.'
+        track: ""
+      - name: healthText
+        kind: stringMap
+        description: Ceph's message of each code of healthOther.
+        track: ""
+      - name: healthSince
+        kind: stringMap
+        description: When Ceph raised each code of healthOther, by the cluster log.
+        track: ""
+      - name: healthSeen
+        kind: stringMap
+        description: When this connection first saw each code of healthOther that the log does not date.
+        track: ""
+      - name: oneHost
+        kind: stringMap
+        description: 'Every OSD is on one host: state, host.'
+        track: ""
+      - name: upmapLeftover
+        kind: stringMap
+        description: 'Exceptions of the OSD map for OSDs that do not exist: state, count.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::Cluster
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: Host
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: hostDown
+        kind: stringMap
+        description: 'Every OSD of the host is down: state, osds, noout, since or seen.'
+        track: ""
+      - name: singlePoint
+        kind: stringMap
+        description: 'Pools that lose data if the disks of the host are lost: state, pools, count.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::Host
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: OSD
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: osdDown
+        kind: stringMap
+        description: 'The OSD is down: state, host, hostDown, noout, in, since or seen.'
+        track: ""
+      - name: osdUsage
+        kind: stringMap
+        description: 'How full the OSD is: state (ok, nearfull, backfillfull, full), used, limit.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::OSD
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: Pool
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: poolRedundancy
+        kind: stringMap
+        description: 'How many copies the pool keeps: state (ok, one-copy, min-size-one), size, min_size.'
+        track: ""
+      - name: poolFull
+        kind: stringMap
+        description: 'Whether the pool takes writes: state (ok, nearfull, full), why.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::Pool

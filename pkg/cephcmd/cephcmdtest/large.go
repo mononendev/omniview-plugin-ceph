@@ -138,6 +138,7 @@ func NewLargeRunner(vectors string) (*Runner, error) {
 		"versions.json":                    map[string]any{"overall": map[string]int{"ceph version 19.2.8 (x) squid (stable)": 1006}},
 		"device_ls.json":                   []any{},
 		"crash_ls.json":                    []any{},
+		"log_last.json":                    []any{},
 		"osd_erasure-code-profile_ls.json": []any{"default"},
 	}
 	r := &Runner{files: map[string][]byte{}, exit: map[string]int{}}

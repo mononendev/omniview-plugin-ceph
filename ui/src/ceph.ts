@@ -668,6 +668,7 @@ const PART_NAMES: Readonly<Record<string, string>> = {
   versions: 'Daemon versions',
   devices: 'Devices',
   crashes: 'Crash reports',
+  log: 'Health lines of the cluster log',
 };
 export const partName = (part: string): string => PART_NAMES[part] ?? part;
 

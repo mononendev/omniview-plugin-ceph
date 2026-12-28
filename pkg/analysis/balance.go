@@ -68,6 +68,20 @@ type BalanceReport struct {
 // MaxFindings bounds BalanceReport.Findings.
 const MaxFindings = 200
 
+// fullKind is FindingFull, FindingBackfillFull or FindingNearFull for an OSD that is used util percent, or "" below
+// every ratio.
+func fullKind(r *cluster.Ratios, util float64) string {
+	switch u := util / 100; {
+	case u >= r.Full:
+		return FindingFull
+	case u >= r.BackfillFull:
+		return FindingBackfillFull
+	case u >= r.NearFull:
+		return FindingNearFull
+	}
+	return ""
+}
+
 // Balance finds near-full, backfill-full, full and unbalanced OSDs.
 func Balance(snap *cluster.Snapshot) *BalanceReport {
 	out := &BalanceReport{Classes: []ClassBalance{}, Findings: []OSDFinding{}, Cluster: []Reason{}}
@@ -121,14 +135,9 @@ func Balance(snap *cluster.Snapshot) *BalanceReport {
 		out.Classes = append(out.Classes, cb)
 
 		for _, r := range rows {
-			kind := ""
-			switch u := r.util / 100; {
-			case u >= snap.Ratios.Full:
-				kind = FindingFull
-			case u >= snap.Ratios.BackfillFull:
-				kind = FindingBackfillFull
-			case u >= snap.Ratios.NearFull:
-				kind = FindingNearFull
+			kind := fullKind(snap.Ratios, r.util)
+			switch {
+			case kind != "":
 			case r.util-cb.Mean > UnbalancedPoints:
 				kind = FindingOverfull
 			case cb.Mean-r.util > UnbalancedPoints:

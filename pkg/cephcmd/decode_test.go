@@ -30,7 +30,7 @@ func commands(t testing.TB) []cephcmd.AnyCommand {
 		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
 		cephcmd.PoolStats(), cephcmd.ECProfileLs(), ecg, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(),
 		cephcmd.Progress(), cephcmd.ConfigDump(), cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(),
-		cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(), cephcmd.CrashLs()}
+		cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(), cephcmd.CrashLs(), cephcmd.LogLast(cephcmd.LogShort)}
 }
 
 func fileOf(t testing.TB, c cephcmd.AnyCommand) string {

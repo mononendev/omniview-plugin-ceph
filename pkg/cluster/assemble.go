@@ -133,6 +133,7 @@ func (c *Cluster) assemble(now time.Time) *Snapshot {
 	}
 	assembleServices(s, st)
 	assembleMisc(s, st, c.opts.Sensitive)
+	s.Times = st.times(s, now)
 	return s
 }
 
@@ -298,6 +299,9 @@ func assembleMaps(s *Snapshot, st *state) {
 		x.Exists, x.Up, x.In = true, o.Up, o.In
 		x.Destroyed = slices.Contains(o.State, "destroyed")
 		x.NoOut = slices.Contains(o.State, "noout")
+		if !o.Up && o.DownStamp != nil {
+			x.DownSince = o.DownStamp
+		}
 		w, pa := o.Weight, o.PrimaryAffinity
 		x.Reweight, x.PrimaryAffinity = &w, &pa
 	}

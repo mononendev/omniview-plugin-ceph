@@ -44,6 +44,7 @@ const (
 	CmdVersions        Name = "versions"
 	CmdDeviceLs        Name = "device ls"
 	CmdCrashLs         Name = "crash ls"
+	CmdLogLast         Name = "log last"
 )
 
 // Service is the daemon that serves a command; it decides the cephx
@@ -82,8 +83,8 @@ type Spec struct {
 // named commands cannot subscribe to them, and every manager command then
 // waits for ever. It grants neither `config-key`, `auth` nor any command that
 // changes state, but it does let the user run other monitor reads outside
-// the table, among them `log last` (also of the audit channel), `report`,
-// `mon metadata` and `node ls`.
+// the table, among them `log last` of the audit channel (the table reads only
+// the cluster channel), `report`, `mon metadata` and `node ls`.
 func Capabilities() (mon, mgr string) {
 	var m, g []string
 	for _, s := range table {
@@ -163,6 +164,8 @@ var table = []Spec{
 	{Name: CmdVersions, Prefix: []string{"versions"}, Service: ServiceMon, MaxBytes: 1 * mib, Timeout: 20 * time.Second},
 	{Name: CmdDeviceLs, Prefix: []string{"device", "ls"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 30 * time.Second},
 	{Name: CmdCrashLs, Prefix: []string{"crash", "ls"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 30 * time.Second},
+	// The monitor filters the lines: an answer of the info level holds a few health lines, not the many of debug.
+	{Name: CmdLogLast, Prefix: []string{"log", "last"}, Params: []string{"num (500 or 10000)", "level (info)", "channel (cluster)"}, Service: ServiceMon, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
 }
 
 func init() {
