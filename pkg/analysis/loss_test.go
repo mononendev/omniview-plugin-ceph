@@ -521,8 +521,9 @@ func TestRefusedPoolIsNeverSafe(t *testing.T) {
 	}
 }
 
-// TestUncertainPGsThatLoseEverything: PGs that are not known clean and whose
-// every acting member is lost are counted.
+// TestUncertainPGsThatLoseEverything: PGs that are not known clean count as able to lose their data when the pull
+// verdict of the same OSDs says "may be the last copy": every acting member lost, or (without pg ls) exactly k left,
+// one of which may still be recovering.
 func TestUncertainPGsThatLoseEverything(t *testing.T) {
 	r := buildCluster(t, designCase(), designPools(), designRules())
 	var brief struct {
@@ -535,14 +536,17 @@ func TestUncertainPGsThatLoseEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostB := map[int32]bool{6: true, 7: true, 8: true, 9: true}
-	want := 0
+	want, alone := 0, 0
 	for _, pg := range brief.Stats {
-		if pg.PGID[:2] == "1." && !slices.ContainsFunc(pg.Acting, func(o int32) bool { return !hostB[o] }) {
+		if pg.PGID[:2] == "1." && slices.ContainsFunc(pg.Acting, func(o int32) bool { return hostB[o] }) {
 			want++
+			if !slices.ContainsFunc(pg.Acting, func(o int32) bool { return !hostB[o] }) {
+				alone++
+			}
 		}
 	}
-	if want == 0 {
-		t.Fatal("the case has no PG on hostB alone")
+	if alone == 0 || alone == want {
+		t.Fatalf("the case needs PGs on hostB alone and with one copy elsewhere: %d of %d", alone, want)
 	}
 	r.Set("pg_dump_pgs_brief.json", bytes.ReplaceAll(r.File("pg_dump_pgs_brief.json"), []byte("active+clean"), []byte("active+recovering")))
 	snap := snapshotOf(t, r, designFSID)

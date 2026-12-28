@@ -82,6 +82,8 @@ type pullPG struct {
 	// unread: the state is one that pg ls lists, and its details were not read, or are older and say otherwise, or do
 	// not account for every object: which members are complete is not known.
 	unread bool
+	// unreadWhy says why, for an unread PG.
+	unreadWhy string
 }
 
 // located is where Ceph says the objects of a PG are: the members that miss no object, and each set of members that
@@ -223,8 +225,6 @@ type PullJudge struct {
 	// byOSD are the PGs (indices) whose acting or up set, or whose objects as Ceph locates them, hold an OSD.
 	byOSD map[int32][]int
 	osds  map[int32]*cluster.OSD
-	// unreadWhy says why the details of PGs are not read ("were not read" when nothing is known).
-	unreadWhy string
 }
 
 // NewPullJudge prepares the judgement of pulls from snap.
@@ -252,7 +252,6 @@ func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 // addPGs indexes the PG list with the details of pg ls (part) read for it (listed: the part of the list).
 func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, part, listed cluster.Status) {
 	j.read = briefs != nil
-	j.unreadWhy = detailsWhy(part)
 	details := map[cephcmd.PGID]cephcmd.PGDetail{}
 	if part.HasData() {
 		for _, d := range all {
@@ -262,11 +261,17 @@ func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, par
 	// The newer read wins: details read before the list count only for a PG they show in the same state and sets.
 	newer := part.HasData() && !part.DataAt.Before(listed.DataAt)
 	for _, b := range briefs {
-		pg := pullPG{id: b.PGID, pool: b.PGID.Pool, state: b.State, acting: b.Acting, up: b.Up}
+		pg := pullPG{id: b.PGID, pool: b.PGID.Pool, state: b.State, acting: b.Acting, up: b.Up, unreadWhy: detailsWhy(part)}
 		d, ok := details[b.PGID]
 		same := ok && d.State == b.State && slices.Equal(d.Acting, b.Acting) && slices.Equal(d.Up, b.Up)
-		if ok && (newer || same) {
+		switch {
+		case ok && (newer || same):
 			pg.state, pg.acting, pg.up, pg.located = d.State, d.Acting, d.Up, locatedOf(d)
+			pg.unreadWhy = pick(d.Located, "do not account for every object", "gave no object locations (this Ceph does not report them)")
+		case ok:
+			pg.unreadWhy = "are older than the placement group list and say otherwise"
+		case part.HasData():
+			pg.unreadWhy = "do not include it: they were read before it was not clean"
 		}
 		j.add(pg)
 	}
@@ -279,8 +284,6 @@ func detailsWhy(s cluster.Status) string {
 		return "were too large to read"
 	case s.State == cluster.StateDenied:
 		return "were refused (the key may not run `pg ls`)"
-	case s.HasData():
-		return "are older than the placement group list, or do not account for every object"
 	}
 	return "were not read"
 }
@@ -351,26 +354,34 @@ func (j *PullJudge) mayNeed(gone map[int32]bool, complete bool) waiting {
 	return w
 }
 
-// provenLoss returns the PGs of a pool that are not clean and lose their data without gone (for clean ones the engine
-// counts), and the PGs whose objects Ceph locates.
-func (j *PullJudge) provenLoss(pool int64, gone map[int32]bool) ([]cephcmd.PGID, map[cephcmd.PGID]bool) {
-	var lost []cephcmd.PGID
-	located := map[cephcmd.PGID]bool{}
-	for _, pg := range j.pgs {
-		if pg.pool != pool {
-			continue
-		}
-		if pg.located != nil {
-			located[pg.id] = true
-		}
-		if pg.kind == kindClean {
-			continue
-		}
-		if e, _ := j.effectOf(pg, gone); e == effLost {
-			lost = append(lost, pg.id)
+// lossCounts is the judge's account of a loss of gone in one pool, for the simulator: the PGs that are not clean and
+// lose their data (for clean ones the engine counts), the number of those that can lose it (what a pull calls "may be
+// the last copy"), and every PG the judge knows, which the simulator does not count again.
+func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool) (lost []cephcmd.PGID, canLose int, judged map[cephcmd.PGID]bool) {
+	judged = map[cephcmd.PGID]bool{}
+	seen := map[int]bool{}
+	for o := range gone {
+		for _, i := range j.byOSD[o] {
+			pg := j.pgs[i]
+			if seen[i] || pg.pool != pool || pg.kind == kindClean {
+				continue
+			}
+			seen[i] = true
+			switch e, _ := j.effectOf(pg, gone); e {
+			case effLost:
+				lost = append(lost, pg.id)
+			case effUnreported, effShownLast, effInactive, effUnfound, effDiffering, effRecoveringK, effUncounted:
+				canLose++
+			}
 		}
 	}
-	return lost, located
+	for _, pg := range j.pgs {
+		if pg.pool == pool {
+			judged[pg.id] = true
+		}
+	}
+	slices.SortFunc(lost, cephcmd.PGID.Compare)
+	return lost, canLose, judged
 }
 
 // effect of a pull on one placement group that has a copy on the drive.
@@ -393,6 +404,7 @@ const (
 	effUnread                    // which members are complete is not known: the details were not read
 	effNone                      // Ceph locates no object of it on the drive, and it keeps min_size
 	effUncounted                 // too few acting members for the objects no member misses, whose count is not valid
+	effMoving                    // Ceph locates every object and nothing is missing: data only moves (misplaced objects)
 )
 
 // effectOf is the effect of losing gone on one placement group, and the objects it loses. Where Ceph locates the
@@ -474,8 +486,10 @@ func (j *PullJudge) locatedEffect(pg pullPG, p pullPool, gone map[int32]bool) (e
 		return effDiffering, 0
 	case avail < p.minSize:
 		return effStops, 0
+	case cephcmd.HasState(pg.state, "degraded") || cephcmd.HasState(pg.state, "undersized"):
+		return effMissing, 0
 	}
-	return effMissing, 0
+	return effMoving, 0
 }
 
 // Judge says what pulling a drive does when osds are on it. complete: no other OSD is on it.
@@ -502,12 +516,15 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	var unknownPools, unlisted []string
 	var repair []cephcmd.PGID
 	var lostObjects int64
+	var unreadWhy []string
 	for i := range held {
 		pg := j.pgs[i]
 		e, objects := j.effectOf(pg, gone)
 		count[e]++
 		lostObjects += objects
 		switch e {
+		case effUnread:
+			unreadWhy = append(unreadWhy, pg.unreadWhy)
 		case effUnknownPool:
 			unknownPools = append(unknownPools, j.pools[pg.pool].reason)
 		case effDiffering:
@@ -520,7 +537,7 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	// The PGs without a copy on the drive that it may still matter to.
 	otherMissing, unclean, unreported := 0, 0, 0
 	for i, pg := range j.pgs {
-		if pg.kind != kindClean {
+		if pg.kind != kindClean && !held[i] {
 			unclean++
 		}
 		switch {
@@ -604,7 +621,15 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		old = "The data is not current (" + j.stale + "); when it was read: "
 	}
 	clean := "every placement group is clean"
-	if unclean > 0 {
+	switch m := count[effMoving]; {
+	case m > 0:
+		// Not clean: data is moving, and Ceph locates every object of those PGs on members that stay.
+		clean = pgs(m) + " on it " + pick(m == 1, "is", "are") + " moving to other OSDs (data is moving), and Ceph locates every object of " +
+			pick(m == 1, "it", "them") + " on members that stay"
+		if unclean > 0 {
+			clean += "; " + pgs(unclean) + " of the cluster " + pick(unclean == 1, "is", "are") + " not clean, without a copy here"
+		}
+	case unclean > 0:
 		clean = "the placement groups on it are clean; " + pgs(unclean) + " of the cluster " + pick(unclean == 1, "is", "are") + " not, without a copy here"
 	}
 	switch {
@@ -640,7 +665,7 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		n := count[effUnread]
 		p.Verdict, p.PGs = PullUnknown, n
 		p.Reason = "Whether data would be lost is not known: " + pgs(n) + " with a copy on it " + pick(n == 1, "is", "are") +
-			" not clean, and Ceph's details of which members hold every object " + j.unreadWhy + "."
+			" not clean, and Ceph's details of which members hold every object " + and(slices.Compact(slices.Sorted(slices.Values(unreadWhy)))) + "."
 		if reason != "" {
 			p.Reason += " " + reason
 		}

@@ -88,7 +88,7 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
   const vague = report.pools.filter((pool) => pool.error === undefined && (pool.uncertain > 0 || pool.verdict === 'uncertain'));
   const bare = report.pools.filter((pool) => pool.error === undefined && pool.uncertain_all_lost > 0);
   const naked = bare.reduce((sum, pool) => sum + pool.uncertain_all_lost, 0);
-  const more = naked === 0 ? '' : ` ${counted(naked, 'more placement group')} that ${naked === 1 ? 'is' : 'are'} not clean now would keep no copy, or too few chunks.`;
+  const more = naked === 0 ? '' : ` Without these disks, nothing shows that the data of ${counted(naked, 'more placement group')} is complete.`;
   const worse = `${vague.length === 0 ? '' : ` It can be worse: ${names(vague)} ${vague.length === 1 ? 'has' : 'have'} placement groups that are uncertain.`}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`;
   const waiting = report.mode === 'permanent' ? report.pools.flatMap((pool) => (pool.error === undefined && pool.down_may_need !== undefined ? [pool.down_may_need] : [])) : [];
   const downPGs = waiting.reduce((sum, part) => sum + part.pgs, 0);
@@ -102,7 +102,7 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
   if (naked > 0 && report.mode === 'permanent') {
     return {
       tone: 'error', title: `Data can be lost in ${counted(bare.length, 'pool')}`,
-      text: `${counted(naked, 'placement group')} of ${names(bare)} would keep no copy, or too few chunks, and ${naked === 1 ? 'is' : 'are'} not clean now: nothing shows that the data is complete anywhere else.${stopped.length === 0 ? '' : ` I/O also stops in ${names(stopped)} until enough copies are rebuilt.`}${also}${worse}`,
+      text: `Without these disks, nothing shows that the data of ${counted(naked, 'placement group')} of ${names(bare)} is complete.${stopped.length === 0 ? '' : ` I/O also stops in ${names(stopped)} until enough copies are rebuilt.`}${also}${worse}`,
     };
   }
   if (downPGs > 0) {
@@ -121,7 +121,7 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
     const others = vague.length > bare.length ? ` More placement groups are uncertain, in ${counted(vague.length, 'pool')}: ${names(vague)}.` : '';
     return {
       tone: 'warning', title: `${counted(naked, 'placement group')} can stop until the OSDs are back`,
-      text: `They are of ${names(bare)} and are not clean now. I/O to them can stop until the OSDs are back: no copy, or too few chunks, would be left to read.${others}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`,
+      text: `They are of ${names(bare)}. I/O to them can stop until the OSDs are back: without these disks, nothing shows that their data is complete.${others}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`,
     };
   }
   const known = report.pools.filter((pool) => pool.error === undefined);

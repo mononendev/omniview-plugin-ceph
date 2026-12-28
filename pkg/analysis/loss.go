@@ -79,9 +79,10 @@ type PoolLoss struct {
 	PGsLoseData        int `json:"pgs_lose_data"`
 	AlreadyUnavailable int `json:"already_unavailable"`
 	AlreadyNoData      int `json:"already_no_data"`
-	// UncertainAllLost are PGs that are not known to be clean and keep too few copies or chunks to read the data without
-	// the lost OSDs: none for replicas, fewer than k for erasure coding (counted by position). They are not in
-	// the counts above, and they can lose their data, or their I/O stops.
+	// UncertainAllLost are PGs that are not known to be clean and can lose their data without the lost OSDs: what the
+	// pull verdict of the same OSDs calls "may be the last copy" (too few copies or chunks by the sets shown, unfound
+	// objects, copies that differ, not active, ...). They are not in the counts above, and they can lose their data, or
+	// their I/O stops.
 	UncertainAllLost int `json:"uncertain_all_lost"`
 	// DownMayNeed: when the disks are lost, PGs of the pool that may need a lost OSD their shown sets do not name (the
 	// same rule as a pull). They stay in Uncertain, and are not in UncertainAllLost. The pool's verdict is then
@@ -326,10 +327,11 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		if n := need.byPool[p.ID]; n > 0 {
 			row.DownMayNeed = &DownMayNeed{PGs: n, OSDs: slices.Clone(need.down)}
 		}
-		proven, located := judge.provenLoss(p.ID, gone)
-		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, protect.PGStates, gone, located); err != nil {
+		proven, canLose, judged := judge.lossCounts(p.ID, gone)
+		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, gone, judged); err != nil {
 			return nil, err
 		}
+		row.UncertainAllLost += canLose
 		if row.ApproximateReason, err = approximateWhy(ctx, ps, pr); err != nil {
 			return nil, err
 		}
@@ -417,40 +419,35 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	return out, nil
 }
 
-// uncertainAllLost counts the uncertain PGs whose acting set, as the cluster reports it or else as the engine computes
-// it, has a lost member and keeps fewer than k members without the lost OSDs: distinct OSDs for replicas (k = 1),
-// positions for erasure coding. A PG that loses no member is not made worse by the loss. A PG whose objects Ceph
-// locates (located) is not counted: the judge decides it.
+// uncertainAllLost counts the uncertain PGs whose acting set, as the engine computes it, has a lost member and keeps
+// fewer than k members without the lost OSDs: distinct OSDs for replicas (k = 1), positions for erasure coding. A PG
+// that loses no member is not made worse by the loss. A PG of the cluster's list (judged) is not counted here: the
+// judge of a pull counts it, so that the simulator and the pull verdict agree.
 func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, k int, erasure bool, uncertain []placement.PGUncertainty,
-	states map[placement.PGID]placement.PGStatus, gone map[int32]bool, located map[cephcmd.PGID]bool) (int, error) {
+	gone map[int32]bool, judged map[cephcmd.PGID]bool) (int, error) {
 	if len(uncertain) == 0 {
 		return 0, nil
 	}
 	var pm *placement.PoolMapping
 	n := 0
 	for _, u := range uncertain {
-		if located[cephcmd.PGID(u.PG)] {
+		if judged[cephcmd.PGID(u.PG)] {
 			continue
 		}
-		st, reported := states[u.PG]
-		acting := st.Acting
-		if !reported {
-			if pm == nil {
-				var err error
-				if pm, err = ps.MapPool(ctx, pool); err != nil {
-					if ctx.Err() != nil {
-						return 0, ctx.Err()
-					}
-					return 0, nil // the pool was mapped for Protects; a refusal here leaves the count at what is known
+		if pm == nil {
+			var err error
+			if pm, err = ps.MapPool(ctx, pool); err != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
 				}
+				return 0, nil // the pool was mapped for Protects; a refusal here leaves the count at what is known
 			}
-			m, err := pm.PG(u.PG.PS)
-			if err != nil {
-				return 0, err
-			}
-			acting = m.Acting
 		}
-		if members, kept := usableCopies(acting, gone, erasure); kept < members && kept < max(k, 1) {
+		m, err := pm.PG(u.PG.PS)
+		if err != nil {
+			return 0, err
+		}
+		if members, kept := usableCopies(m.Acting, gone, erasure); kept < members && kept < max(k, 1) {
 			n++
 		}
 	}

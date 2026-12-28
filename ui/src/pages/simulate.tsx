@@ -138,7 +138,7 @@ const targetColumns: ReadonlyArray<DataTableColumn<Target>> = [
 /** Why a result is not there or not certain. */
 function tipOf(pool: PoolLoss): { readonly tip?: string } {
   if (pool.error !== undefined) return { tip: pool.error };
-  const bare = pool.uncertain_all_lost === 0 ? '' : ` ${formatCount(pool.uncertain_all_lost)} of them would keep no copy, or too few chunks.`;
+  const bare = pool.uncertain_all_lost === 0 ? '' : ` Without these disks, nothing shows that the data of ${formatCount(pool.uncertain_all_lost)} of them is complete.`;
   const waits = pool.down_may_need === undefined ? '' : ` ${needWords(pool.down_may_need.pgs, pool.down_may_need.osds)}.`;
   if (pool.uncertain > 0 || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}${waits}` };
   return pool.approximate_reason === undefined ? {} : { tip: `Approximate: ${pool.approximate_reason}.` };

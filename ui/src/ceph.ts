@@ -374,8 +374,7 @@ export type PoolLoss = {
   readonly pgs_lose_data: number;
   readonly already_unavailable: number;
   readonly already_no_data: number;
-  /** Of the uncertain ones, those that lose every OSD that serves them. No other count holds them. */
-  /** Not clean, and too few copies (none) or chunks (fewer than k) left without the lost OSDs. */
+  /** Not clean, and can lose its data without the lost OSDs: what the pull verdict of the same OSDs calls `maybe_last` (too few copies or chunks by the sets shown, unfound objects, copies that differ, not active, exactly k left while members may be incomplete). */
   readonly uncertain_all_lost: number;
   /** Permanent mode only: PGs of the pool that are not active, have unfound objects or have no current state, and may need a lost OSD their shown sets do not name, because a lost OSD is down (`osds`, sorted) or other OSDs may be on the disks (`osds` may then be empty). They stay in `uncertain`, not in `uncertain_all_lost`; the verdict is then never `survives`. */
   readonly down_may_need?: { readonly pgs: number; readonly osds: readonly number[] };

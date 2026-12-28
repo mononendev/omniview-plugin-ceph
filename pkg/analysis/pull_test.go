@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -555,20 +556,147 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 func TestTheSimulatorCountsTheLossCephLocates(t *testing.T) {
 	t.Parallel()
 	j := realJudge(t, "ec", -time.Second, nil)
-	lost, located := j.provenLoss(26, map[int32]bool{0: true})
+	lost, _, judged := j.lossCounts(26, map[int32]bool{0: true})
 	n := 0
 	for _, pg := range j.pgs {
 		if pg.pool == 26 {
 			n++
 		}
 	}
-	if len(lost) != n || n < 8 || !located[cephcmd.PGID{Pool: 26}] {
-		t.Fatalf("%d of %d PGs proven lost, located %v", len(lost), n, located)
+	if len(lost) != n || n < 8 || !judged[cephcmd.PGID{Pool: 26}] {
+		t.Fatalf("%d of %d PGs proven lost, judged %v", len(lost), n, judged)
 	}
 	// osd.2 is down and in no set: it proves nothing lost.
-	if lost, _ := j.provenLoss(26, map[int32]bool{2: true}); len(lost) != 0 {
+	if lost, _, _ := j.lossCounts(26, map[int32]bool{2: true}); len(lost) != 0 {
 		t.Fatalf("osd.2: %v", lost)
 	}
+}
+
+// locateAll gives every PG of the runner the state, and a pg ls in which Ceph locates its objects on its acting set.
+func locateAll(t *testing.T, r *cephcmdtest.Runner, state string, statsInvalid bool, located bool) {
+	t.Helper()
+	var brief map[string]any
+	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
+		t.Fatal(err)
+	}
+	var rows []any
+	for _, raw := range brief["pg_stats"].([]any) {
+		pg := raw.(map[string]any)
+		pg["state"] = state
+		var shards []string
+		for _, o := range pg["acting"].([]any) {
+			shards = append(shards, strconv.Itoa(int(o.(float64))))
+		}
+		row := map[string]any{"pgid": pg["pgid"], "state": state, "up": pg["up"], "up_primary": pg["up_primary"], "acting": pg["acting"],
+			"acting_primary": pg["acting_primary"], "stats_invalid": statsInvalid, "stat_sum": map[string]any{"num_objects": 4, "num_objects_unfound": 0}}
+		if located {
+			row["avail_no_missing"] = shards
+			row["object_location_counts"] = []any{map[string]any{"shards": strings.Join(shards, ","), "objects": 4}}
+		}
+		rows = append(rows, row)
+	}
+	r.Set("pg_dump_pgs_brief.json", mustJSON(brief))
+	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": rows}))
+}
+
+// A normal rebalance: every PG moves to new OSDs, and Ceph locates every object on the complete acting set. Nothing is
+// lost or missing: every disk is "in use", with words that data moves, not "wait". Degraded PGs still wait.
+func TestARebalanceIsInUseNotWait(t *testing.T) {
+	t.Parallel()
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	locateAll(t, r, "active+remapped+backfilling", false, true)
+	snap := snapshotOf(t, r, designFSID)
+	check, err := CheckPlacement(context.Background(), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := NewPullJudge(snap, check)
+	for _, d := range designCase() {
+		if p := j.Judge(context.Background(), []int32{int32(d.id)}, true); p.Verdict != PullInUse || !strings.Contains(p.Reason, "moving") {
+			t.Errorf("osd.%d: %+v", d.id, p)
+		}
+	}
+	for _, state := range []string{"active+undersized+degraded+remapped+backfilling", "active+recovering+degraded"} {
+		r := buildCluster(t, designCase(), designPools(), designRules())
+		locateAll(t, r, state, false, true)
+		if p := NewPullJudge(snapshotOf(t, r, designFSID), check).Judge(context.Background(), []int32{0}, true); p.Verdict != PullMissing {
+			t.Errorf("%s: %+v", state, p)
+		}
+	}
+	// A Ceph that gives no object locations: not known, and the reason says so (size 3: two copies stay).
+	j = &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{1: {k: 1, minSize: 2, known: true}}, byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+	d := cephcmd.PGDetail{PGID: cephcmd.PGID{Pool: 1}, State: "active+recovering+degraded", Up: []int32{0, 1, 2}, Acting: []int32{0, 1, 2}, Objects: 4}
+	at := time.Now()
+	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
+	if p := j.Judge(context.Background(), []int32{0}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "gave no object locations") {
+		t.Errorf("without locations: %+v", p)
+	}
+}
+
+// The list and the simulator agree: a drive the list says not to pull (a last copy, or maybe one) loses data or can
+// lose data in the simulator's counts for the same OSDs, and a loss the simulator proves is a last copy in the list.
+// Over every row of the truth table, with and without Ceph's locations (valid or not) and unfound objects.
+func TestTheListAndTheSimulatorAgree(t *testing.T) {
+	t.Parallel()
+	cases := 0
+	for _, p := range []pullPool{{k: 1, minSize: 1}, {k: 1, minSize: 2}, {erasure: true, k: 2, minSize: 2}, {erasure: true, k: 2, minSize: 3}} {
+		p.known = true
+		size := 3
+		for state := range pullTable {
+			for onDrive := 1; onDrive <= size; onDrive++ {
+				for elsewhere := 0; onDrive+elsewhere <= size; elsewhere++ {
+					for _, mode := range []string{"state", "located", "invalid", "unfound"} {
+						if pullTable[state] == gClean && onDrive+elsewhere != size {
+							continue
+						}
+						j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{1: p}, read: true, byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+						var acting, drive []int32
+						var shards []cephcmd.PGShard
+						for i := range size {
+							switch {
+							case i < onDrive:
+								acting = append(acting, int32(100+i))
+							case i < onDrive+elsewhere:
+								acting = append(acting, int32(200+i))
+							default:
+								acting = append(acting, cephcmd.NoOSD)
+								continue
+							}
+							shards = append(shards, cephcmd.PGShard{OSD: acting[i], Shard: map[bool]int{true: i, false: -1}[p.erasure]})
+						}
+						if !p.erasure {
+							acting = slices.DeleteFunc(acting, func(o int32) bool { return o == cephcmd.NoOSD })
+						}
+						for i := range onDrive {
+							drive = append(drive, int32(100+i))
+						}
+						pg := pullPG{id: cephcmd.PGID{Pool: 1, PS: 3}, pool: 1, state: state, acting: acting, up: acting}
+						if mode != "state" {
+							pg.located = &located{avail: shards, sets: []cephcmd.PGLocation{{Shards: shards, Objects: 4}}, counted: mode != "invalid", unfound: mode == "unfound"}
+						}
+						j.add(pg)
+						got := j.Judge(context.Background(), drive, true)
+						gone := map[int32]bool{}
+						for _, o := range drive {
+							gone[o] = true
+						}
+						lost, canLose, _ := j.lossCounts(1, gone)
+						keep := got.Verdict == PullLastCopy || got.Verdict == PullMaybeLast
+						if pullTable[state] == gClean {
+							continue // the engine counts clean PGs; the table's clean rows are checked against it elsewhere
+						}
+						if keep != (len(lost)+canLose > 0) || (len(lost) > 0) != (got.Verdict == PullLastCopy) {
+							t.Errorf("%+v %s %s, %d on the drive, %d elsewhere: list %s (%s), simulator lost %d, can lose %d",
+								p, state, mode, onDrive, elsewhere, got.Verdict, got.Reason, len(lost), canLose)
+						}
+						cases++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d cases", cases)
 }
 
 // The reviewer's two cases on a real snapshot: size 2 with min_size 2 stops I/O; and words that name unfound objects
