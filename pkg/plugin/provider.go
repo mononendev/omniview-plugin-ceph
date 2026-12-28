@@ -202,7 +202,10 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 		return nil, classifier{}.ClassifyError(err)
 	}
 	p.learned.Store(conn.ID, fsid)
-	return newSession(spec, runner, acc, c), nil
+	id := conn.ID
+	// The node or the pod in use is a fact: when the runner moves to another, the facts are read again.
+	moved := func() { _ = p.InvalidateConnectionMetadata(context.WithoutCancel(ctx), id) }
+	return newSession(spec, runner, acc, c, moved), nil
 }
 
 func (p *provider) destroyClient(ctx context.Context, s *session) error {
@@ -323,7 +326,8 @@ func account(spec connections.Spec) string {
 	return adminAccount
 }
 
-// connectionMetadata publishes what does not change while the connection stands: the identity and the release.
+// connectionMetadata publishes the identity, the release and the node or pod in use. The session asks for them again
+// when the node or the pod changes.
 func (p *provider) connectionMetadata(_ context.Context, _ types.Connection, s *session) (resource.ConnectionMetadataUpdate, error) {
 	update := resource.ConnectionMetadataUpdate{Set: map[string]resource.ConnectionMetadataObservation{}}
 	if s == nil {
@@ -441,6 +445,8 @@ type transportInfo struct {
 	failure  *transportFailure
 	mismatch *sshrunner.ClusterMismatchError
 	passed   []sshrunner.Passed
+	// insecure: the kubeconfig of a Rook cluster does not check the certificate of the API server.
+	insecure bool
 }
 
 // noun is what node names, for a sentence.
@@ -463,7 +469,7 @@ func transportOf(s *session) *transportInfo {
 		return out
 	case *sshrunner.Toolbox:
 		info := r.Info()
-		out := &transportInfo{via: viaKubernetes, node: info.Pod, state: info.State, since: info.Since, mismatch: info.Mismatch}
+		out := &transportInfo{via: viaKubernetes, node: info.Pod, state: info.State, since: info.Since, mismatch: info.Mismatch, insecure: info.Insecure}
 		if f := info.Failure; f != nil {
 			out.failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message}
 		}

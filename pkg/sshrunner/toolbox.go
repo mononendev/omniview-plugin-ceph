@@ -44,6 +44,8 @@ type ToolboxInfo struct {
 	Failure *ToolboxError
 	// Mismatch is set when the pod reached another cluster.
 	Mismatch *ClusterMismatchError
+	// Insecure: the kubeconfig does not check the certificate of the API server (insecure-skip-tls-verify).
+	Insecure bool
 }
 
 // Toolbox is the cephcmd.Runner of a Rook cluster: it runs ceph in a pod of the toolbox through the exec API of
@@ -119,7 +121,9 @@ func (t *Toolbox) SetFSID(fsid string) {
 func (t *Toolbox) Info() ToolboxInfo {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.info
+	info := t.info
+	info.Insecure = t.api != nil && t.api.insecure
+	return info
 }
 
 // Close ends the commands that run and refuses later runs.
@@ -316,7 +320,7 @@ func (t *Toolbox) find(ctx context.Context) (*toolboxPod, error) {
 	}
 	list, err := api.pods(ctx, t.rook.Namespace, t.rook.Selector)
 	if err != nil {
-		return nil, kubeFailure(&t.rook, api.config.Host, "list the pods in namespace "+t.rook.Namespace, err)
+		return nil, kubeFailure(&t.rook, api.server, "list the pods in namespace "+t.rook.Namespace, err)
 	}
 	var matched []*corev1.Pod
 	for i := range list.Items {
@@ -398,7 +402,7 @@ func podProblem(pod *corev1.Pod, container string) string {
 	}
 	if pod.Status.Phase != corev1.PodRunning {
 		reason := string(pod.Status.Phase)
-		if s := containerStatus(pod, container); s != nil && s.State.Waiting != nil && s.State.Waiting.Reason != "" {
+		if s := containerStatus(pod, container); s != nil && s.State.Waiting != nil && isReason(s.State.Waiting.Reason) {
 			reason += ", " + s.State.Waiting.Reason
 		}
 		return "is " + reason
@@ -406,7 +410,7 @@ func podProblem(pod *corev1.Pod, container string) string {
 	s := containerStatus(pod, container)
 	if s == nil || s.State.Running == nil {
 		reason := "not running"
-		if s != nil && s.State.Waiting != nil && s.State.Waiting.Reason != "" {
+		if s != nil && s.State.Waiting != nil && isReason(s.State.Waiting.Reason) {
 			reason = s.State.Waiting.Reason
 		}
 		return "has its container " + container + " " + reason
@@ -420,6 +424,20 @@ func podProblem(pod *corev1.Pod, container string) string {
 		}
 	}
 	return "is not ready"
+}
+
+// isReason says whether a reason of a waiting container is one word, as Kubernetes writes them (ImagePullBackOff,
+// CrashLoopBackOff): only such a word is shown, never a free text of the cluster.
+func isReason(s string) bool {
+	if s == "" || len(s) > 64 || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func containerStatus(pod *corev1.Pod, container string) *corev1.ContainerStatus {
@@ -517,7 +535,7 @@ func (t *Toolbox) exec(ctx context.Context, p *toolboxPod, remote []string, limi
 	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
 	executor, err := p.api.executor(t.rook.Namespace, p.name, p.container, argv)
 	if err != nil {
-		return cephcmd.Output{}, transport(&ToolboxError{Class: ClassKubeconfig, Title: "Context not usable", Message: "The exec client of the " + where(&t.rook) + " cannot be built.", cause: err})
+		return cephcmd.Output{}, transport(&ToolboxError{Class: ClassKubeconfig, Title: "Context not usable", Message: "The exec client of the " + where(&t.rook) + " cannot be built."})
 	}
 	// The stream does not follow ctx: a command that is cancelled is interrupted first, and the stream is closed when
 	// the command has ended in the pod or after the grace.
@@ -587,7 +605,7 @@ func (t *Toolbox) podGone(ctx context.Context, p *toolboxPod) error {
 	case statusCode(err) == http.StatusNotFound:
 		return lost("was deleted")
 	case err != nil:
-		return kubeFailure(&t.rook, p.api.config.Host, "read pod "+p.name, err)
+		return kubeFailure(&t.rook, p.api.server, "read pod "+p.name, err)
 	case pod.UID != p.uid:
 		return lost("was replaced")
 	case containerID(pod, p.container) != p.containerID:
@@ -612,7 +630,7 @@ func (t *Toolbox) ended(ctx context.Context, p *toolboxPod, err error) error {
 	}
 	doing := "run commands in pod " + p.name + " (create on pods/exec)"
 	if code := statusCode(err); code == http.StatusUnauthorized || code == http.StatusForbidden {
-		return t.refused(p, kubeFailure(&t.rook, p.api.config.Host, doing, err))
+		return t.refused(p, kubeFailure(&t.rook, p.api.server, doing, err))
 	}
 	// The stream broke, or the time ran out: the pod and the API server say which.
 	if perr := t.podGone(ctx, p); perr != nil {
@@ -623,7 +641,7 @@ func (t *Toolbox) ended(ctx context.Context, p *toolboxPod, err error) error {
 		// The pod and the API server answer: the command was too slow there.
 		return ctx.Err()
 	}
-	failure := kubeFailure(&t.rook, p.api.config.Host, doing, err)
+	failure := kubeFailure(&t.rook, p.api.server, doing, err)
 	if failure.Class == ClassForbidden || failure.Class == ClassLogin {
 		return t.refused(p, failure)
 	}

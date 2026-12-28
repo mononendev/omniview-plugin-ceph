@@ -25,6 +25,11 @@ export function SSHCard({ transport, onOpen }: { readonly transport: ClusterTran
     <SectionCard title={toolbox ? 'Rook toolbox' : 'SSH'} pad {...(onOpen === undefined || toolbox ? {} : { actions: <Button size="row" variant="ghost" onClick={onOpen}>SSH host key</Button> })}>
       <div className={styles.pane}>
         {failure === undefined ? null : <Notice tone={transport.state === 'failed' ? 'error' : 'warning'} title={`${transport.node}: ${failure.title}`}>{[failure.message, failure.suggestion].filter(Boolean).join(' ')}</Notice>}
+        {transport.insecure_tls === true ? (
+          <Notice tone="warning" title="The certificate of the API server is not checked">
+            The kubeconfig of this connection sets insecure-skip-tls-verify: whoever sits between Omniview and the Kubernetes API can read the answers, change them, and use the credentials. Give the context the authority of the cluster (certificate-authority-data) instead.
+          </Notice>
+        ) : null}
         {transport.wrong_cluster === undefined ? null : (
           <Notice tone="error" title={`${transport.node} is in another cluster`}>
             {toolbox

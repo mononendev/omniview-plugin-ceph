@@ -4,7 +4,10 @@ package sshrunner
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -355,4 +358,230 @@ func TestToolboxLostAPIServer(t *testing.T) {
 		t.Fatalf("info %+v", info)
 	}
 	waitFor(t, "the watcher to end the command", func() bool { return !sshdtest.Alive(pid) && !sshdtest.Alive(child) })
+}
+
+// The server address of a kubeconfig can hold a user, a password and a query: only its scheme, host and port may
+// appear in a message, in the failure the runner keeps, or anywhere in the chain of the error.
+func TestToolboxNamesTheServerWithoutCredentials(t *testing.T) {
+	k := sshdtest.NewKube(t, fsidA)
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+	host := strings.TrimPrefix(k.Host(), "https://")
+	closed := sshdtest.NewKube(t, fsidA)
+	closedHost := strings.TrimPrefix(closed.Host(), "https://")
+	closed.Unreachable()
+	for name, o := range map[string]sshdtest.KubeconfigOptions{
+		"unreachable":   {Server: "https://admin:SECRETPW@" + closedHost + "/?token=SECRETTOK"},
+		"login refused": {Server: "https://admin:SECRETPW@" + host + "/?token=SECRETTOK", Token: "expired"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newToolbox(t, k, o, "", fsidA)
+			_, err := r.Run(context.Background(), statusArgv, limits)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			info := r.Info()
+			if info.Failure == nil {
+				t.Fatalf("no failure: %v", err)
+			}
+			texts := []string{info.Failure.Message, info.Failure.Title}
+			for e := error(err); e != nil; e = errors.Unwrap(e) {
+				texts = append(texts, e.Error())
+			}
+			for _, text := range texts {
+				for _, secret := range []string{"SECRETPW", "SECRETTOK", "admin", "?"} {
+					if strings.Contains(text, secret) {
+						t.Fatalf("%q holds %q", text, secret)
+					}
+				}
+			}
+			if want := "https://" + strings.SplitN(strings.TrimPrefix(o.Server, "https://admin:SECRETPW@"), "/", 2)[0]; !strings.Contains(info.Failure.Message, want) {
+				t.Fatalf("the server is named as %s: %q", want, info.Failure.Message)
+			}
+		})
+	}
+}
+
+// The commands that a message suggests can be pasted into a POSIX shell as they are.
+func TestToolboxSuggestsQuotedCommands(t *testing.T) {
+	k := sshdtest.NewKube(t, fsidA)
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+	dir := filepath.Join(t.TempDir(), "a b")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(k.Kubeconfig(sshdtest.KubeconfigOptions{Token: "expired"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "it's")
+	if err := os.WriteFile(path, []byte(strings.Replace(string(raw), "name: "+sshdtest.KubeContext+"\n  context", "name: 'x;y'\n  context", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := k.Spec(path, "")
+	spec.Run.Rook.Context = "x;y"
+	r, err := NewToolbox(ToolboxOptions{Spec: spec, FSID: fsidA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	_, err = r.Run(context.Background(), statusArgv, limits)
+	if toolboxClass(err) != ClassLogin {
+		t.Fatalf("%v", err)
+	}
+	want := "kubectl --kubeconfig '" + dir + "/it'\\''s' --context 'x;y' -n rook-ceph get pods"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("want %s in %q", want, err.Error())
+	}
+}
+
+// A kubeconfig that does not check the certificate of the server works, and says so.
+func TestToolboxSaysTheCertificateIsNotChecked(t *testing.T) {
+	k := sshdtest.NewKube(t, fsidA)
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+	r := newToolbox(t, k, sshdtest.KubeconfigOptions{Insecure: true}, "", fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	if info := r.Info(); !info.Insecure || info.State != "connected" {
+		t.Fatalf("info %+v", info)
+	}
+	checked := newToolbox(t, k, sshdtest.KubeconfigOptions{}, "", fsidA)
+	if _, err := checked.Run(context.Background(), statusArgv, limits); err != nil || checked.Info().Insecure {
+		t.Fatalf("%v %+v", err, checked.Info())
+	}
+}
+
+// marker is written into every string of a hostile kubeconfig: it must appear in no message, no error of the chain, no
+// state of the runner and nothing that the process writes to its standard error.
+const marker = "MARKERq7Zx"
+
+// stderrOf runs fn with the standard error of the process going to a pipe, and returns what was written to it.
+func stderrOf(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	out := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(r)
+		out <- string(raw)
+	}()
+	defer func() {
+		os.Stderr = old
+	}()
+	fn()
+	os.Stderr = old
+	_ = w.Close()
+	return <-out
+}
+
+func TestToolboxQuotesNothingOfAHostileKubeconfig(t *testing.T) {
+	closed := sshdtest.NewKube(t, fsidA)
+	closedHost := strings.TrimPrefix(closed.Host(), "https://")
+	closed.Unreachable()
+	m := marker
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	login := func(command string, args ...string) map[string]any {
+		return map[string]any{"apiVersion": "client.authentication.k8s.io/v1", "command": command, "args": append(args, m),
+			"env": []any{map[string]any{"name": "E" + m, "value": m}}, "interactiveMode": "Never", "provideClusterInfo": true}
+	}
+	for _, tc := range []struct {
+		name  string
+		edit  func(k *sshdtest.Kube, h sshdtest.Hostile)
+		class ToolboxClass
+	}{
+		{"credentials in the address, refused", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			h.Cluster["server"] = "https://u" + m + ":p" + m + "@" + closedHost + "/" + m + "?token=" + m + "#" + m
+		}, ClassUnreachable},
+		{"credentials in the address, answered", func(k *sshdtest.Kube, h sshdtest.Hostile) {
+			h.Cluster["server"] = k.Host() + "/?token=" + m
+			h.User["token"] = m
+		}, ClassLogin},
+		{"token refused", func(_ *sshdtest.Kube, h sshdtest.Hostile) { h.User["token"] = m }, ClassLogin},
+		{"user and password refused", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.User, "token")
+			h.User["username"], h.User["password"] = "u"+m, "p"+m
+		}, ClassLogin},
+		{"two ways to log in", func(_ *sshdtest.Kube, h sshdtest.Hostile) { h.User["username"], h.User["password"] = m, m }, ClassKubeconfig},
+		{"proxy without a scheme", func(_ *sshdtest.Kube, h sshdtest.Hostile) { h.Cluster["proxy-url"] = "user:" + m + "@proxy:3128" }, ClassKubeconfig},
+		{"proxy with a space in the password", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			h.Cluster["proxy-url"] = "http://user:" + m + " x@proxy:3128/" + m
+		}, ClassKubeconfig},
+		{"proxy that refuses", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			h.Cluster["proxy-url"] = "http://user:" + m + "@127.0.0.1:1"
+		}, ClassUnreachable},
+		{"proxy that does not resolve", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			h.Cluster["proxy-url"] = "socks5://user:" + m + "@" + strings.ToLower(m) + ".invalid:1080"
+		}, ClassUnreachable},
+		{"authority that is no certificate", func(_ *sshdtest.Kube, h sshdtest.Hostile) { h.Cluster["certificate-authority-data"] = b64(m) }, ClassKubeconfig},
+		{"authority file that is missing", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.Cluster, "certificate-authority-data")
+			h.Cluster["certificate-authority"] = "/nonexistent/" + m
+		}, ClassKubeconfig},
+		{"client certificate that is none", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.User, "token")
+			h.User["client-certificate-data"], h.User["client-key-data"] = b64(m), b64(m)
+		}, ClassKubeconfig},
+		{"certificate of another name", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			h.Cluster["tls-server-name"] = strings.ToLower(m) + ".test"
+		}, ClassCertificate},
+		{"no authority", func(_ *sshdtest.Kube, h sshdtest.Hostile) { delete(h.Cluster, "certificate-authority-data") }, ClassCertificate},
+		{"login program missing", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.User, "token")
+			h.User["exec"] = login("/nonexistent/" + m)
+		}, ClassLogin},
+		{"login program fails", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.User, "token")
+			h.User["exec"] = login("/bin/sh", "-c", "exit 3")
+		}, ClassLogin},
+		{"login program answers nonsense", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.User, "token")
+			h.User["exec"] = login("/bin/sh", "-c", `printf '{"kind":"%s"}' "$0"`)
+		}, ClassLogin},
+		{"may not list", func(k *sshdtest.Kube, _ sshdtest.Hostile) { k.ListCode.Store(403) }, ClassForbidden},
+		{"may not exec", func(k *sshdtest.Kube, _ sshdtest.Hostile) { k.ExecCode.Store(403) }, ClassForbidden},
+		{"no toolbox", func(k *sshdtest.Kube, _ sshdtest.Hostile) { k.Delete("rook-ceph-tools-5f7d8c9b6-a") }, ClassNoToolbox},
+		{"toolbox not ready", func(k *sshdtest.Kube, _ sshdtest.Hostile) { k.SetReady("rook-ceph-tools-5f7d8c9b6-a", false) }, ClassNotReady},
+		{"no certificate check, connected", func(_ *sshdtest.Kube, h sshdtest.Hostile) {
+			delete(h.Cluster, "certificate-authority-data")
+			h.Cluster["insecure-skip-tls-verify"] = true
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := sshdtest.NewKube(t, fsidA)
+			k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+			h := k.Hostile(m)
+			tc.edit(k, h)
+			path := k.WriteKubeconfig(h.Doc)
+			var err error
+			var info ToolboxInfo
+			logged := stderrOf(t, func() {
+				r, nerr := NewToolbox(ToolboxOptions{Spec: k.Spec(path, ""), FSID: fsidA})
+				if nerr != nil {
+					t.Fatal(nerr)
+				}
+				_, err = r.Run(context.Background(), statusArgv, limits)
+				info = r.Info()
+				_ = r.Close()
+			})
+			if toolboxClass(err) != tc.class || (tc.class == "") != (err == nil) {
+				t.Fatalf("class %q, want %q: %v", toolboxClass(err), tc.class, err)
+			}
+			texts := []string{logged, fmt.Sprintf("%+v", info)}
+			if info.Failure != nil {
+				texts = append(texts, fmt.Sprintf("%+v", *info.Failure))
+			}
+			for e := err; e != nil; e = errors.Unwrap(e) {
+				texts = append(texts, e.Error(), fmt.Sprintf("%+v", e))
+			}
+			for _, text := range texts {
+				if strings.Contains(strings.ToLower(text), strings.ToLower(m)) {
+					t.Fatalf("the marker is in %q", text)
+				}
+			}
+		})
+	}
 }
