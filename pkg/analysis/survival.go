@@ -38,6 +38,10 @@ const (
 	Uncertain Verdict = "uncertain"
 	// IOStops: some PGs drop below min_size (I/O blocks), no data is lost.
 	IOStops Verdict = "io_stops"
+	// MayLoseData (a loss of disks only): no PG is shown to lose its data, but some can: they keep fewer acting
+	// members than they need, have unfound objects, may need a lost OSD, or the data are not current (what a pull calls
+	// "may be the last copy"). Their I/O may stop too.
+	MayLoseData Verdict = "may_lose_data"
 	// DataLost: some PGs lose every copy, or more shards than m, if the
 	// disks of the group are lost. While the disks are only away, for
 	// example because their server is off, the I/O of those PGs stops.

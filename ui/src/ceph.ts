@@ -256,7 +256,8 @@ export type NextAction = {
 export type NextActions = Dated & { readonly actions: readonly NextAction[] };
 
 /** `uncertain`: no placement group of which the state is sure is hurt, but there are others. */
-export type Verdict = 'survives' | 'uncertain' | 'io_stops' | 'data_lost';
+/** `may_lose_data` only in the simulator's permanent mode: no PG is shown to lose its data, but some can (what a pull calls `maybe_last`); it ranks above `io_stops`. */
+export type Verdict = 'survives' | 'uncertain' | 'io_stops' | 'may_lose_data' | 'data_lost';
 
 export type Protection = {
   readonly kind: 'crush' | 'physical';
@@ -460,8 +461,10 @@ export type Pull = {
   readonly repair?: readonly string[];
   /** OSDs not known to be on the drive whose assumed presence alone gives this verdict; for `osds` alone it would be better. */
   readonly assumed?: readonly number[];
-  /** The verdict is from Ceph's data read that many seconds ago (at most 60): Ceph reports changes since, but no OSD down, up, in or out, no new failure check and no new bad placement group state. Pool settings are as read then. Absent when the data are current. */
+  /** How many seconds ago the oldest data of the verdict were read, at the time of the verdict; also for data that count as current (Ceph reports a change only at its next status read, every few seconds). 0 when nothing was read. */
   readonly read_ago_s?: number;
+  /** Ceph reports changes since the read, but none that takes an OSD down, up, in or out, raises a failure or makes more placement groups bad: the verdict stands as computed. */
+  readonly changed_since_read?: true;
 };
 
 /** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */

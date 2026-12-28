@@ -424,6 +424,18 @@ func simulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		if row.DownMayNeed != nil && row.Verdict == Survives {
 			row.Verdict = Uncertain
 		}
+		// The verdict of a pull of the same OSDs (PullRunner P2-a, P2-b): PGs that can lose their data make it "may lose
+		// data", above I/O that stops; data that are not current prove nothing good, and a loss only maybe.
+		switch {
+		case !judge.current() && row.Verdict == Survives:
+			row.Verdict = Uncertain
+			if row.UncertainReason == "" {
+				row.UncertainReason = judge.stale
+			}
+		case req.Mode == LossPermanent && row.Verdict == DataLost && !judge.current(),
+			req.Mode == LossPermanent && row.Verdict != DataLost && (row.UncertainAllLost > 0 || row.DownMayNeed != nil):
+			row.Verdict = MayLoseData
+		}
 		if pr.AvailabilityErr == nil {
 			for _, s := range stopped {
 				if !s {
@@ -485,7 +497,7 @@ func uncertainAllLost(ctx context.Context, ps *placement.Snapshot, pool int64, k
 	return n, nil
 }
 
-var verdictRank = map[Verdict]int{Survives: 0, Uncertain: 1, IOStops: 2, DataLost: 3}
+var verdictRank = map[Verdict]int{Survives: 0, Uncertain: 1, IOStops: 2, MayLoseData: 3, DataLost: 4}
 
 // recovered is the cluster after the OSDs of gone are marked down and out and Ceph rebuilt what the others hold.
 type recovered struct {

@@ -59,9 +59,13 @@ type Pull struct {
 	// Assumed are OSDs that are not known to be on the drive and whose presence alone gives the verdict: for OSDs
 	// alone it would be better.
 	Assumed []int32 `json:"assumed,omitempty"`
-	// ReadAgo: the verdict is from Ceph's data read that many seconds ago, which status reports as changed since,
-	// without a failure (settled data). 0 when the data are current.
-	ReadAgo int `json:"read_ago_s,omitempty"`
+	// ReadAgo is how many seconds ago the oldest of Ceph's data that the verdict uses (OSD map, placement groups and
+	// their details) was read, at the time of the verdict; also for data that count as current: Ceph reports a change
+	// only at its next status read (PullRunner P2-c). 0 when nothing was read.
+	ReadAgo int `json:"read_ago_s"`
+	// ChangedSinceRead: Ceph reports changes since the read, but none that takes an OSD down, up, in or out, raises a
+	// failure or makes more placement groups bad (settled data): the verdict stands as computed.
+	ChangedSinceRead bool `json:"changed_since_read,omitempty"`
 }
 
 // MaxRepairs bounds Pull.Repair.
@@ -247,6 +251,9 @@ type PullJudge struct {
 	flags []string
 	// readAgo is the age of settled data (settled): a verdict from them stands as computed. 0: not settled.
 	readAgo time.Duration
+	// dataAt is when the oldest data it uses were read (zero: none); now is the clock of the verdict.
+	dataAt time.Time
+	now    func() time.Time
 	// lastVerified: the last full placement check of the connection was verified (PlacementMemory).
 	lastVerified bool
 }
@@ -258,7 +265,12 @@ func (j *PullJudge) LastCheck(verified bool) { j.lastVerified = verified }
 
 // NewPullJudge prepares the judgement of pulls from snap.
 func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
-	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags}
+	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags, now: time.Now}
+	for _, p := range []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartPGDetails} {
+		if at := snap.Part(p).DataAt; !at.IsZero() && (j.dataAt.IsZero() || at.Before(j.dataAt)) {
+			j.dataAt = at
+		}
+	}
 	briefs, listed := snap.PGBriefs()
 	if f := snap.Freshness(cluster.PartOSDMap, cluster.PartPGs); f.Stale {
 		j.stale = "the OSD map or the placement groups are not current"
@@ -445,8 +457,9 @@ func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool, complete bool, e
 			continue // the engine counts it
 		}
 		if !held[i] {
-			// Waits for a lost OSD: what mayNeed counts.
-			waits := pg.kind.waits() && (anyDown || !complete)
+			// Waits for a lost OSD (what mayNeed counts), or misses copies while a lost OSD is down: Ceph has not rebuilt
+			// everything without it yet, which a pull calls "wait" (PullRunner P3).
+			waits := pg.kind.waits() && !complete || anyDown
 			if !pg.holdersUnknown() && pg.kind != kindUnreported && !waits {
 				out.decided[pg.id] = true
 			}
@@ -948,13 +961,27 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	if p.Verdict != PullMaybeLast {
 		p.Repair = nil
 	}
+	p.ReadAgo = int(j.age() / time.Second)
 	if j.readAgo > 0 && p.Verdict != PullUnknown {
-		p.ReadAgo = int(j.readAgo / time.Second)
+		p.ChangedSinceRead = true
 		p.Reason += " Ceph's data were read " + strconv.Itoa(p.ReadAgo) + " s ago, pool settings included: Ceph reports changes since, and none that " +
 			"takes an OSD down or out or stops a placement group."
 	}
 	return p
 }
+
+// age is how long ago the oldest data the judge uses were read: at least the age of settled data.
+func (j *PullJudge) age() time.Duration {
+	age := j.readAgo
+	if !j.dataAt.IsZero() && j.now != nil {
+		age = max(age, j.now().Sub(j.dataAt))
+	}
+	return age
+}
+
+// current: the data the judge uses are current, or settled. Else a pull with them is not known, or only maybe the
+// last copy; the simulator says the same (PullRunner P2-b).
+func (j *PullJudge) current() bool { return j.stale == "" || j.readAgo > 0 }
 
 // settleFacts are what decides whether data that status reports as changed since their read still give a verdict.
 type settleFacts struct {

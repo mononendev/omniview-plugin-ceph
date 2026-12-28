@@ -1,8 +1,8 @@
 import { expect, test } from 'vitest';
 
-import type { LossReport } from '../ceph';
-import { type Gaps, chosenOf, headline, leftIn, poolVerdict } from './loss';
-import { lossWords, poolWarnings, protectionSummary } from './protection';
+import type { LossReport, PoolLoss } from '../ceph';
+import { type Gaps, chosenOf, headline, leftIn, poolVerdict, recoversTold } from './loss';
+import { lossWords, poolWarnings, protectionSummary, uncertainWords } from './protection';
 import { level, loss, pool, survival } from './testing';
 
 const osdRule = { id: 0, name: 'by_osd', type: 'replicated', steps: ['take default', 'choose firstn 0 type osd', 'emit'] };
@@ -85,6 +85,40 @@ test('placement groups that stop I/O and can also lose their data are not counte
   expect(text).toContain('Without these disks, nothing shows that the data of 3 placement groups is complete.');
   expect(poolVerdict(both, 'outage').label).toBe('I/O stops until they return');
   expect(poolVerdict(both, 'permanent')).toEqual({ label: 'Data can be lost', role: 'error' });
+});
+
+const NOT_CURRENT = 'the OSD map or the placement groups are not current';
+
+test('a loss that only data from before shows is told as one that can be, and never as I/O that continues', () => {
+  const old = loss({ name: 'x', verdict: 'may_lose_data', pgs_lose_data: 2, pgs_lose_availability: 2 });
+  expect(poolVerdict(old, 'permanent')).toEqual({ label: 'Data can be lost', role: 'error' });
+  const told = headline(report({ pools: [loss(), old] }));
+  expect(told).toMatchObject({ tone: 'error', title: 'Data can be lost in 1 pool' });
+  expect(told.text).toMatch(/2 placement groups of x kept too few copies or chunks without these disks when the data was read, which is not current now\./);
+  expect(told.text).not.toMatch(/I\/O also stops/);
+  const more = headline(report({ pools: [{ ...old, uncertain: 1, uncertain_all_lost: 1 }] }));
+  expect(more.title).toBe('Data can be lost in 1 pool');
+  expect(more.text).toMatch(/data of 1 placement group of x is complete\. 2 placement groups of x kept/);
+});
+
+test('a pool that can lose data and whose I/O stops is told as both', () => {
+  const pool = loss({ name: 'x', verdict: 'may_lose_data', pgs_lose_availability: 3, uncertain: 1, uncertain_all_lost: 1 });
+  expect(headline(report({ pools: [pool] })).text).toContain('I/O also stops in x');
+  expect(headline(report({ pools: [{ ...pool, uncertain_all_lost: 0, down_may_need: { pgs: 1, osds: [3] } }] })).text).toContain('I/O also stops in x');
+});
+
+test('a result that is not certain only because the data is not current says that, and counts no placement groups', () => {
+  const pool = loss({ name: 'x', verdict: 'uncertain', uncertain: 0, uncertain_reason: NOT_CURRENT });
+  expect(poolVerdict(pool, 'outage')).toEqual({ label: 'Not certain', role: 'info' });
+  expect(uncertainWords(pool)).toBe(`What happens is not certain: ${NOT_CURRENT}`);
+  const told = headline(report({ pools: [pool] }));
+  expect(told).toMatchObject({ tone: 'warning', title: 'What happens to x is not certain' });
+  expect(told.text).toMatch(/^The OSD map or the placement groups are not current\./);
+  expect(told.text).not.toMatch(/not clean|0 placement/);
+  const beside = headline(report({ pools: [loss({ verdict: 'io_stops', pgs_lose_availability: 3 }), pool] })).text;
+  expect(beside).toContain(`What happens to x is not certain: ${NOT_CURRENT}.`);
+  expect(beside).not.toMatch(/It can be worse/);
+  expect(recoversTold({ ...pool, recovery: { pgs_move: 0, pgs_short: 0, blocked_osds: [] } } as unknown as PoolLoss, false, undefined).role).not.toBe('healthy');
 });
 
 test('a recovery that Ceph does not start is not promised', () => {

@@ -1132,6 +1132,7 @@ func onePGSnapshot(t *testing.T, p pullPool) *cluster.Snapshot {
 // the located rows, for one OSD and for sets of them, in both directions:
 //   - last_copy in the list ⇔ the simulator loses data;
 //   - maybe_last ⇔ the simulator can lose data (uncertain_all_lost) and proves no loss;
+//   - maybe_last ⇔ the verdict may_lose_data, which is the verdict of the report too;
 //   - stops_io ⇔ the verdict io_stops with nothing that can lose data;
 //   - I/O stops in the list (stops_io, last_copy, or stops_io counted with maybe_last) ⇔ pgs_lose_availability > 0;
 //   - in_use ⇔ the simulator is certain that the pool survives.
@@ -1168,6 +1169,7 @@ func TestTheListAndTheSimulatorAgree(t *testing.T) {
 						row := rep.Pools[0]
 						if (list.Verdict == PullLastCopy) != (row.PGsLoseData > 0) ||
 							(list.Verdict == PullMaybeLast) != (row.PGsLoseData == 0 && row.UncertainAllLost > 0) ||
+							(list.Verdict == PullMaybeLast) != (row.Verdict == MayLoseData) || rep.Verdict != row.Verdict ||
 							(list.Verdict == PullStopsIO) != (row.Verdict == IOStops && row.UncertainAllLost == 0) ||
 							(list.Verdict == PullLastCopy || list.Verdict == PullStopsIO || list.StopsIO > 0) != (row.PGsLoseAvailability > 0) ||
 							(list.Verdict == PullInUse) != (row.Verdict == Survives) {
@@ -1449,5 +1451,119 @@ func TestThePlacementMemory(t *testing.T) {
 		if p := j.Judge(context.Background(), []int32{100}, true); (p.Verdict == PullInUse) != last {
 			t.Errorf("last full check verified %v: %+v", last, p)
 		}
+	}
+}
+
+// The simulator's verdict is the worst a pull of the same OSDs says (PullRunner P2-a, P2-b): PGs that can lose their
+// data make the pool and the report "may lose data", above I/O that stops in the same pool; data that are not current
+// prove nothing good, and a loss only maybe.
+func TestTheSimulatorSaysWhatAPullSays(t *testing.T) {
+	t.Parallel()
+	pools := designPools()
+	for _, p := range pools {
+		p["min_size"] = 2
+	}
+	r := buildCluster(t, designCase(), pools, designRules())
+	var brief map[string]any
+	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
+		t.Fatal(err)
+	}
+	// One PG of vm-hdd with a copy on osd.0 lost its other member; Ceph has counted no object in it yet (F1).
+	var row map[string]any
+	for _, raw := range brief["pg_stats"].([]any) {
+		pg := raw.(map[string]any)
+		if strings.HasPrefix(pg["pgid"].(string), "1.") && pg["acting"].([]any)[0].(float64) == 0 {
+			pg["state"], pg["acting"] = "active+undersized+degraded", []any{float64(0)}
+			row = map[string]any{"pgid": pg["pgid"], "state": pg["state"], "up": pg["up"], "up_primary": pg["up_primary"], "acting": pg["acting"],
+				"acting_primary": 0, "stats_invalid": false, "stat_sum": map[string]any{"num_objects": 0, "num_objects_unfound": 0},
+				"avail_no_missing": []any{"0"}, "object_location_counts": []any{}}
+			break
+		}
+	}
+	if row == nil {
+		t.Fatal("no PG of vm-hdd led by osd.0")
+	}
+	r.Set("pg_dump_pgs_brief.json", mustJSON(brief))
+	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": []any{row}}))
+	snap := snapshotOf(t, r, designFSID)
+	if p := judge(t, r, []int32{0}, true); p.Verdict != PullMaybeLast || p.StopsIO == 0 {
+		t.Fatalf("list: %+v", p)
+	}
+	rep := simulate(t, snap, LossRequest{Mode: LossPermanent, OSDs: []int32{0}})
+	if hdd := poolLoss(t, rep, "vm-hdd"); hdd.Verdict != MayLoseData || hdd.PGsLoseAvailability == 0 || hdd.UncertainAllLost != 1 || rep.Verdict != MayLoseData {
+		t.Fatalf("simulator: %s, %+v", rep.Verdict, hdd)
+	}
+	// While the disks are only away, nothing is lost: I/O stops.
+	if hdd := poolLoss(t, simulate(t, snap, LossRequest{Mode: LossOutage, OSDs: []int32{0}}), "vm-hdd"); hdd.Verdict != IOStops {
+		t.Fatalf("outage: %+v", hdd)
+	}
+	// Data that are not current: a healthy pull is not known, a lost one only maybe; the simulator says the same.
+	healthy := snapshotOf(t, buildCluster(t, designCase(), designPools(), designRules()), designFSID)
+	check, err := CheckPlacement(context.Background(), healthy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		osds []int32
+		list PullVerdict
+		sim  Verdict
+	}{{[]int32{0}, PullUnknown, Uncertain}, {[]int32{4, 5}, PullMaybeLast, MayLoseData}} {
+		j := NewPullJudge(healthy, check)
+		j.stale = "the OSD map or the placement groups are not current"
+		if p := j.Judge(context.Background(), c.osds, true); p.Verdict != c.list {
+			t.Errorf("old data, list %v: %+v", c.osds, p)
+		}
+		rep, err := simulateLoss(context.Background(), healthy, check, LossRequest{Mode: LossPermanent, OSDs: c.osds}, j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Verdict != c.sim || slices.ContainsFunc(rep.Pools, func(p PoolLoss) bool { return p.Verdict == Survives || p.Verdict == DataLost }) {
+			t.Errorf("old data, simulator %v: %s %+v", c.osds, rep.Verdict, rep.Pools)
+		}
+	}
+}
+
+// Every verdict says how old its data are, also data that count as current: Ceph reports a change only at its next
+// status read (PullRunner P2-c). Settled data say also that Ceph reports changes since.
+func TestEveryVerdictSaysHowOldItsDataAre(t *testing.T) {
+	t.Parallel()
+	d := pgCase(caseIDs{100, 200, 700, 99}, false, 3, 1, 2, "active+remapped+backfilling", "all")
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	for _, settled := range []bool{false, true} {
+		j := caseJudge(pullPool{k: 1, minSize: 2, known: true}, d, []int32{100}, false)
+		j.dataAt, j.now = now.Add(-7*time.Second), func() time.Time { return now }
+		if settled {
+			j.stale, j.readAgo = "the OSD map or the placement groups are not current", 5*time.Second
+		}
+		p := j.Judge(context.Background(), []int32{100}, true)
+		if p.Verdict != PullInUse || p.ReadAgo != 7 || p.ChangedSinceRead != settled || strings.Contains(p.Reason, "reports changes since") != settled {
+			t.Errorf("settled %v: %+v", settled, p)
+		}
+	}
+}
+
+// A lost OSD that is down: Ceph has not rebuilt everything without it yet. The list says "wait", and the simulator is
+// not sure either, never "survives" (PullRunner P3).
+func TestADownOSDIsOneAnswer(t *testing.T) {
+	t.Parallel()
+	p := pullPool{k: 1, minSize: 1, known: true}
+	snap := onePGSnapshot(t, p)
+	var osds []int32
+	for id := range int32(10) {
+		osds = append(osds, id)
+	}
+	// The PG lost osd.9, which is down; its two members left are complete.
+	d := pgCase(caseIDs{0, 3, 6, 9}, false, 3, 0, 2, "active+undersized+degraded", "all")
+	j := caseJudge(p, d, osds, false)
+	j.osds[9].Up = false
+	if got := j.Judge(context.Background(), []int32{9}, true); got.Verdict != PullMissing {
+		t.Fatalf("list: %+v", got)
+	}
+	rep, err := simulateLoss(context.Background(), snap, &PlacementCheck{Reliability: Verified}, LossRequest{Mode: LossPermanent, OSDs: []int32{9}}, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Verdict != Uncertain {
+		t.Fatalf("simulator: %s %+v", rep.Verdict, rep.Pools)
 	}
 }

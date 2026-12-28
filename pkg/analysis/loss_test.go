@@ -570,7 +570,8 @@ func TestUncertainPGsThatLoseEverything(t *testing.T) {
 	snap := snapshotOf(t, r, designFSID)
 	for _, mode := range []LossMode{LossOutage, LossPermanent} {
 		hdd := poolLoss(t, simulate(t, snap, LossRequest{Mode: mode, Buckets: []string{"hostB"}}), "vm-hdd")
-		if hdd.Verdict != Uncertain || hdd.UncertainAllLost != want {
+		// Lost for good, they may lose their data; away for a while, they are uncertain.
+		if hdd.Verdict != map[LossMode]Verdict{LossOutage: Uncertain, LossPermanent: MayLoseData}[mode] || hdd.UncertainAllLost != want {
 			t.Errorf("%s: %d uncertain PGs lose every acting member, want %d (%+v)", mode, hdd.UncertainAllLost, want, hdd)
 		}
 	}

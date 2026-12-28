@@ -142,7 +142,7 @@ function tipOf(pool: PoolLoss): { readonly tip?: string } {
   if (pool.error !== undefined) return { tip: pool.error };
   const bare = pool.uncertain_all_lost === 0 ? '' : ` Without these disks, nothing shows that the data of ${formatCount(pool.uncertain_all_lost)} of them is complete.`;
   const waits = pool.down_may_need === undefined ? '' : ` ${needWords(pool.down_may_need.pgs, pool.down_may_need.osds)}.`;
-  if (pool.uncertain > 0 || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}${waits}` };
+  if (pool.uncertain > 0 || pool.verdict === 'uncertain' || pool.availability_error !== undefined) return { tip: `${uncertainWords(pool)}.${bare}${waits}` };
   return pool.approximate_reason === undefined ? {} : { tip: `Approximate: ${pool.approximate_reason}.` };
 }
 
@@ -176,6 +176,7 @@ const recoveryColumns = (approximate: boolean, missing: string | undefined): Rea
       if (recovery === undefined) return <CellView cell={{ kind: 'none', reason: pool.error ?? 'Not computed' }} />;
       if (pool.uncertain_all_lost > 0) return <CellView cell={{ kind: 'status', label: 'Data can be lost', role: 'error', ...tipOf(pool) }} />;
       if (pool.down_may_need !== undefined) return <CellView cell={{ kind: 'status', label: 'Data may be lost', role: 'error', ...tipOf(pool) }} />;
+      if (pool.verdict === 'may_lose_data') return <CellView cell={{ kind: 'status', label: 'Data can be lost', role: 'error', ...tipOf(pool) }} />;
       if (recovery.pgs_short > 0) return <CellView cell={{ kind: 'status', label: pool.pgs_lose_data > 0 ? 'Not fully, data is lost' : 'Not fully', role: 'error', tip: `The rule finds no place for every copy of ${counted(recovery.pgs_short, 'placement group')}` }} />;
       if (recovery.blocked_osds.length > 0) return <CellView cell={{ kind: 'status', label: 'Stops at full OSDs', role: 'error', tip: `${recovery.blocked_osds.map((osd) => `osd.${osd}`).join(', ')}${recovery.blocked_more ? ' and more' : ''} would pass the backfillfull ratio, by the estimated sizes` }} />;
       if (pool.pgs_lose_data > 0) return <CellView cell={{ kind: 'status', label: 'All but the lost data', role: 'error' }} />;

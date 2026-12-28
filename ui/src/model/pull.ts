@@ -83,9 +83,18 @@ export function carefulWords(cluster: ClusterBody | undefined): string | undefin
 /** The placement groups that stand still besides those that can be lost. */
 const alsoStops = (pull: Pull | undefined): string => ((pull?.stops_io ?? 0) === 0 ? '' : ` ${counted(pull?.stops_io ?? 0, 'placement group')} ${pull?.stops_io === 1 ? 'stops' : 'stop'} I/O too.`);
 
-/** From when the data behind a verdict are, where the cluster changed since and the backend still stands by it. It counts back from the verdict, not from now: the page can show it for a while. */
-const readWords = (pull: Pull | undefined): string =>
-  pull?.read_ago_s === undefined ? '' : ` Ceph's data were read ${counted(pull.read_ago_s, 'second')} before this verdict, pool settings included. Ceph reports changes since, but none that takes an OSD down or out or stops a placement group.`;
+/** An age in words that are short enough to read: the maps of a quiet cluster are read only every few minutes. */
+const agoWords = (seconds: number): string => (seconds < 1 ? 'less than a second' : seconds < 120 ? counted(seconds, 'second') : counted(Math.floor(seconds / 60), 'minute'));
+
+/** The verdicts that the backend gives only from data that are current, or settled (`changed_since_read`). `stops_io` and `maybe_last` can come from older data. */
+const FROM_CURRENT: readonly (Pull['verdict'] | undefined)[] = ['missing', 'in_use', 'elsewhere'];
+
+/** From when the data behind a verdict are, and that the backend still stands by it where the cluster changed since. It counts back from the verdict, not from now: the page can show it for a while. */
+function readWords(pull: Pull | undefined): string {
+  if (pull?.read_ago_s === undefined) return '';
+  const read = ` Ceph's data were read ${agoWords(pull.read_ago_s)} before this verdict`;
+  return pull.changed_since_read === true ? `${read}, pool settings included. Ceph reports changes since, but none that takes an OSD down or out or stops a placement group.` : `${read}${FROM_CURRENT.includes(pull.verdict) ? ', and Ceph has reported no change since' : ''}.`;
+}
 
 /**
  * What a pull of the drive does to the data, in words for a person who stands in front of the shelf. Only `elsewhere` is good news, and only by data that is not old: what is not known is told as not known, never as safe.
@@ -99,8 +108,9 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
   const pgs = pull?.pgs ?? 0;
   // The verdict already counts the OSDs that may be there as if they were.
   const others = pull?.partial === true ? ' Other OSDs may be on this disk too; those that Ceph knows and nobody can place are counted as if they were.' : '';
-  // Only where the reason is not shown: that ends with it already.
   const read = readWords(pull);
+  // Where Ceph reports changes, the reason ends with the age already.
+  const dated = reason !== '' && pull?.changed_since_read === true ? '' : read;
   switch (assumed ? 'unknown' : pull?.verdict) {
     case 'last_copy':
       return {
@@ -110,7 +120,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : moveOff(facts)}${read}`,
       };
     case 'maybe_last':
-      return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}Treat the disk as the last copy until this is settled.` };
+      return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}Treat the disk as the last copy until this is settled.${dated}` };
     case 'stops_io':
       return {
         keep: true, alone: false, state: { label: 'Not now', role: 'error' },
@@ -121,7 +131,7 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
     case 'missing':
       return {
         keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
-        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd() + (reason === '' ? read : ''),
+        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd() + dated,
       };
     // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while norecover, nobackfill or norebalance holds it; else it is `missing`.
     case 'in_use':

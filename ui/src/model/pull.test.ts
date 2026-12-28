@@ -135,16 +135,26 @@ test('norebalance is told where an OSD must be taken out', () => {
   for (const verdict of ['last_copy', 'stops_io', 'in_use'] as const) expect(pullTold(pull(verdict, { pgs: 2 }), facts({ flags: ['norebalance'], osds: [{ id: 4, up: true, in: true }] })).text).toMatch(/The flag norebalance is set, which can keep the data from moving/);
 });
 
-test.each(['last_copy', 'stops_io', 'in_use', 'elsewhere', 'missing'] as const)('%s from data read before says how old they were, also where the reason is not shown', (verdict) => {
+test.each(['last_copy', 'stops_io', 'in_use', 'elsewhere', 'missing'] as const)('%s says how old its data were, and what changed since only where Ceph reports a change', (verdict) => {
   const running = facts({ osds: [{ id: 4, up: true, in: true }] });
-  expect(pullTold(pull(verdict, { pgs: 2, read_ago_s: 20 }), running).text).toMatch(/Ceph's data were read 20 seconds before this verdict, pool settings included/);
-  expect(pullTold(pull(verdict, { pgs: 2, read_ago_s: 1 }), running).text).toMatch(/read 1 second before/);
-  expect(pullTold(pull(verdict, { pgs: 2 }), running).text).not.toMatch(/before this verdict/);
+  const text = (over: Partial<Pull>) => pullTold(pull(verdict, { pgs: 2, ...over }), running).text;
+  expect(text({ read_ago_s: 20, changed_since_read: true })).toMatch(/Ceph's data were read 20 seconds before this verdict, pool settings included\. Ceph reports changes since, but none/);
+  // The warnings can come from data that are not current, so they do not say that nothing changed.
+  expect(text({ read_ago_s: 7 })).toMatch(['in_use', 'elsewhere', 'missing'].includes(verdict) ? /Ceph's data were read 7 seconds before this verdict, and Ceph has reported no change since\.$/ : /Ceph's data were read 7 seconds before this verdict\.$/);
+  expect(text({ read_ago_s: 1 })).toMatch(/read 1 second before/);
+  expect(text({ read_ago_s: 0 })).toMatch(/read less than a second before/);
+  expect(text({ read_ago_s: 275 })).toMatch(/read 4 minutes before/);
+  expect(text({})).not.toMatch(/before this verdict/);
 });
 
-test('the age is told once where the reason tells it, and not beside data that the page calls old', () => {
-  const reason = "2 placement groups miss a copy. Ceph's data were read 20 s ago, pool settings included: Ceph reports changes since.";
-  for (const verdict of ['missing', 'maybe_last'] as const) expect(pullTold(pull(verdict, { reason, read_ago_s: 20 }), facts()).text.match(/data were read/g)).toHaveLength(1);
-  expect(pullTold(pull('in_use', { reason, assumed: [7], read_ago_s: 20 }), facts()).text.match(/data were read/g)).toHaveLength(1);
-  expect(pullTold(pull('elsewhere', { reason, read_ago_s: 20 }), facts({ aged: true }))).toMatchObject({ state: { label: 'Not known' }, text: 'The data about the placement groups is old. Do not pull the disk until it is known.' });
+test('the age is told once, also where a reason is shown, and not beside data that the page calls old', () => {
+  const settled = "2 placement groups miss a copy. Ceph's data were read 20 s ago, pool settings included: Ceph reports changes since.";
+  for (const verdict of ['missing', 'maybe_last'] as const) {
+    expect(pullTold(pull(verdict, { reason: settled, read_ago_s: 20, changed_since_read: true }), facts()).text.match(/data were read/g)).toHaveLength(1);
+    expect(pullTold(pull(verdict, { reason: '2 placement groups miss a copy.', read_ago_s: 7 }), facts()).text.match(/data were read 7 seconds before/g)).toHaveLength(1);
+  }
+  expect(pullTold(pull('elsewhere', { read_ago_s: 20 }), facts({ aged: true }))).toMatchObject({ state: { label: 'Not known' }, text: 'The data about the placement groups is old. Do not pull the disk until it is known.' });
+  expect(pullTold(pull('maybe_last', { reason: 'The data is not current.', read_ago_s: 90 }), facts()).text).not.toMatch(/no change since/);
+  // Nothing was read: there is no verdict whose data have an age.
+  expect(pullTold(pull('unknown', { reason: 'The OSD map was not read.', read_ago_s: 0 }), facts()).text).not.toMatch(/before this verdict/);
 });

@@ -30,6 +30,7 @@ function verdictFor(pool: PoolLoss, mode: LossMode, stopped?: Stopped): Told {
   // Told before I/O that stops: it is the worse of the two.
   if (mode === 'permanent' && pool.verdict !== 'data_lost' && pool.uncertain_all_lost > 0) return { label: 'Data can be lost', role: 'error' };
   if (mode === 'permanent' && pool.verdict !== 'data_lost' && pool.down_may_need !== undefined) return { label: 'Data may be lost', role: 'error' };
+  if (pool.verdict === 'may_lose_data') return { label: 'Data can be lost', role: 'error' };
   if (pool.verdict === 'uncertain' && pool.uncertain_all_lost > 0) return { label: stopped === undefined ? 'I/O can stop' : 'Can fall below min_size', role: 'attention' };
   return pool.verdict === 'uncertain' ? { label: 'Not certain', role: 'info' } : qualified(verdictOf(pool, mode, stopped), pool.reliability, pool.approximate);
 }
@@ -52,6 +53,14 @@ const names = (pools: readonly PoolLoss[]): string => {
   const first = pools.slice(0, 3).map((pool) => pool.name).join(', ');
   return pools.length > 3 ? `${first} and ${pools.length - 3} more` : first;
 };
+
+/** Some placement groups of the pool are not known to be clean. */
+const isVague = (pool: PoolLoss): boolean => pool.error === undefined && pool.uncertain > 0;
+
+/** The result is not certain although no placement group is: the data is not current, or whether I/O goes on could not be computed. */
+const isDated = (pool: PoolLoss): boolean => pool.error === undefined && pool.verdict === 'uncertain' && pool.uncertain === 0;
+const datedTitle = (pools: readonly PoolLoss[]): string => `What happens to ${names(pools)} is not certain`;
+const datedWhy = (pools: readonly PoolLoss[]): string => [...new Set(pools.map((pool) => pool.availability_error ?? pool.uncertain_reason ?? 'the backend gives no reason'))].join('; ');
 
 /** The lost OSDs that are in and that Ceph does not mark out by itself: nothing of them is rebuilt until a person marks them out. */
 export const leftIn = (report: LossReport): number => (report.recovery === undefined ? 0 : Math.max(0, report.recovery.mark_out.in - report.recovery.mark_out.automatic));
@@ -84,13 +93,15 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
   // Only then is there nothing that the result does not know.
   const sure = !gaps.others && !gaps.aged && report.pools.every((pool) => pool.error === undefined && pool.uncertain === 0 && pool.verdict !== 'uncertain' && pool.reliability === 'verified' && !pool.approximate);
   const lost = having('data_lost');
-  const stopped = having('io_stops');
-  const vague = report.pools.filter((pool) => pool.error === undefined && (pool.uncertain > 0 || pool.verdict === 'uncertain'));
+  // Data that can be lost is told before I/O that stops, so the verdict alone does not say that groups besides those of old data stop.
+  const stopped = report.pools.filter((pool) => pool.verdict === 'io_stops' || (pool.verdict === 'may_lose_data' && pool.pgs_lose_availability > pool.pgs_lose_data));
+  const vague = report.pools.filter(isVague);
+  const dated = report.pools.filter(isDated);
   const bare = report.pools.filter((pool) => pool.error === undefined && pool.uncertain_all_lost > 0);
   const naked = bare.reduce((sum, pool) => sum + pool.uncertain_all_lost, 0);
   // None of these is among those that lose their data; they can be among those that stop I/O.
   const more = naked === 0 ? '' : ` Without these disks, nothing shows that the data of ${counted(naked, lost.length > 0 ? 'more placement group' : 'placement group')} is complete.`;
-  const worse = `${vague.length === 0 ? '' : ` It can be worse: ${names(vague)} ${vague.length === 1 ? 'has' : 'have'} placement groups that are uncertain.`}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`;
+  const worse = `${vague.length === 0 ? '' : ` It can be worse: ${names(vague)} ${vague.length === 1 ? 'has' : 'have'} placement groups that are uncertain.`}${dated.length === 0 ? '' : ` ${datedTitle(dated)}: ${datedWhy(dated)}.`}${unknown.length === 0 ? '' : ` ${counted(unknown.length, 'pool')} could not be computed: ${names(unknown)}.`}`;
   const waiting = report.mode === 'permanent' ? report.pools.flatMap((pool) => (pool.error === undefined && pool.down_may_need !== undefined ? [pool.down_may_need] : [])) : [];
   const downPGs = waiting.reduce((sum, part) => sum + part.pgs, 0);
   const need = needWords(downPGs, [...new Set(waiting.flatMap((part) => part.osds))].sort((a, b) => a - b));
@@ -100,10 +111,17 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
     const pgs = lost.reduce((sum, pool) => sum + pool.pgs_lose_data, 0);
     return { tone: 'error', title: `Data is lost in ${counted(lost.length, 'pool')}`, text: `${counted(pgs, 'placement group')} of ${names(lost)} ${pgs === 1 ? 'keeps' : 'keep'} too few copies or chunks.${stopped.length === 0 ? '' : ` I/O also stops in ${names(stopped)} until the data is rebuilt.`}${caveat}` };
   }
-  if (naked > 0 && report.mode === 'permanent') {
+  // The backend found the loss in data that is not current: it proves no loss now.
+  const before = having('may_lose_data').filter((pool) => pool.pgs_lose_data > 0);
+  if (report.mode === 'permanent' && (naked > 0 || before.length > 0)) {
+    const were = before.reduce((sum, pool) => sum + pool.pgs_lose_data, 0);
+    const why = [
+      ...(naked === 0 ? [] : [`Without these disks, nothing shows that the data of ${counted(naked, 'placement group')} of ${names(bare)} is complete.`]),
+      ...(were === 0 ? [] : [`${counted(were, 'placement group')} of ${names(before)} kept too few copies or chunks without these disks when the data was read, which is not current now.`]),
+    ];
     return {
-      tone: 'error', title: `Data can be lost in ${counted(bare.length, 'pool')}`,
-      text: `Without these disks, nothing shows that the data of ${counted(naked, 'placement group')} of ${names(bare)} is complete.${stopped.length === 0 ? '' : ` I/O also stops in ${names(stopped)} until enough copies are rebuilt.`}${also}${worse}`,
+      tone: 'error', title: `Data can be lost in ${counted(new Set([...bare, ...before]).size, 'pool')}`,
+      text: `${why.join(' ')}${stopped.length === 0 ? '' : ` I/O also stops in ${names(stopped)} until enough copies are rebuilt.`}${also}${worse}`,
     };
   }
   if (downPGs > 0) {
@@ -136,14 +154,16 @@ function lossHeadline(report: LossReport, gaps: Gaps): Headline {
 /** What a result without harm does not know, the most important first. Only when there is nothing of it may the result be told as good. */
 function notKnown(report: LossReport, gaps: Gaps): ReadonlyArray<{ readonly tone: 'warning' | 'info'; readonly title: string; readonly text: string; /** The page tells it under the headline as well. */ readonly toldBelow?: boolean }> {
   const pools = report.pools.filter((pool) => pool.error === undefined);
-  const vague = pools.filter((pool) => pool.uncertain > 0 || pool.verdict === 'uncertain');
+  const vague = pools.filter(isVague);
+  const dated = pools.filter(isDated);
   const pgs = vague.reduce((sum, pool) => sum + pool.uncertain, 0);
   const failed = report.pools.filter((pool) => pool.error !== undefined);
   const against = pools.filter((pool) => pool.reliability === 'unreliable');
   const unconfirmed = pools.filter((pool) => pool.reliability === 'unverified');
   const rough = pools.filter((pool) => pool.approximate);
   return [
-    ...(vague.length === 0 ? [] : [{ tone: 'warning' as const, title: pgs === 0 ? `What happens to ${names(vague)} is not known` : `What happens to ${counted(pgs, 'placement group')} is not known`, text: `${pgs === 1 ? 'It is' : 'They are'} of ${names(vague)} and ${pgs === 1 ? 'is' : 'are'} not clean now.` }]),
+    ...(vague.length === 0 ? [] : [{ tone: 'warning' as const, title: `What happens to ${counted(pgs, 'placement group')} is not known`, text: `${pgs === 1 ? 'It is' : 'They are'} of ${names(vague)} and ${pgs === 1 ? 'is' : 'are'} not clean now.` }]),
+    ...(dated.length === 0 ? [] : [{ tone: 'warning' as const, title: datedTitle(dated), text: `${datedWhy(dated).replace(/^[a-z]/, (first) => first.toUpperCase())}.` }]),
     ...(gaps.others ? [{ tone: 'warning' as const, title: 'What happens to other OSDs on these disks is not known', text: 'The result covers only the OSDs that are known to be on them.' }] : []),
     ...(failed.length === 0 ? [] : [{ tone: 'warning' as const, title: `What happens to ${counted(failed.length, 'pool')} is not known`, text: `${counted(failed.length, 'pool')} could not be computed: ${names(failed)}.` }]),
     ...(gaps.aged ? [{ tone: 'info' as const, title: 'What happens now is not known: the data is old', text: 'This is what would have happened when the data was read.' }] : []),
@@ -157,7 +177,7 @@ function notKnown(report: LossReport, gaps: Gaps): ReadonlyArray<{ readonly tone
 export function recoversTold(pool: PoolLoss, approximate: boolean, missing: string | undefined): Told {
   const { recovery } = pool;
   if (recovery === undefined) return { label: 'Not computed', role: 'info' };
-  const doubtful = approximate || pool.approximate || pool.uncertain > 0;
+  const doubtful = approximate || pool.approximate || pool.uncertain > 0 || pool.verdict === 'uncertain';
   if (recovery.pgs_move === 0) return qualified({ label: 'Nothing to rebuild', role: 'healthy' }, pool.reliability, doubtful);
   return missing !== undefined || recovery.bytes_move === undefined ? { label: 'If there is room, not known', role: 'info' } : qualified({ label: 'Fully', role: 'healthy' }, pool.reliability, doubtful);
 }

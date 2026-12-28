@@ -62,6 +62,8 @@ type Doubt = Pick<Protection, 'uncertain' | 'uncertain_reason' | 'availability_e
 /** Why a result is not certain. */
 export function uncertainWords({ uncertain, uncertain_reason: reason, availability_error: unavailable }: Doubt): string {
   if (unavailable !== undefined) return `It cannot be told whether I/O goes on: ${unavailable}`;
+  // Every placement group may be clean, by data that is not current.
+  if (uncertain === 0) return `What happens is not certain${reason === undefined ? '' : `: ${reason}`}`;
   return `${counted(uncertain, 'placement group')} ${uncertain === 1 ? 'is' : 'are'} not known to be complete${reason === undefined ? '' : ` (${reason})`}, so what ${uncertain === 1 ? 'it survives' : 'they survive'} is not certain`;
 }
 
