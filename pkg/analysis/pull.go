@@ -355,9 +355,10 @@ func (j *PullJudge) mayNeed(gone map[int32]bool, complete bool) waiting {
 }
 
 // lossCounts is the judge's account of a loss of gone in one pool, for the simulator: the PGs that are not clean and
-// lose their data (for clean ones the engine counts), the number of those that can lose it (what a pull calls "may be
-// the last copy"), and every PG the judge knows, which the simulator does not count again.
-func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool) (lost []cephcmd.PGID, canLose int, judged map[cephcmd.PGID]bool) {
+// lose their data (for clean ones the engine counts), those that keep it but stop I/O, the number of those that can
+// lose it (what a pull calls "may be the last copy"), and every PG the judge knows, which the simulator does not count
+// again.
+func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool) (lost, stops []cephcmd.PGID, canLose int, judged map[cephcmd.PGID]bool) {
 	judged = map[cephcmd.PGID]bool{}
 	seen := map[int]bool{}
 	for o := range gone {
@@ -370,6 +371,8 @@ func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool) (lost []cephcmd.
 			switch e, _ := j.effectOf(pg, gone); e {
 			case effLost:
 				lost = append(lost, pg.id)
+			case effStops:
+				stops = append(stops, pg.id)
 			case effUnreported, effShownLast, effInactive, effUnfound, effDiffering, effRecoveringK, effUncounted:
 				canLose++
 			}
@@ -381,7 +384,8 @@ func (j *PullJudge) lossCounts(pool int64, gone map[int32]bool) (lost []cephcmd.
 		}
 	}
 	slices.SortFunc(lost, cephcmd.PGID.Compare)
-	return lost, canLose, judged
+	slices.SortFunc(stops, cephcmd.PGID.Compare)
+	return lost, stops, canLose, judged
 }
 
 // effect of a pull on one placement group that has a copy on the drive.
@@ -468,6 +472,14 @@ func undersizedOnly(state string) bool {
 		!cephcmd.HasState(state, "recovery_toofull") && !cephcmd.HasState(state, "forced_recovery")
 }
 
+// actingMember: the member is in the acting set (for erasure coding, at its shard's position).
+func actingMember(pg pullPG, m cephcmd.PGShard, erasure bool) bool {
+	if erasure {
+		return m.Shard >= 0 && m.Shard < len(pg.acting) && pg.acting[m.Shard] == m.OSD
+	}
+	return slices.Contains(pg.acting, m.OSD)
+}
+
 // backfillTarget: the member is in the up set and not in the acting set (for erasure coding, at its shard's position).
 func backfillTarget(pg pullPG, m cephcmd.PGShard, erasure bool) bool {
 	if erasure {
@@ -490,9 +502,15 @@ func (j *PullJudge) locatedEffect(pg pullPG, p pullPool, gone map[int32]bool) (e
 			lost += set.Objects
 		}
 	}
-	avail := distinct(slices.DeleteFunc(slices.Clone(l.avail), target), gone, p.erasure)
+	// I/O is served by acting members only: a stray that holds the data serves none. Those that miss no object count
+	// against min_size; when Ceph serves now with members behind, the acting members that stay.
+	serving := slices.DeleteFunc(slices.Clone(l.avail), func(m cephcmd.PGShard) bool { return !actingMember(pg, m, p.erasure) })
+	avail := distinct(serving, gone, p.erasure)
 	// Statistics that are not valid: the objects that no member misses are on every acting member, whatever their count.
 	_, kept := usableCopies(pg.acting, gone, p.erasure)
+	if distinct(serving, nil, p.erasure) < p.minSize {
+		avail = kept
+	}
 	switch {
 	case lost > 0:
 		return effLost, lost
@@ -534,12 +552,14 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	var unknownPools, unlisted []string
 	var repair []cephcmd.PGID
 	var lostObjects int64
+	chunks := false // objects of erasure coding are lost: too few chunks are left, not one copy
 	var unreadWhy []string
 	for i := range held {
 		pg := j.pgs[i]
 		e, objects := j.effectOf(pg, gone)
 		count[e]++
 		lostObjects += objects
+		chunks = chunks || objects > 0 && j.pools[pg.pool].erasure
 		switch e {
 		case effUnread:
 			unreadWhy = append(unreadWhy, pg.unreadWhy)
@@ -655,7 +675,8 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		p.Verdict, p.PGs, p.StopsIO = PullLastCopy, lost, stops
 		p.Reason = pgs(lost) + " " + pick(lost == 1, "keeps", "keep") + " too few copies to read the data without it"
 		if lostObjects > 0 {
-			p.Reason += " (Ceph locates " + strconv.FormatInt(lostObjects, 10) + pick(lostObjects == 1, " object", " objects") + " only on it)"
+			p.Reason += " (" + strconv.FormatInt(lostObjects, 10) + pick(lostObjects == 1, " object", " objects") +
+				pick(chunks, " by Ceph's count: too few copies or chunks are left without it)", " that Ceph locates only on it)")
 		}
 		if stopsWords != "" {
 			p.Reason += "; " + stopsWords

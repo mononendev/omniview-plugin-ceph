@@ -327,7 +327,7 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 		if n := need.byPool[p.ID]; n > 0 {
 			row.DownMayNeed = &DownMayNeed{PGs: n, OSDs: slices.Clone(need.down)}
 		}
-		proven, canLose, judged := judge.lossCounts(p.ID, gone)
+		proven, stops, canLose, judged := judge.lossCounts(p.ID, gone)
 		if row.UncertainAllLost, err = uncertainAllLost(ctx, ps, p.ID, pr.DataShards, p.Type == "erasure", pr.Uncertain, gone, judged); err != nil {
 			return nil, err
 		}
@@ -386,6 +386,14 @@ func SimulateLoss(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 				if len(row.Examples) < MaxExamples {
 					row.Examples = append(row.Examples, pg.String())
 				}
+			}
+		}
+		// PGs that are not clean and keep their data, but whose acting members that stay are fewer than min_size: their
+		// I/O stops (a stray that holds the data serves none).
+		for _, pg := range stops {
+			if !stopped[pg.PS] {
+				stopped[pg.PS] = true
+				row.PGsLoseAvailability++
 			}
 		}
 		// A PG that is not clean can depend on a lost OSD that its acting set does not name, so every one of them counts.

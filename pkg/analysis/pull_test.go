@@ -495,7 +495,7 @@ func TestAPullFollowsWhereCephLocatesTheObjects(t *testing.T) {
 	}
 	// Erasure coding 2+1 with osd.2 down: losing osd.0 leaves one chunk of each PG of the pool.
 	j = realJudge(t, "ec", -time.Second, nil)
-	if p := judge(j, 0); p.Verdict != PullLastCopy || p.PGs < 8 {
+	if p := judge(j, 0); p.Verdict != PullLastCopy || p.PGs < 8 || !strings.Contains(p.Reason, "chunks are left") {
 		t.Errorf("ec, osd.0: %+v", p)
 	}
 	// Details older than the PG list that say otherwise do not count: then which members are complete is not known,
@@ -553,8 +553,8 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
 		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at})
-	if p := j.Judge(context.Background(), []int32{5, 6}, true); p.Verdict != PullMaybeLast || strings.Contains(p.Reason, "object only") ||
-		strings.Contains(p.Reason, "objects only") || !strings.Contains(p.Reason, "no member misses") {
+	if p := j.Judge(context.Background(), []int32{5, 6}, true); p.Verdict != PullMaybeLast || strings.Contains(p.Reason, "only on it") ||
+		strings.Contains(p.Reason, "by Ceph's count:") || !strings.Contains(p.Reason, "no member misses") {
 		t.Errorf("invalid count: %+v", p)
 	}
 }
@@ -564,7 +564,7 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 func TestTheSimulatorCountsTheLossCephLocates(t *testing.T) {
 	t.Parallel()
 	j := realJudge(t, "ec", -time.Second, nil)
-	lost, _, judged := j.lossCounts(26, map[int32]bool{0: true})
+	lost, _, _, judged := j.lossCounts(26, map[int32]bool{0: true})
 	n := 0
 	for _, pg := range j.pgs {
 		if pg.pool == 26 {
@@ -575,8 +575,42 @@ func TestTheSimulatorCountsTheLossCephLocates(t *testing.T) {
 		t.Fatalf("%d of %d PGs proven lost, judged %v", len(lost), n, judged)
 	}
 	// osd.2 is down and in no set: it proves nothing lost.
-	if lost, _, _ := j.lossCounts(26, map[int32]bool{2: true}); len(lost) != 0 {
+	if lost, _, _, _ := j.lossCounts(26, map[int32]bool{2: true}); len(lost) != 0 {
 		t.Fatalf("osd.2: %v", lost)
+	}
+}
+
+// A stray holder (outside up and acting) keeps the data but serves no I/O: when the acting members that stay are fewer
+// than min_size, I/O stops, in the list and in the simulator. PullRunner on the sandbox: CRUSH weight 0 (acting [2], the
+// data on osd.3) and an upmap of a size 1 pool (acting [0] holds nothing, the stray osd.1 holds everything).
+func TestAStrayHolderDoesNotServeIO(t *testing.T) {
+	t.Parallel()
+	// CRUSH weight 0, rebuilt from PullRunner's report: size 1, acting [2] misses all 19 objects; osd.3 holds them.
+	for _, size := range []int{1, 2} {
+		j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{1: {k: 1, minSize: 1, known: true}}, read: true,
+			byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+		acting := []int32{2, 4}[:size]
+		j.add(pullPG{id: cephcmd.PGID{Pool: 1}, pool: 1, state: "active+recovering+degraded", acting: acting, up: acting,
+			located: &located{avail: []cephcmd.PGShard{{OSD: 3, Shard: -1}}, sets: []cephcmd.PGLocation{{Shards: []cephcmd.PGShard{{OSD: 3, Shard: -1}}, Objects: 19}}, counted: true}})
+		if got := j.Judge(context.Background(), acting, true); got.Verdict != PullStopsIO {
+			t.Errorf("size %d, the acting members: %+v", size, got)
+		}
+		if _, stops, _, _ := j.lossCounts(1, map[int32]bool{2: true, 4: true}); len(stops) != 1 {
+			t.Errorf("size %d, simulator: %d PGs stop I/O", size, len(stops))
+		}
+		if got := j.Judge(context.Background(), []int32{3}, true); got.Verdict != PullLastCopy || !strings.Contains(got.Reason, "19 objects") {
+			t.Errorf("size %d, the stray: %+v", size, got)
+		}
+	}
+	// The recorded upmap: osd.0 is the acting set of 25.0, osd.2 of 25.3, and the stray osd.1 holds both.
+	j := realJudge(t, "upmap", -time.Second, nil)
+	for _, osd := range []int32{0, 2} {
+		if got := j.Judge(context.Background(), []int32{osd}, true); got.StopsIO == 0 {
+			t.Errorf("upmap, osd.%d: %+v", osd, got)
+		}
+		if _, stops, _, _ := j.lossCounts(25, map[int32]bool{osd: true}); len(stops) == 0 {
+			t.Errorf("upmap, simulator, osd.%d: no PG stops I/O", osd)
+		}
 	}
 }
 
@@ -718,7 +752,7 @@ func TestTheListAndTheSimulatorAgree(t *testing.T) {
 		for state := range pullTable {
 			for onDrive := 1; onDrive <= size; onDrive++ {
 				for elsewhere := 0; onDrive+elsewhere <= size; elsewhere++ {
-					for _, mode := range []string{"state", "located", "invalid", "unfound", "target"} {
+					for _, mode := range []string{"state", "located", "invalid", "unfound", "target", "stray"} {
 						if pullTable[state] == gClean && onDrive+elsewhere != size {
 							continue
 						}
@@ -753,18 +787,27 @@ func TestTheListAndTheSimulatorAgree(t *testing.T) {
 						if mode != "state" {
 							pg.located = &located{avail: shards, sets: []cephcmd.PGLocation{{Shards: shards, Objects: 4}}, counted: mode != "invalid", unfound: mode == "unfound"}
 						}
+						if mode == "stray" {
+							// The acting members miss every object; a stray outside the sets holds them all.
+							var stray []cephcmd.PGShard
+							for _, m := range shards {
+								stray = append(stray, cephcmd.PGShard{OSD: m.OSD + 500, Shard: m.Shard})
+							}
+							pg.located = &located{avail: stray, sets: []cephcmd.PGLocation{{Shards: stray, Objects: 4}}, counted: true}
+						}
 						j.add(pg)
 						got := j.Judge(context.Background(), drive, true)
 						gone := map[int32]bool{}
 						for _, o := range drive {
 							gone[o] = true
 						}
-						lost, canLose, _ := j.lossCounts(1, gone)
+						lost, stops, canLose, _ := j.lossCounts(1, gone)
 						keep := got.Verdict == PullLastCopy || got.Verdict == PullMaybeLast
 						if pullTable[state] == gClean {
 							continue // the engine counts clean PGs; the table's clean rows are checked against it elsewhere
 						}
-						if keep != (len(lost)+canLose > 0) || (len(lost) > 0) != (got.Verdict == PullLastCopy) {
+						if keep != (len(lost)+canLose > 0) || (len(lost) > 0) != (got.Verdict == PullLastCopy) ||
+							!keep && (got.Verdict == PullStopsIO) != (len(stops) > 0) {
 							t.Errorf("%+v %s %s, %d on the drive, %d elsewhere: list %s (%s), simulator lost %d, can lose %d",
 								p, state, mode, onDrive, elsewhere, got.Verdict, got.Reason, len(lost), canLose)
 						}
