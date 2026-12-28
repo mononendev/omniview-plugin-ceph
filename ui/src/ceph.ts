@@ -460,6 +460,8 @@ export type Pull = {
   readonly repair?: readonly string[];
   /** OSDs not known to be on the drive whose assumed presence alone gives this verdict; for `osds` alone it would be better. */
   readonly assumed?: readonly number[];
+  /** The verdict is from Ceph's data read that many seconds ago (at most 60): Ceph reports changes since, but no OSD down, up, in or out, no new failure check and no new bad placement group state. Pool settings are as read then. Absent when the data are current. */
+  readonly read_ago_s?: number;
 };
 
 /** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */

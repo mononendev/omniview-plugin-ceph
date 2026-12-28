@@ -240,6 +240,7 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 	judgeCtx, cancelJudge := context.WithTimeout(ctx, judgeTimeout)
 	defer cancelJudge()
 	judge := analysis.NewPullJudge(snap, check)
+	judge.LastCheck(s.placements.Verified(snap))
 	opts := shelves.Options{Sensitive: s.spec.Sensitive, Pull: func(known []int32, complete bool) analysis.Pull {
 		return judge.Judge(judgeCtx, known, complete)
 	}}

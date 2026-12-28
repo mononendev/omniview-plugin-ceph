@@ -83,6 +83,10 @@ export function carefulWords(cluster: ClusterBody | undefined): string | undefin
 /** The placement groups that stand still besides those that can be lost. */
 const alsoStops = (pull: Pull | undefined): string => ((pull?.stops_io ?? 0) === 0 ? '' : ` ${counted(pull?.stops_io ?? 0, 'placement group')} ${pull?.stops_io === 1 ? 'stops' : 'stop'} I/O too.`);
 
+/** From when the data behind a verdict are, where the cluster changed since and the backend still stands by it. It counts back from the verdict, not from now: the page can show it for a while. */
+const readWords = (pull: Pull | undefined): string =>
+  pull?.read_ago_s === undefined ? '' : ` Ceph's data were read ${counted(pull.read_ago_s, 'second')} before this verdict, pool settings included. Ceph reports changes since, but none that takes an OSD down or out or stops a placement group.`;
+
 /**
  * What a pull of the drive does to the data, in words for a person who stands in front of the shelf. Only `elsewhere` is good news, and only by data that is not old: what is not known is told as not known, never as safe.
  */
@@ -95,13 +99,15 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
   const pgs = pull?.pgs ?? 0;
   // The verdict already counts the OSDs that may be there as if they were.
   const others = pull?.partial === true ? ' Other OSDs may be on this disk too; those that Ceph knows and nobody can place are counted as if they were.' : '';
+  // Only where the reason is not shown: that ends with it already.
+  const read = readWords(pull);
   switch (assumed ? 'unknown' : pull?.verdict) {
     case 'last_copy':
       return {
         keep: true, alone: false, state: { label: 'Do not pull', role: 'error' },
         title: `Do not pull: ${pgs === 0 ? 'some placement groups have' : `${counted(pgs, 'placement group')} ${pgs === 1 ? 'has' : 'have'}`} no other complete copy`,
         // A pool with one copy never gets another by waiting: the data must move off.
-        text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : moveOff(facts)}`,
+        text: `Without this disk that data can be lost for good.${alsoStops(pull)} ${down.length > 0 ? `First get ${namesOf(down)} to run again, or save the data on the disk.` : moveOff(facts)}${read}`,
       };
     case 'maybe_last':
       return { keep: true, alone: false, state: { label: 'Do not pull', role: 'error' }, title: 'Do not pull: it may hold the only copy of some data', text: `${reason}Treat the disk as the last copy until this is settled.` };
@@ -110,25 +116,25 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         keep: true, alone: false, state: { label: 'Not now', role: 'error' },
         title: `Do not pull now: ${pgs === 0 ? 'some placement groups stop' : `${counted(pgs, 'placement group')} ${pgs === 1 ? 'stops' : 'stop'}`} I/O until recovery ends`,
         // Waiting is no way out for a pool that needs all its copies: the data must move off.
-        text: `Too few copies would be left, so clients that use this data stand still. ${moveOff(facts)}${stopped(facts.flags) === '' && facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : ''}`,
+        text: `Too few copies would be left, so clients that use this data stand still. ${moveOff(facts)}${stopped(facts.flags) === '' && facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : ''}${read}`,
       };
     case 'missing':
       return {
         keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
-        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd(),
+        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd() + (reason === '' ? read : ''),
       };
     // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while norecover, nobackfill or norebalance holds it; else it is `missing`.
     case 'in_use':
       if (facts.aged) break;
       return {
         keep: false, alone: true, state: { label: 'In use', role: 'info' }, title: 'In use: a pull takes one copy of its data away',
-        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. ${facts.osds.some((osd) => osd.up && osd.in) ? 'To be safe, empty it first. ' : ''}${moveOff(facts, true)}${others}`,
+        text: `No data is lost by that alone${pgs === 0 ? '' : `: ${pgs === 1 ? 'its placement group has' : `each of its ${counted(pgs, 'placement group')} has`} another complete copy`}. ${facts.osds.some((osd) => osd.up && osd.in) ? 'To be safe, empty it first. ' : ''}${moveOff(facts, true)}${others}${read}`,
       };
     case 'elsewhere':
       if (facts.aged) break;
       return {
         keep: false, alone: true, state: { label: 'Data is safe', role: pull?.partial === true ? 'info' : 'healthy' }, title: 'Ceph holds all its data elsewhere',
-        text: `${up.length === 0 ? 'No placement group needs this disk.' : `No placement group needs this disk, but ${namesOf(up)} still ${up.length === 1 ? 'runs' : 'run'} on it: stop ${up.length === 1 ? 'it' : 'them'} before you pull the disk.`}${others}`,
+        text: `${up.length === 0 ? 'No placement group needs this disk.' : `No placement group needs this disk, but ${namesOf(up)} still ${up.length === 1 ? 'runs' : 'run'} on it: stop ${up.length === 1 ? 'it' : 'them'} before you pull the disk.`}${others}${read}`,
       };
     default:
       break;

@@ -463,7 +463,7 @@ func realJudge(t *testing.T, dir string, detailsAge time.Duration, edit func(*ce
 		j.osds[o.ID] = &cluster.OSD{ID: o.ID, Exists: true, Up: o.Up, In: o.In}
 	}
 	at := time.Date(2026, 12, 28, 3, 20, 0, 0, time.UTC)
-	j.addPGs(brief.PGs, details.PGs, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
+	j.addPGs(brief.PGs, details.PGs, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at}, true, nil)
 	return j
 }
 
@@ -541,7 +541,7 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 			Locations: []cephcmd.PGLocation{{Shards: []cephcmd.PGShard{sh(1, 0), sh(1, 1), sh(2, 2)}, Objects: 6}}}
 		at := time.Now()
 		j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-			cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
+			cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true, nil)
 		if p := j.Judge(context.Background(), []int32{c.osd}, true); p.Verdict != c.want {
 			t.Errorf("%s: %+v", name, p)
 		}
@@ -554,7 +554,7 @@ func TestLocatedShardsAreCountedByShard(t *testing.T) {
 		Located: true, StatsInvalid: true, Objects: 9, AvailNoMissing: []cephcmd.PGShard{}, Locations: []cephcmd.PGLocation{}}
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true, nil)
 	if p := j.Judge(context.Background(), []int32{5, 6}, true); p.Verdict != PullMaybeLast || strings.Contains(p.Reason, "only on it") ||
 		strings.Contains(p.Reason, "by Ceph's count:") || !strings.Contains(p.Reason, "no member misses") {
 		t.Errorf("invalid count: %+v", p)
@@ -756,7 +756,7 @@ func caseJudge(p pullPool, d cephcmd.PGDetail, osds []int32, out bool) *PullJudg
 	}
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true, nil)
 	return j
 }
 
@@ -996,7 +996,7 @@ func TestAPGThatFinishedBetweenTwoReads(t *testing.T) {
 		for id := range int32(10) {
 			j.osds[id] = &cluster.OSD{ID: id, Exists: true, Up: true, In: true}
 		}
-		j.addPGs(briefs, details, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at}, sameEpoch)
+		j.addPGs(briefs, details, cluster.Status{State: cluster.StateOK, DataAt: at.Add(-detailsAge)}, cluster.Status{State: cluster.StateOK, DataAt: at}, sameEpoch, nil)
 		return j
 	}
 	judge := func(briefs []cephcmd.PGBrief, detailsAge time.Duration) *PullJudge {
@@ -1091,7 +1091,7 @@ func TestARebalanceIsInUseNotWait(t *testing.T) {
 	d := cephcmd.PGDetail{PGID: cephcmd.PGID{Pool: 1}, State: "active+recovering+degraded", Up: []int32{0, 1, 2}, Acting: []int32{0, 1, 2}, Objects: 4}
 	at := time.Now()
 	j.addPGs([]cephcmd.PGBrief{{PGID: d.PGID, State: d.State, Up: d.Up, Acting: d.Acting}}, []cephcmd.PGDetail{d},
-		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true)
+		cluster.Status{State: cluster.StateOK, DataAt: at}, cluster.Status{State: cluster.StateOK, DataAt: at}, true, nil)
 	if p := j.Judge(context.Background(), []int32{0}, true); p.Verdict != PullUnknown || !strings.Contains(p.Reason, "gave no object locations") {
 		t.Errorf("without locations: %+v", p)
 	}
@@ -1202,5 +1202,235 @@ func TestAPullThatStopsIOAndTheWordsOfOtherPGs(t *testing.T) {
 	if p := judge(t, r, []int32{0}, true); p.Verdict != PullUnknown || strings.Contains(p.Reason, "every placement group is clean") ||
 		strings.Contains(p.Reason, "Every placement group is clean") || !strings.Contains(p.Reason, "were not read") || !strings.Contains(p.Reason, "only copy") {
 		t.Fatalf("with unfound objects elsewhere: %+v", p)
+	}
+}
+
+// settleCase is a snapshot whose OSD map and PG list status reports as changed since their read, during a rebalance:
+// nothing failed, so the data read are settled.
+func settleCase() settleFacts {
+	at := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
+	n := func(v int) *int { return &v }
+	s := func(v int64) *int64 { return &v }
+	mark := func(epoch uint32, states ...cluster.StateCount) *cluster.StatusMark {
+		return &cluster.StatusMark{At: at.Add(-20 * time.Second), Epoch: epoch, OSDs: n(4), Up: n(4), In: n(4), UpSince: s(1798440000), InSince: s(1798440100),
+			Checks: []string{"OSDMAP_FLAGS"}, PGStates: states}
+	}
+	changed := cluster.Status{State: cluster.StateStale, Cause: cluster.CauseChanged, DataAt: at.Add(-20 * time.Second)}
+	states := []cluster.StateCount{{State: "active+clean", Count: 40}, {State: "active+remapped+backfilling", Count: 2}}
+	return settleFacts{at: at, conn: true, status: cluster.Status{State: cluster.StateOK, DataAt: at.Add(-time.Second)},
+		parts: []cluster.Status{changed, changed}, now: mark(130, states...), atMap: mark(120), atPGs: mark(120, states...),
+		up: 4, in: 4, osds: 4}
+}
+
+// Data that status reports as changed since their read still give a verdict, with their age, when nothing failed in
+// between (Main and CephReader round 19): only a newer version, status current, the same OSDs up and in with no up or
+// in change since the OSD map read, no new failure check, no new count of a bad PG state, and at most a minute old.
+func TestSettledDataStillGiveAVerdict(t *testing.T) {
+	t.Parallel()
+	if ago, ok := settleCase().settled(); !ok || ago != 20*time.Second {
+		t.Fatalf("a rebalance: %v %v", ago, ok)
+	}
+	for name, edit := range map[string]func(*settleFacts){
+		"connection lost":    func(f *settleFacts) { f.conn = false },
+		"status not current": func(f *settleFacts) { f.status.State = cluster.StateStale },
+		"PG list failed": func(f *settleFacts) {
+			f.parts[1] = cluster.Status{State: cluster.StateFailed, DataAt: f.parts[1].DataAt}
+		},
+		"OSD map interrupted":     func(f *settleFacts) { f.parts[0].Cause = cluster.CauseInterrupted },
+		"an OSD down":             func(f *settleFacts) { *f.now.Up = 3 },
+		"an OSD out":              func(f *settleFacts) { *f.now.In = 3 },
+		"the map shows fewer up":  func(f *settleFacts) { f.up = 3 },
+		"one down and one up":     func(f *settleFacts) { *f.now.UpSince += 31 },
+		"one out and one in":      func(f *settleFacts) { *f.now.InSince += 5 },
+		"up_since not reported":   func(f *settleFacts) { f.now.UpSince = nil },
+		"no mark of the map read": func(f *settleFacts) { f.atMap = nil },
+		"OSD_DOWN now":            func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_DOWN") },
+		"OSD_RACK_DOWN now":       func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_RACK_DOWN") },
+		"PG_AVAILABILITY now":     func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "PG_AVAILABILITY") },
+		"OBJECT_UNFOUND now":      func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OBJECT_UNFOUND") },
+		"a degraded PG now": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 1})
+		},
+		"a down PG now": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "down", Count: 1})
+		},
+		"OSD_TOO_MANY_REPAIRS now": func(f *settleFacts) { f.now.Checks = append(f.now.Checks, "OSD_TOO_MANY_REPAIRS") },
+		"a rising count": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 6})
+			f.atPGs.PGStates = append(f.atPGs.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 5})
+		},
+		"an inconsistent PG now": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+clean+inconsistent", Count: 1})
+		},
+		"a PG not active now": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "undersized+degraded+peered", Count: 1})
+		},
+		"read 61 s ago":  func(f *settleFacts) { f.parts[0].DataAt = f.at.Add(-61 * time.Second) },
+		"no status mark": func(f *settleFacts) { f.now = nil },
+	} {
+		f := settleCase()
+		edit(&f)
+		if ago, ok := f.settled(); ok {
+			t.Errorf("%s: settled, %v", name, ago)
+		}
+	}
+	// A failure that was there before the PG list read is not new; a bad count that did not grow neither (a swap within
+	// it is the residual risk). A PG that peers after its backfill is not a failure.
+	for name, edit := range map[string]func(*settleFacts){
+		"the same failure and count": func(f *settleFacts) {
+			f.now.Checks = append(f.now.Checks, "OSD_DOWN")
+			f.atPGs.Checks = append(f.atPGs.Checks, "OSD_DOWN")
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 3})
+			f.atPGs.PGStates = append(f.atPGs.PGStates, cluster.StateCount{State: "active+undersized+degraded", Count: 3})
+		},
+		"a falling count": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 2})
+			f.atPGs.PGStates = append(f.atPGs.PGStates, cluster.StateCount{State: "active+recovery_wait+degraded", Count: 5})
+		},
+		"a peering PG": func(f *settleFacts) {
+			f.now.PGStates = append(f.now.PGStates, cluster.StateCount{State: "peering", Count: 1})
+		},
+		// The OSD map read 90 s ago and still current does not age the data; the PG list behind status does.
+		"a current OSD map read long ago": func(f *settleFacts) {
+			f.parts[0] = cluster.Status{State: cluster.StateOK, DataAt: f.at.Add(-90 * time.Second)}
+		},
+	} {
+		f := settleCase()
+		edit(&f)
+		if _, ok := f.settled(); !ok {
+			t.Errorf("%s: not settled", name)
+		}
+	}
+	// Data that are current need no settling.
+	f := settleCase()
+	f.parts = []cluster.Status{{State: cluster.StateOK, DataAt: f.at}, {State: cluster.StateOK, DataAt: f.at}}
+	if ago, ok := f.settled(); !ok || ago != 0 {
+		t.Errorf("current: %v %v", ago, ok)
+	}
+}
+
+// The verdict of settled data stands as computed, never better than the data read, and names the age; data that are
+// not settled keep the rule for data that are not current.
+func TestASettledVerdictNamesItsAge(t *testing.T) {
+	t.Parallel()
+	d := pgCase(caseIDs{100, 200, 700, 99}, false, 3, 1, 2, "active+remapped+backfilling", "all")
+	for _, ago := range []time.Duration{0, 20 * time.Second} {
+		j := caseJudge(pullPool{k: 1, minSize: 2, known: true}, d, []int32{100}, false)
+		j.stale, j.readAgo = "the OSD map or the placement groups are not current", ago
+		p := j.Judge(context.Background(), []int32{100}, true)
+		switch {
+		case ago == 0 && p.Verdict != PullUnknown:
+			t.Errorf("not settled: %+v", p)
+		case ago > 0 && (p.Verdict != PullInUse || p.ReadAgo != 20 || !strings.Contains(p.Reason, "read 20 s ago")):
+			t.Errorf("settled: %+v", p)
+		}
+	}
+	// A bad verdict stays as computed.
+	d = pgCase(caseIDs{100, 200, 700, 99}, false, 3, 2, 1, "active+remapped+backfilling", "all")
+	j := caseJudge(pullPool{k: 1, minSize: 2, known: true}, d, []int32{100, 101}, false)
+	j.stale, j.readAgo = "the OSD map or the placement groups are not current", 20*time.Second
+	if p := j.Judge(context.Background(), []int32{100, 101}, true); p.Verdict != PullStopsIO || p.ReadAgo != 20 {
+		t.Errorf("settled, stops I/O: %+v", p)
+	}
+}
+
+// A PG that peers for some seconds (R6) gives "may be the last copy" to the drives in its sets and to those Ceph's last
+// pg ls located its objects on, at the same up set; to no other drive. Never located: not known for the others (U1).
+func TestAPeeringPGNamesItsLastKnownHolders(t *testing.T) {
+	t.Parallel()
+	brief := cephcmd.PGBrief{PGID: cephcmd.PGID{Pool: 1}, State: "remapped+peering", Up: []int32{0, 1, 2}, Acting: []int32{0, 1, 3}}
+	sh := func(o int32) cephcmd.PGShard { return cephcmd.PGShard{OSD: o, Shard: -1} }
+	last := cephcmd.PGDetail{PGID: brief.PGID, State: "active+remapped+backfilling", Up: brief.Up, Acting: brief.Acting, Located: true, Objects: 5,
+		AvailNoMissing: []cephcmd.PGShard{sh(0), sh(1), sh(3), sh(7)}, Locations: []cephcmd.PGLocation{{Shards: []cephcmd.PGShard{sh(0), sh(1), sh(3), sh(7)}, Objects: 5}}}
+	now := cephcmd.PGDetail{PGID: brief.PGID, State: brief.State, Up: brief.Up, Acting: brief.Acting}
+	at := time.Now()
+	judge := func(known map[cephcmd.PGID]cephcmd.PGDetail) *PullJudge {
+		j := &PullJudge{check: &PlacementCheck{Reliability: Verified}, pools: map[int64]pullPool{1: {k: 1, minSize: 2, known: true}},
+			byOSD: map[int32][]int{}, osds: map[int32]*cluster.OSD{}}
+		for id := range int32(10) {
+			j.osds[id] = &cluster.OSD{ID: id, Exists: true, Up: true, In: true}
+		}
+		j.addPGs([]cephcmd.PGBrief{brief}, []cephcmd.PGDetail{now}, cluster.Status{State: cluster.StateOK, DataAt: at},
+			cluster.Status{State: cluster.StateOK, DataAt: at}, true, known)
+		return j
+	}
+	j := judge(map[cephcmd.PGID]cephcmd.PGDetail{brief.PGID: last})
+	for osd, want := range map[int32]PullVerdict{0: PullMaybeLast, 2: PullMaybeLast, 3: PullMaybeLast, 7: PullMaybeLast, 9: PullElsewhere} {
+		if p := j.Judge(context.Background(), []int32{osd}, true); p.Verdict != want {
+			t.Errorf("known holders, osd.%d: %+v, want %s", osd, p, want)
+		}
+	}
+	if got := j.lossCounts(1, map[int32]bool{9: true}, true, everyPG(j)); len(got.decided) != 1 {
+		t.Errorf("simulator, osd.9: %+v", got)
+	}
+	// Holders known at another up set, or never: not known for the others.
+	moved := last
+	moved.Up = []int32{0, 1, 4}
+	for name, known := range map[string]map[cephcmd.PGID]cephcmd.PGDetail{"never": nil, "another up set": {brief.PGID: moved}} {
+		if p := judge(known).Judge(context.Background(), []int32{9}, true); p.Verdict != PullUnknown {
+			t.Errorf("%s, osd.9: %+v", name, p)
+		}
+	}
+}
+
+// The last full comparison of engine and cluster is remembered for one connection (Main, CephReader round 19): a pull
+// of settled data passes a check that is unverified only because the data are not current, when the last full
+// comparison was verified. It ends with a new connection (a new memory), another fsid, another CRUSH version (its rules
+// are in it), and any full comparison that is not verified.
+func TestThePlacementMemory(t *testing.T) {
+	t.Parallel()
+	version := func(v uint64) *uint64 { return &v }
+	snap := func(seq uint64, fsid string, crush uint64) *cluster.Snapshot {
+		return &cluster.Snapshot{FSID: fsid, Seq: seq, CrushVersion: version(crush)}
+	}
+	verified := &PlacementCheck{Reliability: Verified, Compared: 10}
+	notCurrent := &PlacementCheck{Reliability: Unverified, notCurrent: true}
+	var m PlacementMemory
+	if m.Verified(snap(1, "a", 3)) {
+		t.Fatal("a new connection remembers")
+	}
+	m.Note(snap(1, "a", 3), verified)
+	m.Note(snap(2, "a", 3), notCurrent)
+	if !m.Verified(snap(2, "a", 3)) {
+		t.Fatal("verified, then not current: forgotten")
+	}
+	for name, s := range map[string]*cluster.Snapshot{"another fsid": snap(3, "b", 3), "another CRUSH version": snap(3, "a", 4)} {
+		if m.Verified(s) {
+			t.Errorf("%s: remembered", name)
+		}
+	}
+	// An older snapshot's check comes late: it does not overwrite a newer one.
+	m.Note(snap(1, "a", 3), &PlacementCheck{Reliability: Unreliable, Compared: 10})
+	if !m.Verified(snap(2, "a", 3)) {
+		t.Fatal("an older check overwrote")
+	}
+	for name, c := range map[string]*PlacementCheck{
+		"unreliable":                   {Reliability: Unreliable, Compared: 10, Differ: 1},
+		"unverified, compared":         {Reliability: Unverified, Compared: 10},
+		"unverified, nothing compared": {Reliability: Unverified},
+	} {
+		var m PlacementMemory
+		m.Note(snap(1, "a", 3), verified)
+		m.Note(snap(2, "a", 3), c)
+		m.Note(snap(3, "a", 3), notCurrent)
+		if m.Verified(snap(3, "a", 3)) {
+			t.Errorf("%s, then not current: remembered", name)
+		}
+	}
+	// Without a CRUSH version a change of the map cannot be seen: nothing is remembered.
+	var n PlacementMemory
+	n.Note(&cluster.Snapshot{FSID: "a", Seq: 1}, verified)
+	if n.Verified(&cluster.Snapshot{FSID: "a", Seq: 2}) {
+		t.Error("remembered without a CRUSH version")
+	}
+	// The pull of settled data with a check that is not current: in use only when the last full check was verified.
+	d := pgCase(caseIDs{100, 200, 700, 99}, false, 3, 1, 2, "active+remapped+backfilling", "all")
+	for _, last := range []bool{false, true} {
+		j := caseJudge(pullPool{k: 1, minSize: 2, known: true}, d, []int32{100}, false)
+		j.check, j.stale, j.readAgo = notCurrent, "the OSD map or the placement groups are not current", 20*time.Second
+		j.LastCheck(last)
+		if p := j.Judge(context.Background(), []int32{100}, true); (p.Verdict == PullInUse) != last {
+			t.Errorf("last full check verified %v: %+v", last, p)
+		}
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -61,6 +62,48 @@ type PlacementCheck struct {
 	// differences; their predictions are unavailable).
 	RefusedPools []RefusedPool `json:"refused_pools"`
 	Truncated    bool          `json:"truncated"`
+	// notCurrent: Unverified only because the OSD map or the PG list is not current, or they are from different epochs:
+	// nothing was compared.
+	notCurrent bool
+}
+
+// PlacementMemory remembers, for one connection, whether the last full comparison of engine and cluster (a check that
+// is not notCurrent) was verified. A pull of settled data passes a check that is unverified only because the data are
+// not current when it was (CephReader round 19). It forgets at another fsid or CRUSH version (the rules are in the CRUSH
+// map), and with a full comparison that is not verified. The zero value remembers nothing.
+type PlacementMemory struct {
+	mu       sync.Mutex
+	seq      uint64
+	fsid     string
+	crush    uint64
+	verified bool
+}
+
+// Note records the check of snap; a check of an older snapshot than the one recorded is ignored.
+func (m *PlacementMemory) Note(snap *cluster.Snapshot, c *PlacementCheck) {
+	if c == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if snap.Seq < m.seq {
+		return
+	}
+	m.seq = snap.Seq
+	if c.notCurrent {
+		return
+	}
+	m.fsid, m.verified = snap.FSID, c.Reliability == Verified && snap.CrushVersion != nil
+	if snap.CrushVersion != nil {
+		m.crush = *snap.CrushVersion
+	}
+}
+
+// Verified says whether the last full comparison, of the cluster and CRUSH version of snap, was verified.
+func (m *PlacementMemory) Verified(snap *cluster.Snapshot) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.verified && snap.FSID == m.fsid && snap.CrushVersion != nil && *snap.CrushVersion == m.crush
 }
 
 // RefusedPool is a pool the engine cannot compute.
@@ -112,7 +155,7 @@ func CheckPlacement(ctx context.Context, snap *cluster.Snapshot) (*PlacementChec
 	// A prediction from data that is not current is never verified.
 	for _, p := range []cluster.Part{cluster.PartOSDMap, cluster.PartPGs} {
 		if st := snap.Part(p); st.State != cluster.StateOK {
-			out.Reason = unreadWords(p, st)
+			out.Reason, out.notCurrent = unreadWords(p, st), st.State == cluster.StateStale && st.Cause == cluster.CauseChanged
 			if snap.Placement() != nil {
 				out.Epoch = snap.Placement().Key().Epoch
 			}
@@ -134,7 +177,7 @@ func CheckPlacement(ctx context.Context, snap *cluster.Snapshot) (*PlacementChec
 		return out, nil
 	}
 	if pgEpoch != out.Epoch {
-		out.Reason = fmt.Sprintf("placement group data is from epoch %d, maps from epoch %d", pgEpoch, out.Epoch)
+		out.Reason, out.notCurrent = fmt.Sprintf("placement group data is from epoch %d, maps from epoch %d", pgEpoch, out.Epoch), true
 		return out, nil
 	}
 	maps := map[int64]*placement.PoolMapping{}

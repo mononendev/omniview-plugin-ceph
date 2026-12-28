@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -58,6 +59,9 @@ type Pull struct {
 	// Assumed are OSDs that are not known to be on the drive and whose presence alone gives the verdict: for OSDs
 	// alone it would be better.
 	Assumed []int32 `json:"assumed,omitempty"`
+	// ReadAgo: the verdict is from Ceph's data read that many seconds ago, which status reports as changed since,
+	// without a failure (settled data). 0 when the data are current.
+	ReadAgo int `json:"read_ago_s,omitempty"`
 }
 
 // MaxRepairs bounds Pull.Repair.
@@ -88,13 +92,16 @@ type pullPG struct {
 	// changed: the details are newer than the list and no longer list the PG, and it cannot be judged clean (the list
 	// said it was not active, or the two reads may have seen different OSD maps): its state changed between the reads.
 	changed bool
+	// lastHolders: for a PG that is not active and not located now, the OSDs of Ceph's last locations of its objects at
+	// the same up set; nil when there were none.
+	lastHolders []int32
 }
 
 // holdersUnknown: which OSDs hold the objects of the PG is not known, so an OSD that no set of it names may hold its
 // only copy as a stray: Ceph's details were not read for a state pg ls lists, or a state token is not listed and no
 // details say where the objects are.
 func (pg pullPG) holdersUnknown() bool {
-	return pg.unread || pg.kind == kindUnlisted && pg.located == nil && !pg.changed
+	return (pg.unread || pg.kind == kindUnlisted && pg.located == nil && !pg.changed) && pg.lastHolders == nil
 }
 
 // located is where Ceph says the objects of a PG are: the members that miss no object, and each set of members that
@@ -238,13 +245,26 @@ type PullJudge struct {
 	osds  map[int32]*cluster.OSD
 	// flags are the cluster flags.
 	flags []string
+	// readAgo is the age of settled data (settled): a verdict from them stands as computed. 0: not settled.
+	readAgo time.Duration
+	// lastVerified: the last full placement check of the connection was verified (PlacementMemory).
+	lastVerified bool
 }
+
+// LastCheck tells the judge whether the last full placement check of the connection was verified
+// (PlacementMemory.Verified): with settled data, a check that is unverified only because the data are not current
+// then does not block.
+func (j *PullJudge) LastCheck(verified bool) { j.lastVerified = verified }
 
 // NewPullJudge prepares the judgement of pulls from snap.
 func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags}
+	briefs, listed := snap.PGBriefs()
 	if f := snap.Freshness(cluster.PartOSDMap, cluster.PartPGs); f.Stale {
 		j.stale = "the OSD map or the placement groups are not current"
+		if ago, ok := settleOf(snap).settled(); ok {
+			j.readAgo = max(ago, time.Second)
+		}
 	}
 	for _, p := range snap.Pools {
 		pp := pullPool{erasure: p.Type == "erasure", k: 1, minSize: p.MinSize, known: true, name: p.Name}
@@ -257,15 +277,16 @@ func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 		}
 		j.pools[p.ID] = pp
 	}
-	briefs, listed := snap.PGBriefs()
 	details, read := snap.PGDetails()
-	j.addPGs(briefs, details, snap.Part(cluster.PartPGDetails), snap.Part(cluster.PartPGs), listed == read)
+	j.addPGs(briefs, details, snap.Part(cluster.PartPGDetails), snap.Part(cluster.PartPGs), listed == read, snap.KnownLocations())
 	return j
 }
 
 // addPGs indexes the PG list with the details of pg ls (part) read for it (listed: the part of the list). sameEpoch:
-// the list and the details were read at the same OSD map epoch.
-func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, part, listed cluster.Status, sameEpoch bool) {
+// the list and the details were read at the same OSD map epoch. known are the last details that located the objects of
+// each PG.
+func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, part, listed cluster.Status, sameEpoch bool,
+	known map[cephcmd.PGID]cephcmd.PGDetail) {
 	j.read = briefs != nil
 	details := map[cephcmd.PGID]cephcmd.PGDetail{}
 	if part.HasData() {
@@ -307,6 +328,15 @@ func (j *PullJudge) addPGs(briefs []cephcmd.PGBrief, all []cephcmd.PGDetail, par
 			}
 		case part.HasData():
 			pg.unreadWhy = "do not include it: they were read before it was not clean"
+		}
+		// A PG that is not active for some seconds (peering) and that pg ls does not locate now: Ceph's last locations at
+		// the same up set are its holders, besides its sets (CephReader round 19).
+		if k, ok := known[b.PGID]; ok && pg.located == nil && kindOf(pg.state, pg.acting, pg.up) == kindInactive && slices.Equal(k.Up, pg.up) {
+			for _, set := range append([]cephcmd.PGLocation{{Shards: k.AvailNoMissing}}, k.Locations...) {
+				for _, m := range set.Shards {
+					pg.lastHolders = append(pg.lastHolders, m.OSD)
+				}
+			}
 		}
 		j.add(pg)
 	}
@@ -616,7 +646,7 @@ func (j *PullJudge) downIn(pg pullPG, gone map[int32]bool) bool {
 
 // holders are the OSDs a PG names: its acting and up sets, and Ceph's locations of its objects.
 func (pg pullPG) holders() []int32 {
-	out := slices.Concat(pg.acting, pg.up)
+	out := slices.Concat(pg.acting, pg.up, pg.lastHolders)
 	if pg.located != nil {
 		for _, set := range append([]cephcmd.PGLocation{{Shards: pg.located.avail}}, pg.located.sets...) {
 			for _, m := range set.Shards {
@@ -817,7 +847,7 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	}
 	reason := sentence(strings.Join(why, "; "))
 	old := ""
-	if j.stale != "" {
+	if j.stale != "" && j.readAgo == 0 {
 		old = "The data is not current (" + j.stale + "); when it was read: "
 	}
 	clean := "every placement group is clean"
@@ -832,6 +862,8 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	case unclean > 0:
 		clean = "the placement groups on it are clean; " + pgs(unclean) + " of the cluster " + pick(unclean == 1, "is", "are") + " not, without a copy here"
 	}
+	// passes: with settled data, a check unverified only because the data are not current, after a verified full check.
+	passes := j.readAgo > 0 && j.check != nil && j.check.notCurrent && j.lastVerified
 	switch {
 	case lost > 0:
 		p.Verdict, p.PGs, p.StopsIO = PullLastCopy, lost, stops
@@ -896,7 +928,7 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		p.Reason = "Whether data would be lost is not known: " + pgs(strays) + " of the cluster " + pick(strays == 1, "is", "are") +
 			" not clean and not shown on this drive, and which OSDs hold " + pick(strays == 1, "its", "their") + " objects is not known (" +
 			strings.Join(slices.Compact(straysWhy), "; ") + "): this drive may hold " + pick(strays == 1, "its", "their") + " only copy."
-	case j.check == nil || j.check.Reliability != Verified:
+	case j.check == nil || j.check.Reliability != Verified && !passes:
 		p.Verdict, p.Reason = PullUnknown, sentence(clean)+", but the placement is not verified against the cluster"+checkWhy(j.check)+"."
 	case len(held) > count[effNone]:
 		n := len(held) - count[effNone]
@@ -912,7 +944,125 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	if p.Verdict != PullMaybeLast {
 		p.Repair = nil
 	}
+	if j.readAgo > 0 && p.Verdict != PullUnknown {
+		p.ReadAgo = int(j.readAgo / time.Second)
+		p.Reason += " Ceph's data were read " + strconv.Itoa(p.ReadAgo) + " s ago, pool settings included: Ceph reports changes since, and none that " +
+			"takes an OSD down or out or stops a placement group."
+	}
 	return p
+}
+
+// settleFacts are what decides whether data that status reports as changed since their read still give a verdict.
+type settleFacts struct {
+	at   time.Time // of the snapshot
+	conn bool      // the connection is ok
+	// status is the status part; parts are the OSD map and the PG list.
+	status cluster.Status
+	parts  []cluster.Status
+	// now is the newest status; atMap and atPGs what status said before the OSD map and the PG list were read.
+	now, atMap, atPGs *cluster.StatusMark
+	// osds, up and in count the OSDs of the OSD map read.
+	osds, up, in int
+}
+
+// settleOf gathers the facts of snap.
+func settleOf(snap *cluster.Snapshot) settleFacts {
+	f := settleFacts{at: snap.Time, conn: snap.Conn.State == cluster.ConnOK, status: snap.Part(cluster.PartStatus),
+		parts: []cluster.Status{snap.Part(cluster.PartOSDMap), snap.Part(cluster.PartPGs)}, now: snap.StatusMark(cluster.PartStatus),
+		atMap: snap.StatusMark(cluster.PartOSDMap), atPGs: snap.StatusMark(cluster.PartPGs)}
+	for _, o := range snap.OSDs {
+		if o.Exists {
+			f.osds++
+		}
+		if o.Up {
+			f.up++
+		}
+		if o.In {
+			f.in++
+		}
+	}
+	return f
+}
+
+// settleWithin bounds the age of settled data.
+const settleWithin = time.Minute
+
+// failureChecks are the health checks that a change since the PG list read may not have raised (CephReader round 19);
+// any OSD_<CRUSH type>_DOWN is one too.
+var failureChecks = []string{"OSD_DOWN", "OSD_ORPHAN", "OSD_FULL", "OSD_OUT_OF_ORDER_FULL", "OSD_BACKFILLFULL", "PG_AVAILABILITY", "PG_DAMAGED",
+	"OSD_SCRUB_ERRORS", "OBJECT_UNFOUND", "PG_RECOVERY_FULL", "PG_BACKFILL_FULL", "POOL_FULL", "OSD_TOO_MANY_REPAIRS", "BLUESTORE_SPURIOUS_READ_ERRORS"}
+
+// badStates are the PG states whose count may not have grown since the PG list read. Not peering or activating: after a
+// finished backfill a PG peers for some seconds with complete members in its old acting and its new up set, and peering
+// for another cause needs an OSD up, down, in or out, which the OSD counts and times catch (CephReader round 19).
+var badStates = []string{"degraded", "undersized", "peered", "down", "incomplete", "stale", "unknown", "recovery_unfound", "backfill_unfound",
+	"inconsistent", "repair"}
+
+// settled says whether the data still give a verdict, and their age: the data are current, or (Main, CephReader round
+// 19) every part is current or only behind a newer version in status, the newest status is current, it shows the OSDs,
+// up and in, of the OSD map read, and no OSD went up, down, in or out since (osd_up_since, osd_in_since), it has no
+// failure check that it did not have before the PG list read, no count of a bad PG state grew, and the data are at
+// most settleWithin old. Not seen: a swap within a count that did not grow (a drive with read errors raises a check),
+// and a pool setting changed since the read (the words say that pool settings are as read). Ceph marks a dead OSD down
+// only after its heartbeat grace.
+func (f settleFacts) settled() (time.Duration, bool) {
+	current := true
+	oldest := f.at
+	for _, p := range f.parts {
+		switch {
+		case !p.HasData():
+			return 0, false
+		case p.State == cluster.StateOK:
+			// Current, however long ago it was read: it does not age the data.
+		case p.State == cluster.StateStale && p.Cause == cluster.CauseChanged:
+			current = false
+			oldest = minTime(oldest, p.DataAt)
+		default:
+			return 0, false
+		}
+	}
+	if current {
+		return 0, true
+	}
+	if !f.conn || f.status.State != cluster.StateOK || f.now == nil || f.atMap == nil || f.atPGs == nil || f.at.Sub(oldest) > settleWithin {
+		return 0, false
+	}
+	n, m := f.now, f.atMap
+	same := func(a *int, b int) bool { return a != nil && *a == b }
+	since := func(a, b *int64) bool { return a != nil && b != nil && *a == *b }
+	if !same(n.OSDs, f.osds) || !same(n.Up, f.up) || !same(n.In, f.in) || !since(n.UpSince, m.UpSince) || !since(n.InSince, m.InSince) {
+		return 0, false
+	}
+	for _, c := range n.Checks {
+		failure := slices.Contains(failureChecks, c) || strings.HasPrefix(c, "OSD_") && strings.HasSuffix(c, "_DOWN")
+		if failure && !slices.Contains(f.atPGs.Checks, c) {
+			return 0, false
+		}
+	}
+	for _, bad := range badStates {
+		if badCount(n.PGStates, bad) > badCount(f.atPGs.PGStates, bad) {
+			return 0, false
+		}
+	}
+	return f.at.Sub(oldest), true
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// badCount counts the PGs in a state with the token bad.
+func badCount(states []cluster.StateCount, bad string) uint64 {
+	var n uint64
+	for _, s := range states {
+		if cephcmd.HasState(s.State, bad) {
+			n += s.Count
+		}
+	}
+	return n
 }
 
 // names are OSD names.

@@ -88,6 +88,8 @@ type partState struct {
 	// least as new as each of them.
 	readStart time.Time
 	readAfter uint64
+	// mark is what status said at the start of the read kept.
+	mark *StatusMark
 }
 
 // state is the last good data of every part. It is guarded by Cluster.mu.
@@ -111,6 +113,7 @@ type state struct {
 	monRelease cephcmd.Release
 
 	status   *cephcmd.StatusReport
+	statusAt time.Time // when status was read
 	health   *cephcmd.HealthDetailReport
 	osd      *cephcmd.OSDDumpReport
 	crush    *cephcmd.CrushDump
@@ -131,19 +134,22 @@ type state struct {
 	pgDetails      *cephcmd.PGDetailReport
 	// pgDetailsEpoch is the OSD map epoch current when pgDetails was read, as pgsEpoch.
 	pgDetailsEpoch uint32
-	df             *cephcmd.DFReport
-	poolIO         []cephcmd.PoolIO
-	autoscale      []cephcmd.AutoscaleRow
-	balancer       *cephcmd.BalancerReport
-	progress       *cephcmd.ProgressReport
-	config         []cephcmd.ConfigEntry
-	meta           []cephcmd.OSDMeta
-	mons           *cephcmd.MonDumpReport
-	mgrs           *cephcmd.MgrDumpReport
-	fs             *cephcmd.FSDumpReport
-	versions       *cephcmd.VersionsReport
-	devices        []cephcmd.Device
-	crashes        []cephcmd.Crash
+	// located are the last details that located the objects of each PG that is not clean in the PG list. Replaced, never
+	// changed: snapshots share it.
+	located   map[cephcmd.PGID]cephcmd.PGDetail
+	df        *cephcmd.DFReport
+	poolIO    []cephcmd.PoolIO
+	autoscale []cephcmd.AutoscaleRow
+	balancer  *cephcmd.BalancerReport
+	progress  *cephcmd.ProgressReport
+	config    []cephcmd.ConfigEntry
+	meta      []cephcmd.OSDMeta
+	mons      *cephcmd.MonDumpReport
+	mgrs      *cephcmd.MgrDumpReport
+	fs        *cephcmd.FSDumpReport
+	versions  *cephcmd.VersionsReport
+	devices   []cephcmd.Device
+	crashes   []cephcmd.Crash
 
 	// interval is the status cadence: values that change all the time are
 	// current while they are less than one interval older than a change.
@@ -425,7 +431,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	recovered := st.conn.State != ConnOK
 	refused := st.refusal != ""
 	st.refusal = ""
-	st.status = status
+	st.status, st.statusAt = status, now
 	st.see(now)
 	st.conn = Connection{State: ConnOK}
 	switch {
@@ -609,7 +615,7 @@ type stagedRead struct {
 // It returns errStop when the pass must end.
 func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part, cmd cephcmd.Command[T], set func(T)) error {
 	c.mu.Lock()
-	began, after := c.now(), c.st.statusReads
+	began, after, mark := c.now(), c.st.statusReads, c.st.statusMark()
 	c.mu.Unlock()
 	start := time.Now()
 	v, raw, err := cephcmd.Run(ctx, c.r, rel, cmd)
@@ -627,7 +633,7 @@ func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part
 		keep: func() {
 			set(v)
 			c.ok(p, now, took, len(raw))
-			c.st.parts[p].readStart, c.st.parts[p].readAfter = began, after
+			c.st.parts[p].readStart, c.st.parts[p].readAfter, c.st.parts[p].mark = began, after, mark
 		},
 		drop: func() { c.gap(p, now, took, len(raw)) },
 	})
@@ -778,7 +784,10 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 		}
 		return simple(opts.SlowInterval, changed, func(ctx context.Context, rel cephcmd.Release) error {
 			if slices.ContainsFunc(pgs.PGs, func(b cephcmd.PGBrief) bool { return cephcmd.InPGLs(b.State) }) {
-				return readOne(c, ctx, rel, p, cephcmd.PGLsNotClean(), func(v *cephcmd.PGDetailReport) { st.pgDetails, st.pgDetailsEpoch = v, epoch })
+				return readOne(c, ctx, rel, p, cephcmd.PGLsNotClean(), func(v *cephcmd.PGDetailReport) {
+					st.pgDetails, st.pgDetailsEpoch = v, epoch
+					st.remember(v)
+				})
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -899,7 +908,7 @@ func (c *Cluster) confirmPlacement(ctx context.Context) error {
 func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 	const p = PartOSDMap
 	c.mu.Lock()
-	began, after := c.now(), c.st.statusReads
+	began, after, mark := c.now(), c.st.statusReads, c.st.statusMark()
 	c.mu.Unlock()
 	start := time.Now()
 	bytes := 0
@@ -991,7 +1000,7 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		st.place, st.placeErr = place, placeErr
 		now := c.now()
 		c.ok(p, now, time.Since(start), bytes)
-		st.parts[p].readStart, st.parts[p].readAfter = began, after
+		st.parts[p].readStart, st.parts[p].readAfter, st.parts[p].mark = began, after, mark
 		if attempt > 1 {
 			// A map that changed while it was read waits for each command it ran, within the command bound.
 			st.parts[p].changeAt = now.Add(c.jitter(max(changeGap(time.Since(start), bytes), time.Duration(commands)*mapCommandSpacing)))
@@ -1093,4 +1102,39 @@ func mgrFingerprint(m *cephcmd.StatusMgrMap) string {
 func StatusLimit(interval time.Duration) time.Duration {
 	spec, _ := cephcmd.Lookup(cephcmd.CmdStatus)
 	return interval*6/5 + spec.Timeout
+}
+
+// statusMark is what the last status said, or nil before one was read.
+func (st *state) statusMark() *StatusMark {
+	s := st.status
+	if s == nil {
+		return nil
+	}
+	m := &StatusMark{At: st.statusAt, Epoch: s.OSDMap.Epoch, OSDs: s.OSDMap.NumOSDs, Up: s.OSDMap.NumUpOSDs, In: s.OSDMap.NumInOSDs,
+		UpSince: s.OSDMap.UpSince, InSince: s.OSDMap.InSince, Checks: make([]string, 0, len(s.Health.Checks)), PGStates: make([]StateCount, 0, len(s.PGMap.PGsByState))}
+	for _, c := range s.Health.Checks {
+		m.Checks = append(m.Checks, c.Code)
+	}
+	for _, sc := range s.PGMap.PGsByState {
+		m.PGStates = append(m.PGStates, StateCount{State: sc.State, Count: sc.Count})
+	}
+	return m
+}
+
+// remember keeps the details of v that locate objects, and the earlier ones of PGs that the PG list shows not clean.
+func (st *state) remember(v *cephcmd.PGDetailReport) {
+	located := map[cephcmd.PGID]cephcmd.PGDetail{}
+	if st.pgs != nil {
+		for _, b := range st.pgs.PGs {
+			if d, ok := st.located[b.PGID]; ok && b.State != "active+clean" {
+				located[b.PGID] = d
+			}
+		}
+	}
+	for _, d := range v.PGs {
+		if d.Located && (len(d.AvailNoMissing) > 0 || len(d.Locations) > 0) {
+			located[d.PGID] = d
+		}
+	}
+	st.located = located
 }

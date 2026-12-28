@@ -41,6 +41,8 @@ type StatusOSDMap struct {
 	NumUpOSDs      *int
 	NumInOSDs      *int
 	NumRemappedPGs *int
+	// UpSince and InSince are the times (Unix seconds) of the last change of any OSD's up or in state.
+	UpSince, InSince *int64
 }
 
 // StateCount is a PG state string and how many PGs are in it.
@@ -287,6 +289,8 @@ type statusJSON struct {
 		NumUpOSDs      *int    `json:"num_up_osds"`
 		NumInOSDs      *int    `json:"num_in_osds"`
 		NumRemappedPGs *int    `json:"num_remapped_pgs"`
+		OSDUpSince     *int64  `json:"osd_up_since"`
+		OSDInSince     *int64  `json:"osd_in_since"`
 	} `json:"osdmap"`
 	PGMap *struct {
 		PGsByState *[]struct {
@@ -399,6 +403,7 @@ func decodeStatus(b []byte) (*StatusReport, error) {
 	}
 	out.OSDMap.NumOSDs, out.OSDMap.NumUpOSDs, out.OSDMap.NumInOSDs = s.OSDMap.NumOSDs, s.OSDMap.NumUpOSDs, s.OSDMap.NumInOSDs
 	out.OSDMap.NumRemappedPGs = s.OSDMap.NumRemappedPGs
+	out.OSDMap.UpSince, out.OSDMap.InSince = s.OSDMap.OSDUpSince, s.OSDMap.OSDInSince
 	if s.PGMap == nil {
 		return nil, perr("pgmap", "missing")
 	}

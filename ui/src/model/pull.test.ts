@@ -134,3 +134,17 @@ test.each([[['nobackfill'], /the flag nobackfill is set/], [['norebalance'], /th
 test('norebalance is told where an OSD must be taken out', () => {
   for (const verdict of ['last_copy', 'stops_io', 'in_use'] as const) expect(pullTold(pull(verdict, { pgs: 2 }), facts({ flags: ['norebalance'], osds: [{ id: 4, up: true, in: true }] })).text).toMatch(/The flag norebalance is set, which can keep the data from moving/);
 });
+
+test.each(['last_copy', 'stops_io', 'in_use', 'elsewhere', 'missing'] as const)('%s from data read before says how old they were, also where the reason is not shown', (verdict) => {
+  const running = facts({ osds: [{ id: 4, up: true, in: true }] });
+  expect(pullTold(pull(verdict, { pgs: 2, read_ago_s: 20 }), running).text).toMatch(/Ceph's data were read 20 seconds before this verdict, pool settings included/);
+  expect(pullTold(pull(verdict, { pgs: 2, read_ago_s: 1 }), running).text).toMatch(/read 1 second before/);
+  expect(pullTold(pull(verdict, { pgs: 2 }), running).text).not.toMatch(/before this verdict/);
+});
+
+test('the age is told once where the reason tells it, and not beside data that the page calls old', () => {
+  const reason = "2 placement groups miss a copy. Ceph's data were read 20 s ago, pool settings included: Ceph reports changes since.";
+  for (const verdict of ['missing', 'maybe_last'] as const) expect(pullTold(pull(verdict, { reason, read_ago_s: 20 }), facts()).text.match(/data were read/g)).toHaveLength(1);
+  expect(pullTold(pull('in_use', { reason, assumed: [7], read_ago_s: 20 }), facts()).text.match(/data were read/g)).toHaveLength(1);
+  expect(pullTold(pull('elsewhere', { reason, read_ago_s: 20 }), facts({ aged: true }))).toMatchObject({ state: { label: 'Not known' }, text: 'The data about the placement groups is old. Do not pull the disk until it is known.' });
+});

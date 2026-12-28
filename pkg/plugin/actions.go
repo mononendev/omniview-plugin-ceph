@@ -138,11 +138,16 @@ func (s *session) placementCheck(ctx context.Context) (*cluster.Snapshot, *analy
 	rep := s.reports.rep
 	s.reports.mu.Unlock()
 	if rep != nil && rep.snap.Seq == snap.Seq && rep.finished() && rep.err == nil {
+		s.placements.Note(rep.snap, rep.val.Check)
 		return rep.snap, rep.val.Check, nil
 	}
-	return analysed(ctx, s, &s.reports.check, func(ctx context.Context, snap *cluster.Snapshot) (*analysis.PlacementCheck, error) {
+	checked, check, err := analysed(ctx, s, &s.reports.check, func(ctx context.Context, snap *cluster.Snapshot) (*analysis.PlacementCheck, error) {
 		return analysis.CheckPlacement(ctx, snap)
 	})
+	if err == nil {
+		s.placements.Note(checked, check)
+	}
+	return checked, check, err
 }
 
 // report is the analysis of the newest snapshot.

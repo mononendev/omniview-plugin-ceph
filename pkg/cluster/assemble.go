@@ -97,8 +97,12 @@ func (c *Cluster) assemble(now time.Time) *Snapshot {
 		FSID: c.opts.ExpectedFSID, Time: now, Seq: st.seq, Conn: st.conn, Sensitive: c.opts.Sensitive,
 		Parts: make(map[Part]Status, len(st.parts)),
 	}
+	s.marks = map[Part]*StatusMark{PartStatus: st.statusMark()}
 	for p, ps := range st.parts {
 		s.Parts[p] = effective(p, ps, st, now)
+		if ps.mark != nil && ps.HasData() {
+			s.marks[p] = ps.mark
+		}
 	}
 	// The details are only as good as the PG list they are chosen from: without a good list they are not ok, and when
 	// the list was tried and has no data, they failed with it.
@@ -423,7 +427,7 @@ func assembleMaps(s *Snapshot, st *state) {
 
 	// Problem PGs.
 	if st.pgDetails != nil {
-		s.details, s.detailsEpoch = st.pgDetails.PGs, st.pgDetailsEpoch
+		s.details, s.detailsEpoch, s.located = st.pgDetails.PGs, st.pgDetailsEpoch, st.located
 	}
 	if st.pgs != nil {
 		s.pgs, s.pgsEpoch, s.PGsUnconfirmed = st.pgs.PGs, st.pgsEpoch, st.pgsUnconfirmed

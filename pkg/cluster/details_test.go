@@ -82,3 +82,48 @@ func TestPGDetailsDeniedOrWithoutAPGList(t *testing.T) {
 		t.Fatalf("without PGs: %+v", st)
 	}
 }
+
+// A snapshot says what status said before each read, and now: a reader compares the cluster now with the cluster its
+// data shows. The last details that located a PG's objects stay known while the list shows it not clean.
+func TestStatusMarksAndKnownLocations(t *testing.T) {
+	r := fixtureRunner(t, "squid")
+	// 1.5 is undersized in the PG list: pg ls locates its objects on its two members.
+	r.Set("pg_ls.json", []byte(`{"pg_ready": true, "pg_stats": [{"pgid": "1.5", "state": "active+undersized+degraded", "up": [29, 32], "acting": [29, 32],
+		"up_primary": 29, "acting_primary": 29, "stats_invalid": false, "stat_sum": {"num_objects": 3, "num_objects_unfound": 0},
+		"avail_no_missing": ["29", "32"], "object_location_counts": [{"shards": "29,32", "objects": 3}]}]}`))
+	c, clk := open(t, r, Options{})
+	s := mustSnapshot(t, c, context.Background())
+	osdMap, pgs, now := s.StatusMark(PartOSDMap), s.StatusMark(PartPGs), s.StatusMark(PartStatus)
+	if osdMap == nil || pgs == nil || now == nil || osdMap.Epoch != s.Epoch || osdMap.UpSince == nil || *osdMap.UpSince != 1766800000 ||
+		osdMap.InSince == nil || *osdMap.InSince != 1766700000 || *osdMap.Up != 33 || len(now.PGStates) == 0 {
+		t.Fatalf("marks: map %+v, pgs %+v, now %+v", osdMap, pgs, now)
+	}
+	if d, ok := s.KnownLocations()[cephcmd.PGID{Pool: 1, PS: 5}]; !ok || len(d.Locations) != 1 {
+		t.Fatalf("known locations: %v", s.KnownLocations())
+	}
+	// An OSD goes down: status says so at once, at the same epoch; the marks of the reads keep what was said before them.
+	editJSON(t, r, "status.json", func(m map[string]any) {
+		o := m["osdmap"].(map[string]any)
+		o["num_up_osds"], o["osd_up_since"] = 32, 1766800100
+	})
+	clk.add(time.Second)
+	s = mustSnapshot(t, c, context.Background())
+	if now := s.StatusMark(PartStatus); now == nil || *now.Up != 32 || *now.UpSince != 1766800100 || *s.StatusMark(PartOSDMap).UpSince != 1766800000 {
+		t.Fatalf("after the change: now %+v, map %+v", now, s.StatusMark(PartOSDMap))
+	}
+	// pg ls stops locating it (a peering PG): the last location stays known.
+	editJSON(t, r, "pg_ls.json", func(m map[string]any) {
+		for _, pg := range m["pg_stats"].([]any) {
+			delete(pg.(map[string]any), "avail_no_missing")
+			delete(pg.(map[string]any), "object_location_counts")
+		}
+	})
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = s.Epoch + 1 })
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) { m["epoch"] = s.Epoch + 1 })
+	clk.add(6 * time.Minute)
+	r.Calls()
+	s = mustSnapshot(t, c, context.Background())
+	if d, ok := s.KnownLocations()[cephcmd.PGID{Pool: 1, PS: 5}]; !slices.Contains(r.Calls(), cephcmd.CmdPGLsNotClean) || !ok || len(d.Locations) != 1 {
+		t.Fatalf("after pg ls without locations: %v", s.KnownLocations())
+	}
+}

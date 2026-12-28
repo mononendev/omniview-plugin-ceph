@@ -276,7 +276,10 @@ type Snapshot struct {
 	pgsEpoch     uint32
 	details      []cephcmd.PGDetail
 	detailsEpoch uint32
-	meta         []cephcmd.OSDMeta
+	// marks are what status said before the read of a part, and for PartStatus now.
+	marks   map[Part]*StatusMark
+	located map[cephcmd.PGID]cephcmd.PGDetail
+	meta    []cephcmd.OSDMeta
 }
 
 // Placement returns the placement engine snapshot of the OSD map part, or
@@ -287,6 +290,30 @@ func (s *Snapshot) Placement() *placement.Snapshot { return s.placement }
 // PGBriefs returns every PG of `pg dump pgs_brief` (PartPGs), sorted by id,
 // and the OSD map epoch current when it was read. Do not modify.
 func (s *Snapshot) PGBriefs() ([]cephcmd.PGBrief, uint32) { return s.pgs, s.pgsEpoch }
+
+// StatusMark is what status said at one moment: for a reader that compares the cluster now with the cluster when a
+// part was read. Do not modify.
+type StatusMark struct {
+	// At is when that status was read.
+	At time.Time
+	// Epoch is its OSD map epoch; OSDs, Up and In the counts of OSDs (nil: not reported).
+	Epoch        uint32
+	OSDs, Up, In *int
+	// UpSince and InSince are the times (Unix seconds) of the last change of any OSD's up or in state (nil: not
+	// reported).
+	UpSince, InSince *int64
+	// Checks are the codes of its health checks; PGStates the number of PGs by state.
+	Checks   []string
+	PGStates []StateCount
+}
+
+// StatusMark returns what status said at the start of the read of the data of p that the snapshot holds, and for
+// PartStatus the newest status. nil when not known.
+func (s *Snapshot) StatusMark(p Part) *StatusMark { return s.marks[p] }
+
+// KnownLocations returns, for each PG that the PG list shows not clean, the last details of `pg ls` that located its
+// objects: for a PG that pg ls now lists without them (for example while it peers), or no longer lists. Do not modify.
+func (s *Snapshot) KnownLocations() map[cephcmd.PGID]cephcmd.PGDetail { return s.located }
 
 // PGDetails returns the PGs of `pg ls` (PartPGDetails), sorted by id: where the objects of each PG in a listed state
 // are, and the OSD map epoch current when it was read (as PGBriefs). nil when the part has no data. Do not modify.

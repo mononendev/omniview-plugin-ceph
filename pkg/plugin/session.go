@@ -8,6 +8,7 @@ import (
 
 	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
@@ -35,6 +36,8 @@ type session struct {
 
 	entries entryCache
 	reports reportCache
+	// placements remembers the last full placement check of this connection, for a pull of settled data.
+	placements analysis.PlacementMemory
 	// simulations holds one token while a simulated failure is computed.
 	simulations chan struct{}
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
