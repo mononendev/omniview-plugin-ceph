@@ -255,7 +255,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.PoolPlacement]()),
 			descriptor(actionSimulateLoss, "Simulate a failure", "triangle-alert",
-				"Predicts what happens when a set of OSDs, CRUSH buckets or physical groups is away at the same time. Nothing is changed. For each pool it says whether io continues, io stops or data is lost, with placement group counts and examples. For lost disks it also gives the state after recovery: how much data moves, which OSDs pass a full ratio, and which placement groups cannot get all copies back.",
+				"Predicts what happens when a set of OSDs, CRUSH buckets or physical groups is away at the same time. Nothing is changed. For each pool it says whether io continues, io stops, data may be lost or data is lost, or that it cannot tell, with placement group counts and examples. For lost disks it also gives the state after recovery: how much data moves, which OSDs pass a full ratio, and which placement groups cannot get all copies back.",
 				&sdkaction.Schema{
 					Properties: map[string]sdkaction.SchemaProperty{
 						"mode": {Type: sdkaction.SchemaString, Enum: []string{string(analysis.LossOutage), string(analysis.LossPermanent)},
