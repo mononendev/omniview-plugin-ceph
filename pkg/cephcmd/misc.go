@@ -385,7 +385,7 @@ type ProgressReport struct {
 type ProgressEvent struct {
 	ID             string
 	Message        string
-	Progress       float64  // 0..1
+	Progress       *float64 // 0..1; always set for an event in progress, absent in some completed ones
 	StartedAt      *float64 // Unix seconds
 	FinishedAt     *float64
 	Failed         bool
@@ -402,14 +402,16 @@ type progressEventJSON struct {
 	FailureMessage *string   `json:"failure_message"`
 }
 
-func decodeProgressEvents(raw json.RawMessage, path string) ([]ProgressEvent, error) {
+// decodeProgressEvents decodes events; needProgress: an event without
+// progress is malformed (events in progress), else it is absent.
+func decodeProgressEvents(raw json.RawMessage, path string, needProgress bool) ([]ProgressEvent, error) {
 	out := []ProgressEvent{}
 	if isNull(raw) {
 		return out, nil
 	}
 	err := eachElem(raw, path, func(i int, e *progressEventJSON) error {
 		p := index(path, i)
-		ev := ProgressEvent{StartedAt: e.StartedAt, FinishedAt: e.FinishedAt, FailureMessage: str(e.FailureMessage)}
+		ev := ProgressEvent{Progress: e.Progress, StartedAt: e.StartedAt, FinishedAt: e.FinishedAt, FailureMessage: str(e.FailureMessage)}
 		var err error
 		if ev.ID, err = need(e.ID, p+".id"); err != nil {
 			return err
@@ -417,13 +419,15 @@ func decodeProgressEvents(raw json.RawMessage, path string) ([]ProgressEvent, er
 		if ev.Message, err = need(e.Message, p+".message"); err != nil {
 			return err
 		}
-		if ev.Progress, err = need(e.Progress, p+".progress"); err != nil {
-			return err
+		if needProgress {
+			if _, err = need(e.Progress, p+".progress"); err != nil {
+				return err
+			}
 		}
 		for _, f := range []struct {
 			v    *float64
 			name string
-		}{{&ev.Progress, "progress"}, {e.StartedAt, "started_at"}, {e.FinishedAt, "finished_at"}} {
+		}{{e.Progress, "progress"}, {e.StartedAt, "started_at"}, {e.FinishedAt, "finished_at"}} {
 			if f.v != nil {
 				if err := finite(*f.v, p+"."+f.name); err != nil {
 					return err
@@ -452,10 +456,11 @@ func decodeProgress(b []byte) (*ProgressReport, error) {
 	}
 	out := &ProgressReport{}
 	var err error
-	if out.Events, err = decodeProgressEvents(d.Events, "events"); err != nil {
+	if out.Events, err = decodeProgressEvents(d.Events, "events", true); err != nil {
 		return nil, err
 	}
-	if out.Completed, err = decodeProgressEvents(d.Completed, "completed"); err != nil {
+	// Tentacle keeps finished autoscaler events here without progress.
+	if out.Completed, err = decodeProgressEvents(d.Completed, "completed", false); err != nil {
 		return nil, err
 	}
 	slices.SortStableFunc(out.Events, func(a, b ProgressEvent) int {
@@ -573,10 +578,10 @@ type OSDMeta struct {
 	DBPath      string
 	WALDevices  []string
 	WALPath     string
-	FrontAddr          string
-	BackAddr           string
-	Kernel             string
-	Distro             string
+	FrontAddr   string
+	BackAddr    string
+	Kernel      string
+	Distro      string
 }
 
 func splitList(s string) []string {

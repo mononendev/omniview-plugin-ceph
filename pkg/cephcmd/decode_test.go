@@ -267,3 +267,18 @@ func TestLiveTentacleDecodes(t *testing.T) {
 		}
 	}
 }
+
+// TestCompletedProgressWithoutProgress: Tentacle keeps a finished autoscaler
+// event in completed without a progress member (seen after a pool was
+// deleted). The answer is read; an event in progress still needs it.
+func TestCompletedProgressWithoutProgress(t *testing.T) {
+	raw := []byte(`{"events":[],"completed":[{"message":"PG autoscaler decreasing pool 3 PGs from 32 to 1 (0s)",` +
+		`"refs":{"pool":3},"started_at":1798391500.5,"finished_at":1798391510.25,"id":"3f6b0a1e-2c4d-4e8f-9a1b-0c2d3e4f5a6b"}]}`)
+	r, err := cephcmd.Progress().Decode(raw)
+	if err != nil || len(r.Completed) != 1 || r.Completed[0].Progress != nil {
+		t.Fatalf("completed without progress: %+v %v", r, err)
+	}
+	if _, err := cephcmd.Progress().Decode([]byte(`{"events":[{"id":"x","message":"m"}],"completed":[]}`)); !errors.Is(err, cephcmd.ErrMalformed) {
+		t.Errorf("an event in progress without progress: %v", err)
+	}
+}

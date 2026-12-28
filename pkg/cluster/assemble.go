@@ -171,7 +171,7 @@ func assembleStatus(s *Snapshot, st *state) {
 		UnfoundObjects: pg.UnfoundObjects, Rates: s.IO.Recovery, Events: []ProgressEvent{}}
 	if st.progress != nil {
 		for _, e := range st.progress.Events {
-			pe := ProgressEvent{ID: e.ID, Message: e.Message, Progress: e.Progress}
+			pe := ProgressEvent{ID: e.ID, Message: e.Message, Progress: *e.Progress} // required in events
 			if e.StartedAt != nil && *e.StartedAt > 0 && *e.StartedAt < math.MaxInt32*4 {
 				sec, frac := math.Modf(*e.StartedAt)
 				t := time.Unix(int64(sec), int64(frac*1e9)).UTC()

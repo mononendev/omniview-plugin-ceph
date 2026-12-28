@@ -100,6 +100,9 @@ type state struct {
 	// by no reset yet.
 	okSince, lastReset time.Time
 	resetPending       bool
+	// refusal is the error of the last status that the cluster refused,
+	// until a status succeeds again.
+	refusal string
 	// wrong is set for good when another cluster answers.
 	wrong *FSIDMismatchError
 	// mgrSince is when the manager was first seen missing.
@@ -393,11 +396,18 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		case kind == cephcmd.KindUnavailable:
 			conn = ConnNoQuorum
 		}
+		if kind == cephcmd.KindDenied {
+			st.refusal = err.Error()
+		}
 		if conn != "" {
 			if st.conn.State != conn {
 				st.conn = Connection{State: conn, Since: now}
 			}
 			st.conn.Detail = err.Error()
+			if st.refusal != "" && conn == ConnNoQuorum {
+				// Without a key ceph sometimes prints only "timed out": the refusal is the more likely cause.
+				st.conn.Detail += "; before this, ceph refused the key of this connection (" + st.refusal + "), which is the more likely cause"
+			}
 			c.suspectAll(false)
 		}
 		c.publish(now)
@@ -410,19 +420,25 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	}
 	hadManager := st.manager()
 	recovered := st.conn.State != ConnOK
+	refused := st.refusal != ""
+	st.refusal = ""
 	st.status = status
 	st.see(now)
 	st.conn = Connection{State: ConnOK}
 	switch {
+	case refused:
+		// The key works again: the parts it refused are read in the next pass, not after the slow interval.
+		st.okSince = now
+		c.resetGaps(now, true)
 	case recovered:
 		st.okSince = now
 		// A single break is followed at once; on a link that flaps, only after one interval without a break.
 		st.resetPending = true
 		if st.lastReset.IsZero() || now.Sub(st.lastReset) >= resetWindow {
-			c.resetGaps(now)
+			c.resetGaps(now, false)
 		}
 	case st.resetPending && now.Sub(st.okSince) >= c.opts.Interval:
-		c.resetGaps(now)
+		c.resetGaps(now, false)
 	}
 	c.ok(PartStatus, now, 0, 0)
 	switch {
@@ -445,11 +461,12 @@ const resetWindow = time.Minute
 
 // resetGaps lets every part be read again as soon as a pass reaches it: what
 // failed or was slow while the connection was bad says nothing about the
-// cluster. c.mu must be held.
-func (c *Cluster) resetGaps(now time.Time) {
+// cluster. denied: also the parts that were refused, when the refusal was
+// the key's and the key works again. c.mu must be held.
+func (c *Cluster) resetGaps(now time.Time, denied bool) {
 	st := c.st
 	for p, ps := range st.parts {
-		if p != PartStatus && ps.State != StateDenied && ps.State != StateUnsupported {
+		if p != PartStatus && (denied || ps.State != StateDenied) && ps.State != StateUnsupported {
 			ps.notBefore, ps.changeAt, ps.failures = time.Time{}, time.Time{}, 0
 		}
 	}

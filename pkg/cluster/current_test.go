@@ -555,3 +555,49 @@ func TestRetriedMapReadFollowsChangesSoon(t *testing.T) {
 		t.Errorf("20 s after a retried read the new epoch is not read: %+v", s.Parts[PartOSDMap])
 	}
 }
+
+// TestKeyBackReadsDeniedPartsAtOnce: while the key is missing every command
+// is refused; when status works again, the refused parts are read in the
+// next pass, not after the slow interval. A "timed out" while the key is
+// missing names the refusal as the more likely cause.
+func TestKeyBackReadsDeniedPartsAtOnce(t *testing.T) {
+	ctx := context.Background()
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	readAll(t, c, clk)
+	var mu sync.Mutex
+	answer := cephcmd.Output{ExitCode: 13, Stderr: []byte("Error EACCES: no keyring found")}
+	keyless := true
+	r.SetHook(func(context.Context, cephcmd.Spec, []string, int) (cephcmd.Output, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if keyless {
+			return answer, nil, true
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	clk.add(time.Minute)
+	mustSnapshot(t, c, ctx)
+	if st := c.Latest().Parts[PartUsage]; st.State != StateDenied {
+		t.Fatalf("usage without a key: %+v", st)
+	}
+	// ceph without a key sometimes prints only "timed out".
+	mu.Lock()
+	answer = cephcmd.Output{ExitCode: 1, Stderr: []byte("timed out\n")}
+	mu.Unlock()
+	clk.add(time.Minute)
+	s := mustSnapshot(t, c, ctx)
+	if s.Conn.State != ConnNoQuorum || !strings.Contains(s.Conn.Detail, "refused") {
+		t.Errorf("timed out after a refusal: %+v", s.Conn)
+	}
+	mu.Lock()
+	keyless = false
+	mu.Unlock()
+	clk.add(20 * time.Second)
+	mustSnapshot(t, c, ctx)
+	for _, p := range []Part{PartUsage, PartPoolIO} {
+		if st := c.Latest().Parts[p]; st.State != StateOK {
+			t.Errorf("%s 20 s after the key came back: %+v", p, st)
+		}
+	}
+}
