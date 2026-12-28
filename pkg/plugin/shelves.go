@@ -1,10 +1,13 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,8 +36,17 @@ const (
 
 	// drivesTTL is how long a host's drives are reused before a view reads them again.
 	drivesTTL = 5 * time.Minute
-	// shelvesTimeout bounds one answer: starting a broker uploads it first, which takes up to two minutes on a slow link.
+	// shelvesTimeout bounds one read of a host, which goes on after the answer: starting a broker uploads it first,
+	// which takes up to two minutes on a slow link.
 	shelvesTimeout = 3 * time.Minute
+	// shelvesWait is the longest an answer waits for the read of a host, counted from the start of the read: a host
+	// still read then is "reading", and the next view uses its read.
+	shelvesWait = 20 * time.Second
+	// maxDriveReads is the most hosts of a cluster read at once: below the brokers' limit of open brokers, so that a
+	// large cluster is read in turns instead of refused (nodebroker.MaxStarts bounds the starts among them to 3).
+	maxDriveReads = 4
+	// judgeTimeout bounds what the pulls of one answer compute.
+	judgeTimeout = 10 * time.Second
 	// drivesReadTimeout bounds one read of a running broker.
 	drivesReadTimeout = 30 * time.Second
 )
@@ -76,11 +88,18 @@ func newBrokers(spec connections.Spec, acc *sshrunner.Access) *nodebroker.Broker
 type drives struct {
 	mu    sync.Mutex
 	hosts map[string]*drivesRead
+	// shelves are the enclosures each host reached at its last read, kept beyond drivesTTL: they tell which hosts an
+	// OSD view needs.
+	shelves map[string][]string
+	// reads bounds the reads that run at once; wait is shelvesWait unless a test sets it.
+	reads chan struct{}
+	wait  time.Duration
 }
 
 type drivesRead struct {
-	done chan struct{}
-	topo shelves.Topology
+	done    chan struct{}
+	started time.Time
+	topo    shelves.Topology
 }
 
 // shelvesOutput is one view of the shelves (see shelves.Report): an overview without slots, one shelf, or one OSD.
@@ -201,10 +220,30 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 	in := shelves.InputOf(snap)
 	out := shelvesOutput{Data: snap.Freshness(cluster.PartOSDMap, cluster.PartUsage, cluster.PartMetadata), FSID: snap.FSID, Seq: snap.Seq}
 	out.Broker, out.Reason, out.Fix = s.brokerState()
-	// Every view reads every host that carries OSDs: a slot is named only when every host that reports it agrees.
-	ctx, cancel := context.WithTimeout(ctx, shelvesTimeout)
+	// The hosts and the placement check of the snapshot (for what a pull does) are read together, at most shelvesWait.
+	waitCtx, cancel := context.WithTimeout(ctx, shelvesWait)
 	defer cancel()
-	rep := shelves.Build(in, s.topologies(ctx, shelves.HostsOf(in), out.Broker, since), shelves.Options{Sensitive: s.spec.Sensitive})
+	checked := make(chan *analysis.PlacementCheck, 1)
+	go func() {
+		checkSnap, check, err := s.placementCheck(waitCtx)
+		if err != nil || checkSnap.Seq != snap.Seq {
+			check = nil
+		}
+		checked <- check
+	}()
+	topologies := s.hostsFor(waitCtx, in, osd, out.Broker, since)
+	var check *analysis.PlacementCheck
+	select {
+	case check = <-checked:
+	case <-waitCtx.Done():
+	}
+	judgeCtx, cancelJudge := context.WithTimeout(ctx, judgeTimeout)
+	defer cancelJudge()
+	judge := analysis.NewPullJudge(snap, check)
+	opts := shelves.Options{Sensitive: s.spec.Sensitive, Pull: func(known []int32, complete bool) analysis.Pull {
+		return judge.Judge(judgeCtx, known, complete)
+	}}
+	rep := shelves.Build(in, topologies, opts)
 	view := rep.Overview()
 	var ok bool
 	switch {
@@ -238,6 +277,26 @@ func (s *session) brokerState() (state, reason, fix string) {
 	default:
 		return brokerOn, "", ""
 	}
+}
+
+// hostsFor reads the hosts a view needs. A slot is named only when every host that reports it agrees, so the
+// overview and the view of a shelf read every host that carries OSDs. The view of an OSD reads its host first, then
+// the hosts that may share one of its shelves (drives.peers): a host whose last read reached none of them cannot
+// contradict a slot of them.
+func (s *session) hostsFor(ctx context.Context, in shelves.Input, osd int32, state string, since time.Time) map[string]shelves.Topology {
+	all := shelves.HostsOf(in)
+	own := ""
+	for i := range in.Metadata {
+		if in.Metadata[i].ID == osd {
+			own = shelves.PhysicalHost(in.Metadata[i].Hostname)
+		}
+	}
+	if osd < 0 || own == "" {
+		return s.topologies(ctx, all, state, since)
+	}
+	out := s.topologies(ctx, []string{own}, state, since)
+	maps.Copy(out, s.topologies(ctx, s.drives.peers(own, all), state, since))
+	return out
 }
 
 // topologies reads the drives of hosts, in parallel.
@@ -338,6 +397,10 @@ func (d *drives) read(ctx context.Context, host string, since time.Time, read fu
 	if d.hosts == nil {
 		d.hosts = map[string]*drivesRead{}
 	}
+	if d.reads == nil {
+		d.reads = make(chan struct{}, maxDriveReads)
+	}
+	wait := cmp.Or(d.wait, shelvesWait)
 	r := d.hosts[host]
 	if r != nil {
 		select {
@@ -350,20 +413,63 @@ func (d *drives) read(ctx context.Context, host string, since time.Time, read fu
 		}
 	}
 	if r == nil {
-		r = &drivesRead{done: make(chan struct{})}
+		r = &drivesRead{done: make(chan struct{}), started: time.Now()}
 		d.hosts[host] = r
 		go func() {
 			defer close(r.done)
+			d.reads <- struct{}{}
+			defer func() { <-d.reads }()
 			r.topo = read()
+			d.remember(host, r.topo)
 		}()
 	}
 	d.mu.Unlock()
+	timer := time.NewTimer(time.Until(r.started.Add(wait)))
+	defer timer.Stop()
 	select {
 	case <-r.done:
 		return r.topo
+	case <-timer.C:
 	case <-ctx.Done():
-		return shelves.Topology{Node: host, State: "failed", Reason: "Reading the drives of " + host + " took too long."}
 	}
+	return shelves.Topology{Node: host, State: shelves.HostReading,
+		Reason: "The drives of " + host + " are still being read; the next view uses the read."}
+}
+
+// remember keeps the enclosures that a read reached.
+func (d *drives) remember(host string, t shelves.Topology) {
+	if t.Drives == nil {
+		return
+	}
+	var ids []string
+	for _, r := range t.Drives.Batch.GetRecords() {
+		if e := r.GetEnclosure(); e != nil && e.LogicalIdentifier != nil && !strings.Contains(r.GetId(), "@") {
+			ids = append(ids, r.GetId())
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.shelves == nil {
+		d.shelves = map[string][]string{}
+	}
+	d.shelves[host] = ids
+}
+
+// peers are the hosts of all, besides host, that an OSD view of host reads: those that reached one of its enclosures
+// at their last read, and those never read, which may reach one. A host whose last read reached none of them is left
+// out: only recabling makes it reach one. All of them, for a host never read.
+func (d *drives) peers(host string, all []string) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	mine, known := d.shelves[host]
+	out := []string{}
+	for _, h := range all {
+		theirs, read := d.shelves[h]
+		if h != host && (!known || !read || slices.ContainsFunc(theirs, func(id string) bool { return slices.Contains(mine, id) })) {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // forget drops what is kept of host.

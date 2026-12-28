@@ -61,10 +61,14 @@ const (
 const (
 	HostRead    = "read"
 	HostNotRead = "not_read"
+	// HostReading: the read of the host had not ended when the answer was given; the next view uses it.
+	HostReading = "reading"
 )
 
 // Why a place is worth a look.
 const (
+	LookLastCopy     = "last_copy"     // an OSD that is up and in, not placed, whose disk may hold the last copy of data
+	LookDBDown       = "db_down"       // a DB or WAL drive of two or more OSDs, all of them down
 	LookDown         = "down"          // an OSD that exists and is down
 	LookOut          = "out"           // an OSD that exists, is up and is out
 	LookNotPresented = "not_presented" // a slot in state no_os_device
@@ -85,6 +89,9 @@ type Options struct {
 	// Without it drives carry neither, texts name drives by their host's device, and shelves and slots have ids
 	// derived from them that do not reveal them.
 	Sensitive bool
+	// Pull says what pulling a drive does to the data when the OSDs known are on it; complete: no other OSD is. Nil:
+	// the answer says nothing about it.
+	Pull func(known []int32, complete bool) analysis.Pull
 }
 
 // Topology is what one host's broker reported, or why there is nothing.
@@ -137,6 +144,9 @@ type Report struct {
 
 	// actionOSDs are the OSDs and shelves of each action, by its id.
 	actionOSDs map[string]actionScope
+	// pull says what pulling the drive of a slot, or the data drive of an OSD, does; views call it for what they show.
+	slotPull func(id string) *analysis.Pull
+	osdPull  func(id int32) *analysis.Pull
 }
 
 type actionScope struct {
@@ -213,6 +223,9 @@ type Slot struct {
 	UseReason string    `json:"use_reason,omitempty"`
 	OSDs      []SlotOSD `json:"osds"`
 	Hosts     []string  `json:"hosts"`
+	// Pull says what pulling the drive does to the data: in the views of a shelf and of an OSD, for a slot with a
+	// drive or whose drive no host presents.
+	Pull *analysis.Pull `json:"pull,omitempty"`
 }
 
 // SlotOSD is an OSD that uses the drive of a slot.
@@ -256,6 +269,8 @@ type OSD struct {
 	Devices []Device `json:"devices,omitempty"`
 	// Shelves have a device of the OSD.
 	Shelves []string `json:"shelves"`
+	// Pull says what pulling its data drive does to the data, in the view of the OSD.
+	Pull *analysis.Pull `json:"pull,omitempty"`
 }
 
 // Device is one device that Ceph names for an OSD.
@@ -273,7 +288,13 @@ type Device struct {
 
 // Look is one place worth a look: an OSD that is down or out, or a slot whose drive no host presents.
 type Look struct {
+	// ID names the entry in the answer.
+	ID  string `json:"id"`
 	Why string `json:"why"`
+	// Cause is the ID of the entry of a failed DB or WAL drive that this OSD's data drive is down because of.
+	Cause string `json:"cause,omitempty"`
+	// Pull says what pulling the drive does to the data.
+	Pull *analysis.Pull `json:"pull,omitempty"`
 	// OSDs use the drive: every OSD on it, with its role; for a slot not presented, none is known.
 	OSDs []SlotOSD `json:"osds"`
 	Host string    `json:"host,omitempty"`
@@ -366,7 +387,11 @@ type builder struct {
 	// reads: an id that does not is another drive.
 	idProven map[string]bool
 	serials  map[string][]string // normalized serial number to drive keys
-	ident    map[string]string   // Ceph device id to the one drive it names, or ""
+	// users are the OSDs on each joined drive, with their roles; maybe those whose devices are not all known and that
+	// may be on it.
+	users map[string][]SlotOSD
+	maybe map[string][]int32
+	ident map[string]string // Ceph device id to the one drive it names, or ""
 }
 
 type hostIndex struct {
@@ -418,6 +443,8 @@ type slotAcc struct {
 	label          string
 	seen           []observation
 	slot           *Slot
+	// bay are the slots of its bay in every numbering of the shelf, itself included.
+	bay []string
 	// drive is the qualified key of the drive that occupies the slot under the slot rule.
 	drive string
 }
@@ -567,6 +594,7 @@ func (b *builder) report() *Report {
 	r.Anywhere = anywhere(r)
 	r.Crush, r.Actions, r.actionOSDs = b.compareCrush(r.Shelves)
 	r.Look = b.look(r.Shelves)
+	r.slotPull, r.osdPull = b.slotPull, b.osdPull
 	return r
 }
 

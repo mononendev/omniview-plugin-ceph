@@ -1,10 +1,10 @@
 import { LinkProvider } from '@omniviewdev/kit';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, test } from 'vitest';
 
 import type { Shelf, ShelfHost, ShelfLook, ShelfSlot, Shelves, SlotOSD } from '../ceph';
-import { drivesOf, lookTold, physicalGroups, slotTold } from '../model/shelves';
+import { drivesOf, helpedWords, lookTold, physicalGroups, slotTold, withoutDB } from '../model/shelves';
 import { ShelfSlots } from '../parts/ShelfSlots';
 import { ShelvesBody } from './shelves';
 
@@ -24,10 +24,10 @@ const answer = (over: Partial<Shelves> = {}): Shelves => ({
   broker: 'on', sensitive: true, hosts: [host('ceph1'), host('ceph2', { state: 'failed', reason: 'Login refused: the node refused the key.', needs_retry: true })], shelves: [shelf], drives: [], look: [], anywhere: [], osds: [], crush: [], actions: [], placed: 2, unplaced: 1, ...over,
 });
 const inPage = (content: ReactNode) => render(<LinkProvider handler={{ hrefOf: () => '#', onOpen: () => {} }}>{content}</LinkProvider>);
-const show = (data: Shelves, onShow: (shelf: string, slot: string) => void = () => {}) =>
-  inPage(<ShelvesBody data={data} openPage={() => {}} onRetry={() => {}} busy={undefined} error={undefined} at={undefined} onShow={onShow} slotsOf={(item) => <p>{`slots of ${item.id}`}</p>} />);
+const show = (data: Shelves, onShow: (shelf: string, slot: string) => void = () => {}, aged = false) =>
+  inPage(<ShelvesBody data={data} aged={aged} flags={[]} openPage={() => {}} onRetry={() => {}} busy={undefined} error={undefined} at={undefined} onShow={onShow} slotsOf={(item) => <p>{`slots of ${item.id}`}</p>} />);
 const showSlots = (slots: readonly ShelfSlot[], selected?: string, sensitive = true, onSelect: (slot: string) => void = () => {}) =>
-  inPage(<ShelfSlots name={shelf.name} slots={slots} drives={drivesOf({ drives: [{ ref: 'd1', model: 'TEST DISK', paths: [], ...(sensitive ? { serial: 'SER1' } : {}) }] })} sensitive={sensitive} selected={selected} onSelect={onSelect} />);
+  inPage(<ShelfSlots name={shelf.name} slots={slots} drives={drivesOf({ drives: [{ ref: 'd1', model: 'TEST DISK', paths: [], ...(sensitive ? { serial: 'SER1' } : {}) }] })} sensitive={sensitive} aged={false} flags={[]} noDB={new Set()} selected={selected} onSelect={onSelect} />);
 
 test('a slot that is not known is never shown as empty, and a reason is told once for its slots', () => {
   showSlots(SLOTS);
@@ -46,7 +46,9 @@ test('a DB drive is not told as failed when an OSD that uses it is down', () => 
   const db = slot(5, { state: 'occupied', use: 'osd', osds: [osd(1, { role: 'db', up: false }), osd(2, { role: 'db' }), osd(3, { role: 'db' })] });
   expect(slotTold(db)).toMatchObject({ look: 'shared', word: 'DB', text: '1 of 3 down' });
   showSlots([db], db.id);
-  expect(screen.getByText(/3 OSDs keep the DB or WAL on this drive and stop when it is pulled/)).toBeInTheDocument();
+  expect(screen.getByText(/3 OSDs keep the DB or WAL on this disk\. 2 of them still run and stop when it is pulled/)).toBeInTheDocument();
+  expect(helpedWords([osd(2, { role: 'db' })])).toBe('1 OSD keeps the DB or WAL on this disk and stops when it is pulled.');
+  expect(helpedWords([osd(1, { role: 'db', up: false }), osd(2, { role: 'db', up: false })])).not.toMatch(/stop/);
 });
 
 test('a drive whose use is not known does not look free', () => {
@@ -70,20 +72,23 @@ test('the arrow keys choose the next slot', () => {
   expect(chosen).toEqual([SLOTS[1]?.id, SLOTS[4]?.id]);
 });
 
-const down: ShelfLook = { why: 'down', osds: [osd(11, { up: false }), osd(7, { role: 'db' })], shelf: shelf.id, shelf_name: shelf.name, slot: 'slot/500a0002/b1', slot_number: 1, host: 'ceph1', model: 'TEST DISK', serial: 'SER11' };
+const down: ShelfLook = { id: 'l1', why: 'down', pull: { verdict: 'last_copy', osds: [7, 11], pgs: 3 }, osds: [osd(11, { up: false }), osd(7, { role: 'db' })], shelf: shelf.id, shelf_name: shelf.name, slot: 'slot/500a0002/b1', slot_number: 1, host: 'ceph1', model: 'TEST DISK', serial: 'SER11' };
 
 test('the disk to pull is named by slot, shelf and serial number, with the OSDs that would stop with it', () => {
   const shown: string[] = [];
   show(answer({ look: [down] }), (_shelf, at) => shown.push(at));
   expect(screen.getByRole('heading', { name: `Slot 1 of ${shelf.name}` })).toBeInTheDocument();
   expect(screen.getByText('SER11')).toBeInTheDocument();
-  expect(screen.getByText('Before you pull it: osd.7 keeps the DB or WAL on it. It stops when it is pulled.')).toBeInTheDocument();
+  expect(screen.getByText('osd.7 keeps the DB or WAL on it: it stops when the disk is pulled.')).toBeInTheDocument();
+  const order = screen.getByText('Do not pull: 3 placement groups have no other complete copy');
+  expect(order.compareDocumentPosition(screen.getByText('SER11')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByText('ceph osd safe-to-destroy osd.7 osd.11')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Show the slot' }));
   expect(shown).toEqual(['slot/500a0002/b1']);
 });
 
 test('an OSD without a known slot is not given one', () => {
-  const told = lookTold({ why: 'down', osds: [osd(50, { up: false })], reason: 'No block device.' });
+  const told = lookTold({ id: 'l2', why: 'down', osds: [osd(50, { up: false })], reason: 'No block device.' });
   expect(told.where).toBe('osd.50: the slot is not known');
 });
 
@@ -93,6 +98,9 @@ test('no disk to look at is good news only when everything was read', () => {
   unmount();
   show(answer({ hosts: [host('ceph1')], unplaced: 0 }));
   expect(screen.getByText(/No OSD is down or out/)).toBeInTheDocument();
+  cleanup();
+  show(answer({ hosts: [host('ceph1')], unplaced: 0 }), undefined, true);
+  expect(screen.getByText('Nothing was found, but the data is old')).toBeInTheDocument();
 });
 
 test('a host whose broker waits for a person offers Try again, with why', () => {
@@ -128,4 +136,30 @@ test('an OSD that may be in every shelf may be lost with any of them, and is tol
   expect(physicalGroups(data, { shelves: new Set<string>(), behind: new Set<string>() }).maybe).toEqual([]);
   show(data);
   expect(screen.getAllByText(/osd\.13/)).toHaveLength(1);
+});
+
+test('a failed shared DB drive is one entry, and the disks of its OSDs are no suspects', () => {
+  const db: ShelfLook = { id: 'db', why: 'db_down', osds: [osd(1, { role: 'db', up: false }), osd(2, { role: 'db', up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: 's1', slot_number: 1 };
+  const own = (id: number): ShelfLook => ({ id: `own${id}`, why: 'down', cause: 'db', osds: [osd(id, { up: false }), osd(id, { role: 'db', up: false })], shelf: shelf.id, shelf_name: shelf.name, slot: `s${id + 5}`, slot_number: id + 5 });
+  show(answer({ look: [db, own(1), own(2)] }));
+  expect(screen.getAllByRole('button', { name: 'Show the slot' })).toHaveLength(1);
+  expect(screen.getByText(/all of them are down: it may have failed, not their own disks/)).toBeInTheDocument();
+  expect(screen.getByText(`osd.1, slot 6 of ${shelf.name}`)).toBeInTheDocument();
+  const data = slot(6, { state: 'occupied', use: 'osd', osds: [osd(1, { up: false })] });
+  expect(slotTold(data, withoutDB([db])).look).toBe('nodb');
+  expect(slotTold(data).look).toBe('down');
+  expect(slotTold(slot(1, { state: 'occupied', use: 'osd', osds: db.osds })).look).toBe('down');
+});
+
+test('a host that is still being read is no failure', () => {
+  show(answer({ hosts: [host('ceph1'), host('ceph2', { state: 'reading' })] }));
+  expect(screen.getByText(/Still reading ceph2.*updates by itself/)).toBeInTheDocument();
+  expect(screen.queryByText(/ceph2 is not read/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Nothing was found so far/)).toBeInTheDocument();
+});
+
+test('a disk that must stay and has no known slot is told once, before the list', () => {
+  show(answer({ look: [{ id: 'l', why: 'down', osds: [osd(50, { up: false })], pull: { verdict: 'last_copy', osds: [50], pgs: 2 }, reason: 'No block device.' }] }));
+  expect(screen.getByText(/make sure that it is not the disk of osd\.50/)).toBeInTheDocument();
+  expect(screen.getByText('ceph device ls-by-daemon osd.50')).toBeInTheDocument();
 });

@@ -7,6 +7,7 @@ import { counted, formatBytes, formatPercent, partLabel, partName, partRole, typ
 import type { CephConnection } from '../data/connection';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
+import { useShelves } from '../data/useShelves';
 import { ACTIONS, OSD_PAGE, OSD_TYPE } from '../ids';
 import { crushLink, osdLink, pgLink, poolLink, shelvesLink, simulateLink } from '../links';
 import { fullLevel, osdState, osdStateOrder } from '../model/crush';
@@ -180,7 +181,7 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster:
         : [{ kind: 'table', id: 'pools', title: 'Pools on this OSD', count: explanation.pools.length, columns: poolColumns, rows: explanation.pools, getRowKey: (pool: PoolShare) => String(pool.pool) } satisfies DetailTableSection<PoolShare>]),
     ],
     tabs: {
-      explain: { kind: 'custom', content: <OSDExplain name={osd.name} answer={answer} cluster={cluster} /> },
+      explain: { kind: 'custom', content: <OSDExplain name={osd.name} answer={answer} cluster={cluster} shelves={slots} /> },
       config: { kind: 'overview', sections: explanation === undefined ? [{ kind: 'list', id: 'config', title: 'Stored configuration', rows: [waiting] }] : configSection(explanation) },
     },
   };
@@ -188,7 +189,7 @@ export function osdDetail(osd: OSDBody, answer: Answer<OSDExplanation>, cluster:
 
 function useOSDDetail(connection: CephConnection, body: OSDBody | undefined): KindDetail | undefined {
   const answer = useAnswer<OSDExplanation>(connection, ACTIONS.explainOSD, body === undefined ? undefined : { osd: body.id });
-  const slots = useAnswer<Shelves>(connection, ACTIONS.shelves, body === undefined || !body.exists ? undefined : { osd: body.id });
+  const slots = useShelves(connection, body === undefined || !body.exists ? undefined : { osd: body.id });
   const { cluster } = useCluster(connection.plugin, connection.connection);
   const { data, state, code, message, retry } = answer;
   return useMemo(

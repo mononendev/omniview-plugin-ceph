@@ -53,6 +53,13 @@
     white-space: nowrap;
   }
 
+  .stay {
+    flex: 0 0 100%;
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    font-weight: 600;
+  }
+
   /* What a person looks for has a thick frame. */
   .slot[data-look='down'],
   .slot[data-look='out'],
@@ -123,6 +130,20 @@
     gap: var(--ov-spacing-2) var(--ov-spacing-12);
     font-size: var(--ov-fs-13);
     line-height: var(--ov-lh-18);
+  }
+
+  .ask {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--ov-spacing-2) var(--ov-spacing-8);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  .ask > ul {
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
   .mono {

@@ -439,6 +439,10 @@ export type LossGroup = { readonly name: string; readonly osds: readonly number[
 export type BrokerState = 'on' | 'off' | 'not_bundled' | 'no_ssh';
 export type SlotState = 'occupied' | 'empty' | 'no_os_device' | 'hidden' | 'unknown';
 export type DeviceRole = 'data' | 'db' | 'wal';
+/** What pulling a drive does to the data, worst first: `last_copy` (do not pull: `pgs` have no other complete copy), `maybe_last` (it may hold the only copy), `missing` (wait for recovery), `in_use` (no data is lost, `pgs` have a copy fewer), `elsewhere` (Ceph holds all its data elsewhere), `unknown` (`reason`). */
+export type PullVerdict = 'last_copy' | 'maybe_last' | 'missing' | 'in_use' | 'elsewhere' | 'unknown';
+/** What pulling one drive does: the loss of every OSD on it (data, DB and WAL) at once. `osds`: those known to stop. */
+export type Pull = { readonly verdict: PullVerdict; readonly osds: readonly number[]; readonly pgs?: number; readonly reason?: string; /** OSDs not known to be on the drive whose assumed presence alone gives this verdict; for `osds` alone it would be better. */ readonly assumed?: readonly number[] };
 
 /** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */
 export type ShelfDrive = {
@@ -469,6 +473,8 @@ export type ShelfSlot = {
   readonly use_reason?: string;
   readonly osds: readonly SlotOSD[];
   readonly hosts: readonly string[];
+  /** In the shelf and OSD views, for a slot with a drive or state `no_os_device`. */
+  readonly pull?: Pull;
 };
 export type Shelf = {
   readonly id: string;
@@ -492,7 +498,7 @@ export type Shelf = {
 export type ShelfHost = {
   readonly name: string;
   readonly node?: string;
-  /** `read`, or why not: `off`, `not_bundled`, `no_ssh`, `failed`, `not_read` or a broker state. */
+  /** `read`, or why not: `reading` (the read goes on; the next answer uses it), `off`, `not_bundled`, `no_ssh`, `failed`, `not_read` or a broker state. */
   readonly state: string;
   readonly reason?: string;
   readonly fix?: string;
@@ -511,11 +517,16 @@ export type ShelfHost = {
 /** One device of an OSD; `drive` is a `ref` in the answer's `drives`. */
 export type OSDDevice = { readonly role: DeviceRole; readonly name: string; readonly drive?: string; readonly shelf?: string; readonly slot?: string; readonly reason?: string };
 /** Where an OSD is. `reason` is set whenever `known` is false. `devices` is absent in the overview. */
-export type OSDPlace = { readonly id: number; readonly host?: string; readonly crush_host?: string; readonly known: boolean; readonly reason?: string; readonly devices?: readonly OSDDevice[]; readonly shelves: readonly string[] };
+export type OSDPlace = { readonly id: number; readonly host?: string; readonly crush_host?: string; readonly known: boolean; readonly reason?: string; readonly devices?: readonly OSDDevice[]; readonly shelves: readonly string[]; /** In the OSD view: what pulling its data drive does. */ readonly pull?: Pull };
 export type ShelfBucket = { readonly name: string; readonly type: string; readonly osds: readonly number[]; readonly shelf?: string; readonly reason?: string };
 /** A place worth a look: a data drive of an OSD that is down or out, or a slot whose drive no host presents. `shelf` and `slot` only when the slot rule proves them, else `reason`. */
 export type ShelfLook = {
-  readonly why: 'down' | 'out' | 'not_presented';
+  readonly id: string;
+  /** `last_copy`: an OSD that is up and in, not placed, whose own pull is `last_copy` or `maybe_last`; `db_down`: a DB or WAL drive of two or more OSDs, all down. */
+  readonly why: 'last_copy' | 'db_down' | 'down' | 'out' | 'not_presented';
+  /** The `id` of the `db_down` entry this OSD is down because of. */
+  readonly cause?: string;
+  readonly pull?: Pull;
   /** Every OSD on the drive, with its role; none for a slot not presented. */
   readonly osds: readonly SlotOSD[];
   readonly host?: string;
@@ -545,7 +556,7 @@ export type Shelves = Dated & {
   readonly anywhere: readonly number[];
   /** OSDs the view leaves out of `osds`. */
   readonly more_osds?: number;
-  /** Most urgent first, at most 200 in the overview. */
+  /** Entries whose pull is `last_copy` or `maybe_last` without `assumed` first (`why: 'last_copy'` entries lead), then `db_down`, `down`, `not_presented`, `out`; at most 200 in the overview. */
   readonly look: readonly ShelfLook[];
   readonly more_look?: number;
   readonly crush: readonly ShelfBucket[];

@@ -8,6 +8,7 @@ import (
 
 	v1 "github.com/omniviewdev/systems-broker/api/v1"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
@@ -129,6 +130,64 @@ func TestTwoNumberingsAreOneBayOnlyWithProof(t *testing.T) {
 	for _, id := range []string{"enclosure/500a0007/n0", "enclosure/500a0007/b2"} {
 		if s := slotOf(t, r, id); s.State != SlotUnknown {
 			t.Fatalf("slot %s %+v", id, s)
+		}
+	}
+}
+
+// Once two numberings are proven to pair up, a bay is one bay in both: a host that names another drive in it, or calls
+// it empty, in its own numbering makes it not known. Without proof, an empty slot of one numbering proves nothing.
+func TestTwoNumberingsDisagreeingOnOneBayMakeItNotKnown(t *testing.T) {
+	t.Parallel()
+	ses, fw := v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE
+	five := func() (*host, *host) {
+		a, b := sharedPair()
+		a.disk("sde", 5).drive(5, "sde")
+		b.disk("sde", 5).drive(5, "sde")
+		return a, b
+	}
+	// Drives 1 and 2 prove n0 = b1; for the third bay ceph1 names drive 3 and ceph2 drive 5.
+	a, b := five()
+	a.numbered(0x500a0010, ses, "n", 0, false, 1, 2, 3)
+	b.numbered(0x500a0010, fw, "b", 1, true, 1, 2, 5)
+	r := build(t, []osdSpec{dataOSD(0, "ceph1", 3), {id: 1, host: "ceph2", data: []string{"sde"}, ids: map[string]int{"sde": 5}}}, nil, a, b)
+	for _, id := range []string{"enclosure/500a0010/n2", "enclosure/500a0010/b3"} {
+		if s := slotOf(t, r, id); s.State != SlotUnknown || s.Drive != "" {
+			t.Fatalf("slot %s %+v", id, s)
+		}
+	}
+	for _, id := range []int32{0, 1} {
+		if o := osdOf(t, r, id); o.Known || o.Devices[0].Slot != "" {
+			t.Fatalf("osd.%d %+v", id, o)
+		}
+	}
+	// ceph1 calls the bay empty, ceph2 names drive 3 in it.
+	a, b = five()
+	a.numbered(0x500a0010, ses, "n", 0, false, 1, 2, 0)
+	b.numbered(0x500a0010, fw, "b", 1, true, 1, 2, 3)
+	r = build(t, []osdSpec{dataOSD(0, "ceph2", 3)}, nil, a, b)
+	if s := slotOf(t, r, "enclosure/500a0010/n2"); s.State != SlotUnknown {
+		t.Fatalf("an empty slot that the other numbering fills %+v", s)
+	}
+	if o := osdOf(t, r, 0); o.Known || o.Devices[0].Slot != "" {
+		t.Fatalf("osd.0 %+v", o)
+	}
+	// One drive alone does not prove the pairing: it may have moved between the reads. ceph2 read after drive 1 moved
+	// from the first bay to the third.
+	a, b = five()
+	a.numbered(0x500a0010, ses, "n", 0, false, 1, 0, 0)
+	b.numbered(0x500a0010, fw, "b", 1, true, 0, 0, 1)
+	r = build(t, []osdSpec{dataOSD(0, "ceph1", 1)}, nil, a, b)
+	if o := osdOf(t, r, 0); o.Known || o.Devices[0].Slot != "" {
+		t.Fatalf("osd.0 placed by one drive's pairing %+v", o)
+	}
+	// No drive pairs the numberings: an empty slot of either is not known, and so is a named one.
+	a, b = five()
+	a.numbered(0x500a0010, ses, "n", 0, false, 0, 0, 3)
+	b.numbered(0x500a0010, fw, "b", 1, true, 0, 5, 0)
+	r = build(t, []osdSpec{dataOSD(0, "ceph1", 3)}, nil, a, b)
+	for _, s := range r.Shelves[0].Slots {
+		if s.State != SlotUnknown {
+			t.Fatalf("slot %s of numberings that do not pair up %+v", s.ID, s)
 		}
 	}
 }
@@ -290,6 +349,21 @@ func TestCephDeviceIDsNameDrivesOnlyByTheirWholeSerial(t *testing.T) {
 	}
 }
 
+// A device whose LVM path now lies on another drive, or whose by-path name is another drive's, is not known, even
+// when Ceph's device id agrees: the two disagree, and the join takes no side.
+func TestADeviceWhoseStackOrPathDisagreesIsNotKnown(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sdb", 1).drive(1, "sdb").disk("sdc", 2).drive(2, "sdc").disk("dm-0", 0, "sdc").enclosure(0x500a0013, 1, 2)
+	stack := osdSpec{id: 0, host: "ceph1", data: []string{"sdb"}, path: "/dev/dm-0", ids: map[string]int{"sdb": 1}}
+	path := osdSpec{id: 0, host: "ceph1", data: []string{"sdb"}, ids: map[string]int{"sdb": 1}, byPath: map[string]string{"sdb": "pci-0000:00:10.0-sas-ceph1-sdc"}}
+	for name, o := range map[string]osdSpec{"stack": stack, "by-path": path} {
+		r := build(t, []osdSpec{o}, nil, h)
+		if got := osdOf(t, r, 0); got.Known || got.Devices[0].Drive != "" {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
 // "Most" counts all OSDs of the bucket: 2 of 12 in one shelf is not most of them.
 func TestMostCountsEveryOSDOfTheBucket(t *testing.T) {
 	t.Parallel()
@@ -327,6 +401,87 @@ func TestSerialsAndWWNsNeedSensitive(t *testing.T) {
 		if strings.Contains(string(data), secret) {
 			t.Fatalf("%q is in the answer without sensitive: true", secret)
 		}
+	}
+}
+
+// A failed shared DB drive is one entry, first, and the data drives of its OSDs point to it; an entry whose pull may
+// lose the last copy goes to the top; slots and OSDs of the views say what a pull does.
+func TestTheLookListPutsADoNotPullFirstAndAFailedDBDriveOnce(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc").
+		disk("nvme0n1", 9).drive(9, "nvme0n1").enclosure(0x500a0011, 1, 2, 3)
+	osds := []osdSpec{
+		{id: 0, host: "ceph1", data: []string{"sda"}, db: []string{"nvme0n1"}, ids: map[string]int{"sda": 1, "nvme0n1": 9}},
+		{id: 1, host: "ceph1", data: []string{"sdb"}, db: []string{"nvme0n1"}, ids: map[string]int{"sdb": 2, "nvme0n1": 9}},
+		dataOSD(2, "ceph1", 3),
+	}
+	in := Input{MetadataRead: true}
+	for _, o := range osds {
+		// osd.0 and osd.1 are down (their DB drive failed); osd.2 is up and out.
+		in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: o.id == 2, In: o.id != 2})
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	pull := func(known []int32, complete bool) analysis.Pull {
+		if slices.Contains(known, 2) && complete {
+			return analysis.Pull{Verdict: analysis.PullLastCopy, OSDs: known, PGs: 7}
+		}
+		return analysis.Pull{Verdict: analysis.PullMissing, OSDs: known}
+	}
+	r := Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true, Pull: pull})
+	if len(r.Look) != 4 {
+		t.Fatalf("look %+v", r.Look)
+	}
+	if l := r.Look[0]; l.Why != LookOut || l.Pull == nil || l.Pull.Verdict != analysis.PullLastCopy {
+		t.Fatalf("the last copy is not first: %+v", r.Look)
+	}
+	db := r.Look[1]
+	if db.Why != LookDBDown || len(db.OSDs) != 2 || db.Pull == nil || !slices.Equal(db.Pull.OSDs, []int32{0, 1}) {
+		t.Fatalf("db entry %+v", db)
+	}
+	for _, l := range r.Look[2:] {
+		if l.Why != LookDown || l.Cause != db.ID || l.ID == "" {
+			t.Fatalf("data entry %+v does not point to %s", l, db.ID)
+		}
+	}
+	v, _ := r.ShelfView(r.Shelves[0].ID)
+	for _, s := range v.Shelves[0].Slots {
+		if s.Pull == nil {
+			t.Fatalf("slot %s has no pull", s.ID)
+		}
+	}
+	if v, _ := r.OSDView(2); v.OSDs[0].Pull == nil || v.OSDs[0].Pull.Verdict != analysis.PullLastCopy {
+		t.Fatalf("osd view %+v", v.OSDs[0])
+	}
+	if o := r.Overview(); len(o.Look) != 4 || o.Look[0].Pull == nil {
+		t.Fatalf("overview look %+v", o.Look)
+	}
+}
+
+// An OSD that runs but is not placed and holds the last copy is its own entry, first; a drive it may be on says so
+// only as assumed, and does not go to the top.
+func TestAnUnplacedOSDWithTheLastCopyIsNamedOnceNotOnEveryDrive(t *testing.T) {
+	t.Parallel()
+	h := newHost("ceph1").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc").enclosure(0x500a0012, 1, 2, 3)
+	in := Input{MetadataRead: true}
+	for _, o := range []osdSpec{{id: 0, host: "ceph1", data: []string{"sda"}, ids: map[string]int{"sda": 1}}, {id: 50, host: "ceph9", data: []string{"sdx"}, noIDs: true},
+		{id: 1, host: "ceph1", data: []string{"sdb"}, ids: map[string]int{"sdb": 2}}, dataOSD(2, "ceph1", 3)} {
+		// osd.1 is down, osd.2 up and out.
+		in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: o.id != 1, In: o.id != 2})
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	pull := func(known []int32, complete bool) analysis.Pull {
+		if slices.Contains(known, 50) || slices.Contains(known, 2) {
+			return analysis.Pull{Verdict: analysis.PullLastCopy, OSDs: known, PGs: 2}
+		}
+		return analysis.Pull{Verdict: analysis.PullMissing, OSDs: known}
+	}
+	r := Build(in, map[string]Topology{"ceph1": h.topology()}, Options{Sensitive: true, Pull: pull})
+	// The out OSD with its own last copy goes before the down one whose last copy is only assumed.
+	if len(r.Look) != 3 || r.Look[0].Why != LookLastCopy || r.Look[0].OSDs[0].ID != 50 || r.Look[1].Why != LookOut || r.Look[2].Why != LookDown {
+		t.Fatalf("look %+v", r.Look)
+	}
+	if p := r.Look[2].Pull; p == nil || p.Verdict != analysis.PullMaybeLast || !slices.Equal(p.Assumed, []int32{50}) {
+		t.Fatalf("the pull of osd.1's drive %+v", p)
 	}
 }
 

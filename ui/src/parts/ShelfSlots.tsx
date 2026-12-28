@@ -3,12 +3,14 @@ import { useEffect, useId, useRef, type KeyboardEvent } from 'react';
 
 import { counted, formatPercent, type ShelfDrive, type ShelfSlot, type SlotOSD } from '../ceph';
 import { osdLink } from '../links';
-import { byReason, ROLE_WORDS, serialWords, slotName, slotNumber, slotTold, usersOf } from '../model/shelves';
+import { mustStay } from '../model/pull';
+import { byReason, helpedWords, ROLE_WORDS, serialWords, slotName, slotNumber, slotTold, type SlotTold } from '../model/shelves';
 import styles from './parts.module.css';
+import { AskCeph, PullVerdict } from './PullVerdict';
 import shelf from './shelf.module.css';
 
 /** A slot in one sentence, for a reader and as its tip. */
-const spoken = (slot: ShelfSlot): string => [slotName(slot), slotTold(slot).word, slotTold(slot).text].filter((part) => part !== '').join(', ');
+const spoken = (slot: ShelfSlot, told: SlotTold): string => [slotName(slot), told.word, told.text, mustStay(slot.pull) ? 'do not pull' : ''].filter((part) => part !== '').join(', ');
 
 /** The tile that the arrow keys go to: the next in the order, or the nearest in the row above or below. */
 function nextOf(tiles: readonly HTMLElement[], at: number, key: string): number | undefined {
@@ -36,10 +38,9 @@ function nextOf(tiles: readonly HTMLElement[], at: number, key: string): number 
 const osdWords = (osd: SlotOSD): string => [osd.up ? 'up' : 'down', osd.in ? 'in' : 'out', ...(osd.class === undefined ? [] : [osd.class]), ...(osd.role !== 'data' || osd.utilization === undefined ? [] : [`${formatPercent(osd.utilization)} used`])].join(', ');
 
 /** Everything that is known of one slot. */
-function SlotDetail({ slot, drive, sensitive }: { readonly slot: ShelfSlot; readonly drive: ShelfDrive | undefined; readonly sensitive: boolean }) {
-  const told = slotTold(slot);
-  const { helped } = usersOf(slot.osds);
-  const helpedIDs = [...new Set(helped.map((osd) => osd.id))];
+function SlotDetail({ slot, told, drive, sensitive, aged, flags }: { readonly slot: ShelfSlot; readonly told: SlotTold; readonly drive: ShelfDrive | undefined; readonly sensitive: boolean; readonly aged: boolean; readonly flags: readonly string[] }) {
+  const facts = { aged, flags, osds: slot.osds };
+  const helped = helpedWords(slot.osds);
   const reason = slot.reason ?? slot.use_reason;
   const rows: readonly KeyValueRow[] = [
     { label: 'State', value: told.role === undefined ? told.word : <Status role={told.role}>{told.word}</Status> },
@@ -70,11 +71,11 @@ function SlotDetail({ slot, drive, sensitive }: { readonly slot: ShelfSlot; read
   return (
     <section className={shelf.detail} data-detail="" aria-label={slotName(slot)}>
       <h3 className={styles.actionTitle}>{slotName(slot)}</h3>
-      {helpedIDs.length === 0 ? null : (
-        <Notice tone="warning">{`${counted(helpedIDs.length, 'OSD')} ${helpedIDs.length === 1 ? 'keeps' : 'keep'} the DB or WAL on this drive and ${helpedIDs.length === 1 ? 'stops' : 'stop'} when it is pulled.`}</Notice>
-      )}
+      {slot.pull === undefined ? null : <PullVerdict pull={slot.pull} facts={facts} />}
+      {helped === undefined ? null : <Notice tone="warning">{helped}</Notice>}
       <KeyValue labelWidth={130} rows={rows} />
       {reason === undefined || reason === '' ? null : <p className={styles.prose}>{reason}</p>}
+      <AskCeph pull={slot.pull} facts={facts} />
     </section>
   );
 }
@@ -102,6 +103,12 @@ export type ShelfSlotsProps = {
   readonly slots: readonly ShelfSlot[];
   readonly drives: ReadonlyMap<string, ShelfDrive>;
   readonly sensitive: boolean;
+  /** The data behind the verdicts is old. */
+  readonly aged: boolean;
+  /** The flags of the cluster. */
+  readonly flags: readonly string[];
+  /** The OSDs whose DB drive has failed. */
+  readonly noDB: ReadonlySet<number>;
   readonly selected: string | undefined;
   /** Counts the times a slot was asked for from elsewhere on the page. */
   readonly asked?: number;
@@ -112,7 +119,7 @@ export type ShelfSlotsProps = {
  * The slots of a shelf in the order of their numbers. No host reports how the front of a shelf looks, so nothing here pretends to: the number is what a person takes to the shelf. It is one list of choices with one Tab stop, and
  * the slot that is chosen is told in full below.
  */
-export function ShelfSlots({ name, slots, drives, sensitive, selected, asked, onSelect }: ShelfSlotsProps) {
+export function ShelfSlots({ name, slots, drives, sensitive, aged, flags, noDB, selected, asked, onSelect }: ShelfSlotsProps) {
   const root = useRef<HTMLDivElement>(null);
   const prefix = useId();
   const at = slots.findIndex((slot) => slot.id === selected);
@@ -152,17 +159,18 @@ export function ShelfSlots({ name, slots, drives, sensitive, selected, asked, on
         }}
       >
         {slots.map((item, i) => {
-          const told = slotTold(item);
+          const told = slotTold(item, noDB);
           return (
-            <div key={item.id} id={`${prefix}${i}`} role="option" aria-selected={item.id === selected} aria-label={spoken(item)} title={spoken(item)} className={shelf.slot} data-slot={item.id} data-look={told.look}>
+            <div key={item.id} id={`${prefix}${i}`} role="option" aria-selected={item.id === selected} aria-label={spoken(item, told)} title={spoken(item, told)} className={shelf.slot} data-slot={item.id} data-look={told.look}>
               <span className={shelf.number}>{slotNumber(item)}</span>
               <span className={shelf.word}>{told.role === undefined ? told.word : <Status role={told.role}>{told.word}</Status>}</span>
               {told.text === '' ? null : <span className={shelf.text}>{told.text}</span>}
+              {mustStay(item.pull) ? <span className={shelf.stay}>Do not pull</span> : null}
             </div>
           );
         })}
       </div>
-      {slot === undefined ? null : <SlotDetail slot={slot} drive={slot.drive === undefined ? undefined : drives.get(slot.drive)} sensitive={sensitive} />}
+      {slot === undefined ? null : <SlotDetail slot={slot} told={slotTold(slot, noDB)} aged={aged} flags={flags} drive={slot.drive === undefined ? undefined : drives.get(slot.drive)} sensitive={sensitive} />}
       <Doubts slots={slots} />
     </div>
   );

@@ -5,6 +5,7 @@ import { useMemo, useState } from 'react';
 import { counted, formatBytes, formatCount, formatPercent, pluralOf, type ClusterBody, type LossMode, type LossReport, type OSDFill, type PoolLoss, type Ratios, type Shelf, type ShelfHost, type Shelves } from '../ceph';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
+import { useShelves } from '../data/useShelves';
 import { useCrush } from '../data/useCrush';
 import { ACTIONS, SIMULATE_PAGE } from '../ids';
 import { osdLink, pgLink, poolLink } from '../links';
@@ -341,7 +342,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
     level !== undefined && levels.includes(level) ? level : crushless && chosen.shelves.size > 0 ? SHELF_LEVEL : crushless && chosen.behind.size > 0 ? BEHIND_LEVEL : chosen.buckets.size === 0 && chosen.osds.size > 0 ? 'osd' : (levels[0] ?? 'osd');
   const physicalAt = at === SHELF_LEVEL || at === BEHIND_LEVEL;
   const physicalChosen = chosen.shelves.size > 0 || chosen.behind.size > 0;
-  const shelves = useAnswer<Shelves>(connection, ACTIONS.shelves, physicalAt || physicalChosen ? NO_PARAMS : undefined);
+  const shelves = useShelves(connection, physicalAt || physicalChosen ? NO_PARAMS : undefined);
   const physical = useMemo(() => (shelves.data === undefined ? undefined : physicalGroups(shelves.data, chosen)), [shelves.data, chosen]);
 
   const targets = useMemo<readonly Target[]>(() => {
@@ -453,7 +454,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
           </SectionCard>
           {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
           {physical === undefined ? null : physical.unread.map((host) => (
-            <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is not read. ${host.reason ?? ''}`.trim()}</Notice>
+            <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is ${host.state === 'reading' ? 'still being read. The result updates by itself.' : `not read. ${host.reason ?? ''}`}`.trim()}</Notice>
           ))}
           {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
           {physical === undefined || physical.maybe.length === 0 ? null : (

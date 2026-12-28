@@ -1,10 +1,13 @@
-import { SectionCard, Stack } from '@omniviewdev/kit';
+import { Notice, SectionCard, Stack, Status } from '@omniviewdev/kit';
 
-import { formatPercent, type ClusterBody, type OSDExplanation } from '../ceph';
+import { formatPercent, type ClusterBody, type OSDExplanation, type Shelves } from '../ceph';
 import type { Answer } from '../data/useAnswer';
 import { ageOf, lackingOf } from '../model/freshness';
+import { isAged } from '../model/pull';
+import { lookTold, namesOf } from '../model/shelves';
 import { ActionList } from './ActionList';
 import { nothingWrong, notKnown, ReasonList, sentence, type ReasonItem } from './ReasonList';
+import { AskCeph, PullVerdict } from './PullVerdict';
 import { Answered } from './Shared';
 import styles from './parts.module.css';
 
@@ -67,8 +70,30 @@ export function verdictOf(data: OSDExplanation, cluster: ClusterBody | undefined
 
 const NOT_KNOWN: ReasonItem = { id: 'unknown', state: { label: 'Not known', role: 'info' }, title: 'No problem was found, but the data is old or not complete', evidence: [] };
 
+/** What a pull of the disk of the OSD does to the data: all OSDs on that disk stop with it. */
+function PullCard({ osd, answer, cluster }: { readonly osd: OSDExplanation['osd']; readonly answer: Answer<Shelves>; readonly cluster: ClusterBody | undefined }) {
+  const { data } = answer;
+  const pull = data?.osds.find((place) => place.id === osd.id)?.pull;
+  // The slot knows the state of the others on the disk.
+  const on = data?.shelves.flatMap((shelf) => shelf.slots ?? []).find((slot) => slot.osds.some((user) => user.id === osd.id && user.role === 'data'))?.osds ?? [osd];
+  if (data === undefined && answer.state !== 'failed') return <SectionCard title="If its disk is pulled" pad><Status role="progress">Reading what is on its disk</Status></SectionCard>;
+  const facts = { aged: isAged(answer, cluster), flags: cluster?.flags ?? [], osds: on };
+  const cause = data?.look.find((look) => look.why === 'db_down' && look.osds.some((user) => user.id === osd.id));
+  const others = (pull?.osds ?? []).filter((id) => id !== osd.id);
+  return (
+    <SectionCard title="If its disk is pulled" pad>
+      <Stack gap={8}>
+        {cause === undefined ? null : <Notice tone="warning">{`Look at its DB drive first (${lookTold(cause).where}): every OSD that uses it is down, so that drive may have failed, not this disk.`}</Notice>}
+        <PullVerdict pull={pull} facts={facts} />
+        {others.length === 0 ? null : <p className={styles.prose}>{`${namesOf(others)} also ${others.length === 1 ? 'needs' : 'need'} this disk.`}</p>}
+        <AskCeph pull={pull} facts={facts} />
+      </Stack>
+    </SectionCard>
+  );
+}
+
 /** Why an OSD is in its state, and what to do about it. */
-export function OSDExplain({ name, answer, cluster }: { readonly name: string; readonly answer: Answer<OSDExplanation>; readonly cluster: ClusterBody | undefined }) {
+export function OSDExplain({ name, answer, cluster, shelves }: { readonly name: string; readonly answer: Answer<OSDExplanation>; readonly cluster: ClusterBody | undefined; readonly shelves?: Answer<Shelves> | undefined }) {
   return (
     <Answered answer={answer} cluster={cluster} what="The explanation" notFound="This cluster has no such OSD.">
       {(data) => {
@@ -80,6 +105,7 @@ export function OSDExplain({ name, answer, cluster }: { readonly name: string; r
             <SectionCard title="Why it is in this state" {...(found === 0 ? {} : { count: found })}>
               <ReasonList label={`Why ${name} is in this state`} items={items} />
             </SectionCard>
+            {shelves === undefined ? null : <PullCard osd={data.osd} answer={shelves} cluster={cluster} />}
             <SectionCard title="Next actions" count={data.actions.length} meta="Commands are text to copy; nothing here changes the cluster">
               {data.actions.length === 0 ? <div className={styles.pad}>{lacking ? 'No next action names this OSD in what was read. Not everything was.' : 'No next action names this OSD.'}</div> : <ActionList label={`Next actions for ${name}`} actions={data.actions} />}
             </SectionCard>

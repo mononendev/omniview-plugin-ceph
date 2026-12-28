@@ -58,7 +58,7 @@ func (r *Report) ShelfView(id string) (*Report, bool) {
 	if i < 0 {
 		return nil, false
 	}
-	shelf := r.Shelves[i]
+	shelf := r.withPulls(r.Shelves[i])
 	v := r.cut(ViewShelf)
 	v.Shelves = []Shelf{shelf}
 	v.Hosts = filter(r.Hosts, func(h Host) bool { return slices.Contains(shelf.Hosts, h.Name) })
@@ -96,6 +96,9 @@ func (r *Report) OSDView(id int32) (*Report, bool) {
 		return nil, false
 	}
 	o := r.OSDs[i]
+	if r.osdPull != nil {
+		o.Pull = r.osdPull(id)
+	}
 	v := r.cut(ViewOSD)
 	v.OSDs = []OSD{o}
 	v.Hosts = filter(r.Hosts, func(h Host) bool { return h.Name == o.Host })
@@ -111,7 +114,7 @@ func (r *Report) OSDView(id int32) (*Report, bool) {
 		shelf.Slots = filter(shelf.Slots, func(s Slot) bool {
 			return slices.ContainsFunc(s.OSDs, func(u SlotOSD) bool { return u.ID == id })
 		})
-		v.Shelves = append(v.Shelves, shelf)
+		v.Shelves = append(v.Shelves, r.withPulls(shelf))
 	}
 	v.Drives = filter(r.Drives, func(d Drive) bool { return refs[d.Ref] })
 	v.Crush = []Bucket{}
@@ -128,4 +131,16 @@ func filter[T any](list []T, keep func(T) bool) []T {
 		}
 	}
 	return out
+}
+
+// withPulls gives the slots of a shelf what pulling their drive does.
+func (r *Report) withPulls(s Shelf) Shelf {
+	if r.slotPull == nil {
+		return s
+	}
+	s.Slots = slices.Clone(s.Slots)
+	for i := range s.Slots {
+		s.Slots[i].Pull = r.slotPull(s.Slots[i].ID)
+	}
+	return s
 }

@@ -6,11 +6,14 @@ import { counted, formatCount, timeWords, type ClusterBody, type OSDPlace, type 
 import type { CephConnection } from '../data/connection';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
+import { useShelves } from '../data/useShelves';
 import { ACTIONS, SHELVES_PAGE } from '../ids';
 import { osdLink, simulateLink } from '../links';
-import { brokerWords, byReason, canRetry, drivesOf, hostState, namesOf, slotsLine } from '../model/shelves';
+import { isAged, mustStay } from '../model/pull';
+import { brokerWords, byReason, canRetry, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
+import { CommandList } from '../parts/CommandList';
 import { LookList } from '../parts/LookList';
 import { NotOpen } from '../parts/NotOpen';
 import styles from '../parts/parts.module.css';
@@ -22,19 +25,20 @@ import { PLUGIN_NAME, TILE } from '../plugin';
 const TITLE = 'Shelves';
 
 /** The slots of one shelf, read when its card is open: a cluster can have many shelves. */
-function Slots({ connection, cluster, item, since, selected, asked, onSelect }: {
+function Slots({ connection, cluster, item, noDB, since, selected, asked, onSelect }: {
   readonly connection: CephConnection;
   readonly cluster: ClusterBody | undefined;
   readonly item: Shelf;
+  readonly noDB: ReadonlySet<number>;
   readonly since: number;
   readonly selected: string | undefined;
   readonly asked: number;
   readonly onSelect: (slot: string) => void;
 }) {
-  const answer = useAnswer<Shelves>(connection, ACTIONS.shelves, { shelf: item.id, ...(since === 0 ? {} : { since }) });
+  const answer = useShelves(connection, { shelf: item.id, ...(since === 0 ? {} : { since }) });
   return (
     <Answered answer={answer} cluster={cluster} aged={false} what="The slots" notFound="The hosts do not report this shelf any more.">
-      {(data) => <ShelfSlots name={item.name} slots={data.shelves.find((shelf) => shelf.id === item.id)?.slots ?? []} drives={drivesOf(data)} sensitive={data.sensitive} selected={selected} asked={asked} onSelect={onSelect} />}
+      {(data) => <ShelfSlots name={item.name} slots={data.shelves.find((shelf) => shelf.id === item.id)?.slots ?? []} drives={drivesOf(data)} sensitive={data.sensitive} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} noDB={noDB} selected={selected} asked={asked} onSelect={onSelect} />}
     </Answered>
   );
 }
@@ -127,9 +131,13 @@ function Unplaced({ osds, more }: { readonly osds: readonly OSDPlace[]; readonly
 
 /** Hosts that were not read, before anything that could be taken for the whole. */
 function Unread({ hosts }: { readonly hosts: readonly ShelfHost[] }) {
-  const unread = hosts.filter((host) => host.state !== 'read');
+  const reading = hosts.filter((host) => host.state === 'reading').map((host) => host.name);
+  const unread = hosts.filter((host) => host.state !== 'read' && host.state !== 'reading');
   return (
     <>
+      {reading.length === 0 ? null : (
+        <Notice tone="info">{`Still reading ${reading.slice(0, 4).join(', ')}${reading.length > 4 ? ` and ${counted(reading.length - 4, 'more host', 'more hosts')}` : ''}. What is shown is not complete. This page updates by itself.`}</Notice>
+      )}
       {unread.slice(0, 3).map((host) => (
         <Notice key={host.name} tone="warning">{`${host.name} is not read: ${[host.reason, host.fix].filter((part) => part !== undefined && part !== '').join(' ') || 'no reason was given.'}${host.osds.length === 0 ? '' : ` Where the disks of its ${counted(host.osds.length, 'OSD')} are is not known.`}`}</Notice>
       ))}
@@ -145,8 +153,10 @@ type Press = { readonly host: string; readonly at: number };
 const OPEN = 3;
 
 /** What the page shows of an answer. Exported for its test. */
-export function ShelvesBody({ data, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
+export function ShelvesBody({ data, aged, flags, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
   readonly data: Shelves;
+  readonly aged: boolean;
+  readonly flags: readonly string[];
   readonly openPage: CustomPageContextV1['openPage'];
   readonly onRetry: (host: ShelfHost) => void;
   readonly busy: string | undefined;
@@ -154,7 +164,7 @@ export function ShelvesBody({ data, openPage, onRetry, busy, error, at, onShow, 
   /** The slot that is shown. */
   readonly at: { readonly shelf: string; readonly slot: string } | undefined;
   readonly onShow: (shelf: string, slot: string) => void;
-  readonly slotsOf: (item: Shelf, asked: number) => ReactNode;
+  readonly slotsOf: (item: Shelf, asked: number, noDB: ReadonlySet<number>) => ReactNode;
 }) {
   const [turned, setTurned] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [asked, setAsked] = useState(0);
@@ -170,10 +180,13 @@ export function ShelvesBody({ data, openPage, onRetry, busy, error, at, onShow, 
   const unread = new Set(data.hosts.flatMap((host) => (host.state === 'read' ? [] : host.osds)));
   // Told once for all shelves. The OSDs of a host that was not read are told with the host.
   const roaming = data.anywhere.filter((id) => !unread.has(id));
-  const looks = data.look.length + (data.more_look ?? 0);
-  const whole = read === data.hosts.length && data.unplaced === 0;
+  const noDB = withoutDB(data.look);
+  // A disk that must stay, and that nobody can point to: told once for all shelves.
+  const lost = [...new Set(data.look.flatMap((look) => (look.slot === undefined && mustStay(look.pull) ? look.osds.flatMap((osd) => (osd.role === 'data' ? [osd.id] : [])) : [])))];
+  const looks = foldLooks(data.look).listed.length + (data.more_look ?? 0);
+  const whole = !aged && read === data.hosts.length && data.unplaced === 0;
   const stats: StatItem[] = [
-    { label: 'Disks to look at', value: formatCount(looks), ...(looks === 0 ? {} : { tone: data.look.some((look) => look.why === 'down') ? ('error' as const) : ('warning' as const) }) },
+    { label: 'Disks to look at', value: formatCount(looks), ...(looks === 0 ? {} : { tone: data.look.some((look) => look.why === 'down' || look.why === 'db_down' || look.why === 'last_copy') ? ('error' as const) : ('warning' as const) }) },
     { label: 'Shelves', value: formatCount(data.shelves.length) },
     { label: 'OSDs placed', value: `${data.placed} / ${data.placed + data.unplaced}`, ...(data.unplaced > 0 ? { tone: 'warning' as const } : {}) },
     { label: 'Hosts read', value: `${read} / ${data.hosts.length}`, ...(read < data.hosts.length ? { tone: 'warning' as const } : {}) },
@@ -181,19 +194,29 @@ export function ShelvesBody({ data, openPage, onRetry, busy, error, at, onShow, 
   return (
     <Stack gap={12}>
       <StatStrip label="Shelves in numbers" items={stats} />
+      {lost.length === 0 ? null : (
+        <>
+          <Notice tone="error" title={`Before you pull any disk, make sure that it is not the disk of ${namesOf(lost, 6)}`}>
+            {`${lost.length === 1 ? 'It' : 'Each of them'} may hold the last copy of some data, and ${lost.length === 1 ? 'its slot is' : 'their slots are'} not known. Ceph names the serial number of its disk:`}
+          </Notice>
+          <CommandList commands={lost.slice(0, 6).map((id) => `ceph device ls-by-daemon osd.${id}`)} />
+        </>
+      )}
       <Unread hosts={data.hosts} />
       {roaming.length === 0 ? null : <Notice tone="warning">{`Where the disks of ${namesOf(roaming)} are is not known: they may be in any shelf, and a slot can be used by one of them without showing it.`}</Notice>}
       {error === undefined ? null : <Notice tone="warning">{`The broker could not be asked to start again: ${error}`}</Notice>}
       <SectionCard title="Disks to look at" count={looks}>
         {looks === 0 ? (
           <div className={styles.pad}>
-            <Status role={whole ? 'healthy' : 'info'}>{whole ? 'No OSD is down or out, and no shelf holds a drive that its hosts do not see' : 'Nothing was found in what was read. Not everything was read'}</Status>
+            <Status role={whole ? 'healthy' : 'info'}>{whole ? 'No OSD is down or out, and no shelf holds a drive that its hosts do not see' : data.hosts.some((host) => host.state === 'reading') ? 'Nothing was found so far: hosts are still being read' : aged ? 'Nothing was found, but the data is old' : 'Nothing was found in what was read. Not everything was read'}</Status>
           </div>
         ) : (
           <LookList
             looks={data.look}
             more={data.more_look ?? 0}
             sensitive={data.sensitive}
+            aged={aged}
+            flags={flags}
             onShow={(shelfID, slot) => {
               turn(shelfID, true);
               setAsked((count) => count + 1);
@@ -212,7 +235,7 @@ export function ShelvesBody({ data, openPage, onRetry, busy, error, at, onShow, 
       ) : (
         data.shelves.map((item) => (
           <ShelfCard key={item.id} item={item} unread={unread} openPage={openPage} collapse={{ open: turned.get(item.id) ?? (first.has(item.id) || at?.shelf === item.id), onOpenChange: (open) => turn(item.id, open) }}>
-            {slotsOf(item, at?.shelf === item.id ? asked : 0)}
+            {slotsOf(item, at?.shelf === item.id ? asked : 0, noDB)}
           </ShelfCard>
         ))
       )}
@@ -237,14 +260,14 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const retried = useAnswer<{ readonly host: string }>(connection, ACTIONS.shelvesRetry, press);
   const retriedAt = press !== undefined && retried.state === 'ready' ? press.at : 0;
   const after = Math.max(since ?? 0, retriedAt);
-  const answer = useAnswer<Shelves>(connection, ACTIONS.shelves, after === 0 ? {} : { since: after });
+  const answer = useShelves(connection, after === 0 ? {} : { since: after });
   const { shelf: atShelf, slot: atSlot } = route.params;
   const show = (shelfID: string, slot: string) => setParams({ shelf: shelfID, slot });
   const refresh = () => setSince(Date.now());
   const busy = press !== undefined && retried.state === 'loading' ? press.host : undefined;
   const error = press !== undefined && retried.state === 'failed' ? retried.message : undefined;
-  const slotsOf = (item: Shelf, asked: number) => (
-    <Slots connection={connection} cluster={cluster} item={item} since={after} selected={atShelf === item.id ? atSlot : undefined} asked={asked} onSelect={(slot) => show(item.id, slot)} />
+  const slotsOf = (item: Shelf, asked: number, noDB: ReadonlySet<number>) => (
+    <Slots connection={connection} cluster={cluster} item={item} noDB={noDB} since={after} selected={atShelf === item.id ? atSlot : undefined} asked={asked} onSelect={(slot) => show(item.id, slot)} />
   );
   let body;
   if (connection.status === 'failed') {
@@ -252,7 +275,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   } else {
     body = (
       <Answered answer={answer} cluster={cluster} what="The shelves">
-        {(data) => <ShelvesBody data={data} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
+        {(data) => <ShelvesBody data={data} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
       </Answered>
     );
   }

@@ -4,6 +4,9 @@ import (
 	"cmp"
 	"maps"
 	"slices"
+	"strconv"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 )
 
 // What was not read is never free. An open device (one whose drive is not joined) may be on a drive unless Ceph's
@@ -84,8 +87,10 @@ func (b *builder) behind(h *hostIndex) ([]int32, []int32) {
 			switch {
 			case dev.drive != "":
 				on = on || h.qual[dev.drive]
+				may = may || !h.qual[dev.drive] && b.partlySeen(h, dev.drive)
 			case b.identify(dev.id) != "":
-				may = may || h.qual[b.identify(dev.id)]
+				key := b.identify(dev.id)
+				may = may || h.qual[key] || b.partlySeen(h, key)
 			case h.partial:
 				may = true
 			default:
@@ -107,20 +112,19 @@ func (b *builder) behind(h *hostIndex) ([]int32, []int32) {
 	return lost, maybe
 }
 
-// useSlots says which OSDs use the drive of each occupied slot, and which may.
-func (b *builder) useSlots() {
-	users := map[string][]SlotOSD{}
-	for _, id := range slices.Sorted(maps.Keys(b.devs)) {
-		for _, dev := range b.devs[id] {
-			if dev.drive == "" {
-				continue
-			}
-			u := b.slotOSD(id, dev.role)
-			if !slices.ContainsFunc(users[dev.drive], func(s SlotOSD) bool { return s.ID == u.ID && s.Role == u.Role }) {
-				users[dev.drive] = append(users[dev.drive], u)
-			}
-		}
+// partlySeen: a host that could not see every device may reach the drive, which another host presents: the drive
+// has no bay, or its bay is in a shelf the host reaches.
+func (b *builder) partlySeen(h *hostIndex, key string) bool {
+	if !h.partial {
+		return false
 	}
+	d := b.drives[key]
+	return !d.placed() || h.shelves[b.slots[d.place[0]].shelf]
+}
+
+// useSlots says which OSDs use each drive, and which may: those of the slot and those of a pull.
+func (b *builder) useSlots() {
+	b.users, b.maybe = map[string][]SlotOSD{}, map[string][]int32{}
 	type open struct {
 		osd int32
 		dev devRef
@@ -130,17 +134,18 @@ func (b *builder) useSlots() {
 		for _, dev := range b.devs[id] {
 			if dev.drive == "" {
 				opens = append(opens, open{id, dev})
+				continue
+			}
+			u := b.slotOSD(id, dev.role)
+			if !slices.ContainsFunc(b.users[dev.drive], func(s SlotOSD) bool { return s.ID == u.ID && s.Role == u.Role }) {
+				b.users[dev.drive] = append(b.users[dev.drive], u)
 			}
 		}
 	}
-	maybe := map[string][]int32{}
 	for key := range b.drives {
-		if len(users[key]) > 0 {
-			continue
-		}
 		for _, o := range opens {
-			if b.mayBeOn(o.dev, key) {
-				maybe[key] = appendOnce(maybe[key], o.osd)
+			if b.mayBeOn(o.dev, key) && !slices.ContainsFunc(b.users[key], func(u SlotOSD) bool { return u.ID == o.osd }) {
+				b.maybe[key] = appendOnce(b.maybe[key], o.osd)
 			}
 		}
 	}
@@ -149,15 +154,15 @@ func (b *builder) useSlots() {
 			continue
 		}
 		s := acc.slot
-		s.OSDs = append(s.OSDs, users[acc.drive]...)
+		s.OSDs = append(s.OSDs, b.users[acc.drive]...)
+		maybe := b.maybe[acc.drive]
 		switch {
 		case len(s.OSDs) > 0:
 			s.Use = UseOSD
-		case len(maybe[acc.drive]) > 0:
+		case len(maybe) > 0:
 			s.Use = UseUnknown
-			one := len(maybe[acc.drive]) == 1
-			s.UseReason = "No OSD is known to use this drive, but nothing proves that " + osdList(maybe[acc.drive]) + " " +
-				pick(one, "does not: its devices are", "do not: their devices are") + " not all known (a host not read, or a device Ceph's id does not place)."
+			s.UseReason = "No OSD is known to use this drive, but nothing proves that " + osdList(maybe) + " " +
+				pick(len(maybe) == 1, "does not: its devices are", "do not: their devices are") + " not all known (a host not read, or a device Ceph's id does not place)."
 		default:
 			s.Use = UseNone
 		}
@@ -172,16 +177,107 @@ func (b *builder) slotOSD(id int32, role string) SlotOSD {
 	return u
 }
 
-// look lists what a person may look at, most urgent first: each data drive of an OSD that exists and is down, then
-// each slot whose drive no host presents (often the failed drive itself), then each data drive of an OSD that is out.
+func ids(users []SlotOSD) []int32 {
+	out := []int32{}
+	for _, u := range users {
+		out = appendOnce(out, u.ID)
+	}
+	return out
+}
+
+// pullOf says what pulling a drive does when the OSDs known are on it and those of maybe may be. complete: no other
+// OSD is on it. A pull that would lose the last copy if one of maybe is on it may lose it.
+func (b *builder) pullOf(known, maybe []int32, complete bool) *analysis.Pull {
+	if b.opts.Pull == nil {
+		return nil
+	}
+	p := b.opts.Pull(known, complete && len(maybe) == 0)
+	if len(maybe) > 0 {
+		if q := b.opts.Pull(slices.Concat(known, maybe), complete); lastRank(&q) == 0 && lastRank(&p) == 1 {
+			p = analysis.Pull{Verdict: analysis.PullMaybeLast, OSDs: p.OSDs, PGs: q.PGs, Assumed: slices.Clone(maybe),
+				Reason: "If " + osdList(maybe) + " also " + pick(len(maybe) == 1, "uses", "use") + " this drive: " + q.Reason}
+		}
+	}
+	return &p
+}
+
+// drivePull is the pull of a joined drive.
+func (b *builder) drivePull(key string) *analysis.Pull {
+	return b.pullOf(ids(b.users[key]), b.maybe[key], true)
+}
+
+// slotPull is the pull of the drive of a slot, for a slot with a drive or whose drive no host presents.
+func (b *builder) slotPull(id string) *analysis.Pull {
+	acc := b.slots[id]
+	switch {
+	case acc == nil:
+		return nil
+	case acc.drive != "":
+		return b.drivePull(acc.drive)
+	case acc.slot.State == SlotNoOSDevice:
+		return b.pullOf(nil, nil, false)
+	}
+	return nil
+}
+
+// osdPull is the pull of the data drives of an OSD.
+func (b *builder) osdPull(id int32) *analysis.Pull {
+	known, maybe, complete := []int32{id}, []int32{}, true
+	for _, dev := range b.devs[id] {
+		if dev.role != RoleData {
+			continue
+		}
+		if dev.drive == "" {
+			complete = false
+			continue
+		}
+		known = append(known, ids(b.users[dev.drive])...)
+		maybe = append(maybe, b.maybe[dev.drive]...)
+	}
+	return b.pullOf(known, maybe, complete)
+}
+
+// look lists what a person may look at: first the entries whose pull may lose the last copy of data, then a failed
+// DB or WAL drive of two or more OSDs, each data drive of an OSD that exists and is down, each slot whose drive no
+// host presents (often the failed drive itself), and each data drive of an OSD that is out.
 func (b *builder) look(shelves []Shelf) []Look {
 	names := map[string]string{}
 	for i := range shelves {
 		names[shelves[i].ID] = shelves[i].Name
 	}
-	var down, out, absent []Look
+	var lastCopy, dbDown, down, out, absent []Look
+	cause := map[int32]string{} // OSD to the entry of its failed DB or WAL drive
+	for _, key := range slices.Sorted(maps.Keys(b.users)) {
+		users := b.users[key]
+		shared := 0
+		allDown := true
+		for _, u := range users {
+			if u.Role != RoleData {
+				shared++
+			}
+			x := b.osds[u.ID]
+			allDown = allDown && x != nil && x.Exists && !x.Up
+		}
+		if shared < 2 || !allDown {
+			continue
+		}
+		e := b.lookDrive(Look{ID: "db:" + b.drives[key].out, Why: LookDBDown, OSDs: users}, key, names)
+		e.Reason = cmp.Or(e.Reason, "The OSDs that keep their DB or WAL on this drive are all down: it is likely the failed drive.")
+		for _, u := range users {
+			cause[u.ID] = e.ID
+		}
+		dbDown = append(dbDown, e)
+	}
 	for _, id := range slices.Sorted(maps.Keys(b.placed)) {
 		x := b.osds[id]
+		if x != nil && x.Exists && x.Up && x.In && !b.placed[id].Known {
+			// An OSD that runs but is not placed shows nowhere else; its disk may hold the last copy.
+			if p := b.osdPull(id); lastRank(p) == 0 {
+				o := b.placed[id]
+				lastCopy = append(lastCopy, Look{ID: "last:osd." + strconv.Itoa(int(id)), Why: LookLastCopy, Host: o.Host,
+					OSDs: []SlotOSD{b.slotOSD(id, RoleData)}, Reason: o.Reason, Pull: p})
+			}
+		}
 		if x == nil || !x.Exists || x.Up && x.In {
 			continue
 		}
@@ -189,12 +285,15 @@ func (b *builder) look(shelves []Shelf) []Look {
 		if x.Up {
 			why = LookOut
 		}
-		o := b.placed[id]
-		entries := b.lookOSD(o, why, names)
-		if why == LookDown {
-			down = append(down, entries...)
-		} else {
-			out = append(out, entries...)
+		for _, e := range b.lookOSD(b.placed[id], why, names) {
+			if why == LookOut {
+				out = append(out, e)
+				continue
+			}
+			if e.Cause = cause[id]; e.Cause != "" {
+				e.Reason = cmp.Or(e.Reason, "Its DB or WAL is on a drive whose OSDs are all down: look at that drive first.")
+			}
+			down = append(down, e)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(b.slots)) {
@@ -202,45 +301,63 @@ func (b *builder) look(shelves []Shelf) []Look {
 		if acc.slot.State != SlotNoOSDevice {
 			continue
 		}
-		absent = append(absent, Look{Why: LookNotPresented, OSDs: []SlotOSD{}, Shelf: acc.shelf, ShelfName: names[acc.shelf], Slot: id,
-			SlotNumber: acc.number, SlotLabel: acc.label, Reason: acc.slot.Reason})
+		absent = append(absent, Look{ID: "slot:" + id, Why: LookNotPresented, OSDs: []SlotOSD{}, Shelf: acc.shelf, ShelfName: names[acc.shelf], Slot: id,
+			SlotNumber: acc.number, SlotLabel: acc.label, Reason: acc.slot.Reason, Pull: b.slotPull(id)})
 	}
-	return append([]Look{}, slices.Concat(down, absent, out)...)
+	all := append([]Look{}, slices.Concat(lastCopy, dbDown, down, absent, out)...)
+	slices.SortStableFunc(all, func(x, y Look) int { return cmp.Compare(lastRank(x.Pull), lastRank(y.Pull)) })
+	return all
+}
+
+// lastRank puts the pulls that may lose the last copy first, unless only OSDs assumed on the drive make them so.
+func lastRank(p *analysis.Pull) int {
+	if p != nil && len(p.Assumed) == 0 && (p.Verdict == analysis.PullLastCopy || p.Verdict == analysis.PullMaybeLast) {
+		return 0
+	}
+	return 1
+}
+
+// lookDrive fills an entry with the place of a joined drive and its pull.
+func (b *builder) lookDrive(e Look, key string, names map[string]string) Look {
+	d := b.drives[key]
+	e.Model = d.ref.GetModel()
+	if b.opts.Sensitive {
+		e.Serial = d.ref.GetSerial()
+	}
+	switch {
+	case d.placed():
+		s := b.slots[d.place[0]]
+		e.Shelf, e.ShelfName, e.Slot, e.SlotNumber, e.SlotLabel = s.shelf, names[s.shelf], s.id, s.number, s.label
+	case d.placeReason != "":
+		e.Reason = d.placeReason
+	default:
+		e.Reason = "No slot names its drive: it is inside the server, or no enclosure says which slot holds it."
+	}
+	e.Pull = b.drivePull(key)
+	return e
 }
 
 // lookOSD is one entry for each data drive of a down or out OSD: its slot when the slot rule proves it, else why not.
 func (b *builder) lookOSD(o *OSD, why string, names map[string]string) []Look {
 	var entries []Look
-	for _, dev := range b.devs[o.ID] {
+	id := "osd." + strconv.Itoa(int(o.ID))
+	for i, dev := range b.devs[o.ID] {
 		if dev.role != RoleData {
 			continue
 		}
-		e := Look{Why: why, Host: o.Host, OSDs: []SlotOSD{b.slotOSD(o.ID, RoleData)}}
+		e := Look{ID: why + ":" + id + ":" + strconv.Itoa(i), Why: why, Host: o.Host, OSDs: []SlotOSD{b.slotOSD(o.ID, RoleData)}}
 		if dev.drive == "" {
 			e.Reason = o.Reason
+			e.Pull = b.pullOf([]int32{o.ID}, nil, false)
 			entries = append(entries, e)
 			continue
 		}
-		d := b.drives[dev.drive]
-		e.Model = d.ref.GetModel()
-		if b.opts.Sensitive {
-			e.Serial = d.ref.GetSerial()
-		}
-		switch {
-		case d.placed():
-			s := b.slots[d.place[0]]
-			e.OSDs = s.slot.OSDs
-			e.Shelf, e.ShelfName, e.Slot, e.SlotNumber, e.SlotLabel = s.shelf, names[s.shelf], s.id, s.number, s.label
-		case d.placeReason != "":
-			e.Reason = d.placeReason
-		default:
-			e.Reason = "No slot names its drive: it is inside the server, or no enclosure says which slot holds it."
-		}
-		entries = append(entries, e)
+		e.OSDs = b.users[dev.drive]
+		entries = append(entries, b.lookDrive(e, dev.drive, names))
 	}
 	if len(entries) == 0 {
-		entries = append(entries, Look{Why: why, Host: o.Host, OSDs: []SlotOSD{b.slotOSD(o.ID, RoleData)}, Reason: cmp.Or(o.Reason,
-			"Ceph names no data device for this OSD.")})
+		entries = append(entries, Look{ID: why + ":" + id, Why: why, Host: o.Host, OSDs: []SlotOSD{b.slotOSD(o.ID, RoleData)}, Reason: cmp.Or(o.Reason,
+			"Ceph names no data device for this OSD."), Pull: b.pullOf([]int32{o.ID}, nil, false)})
 	}
 	return entries
 }

@@ -37,12 +37,23 @@ type worldShelf struct {
 	id      uint64
 	bays    []int          // drive number by bay, 0 for empty
 	offsets map[string]int // the number of bay 0 in each numbering
+	// before are the bays before a swap, a replaced, removed or inserted drive; nil without one. A host read before it
+	// (stale) reports them.
+	before []int
+}
+
+// baysAt are the bays as a host that read before (stale) or after the change sees them.
+func (ws worldShelf) baysAt(stale bool) []int {
+	if stale && ws.before != nil {
+		return ws.before
+	}
+	return ws.bays
 }
 
 type attach struct {
 	shelf     int
 	numbering numberingSpec
-	fault     string // "", "rotate", "empty", "noos", "conflict"
+	fault     string // "", "rotate", "empty", "noos", "conflict", "swap"
 }
 
 type worldHost struct {
@@ -50,8 +61,41 @@ type worldHost struct {
 	read     bool
 	attached []attach
 	internal int            // drive number inside the server, 0 for none
-	devices  map[int]string // drive number to its device name on this host
+	devices  map[int]string // drive number to its device name on this host, before and after the change
+	// stale: the host was read before the change of a shelf.
+	stale bool
+	// partial: the host could not see everything: it leaves out the first drive of its first shelf, and its slot.
+	partial bool
 }
+
+// hidden is the drive a partial host leaves out, or 0.
+func (w *world) hidden(h *worldHost) int {
+	if !h.partial || len(h.attached) == 0 {
+		return 0
+	}
+	for _, n := range w.shelves[h.attached[0].shelf].baysAt(h.stale) {
+		if n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// sees: the host presents drive n in the world it read (stale: before the change), or now.
+func (w *world) sees(h *worldHost, n int, stale bool) bool {
+	if n == h.internal {
+		return true
+	}
+	for _, a := range h.attached {
+		if slices.Contains(w.shelves[a.shelf].baysAt(stale), n) {
+			return true
+		}
+	}
+	return false
+}
+
+// content is what bay holds in the world of a host read before (stale) or after the change.
+func (w *world) content(shelf, bay int, stale bool) int { return w.shelves[shelf].baysAt(stale)[bay] }
 
 type worldOSD struct {
 	id     int32
@@ -91,10 +135,38 @@ func randomWorld(rng *rand.Rand) *world {
 				w.bayOf[n] = [2]int{s, bay}
 			}
 		}
+		// A change of the shelf that some hosts read before: two drives swapped, one replaced, removed or inserted.
+		if rng.IntN(3) == 0 {
+			ws.before = slices.Clone(ws.bays)
+			var full, free []int
+			for bay, n := range ws.bays {
+				if n > 0 {
+					full = append(full, bay)
+				} else {
+					free = append(free, bay)
+				}
+			}
+			switch k := rng.IntN(4); {
+			case k == 0 && len(full) >= 2:
+				x, y := full[0], full[len(full)-1]
+				ws.bays[x], ws.bays[y] = ws.bays[y], ws.bays[x]
+			case k == 1 && len(full) > 0:
+				ws.bays[full[0]] = next()
+			case k == 2 && len(full) > 0:
+				ws.bays[full[0]] = 0
+			case len(free) > 0:
+				ws.bays[free[0]] = next()
+			}
+			for bay, n := range ws.bays {
+				if n > 0 {
+					w.bayOf[n] = [2]int{s, bay}
+				}
+			}
+		}
 		w.shelves = append(w.shelves, ws)
 	}
 	for i := range 1 + rng.IntN(4) {
-		h := &worldHost{name: "h" + strconv.Itoa(i), read: rng.IntN(4) > 0, devices: map[int]string{}}
+		h := &worldHost{name: "h" + strconv.Itoa(i), read: rng.IntN(4) > 0, devices: map[int]string{}, stale: rng.IntN(3) == 0, partial: rng.IntN(6) == 0}
 		for s := range w.shelves {
 			if rng.IntN(10) < 6 {
 				h.attached = append(h.attached, attach{shelf: s, numbering: numberings[rng.IntN(len(numberings))]})
@@ -105,48 +177,54 @@ func randomWorld(rng *rand.Rand) *world {
 		}
 		w.hosts = append(w.hosts, h)
 	}
-	// A fault only where a read host of the same numbering of the shelf tells the truth.
-	for s := range w.shelves {
-		for _, n := range numberings {
-			var group []*attach
-			for _, h := range w.hosts {
-				for i := range h.attached {
-					if a := &h.attached[i]; h.read && a.shelf == s && a.numbering.prefix == n.prefix {
-						group = append(group, a)
-					}
-				}
-			}
-			if len(group) >= 2 && rng.IntN(2) == 0 {
-				group[rng.IntN(len(group))].fault = []string{"rotate", "empty", "noos", "conflict"}[rng.IntN(4)]
-			}
-		}
+	// A fault only where a read host that read at the same time tells the truth about the shelf: in the same numbering
+	// any fault, in another numbering only those that the bays of the two numberings show (a lone reader whose numbers
+	// are shifted is another numbering, which nothing can tell).
+	type reader struct {
+		h *worldHost
+		a *attach
 	}
-	// Two drives swapped by the only reader of a numbering show when another numbering of the shelf names both: the two
-	// numberings no longer pair up the same way.
 	for s := range w.shelves {
-		if slices.ContainsFunc(w.hosts, func(h *worldHost) bool {
-			return slices.ContainsFunc(h.attached, func(a attach) bool { return a.shelf == s && a.fault != "" })
-		}) || rng.IntN(2) == 0 {
-			continue
-		}
-		var all []*attach
+		var readers []reader
 		for _, h := range w.hosts {
 			for i := range h.attached {
 				if a := &h.attached[i]; h.read && a.shelf == s {
-					all = append(all, a)
+					readers = append(readers, reader{h, a})
 				}
 			}
 		}
-		if len(all) < 2 || all[0].numbering.prefix == all[1].numbering.prefix {
-			continue
+		rng.Shuffle(len(readers), func(i, j int) { readers[i], readers[j] = readers[j], readers[i] })
+		for _, r := range readers {
+			if rng.IntN(3) > 0 {
+				continue
+			}
+			same, other, lists := false, false, false
+			for _, peer := range readers {
+				if peer.h != r.h && peer.a.fault == "" && peer.h.stale == r.h.stale && !peer.h.partial {
+					same = same || peer.a.numbering.prefix == r.a.numbering.prefix
+					other = other || peer.a.numbering.prefix != r.a.numbering.prefix
+					lists = lists || peer.a.numbering.listsAll
+				}
+			}
+			// A phantom (a drive reported in an empty bay that no host presents) shows only against a host that lists
+			// every bay.
+			switch {
+			case same && lists:
+				r.a.fault = []string{"rotate", "empty", "noos", "conflict", "phantom"}[rng.IntN(5)]
+			case same:
+				r.a.fault = []string{"rotate", "empty", "noos", "conflict"}[rng.IntN(4)]
+			case other && lists:
+				r.a.fault = []string{"swap", "empty", "noos", "conflict", "phantom"}[rng.IntN(5)]
+			case other:
+				r.a.fault = []string{"swap", "empty", "noos", "conflict"}[rng.IntN(4)]
+			}
 		}
-		all[rng.IntN(2)].fault = "swap"
 	}
 	// Device names, in an order of each host's own.
 	for _, h := range w.hosts {
 		var drives []int
 		for _, a := range h.attached {
-			for _, n := range w.shelves[a.shelf].bays {
+			for _, n := range slices.Concat(w.shelves[a.shelf].before, w.shelves[a.shelf].bays) {
 				if n > 0 && !slices.Contains(drives, n) {
 					drives = append(drives, n)
 				}
@@ -166,7 +244,7 @@ func randomWorld(rng *rand.Rand) *world {
 	for _, h := range w.hosts {
 		for _, n := range slices.Sorted(maps.Keys(h.devices)) {
 			dev := h.devices[n]
-			if n == h.internal || rng.IntN(10) >= 6 || slices.ContainsFunc(w.osds, func(o worldOSD) bool { return slices.Contains(o.drives, n) }) {
+			if n == h.internal || !w.sees(h, n, false) || rng.IntN(10) >= 6 || slices.ContainsFunc(w.osds, func(o worldOSD) bool { return slices.Contains(o.drives, n) }) {
 				continue
 			}
 			o := worldOSD{id: id, host: h.name, drives: []int{n}}
@@ -183,7 +261,7 @@ func randomWorld(rng *rand.Rand) *world {
 					// The names changed since the OSD started: Ceph's name is another drive's now. At the start it was
 					// this drive's, so no other device of the OSD had it.
 					for _, other := range slices.Sorted(maps.Keys(h.devices)) {
-						if !slices.Contains(o.drives, other) && !slices.Contains(o.meta.BdevDevices[:i], h.devices[other]) {
+						if w.sees(h, other, false) && !slices.Contains(o.drives, other) && !slices.Contains(o.meta.BdevDevices[:i], h.devices[other]) {
 							name = h.devices[other]
 							break
 						}
@@ -210,8 +288,11 @@ func (w *world) topology(h *worldHost) Topology {
 		return Topology{State: "failed", Reason: "The login was refused."}
 	}
 	x := newHost(h.name)
+	hidden := w.hidden(h)
 	for _, n := range slices.Sorted(maps.Keys(h.devices)) {
-		x.disk(h.devices[n], n).drive(n, h.devices[n])
+		if w.sees(h, n, h.stale) && n != hidden {
+			x.disk(h.devices[n], n).drive(n, h.devices[n])
+		}
 	}
 	for _, a := range h.attached {
 		ws := w.shelves[a.shelf]
@@ -221,15 +302,19 @@ func (w *world) topology(h *worldHost) Topology {
 			e.Processors = []*v1.EnclosureProcessor{{}}
 		}
 		x.add("enclosure/"+suffix, &v1.Record{Value: &v1.Record_Enclosure{Enclosure: e}})
-		bays := len(ws.bays)
+		seen := ws.baysAt(h.stale)
+		bays := len(seen)
 		target := rand.New(rand.NewPCG(ws.id, uint64(len(h.name)))).IntN(bays)
 		var occupied []int
-		for bay, n := range ws.bays {
+		phantom := -1
+		for bay, n := range seen {
 			if n > 0 {
 				occupied = append(occupied, bay)
+			} else if phantom < 0 {
+				phantom = bay
 			}
 		}
-		for bay, n := range ws.bays {
+		for bay, n := range seen {
 			number := bay
 			switch {
 			case a.fault == "rotate":
@@ -242,6 +327,10 @@ func (w *world) topology(h *worldHost) Topology {
 			s := &v1.DriveSlot{EnclosureId: "enclosure/" + suffix, SlotNumber: new(uint32(number + ws.offsets[a.numbering.prefix])),
 				SlotNumberSource: a.numbering.source, Occupancy: v1.SlotOccupancy_SLOT_OCCUPANCY_EMPTY}
 			switch {
+			case n > 0 && n == hidden:
+				continue
+			case bay == phantom && a.fault == "phantom":
+				s.Occupancy = v1.SlotOccupancy_SLOT_OCCUPANCY_NO_OS_DEVICE
 			case bay == target && n > 0 && a.fault == "empty":
 			case bay == target && n > 0 && a.fault == "noos":
 				s.Occupancy = v1.SlotOccupancy_SLOT_OCCUPANCY_NO_OS_DEVICE
@@ -255,7 +344,11 @@ func (w *world) topology(h *worldHost) Topology {
 			x.add("slot/"+suffix+"/"+a.numbering.prefix+itoa(int(*s.SlotNumber)), &v1.Record{Value: &v1.Record_DriveSlot{DriveSlot: s}})
 		}
 	}
-	return x.topology()
+	t := x.topology()
+	if h.partial {
+		t.Drives.Batch.Metadata.Partial = true
+	}
+	return t
 }
 
 // bayOfSlot is the shelf and bay of a slot id of the report, by the world's numbering.
@@ -283,7 +376,7 @@ func driveNumber(t *testing.T, r *Report, ref string) int {
 
 func TestNoShownSlotOrFreeDriveIsWrong(t *testing.T) {
 	t.Parallel()
-	var placed, free, empty, shared, unread int
+	var placed, free, empty, shared, unread, stale int
 	for seed := range uint64(1500) {
 		rng := rand.New(rand.NewPCG(seed, 7))
 		w := randomWorld(rng)
@@ -302,16 +395,40 @@ func TestNoShownSlotOrFreeDriveIsWrong(t *testing.T) {
 			if !h.read {
 				unread++
 			}
+			if h.read && h.stale && slices.ContainsFunc(h.attached, func(a attach) bool { return w.shelves[a.shelf].before != nil }) {
+				stale++
+			}
 		}
 		r := Build(in, topologies, Options{Sensitive: true})
 		fail := func(format string, args ...any) {
 			t.Helper()
 			t.Fatalf("seed %d: "+format, append([]any{seed}, args...)...)
 		}
-		inBay := func(slot string, n int) bool {
-			s, bay, ok := w.bayOfSlot(slot)
-			return ok && w.shelves[s].bays[bay] == n && n > 0
+		// A shown state must hold in the world of every host that reports the slot: when hosts read at different times
+		// see different drives in a bay, it is not known.
+		byName := map[string]*worldHost{}
+		for _, h := range w.hosts {
+			byName[h.name] = h
 		}
+		slotHosts := map[string][]string{}
+		for _, shelf := range r.Shelves {
+			for _, s := range shelf.Slots {
+				slotHosts[s.ID] = s.Hosts
+			}
+		}
+		holds := func(slot string, n int) bool {
+			sh, bay, ok := w.bayOfSlot(slot)
+			if !ok || len(slotHosts[slot]) == 0 {
+				return false
+			}
+			for _, h := range slotHosts[slot] {
+				if w.content(sh, bay, byName[h].stale) != n {
+					return false
+				}
+			}
+			return true
+		}
+		inBay := func(slot string, n int) bool { return n > 0 && holds(slot, n) }
 		for _, shelf := range r.Shelves {
 			if len(shelf.Hosts) > 1 {
 				shared++
@@ -334,9 +451,16 @@ func TestNoShownSlotOrFreeDriveIsWrong(t *testing.T) {
 							fail("slot %s shows drive %d free, but %v use it", s.ID, n, users[n])
 						}
 					}
+				case SlotNoOSDevice:
+					sh, bay, ok := w.bayOfSlot(s.ID)
+					for _, h := range s.Hosts {
+						if !ok || w.content(sh, bay, byName[h].stale) == 0 {
+							fail("slot %s is shown holding a drive no host presents, but it is empty", s.ID)
+						}
+					}
 				case SlotEmpty:
 					empty++
-					if sh, bay, ok := w.bayOfSlot(s.ID); !ok || w.shelves[sh].bays[bay] != 0 {
+					if !holds(s.ID, 0) {
 						fail("slot %s is shown empty", s.ID)
 					}
 				}
@@ -344,7 +468,9 @@ func TestNoShownSlotOrFreeDriveIsWrong(t *testing.T) {
 			// The loss of the shelf names every OSD in it.
 			sh, _, _ := w.bayOfSlot(shelf.ID + "/x0")
 			for _, o := range w.osds {
-				inShelf := slices.ContainsFunc(o.drives, func(n int) bool { b, ok := w.bayOf[n]; return ok && b[0] == sh })
+				inShelf := slices.ContainsFunc(o.drives, func(n int) bool {
+					return slices.ContainsFunc(shelf.Hosts, func(h string) bool { return slices.Contains(w.shelves[sh].baysAt(byName[h].stale), n) })
+				})
 				if inShelf && !slices.Contains(shelf.OSDs, o.id) && !slices.Contains(shelf.Unplaced, o.id) && !slices.Contains(r.Anywhere, o.id) {
 					fail("osd.%d is in shelf %s, which names it neither lost nor maybe lost", o.id, shelf.ID)
 				}
@@ -377,7 +503,7 @@ func TestNoShownSlotOrFreeDriveIsWrong(t *testing.T) {
 				continue
 			}
 			for _, o := range w.osds {
-				on := slices.ContainsFunc(o.drives, func(n int) bool { _, ok := wh.devices[n]; return ok })
+				on := slices.ContainsFunc(o.drives, func(n int) bool { return w.sees(wh, n, wh.stale) })
 				if on && !slices.Contains(h.Behind, o.id) && !slices.Contains(h.BehindUnplaced, o.id) && !slices.Contains(r.Anywhere, o.id) {
 					fail("osd.%d is behind %s, which names it neither lost nor maybe lost", o.id, h.Name)
 				}
@@ -399,8 +525,8 @@ func TestNoShownSlotOrFreeDriveIsWrong(t *testing.T) {
 		}
 	}
 	// The rule must still place: a rule that says "not known" to everything would pass the rest.
-	if placed < 1000 || free < 100 || empty < 500 || shared < 300 || unread < 200 {
-		t.Fatalf("placed %d devices, %d free slots, %d empty slots, %d shared shelves, %d hosts not read", placed, free, empty, shared, unread)
+	if placed < 1000 || free < 100 || empty < 500 || shared < 300 || unread < 200 || stale < 200 {
+		t.Fatalf("placed %d devices, %d free slots, %d empty slots, %d shared shelves, %d hosts not read, %d read before a change", placed, free, empty, shared, unread, stale)
 	}
-	t.Logf("placed %d devices, %d free slots, %d empty slots, %d shared shelves, %d hosts not read", placed, free, empty, shared, unread)
+	t.Logf("placed %d devices, %d free slots, %d empty slots, %d shared shelves, %d hosts not read, %d read before a change", placed, free, empty, shared, unread, stale)
 }
