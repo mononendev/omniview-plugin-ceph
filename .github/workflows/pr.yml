@@ -51,8 +51,13 @@ jobs:
           GOARCH: amd64
 
   change-safety:
-    name: Change safety
+    name: Change safety (${{ matrix.part }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, mutants]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -65,7 +70,7 @@ jobs:
       # The static analysis, the reviewed list of commands and the denylist, the model cluster with its judge, fuzzing
       # from the host's input to the command, and known bad changes that must fail: see hack/change-safety.sh.
       - name: Change safety
-        run: hack/change-safety.sh
+        run: hack/change-safety.sh ${{ matrix.part }}
 
   package:
     name: Package

@@ -131,8 +131,10 @@ export function ChangesCard({ connection, cluster, reference }: Props) {
           <Button variant="ghost" onClick={() => plan('remove-upmap-leftovers', {})}>Remove leftover upmap entries…</Button>
           {pending === undefined ? null : <Review plan={dry} failed={answer.state === 'failed' ? (answer.message ?? 'The dry run failed.') : undefined} running={running} onRun={run} onCancel={() => setPending(undefined)} />}
           {result === undefined ? null : (
-            <Notice tone={result.tone} title={result.title} live="status" description={result.text}
-              actions={result.undo === undefined ? undefined : <Button onClick={() => result.undo !== undefined && plan(result.undo.action, result.undo.input)}>Undo…</Button>} />
+            <Notice tone={result.tone} title={result.title} live="status"
+              actions={result.undo === undefined ? undefined : <Button onClick={() => result.undo !== undefined && plan(result.undo.action, result.undo.input)}>Undo…</Button>}>
+              {result.text}
+            </Notice>
           )}
         </Stack>
       </div>
@@ -141,12 +143,12 @@ export function ChangesCard({ connection, cluster, reference }: Props) {
 }
 
 function Review({ plan, failed, running, onRun, onCancel }: { readonly plan: ChangePlan | undefined; readonly failed: string | undefined; readonly running: boolean; readonly onRun: () => void; readonly onCancel: () => void }) {
-  if (failed !== undefined) return <Notice tone="warning" title="No dry run" description={failed} />;
+  if (failed !== undefined) return <Notice tone="warning" title="No dry run">{failed}</Notice>;
   if (plan === undefined) return <Notice tone="info" title="Computing what the change does…" />;
   const blocked = plan.blockers.length > 0 || plan.revision === undefined;
   return (
     <Stack gap={8}>
-      {plan.blockers.length > 0 ? <Notice tone="warning" title="The plugin refuses this change" description={plan.blockers.join(' ')} /> : null}
+      {plan.blockers.length > 0 ? <Notice tone="warning" title="The plugin refuses this change">{plan.blockers.join(' ')}</Notice> : null}
       <ListRows label="What it does" rows={[...plan.changes, ...plan.warnings].map((line, at) => ({ id: String(at), title: line }))} />
       <Stack direction="row" gap={8}>
         <Button tone="danger" busy={running} disabledReason={blocked ? 'The plugin refuses it: see why above.' : undefined} onClick={onRun}>Run this change</Button>

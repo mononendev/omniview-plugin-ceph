@@ -15,6 +15,13 @@ const reference: runtime.ResourceReference = { address: { provider: 'ceph', auth
 const clusterWith = (changes: boolean | undefined): ClusterBody => ({ fsid: 'fsid', flags: ['noout'], parts: [], counts: {}, connection: { state: 'ok' }, release: { major: 20, name: 'tentacle', mixed: false }, ...(changes === undefined ? {} : { changes }) }) as unknown as ClusterBody;
 const idle = { data: undefined, state: 'idle', code: undefined, message: undefined, retry: () => {} } as const;
 
+/** The text is drawn: not only in a notice's hidden description, which a screen reader reads and a person does not see. */
+const drawn = (text: string | RegExp): HTMLElement => {
+  const element = screen.getByText(text);
+  expect(element.closest('[hidden]')).toBeNull();
+  return element;
+};
+
 beforeEach(() => {
   vi.mocked(useAnswer).mockReset().mockReturnValue(idle);
   vi.mocked(runtime.runAction).mockReset();
@@ -40,7 +47,7 @@ test('a change runs only from its review, with the revision of its dry run', asy
   expect(runtime.runAction).not.toHaveBeenCalled();
   expect(screen.getByText('ceph osd unset noout')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Run this change' }));
-  await waitFor(() => expect(screen.getByText('noout is cleared.')).toBeTruthy());
+  await waitFor(() => expect(drawn('noout is cleared.')).toBeTruthy());
   const call = vi.mocked(runtime.runAction).mock.calls[0]![0];
   const request = call.request as runtime.ActionRequest;
   expect(call.reviewed).toBe(true);
@@ -57,9 +64,22 @@ test('a dry run with a blocker cannot be run', () => {
   render(<ChangesCard connection={connection} cluster={clusterWith(true)} reference={reference} />);
   fireEvent.change(screen.getByLabelText('OSDs'), { target: { value: 'osd.2' } });
   fireEvent.click(screen.getByRole('button', { name: 'Mark out…' }));
-  expect(screen.getByText(/CRUSH finds no other place/)).toBeTruthy();
+  expect(drawn(/CRUSH finds no other place/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Run this change' }));
   expect(runtime.runAction).not.toHaveBeenCalled();
+});
+
+// What the gate or the cluster refused is read by the person, not only by a screen reader.
+test('a refused run says why', async () => {
+  vi.mocked(useAnswer).mockImplementation((_c, _a, params) =>
+    params === undefined ? idle : { data: { action: 'set-flag', revision: 'c1:abc', warnings: [], blockers: [], changes: ['ceph osd set norecover'] }, state: 'ready', code: undefined, message: undefined, retry: () => {} },
+  );
+  vi.mocked(runtime.runAction).mockResolvedValue({ status: 'error', code: 'CONFLICT', message: 'Not made: noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first.' });
+  render(<ChangesCard connection={connection} cluster={clusterWith(true)} reference={reference} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Clear flag…' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Run this change' }));
+  await waitFor(() => expect(drawn(/noout together with norecover/)).toBeTruthy());
+  expect(drawn('Not changed')).toBeTruthy();
 });
 
 test('outcomes and ids', () => {

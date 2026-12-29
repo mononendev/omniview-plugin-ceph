@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -230,6 +231,7 @@ func main() {
 		h.fsid, _ = meta.Entries["ceph.fsid"].Value.(string)
 		time.Sleep(45 * time.Second) // every part read once
 	}
+	mark := node("date -u +%s")
 	start()
 	fmt.Println("before:", flags(), "|", osdIn())
 	actions, err := c.GetActions(h.pinned, h.route, "ceph::v1::Cluster")
@@ -237,12 +239,31 @@ func main() {
 	for _, d := range actions {
 		ids = append(ids, fmt.Sprintf("%s(agent=%v)", d.ID, d.AgentEligible()))
 	}
-	row("cluster actions", err == nil && len(actions) == 5, "%v %v", ids, err)
+	off := os.Getenv("OMNIVIEW_CEPH_NO_CHANGES") != ""
+	if off {
+		row("cluster actions, kill switch on", err == nil && !slices.ContainsFunc(actions, func(d sdkaction.Descriptor) bool { return d.ID == "set-flag" || d.ID == "out-osds" }), "%v %v", ids, err)
+	} else {
+		row("cluster actions", err == nil && len(actions) == 5, "%v %v", ids, err)
+	}
 
 	var p sdkaction.Preview
 	var out map[string]any
 	only := os.Getenv("SANDBOX_ONLY")
 	want := func(name string) bool { return only == "" || strings.Contains(only, name) }
+	// expected are the writes that the plugin was allowed to make, to compare with the audit log of the cluster.
+	var expected []string
+	if want("kill") {
+		// The kill switch: nothing is offered, a dry run and a run are refused, and nothing reaches the cluster.
+		_, perr := h.c.PreviewAction(h.pinned, h.req("set-flag", map[string]any{"flag": "noscrub"}, ""))
+		_, err = h.run("set-flag", map[string]any{"flag": "noscrub"}, "c1:none")
+		row("kill switch", off && perr != nil && err != nil, "preview: %v | run: %s | truth flags=%s", perr, errText(err), flags())
+	}
+	if want("guards") {
+		guards(h, &expected)
+	}
+	if want("moving") {
+		moving(h, &expected)
+	}
 	if want("flags") {
 		// 1. set and unset a flag: the dry run, the run, the truth, the undo.
 		p := h.preview("set-flag", map[string]any{"flag": "noscrub"})
@@ -287,6 +308,7 @@ func main() {
 		time.Sleep(2 * time.Second)
 		out, err = h.run("set-flag", map[string]any{"flag": "norecover"}, p.Revision)
 		<-wd
+		expected = append(expected, "osd set norecover")
 		row("cut connection during the write", true, "watcher=%s | %v | %s | truth flags=%s", strings.TrimSpace(string(watched)), out, errText(err), flags())
 		node("ceph osd unset norecover")
 		time.Sleep(40 * time.Second)
@@ -343,18 +365,33 @@ func main() {
 		fmt.Println("pools at size 3:", waitClean(5*time.Minute))
 
 	}
-	// 7. upmap leftovers: none in the sandbox.
-	p = h.preview("remove-upmap-leftovers", map[string]any{})
-	row("upmap leftovers", len(p.Blockers) == 1, "%s", show(p))
+	if want("upmap") {
+		// 7. upmap leftovers: none in the sandbox.
+		p = h.preview("remove-upmap-leftovers", map[string]any{})
+		row("upmap leftovers", len(p.Blockers) == 1, "%s", show(p))
+	}
+	if want("nocap") {
+		// 8. Ceph refuses: the change user has no capability for it.
+		_, _ = c.StopConnection(ctx, "lab")
+		write("omniview-nocap")
+		start()
+		p = h.preview("set-flag", map[string]any{"flag": "noscrub"})
+		_, err = h.run("set-flag", map[string]any{"flag": "noscrub"}, p.Revision)
+		row("refusal by Ceph", resource.IsWriteRefused(err), "%s | truth flags=%s", errText(err), flags())
+		expected = append(expected, "osd set noscrub (refused by Ceph)")
+	}
+	_, _ = c.StopConnection(ctx, "lab")
 
-	// 8. Ceph refuses: the change user has no capability for it.
-	_, _ = c.StopConnection(ctx, "lab")
-	write("omniview-nocap")
-	start()
-	p = h.preview("set-flag", map[string]any{"flag": "noscrub"})
-	_, err = h.run("set-flag", map[string]any{"flag": "noscrub"}, p.Revision)
-	row("refusal by Ceph", resource.IsWriteRefused(err), "%s | truth flags=%s", errText(err), flags())
-	_, _ = c.StopConnection(ctx, "lab")
+	// The audit log of the cluster: every command of the plugin's cephx users other than a read, since the start.
+	got := audit(mark)
+	fmt.Printf("audit of the plugin's users since the start (%d):\n", len(got))
+	for _, a := range got {
+		fmt.Println("  ", a)
+	}
+	fmt.Printf("permitted by the gate and expected (%d):\n", len(expected))
+	for _, e := range expected {
+		fmt.Println("  ", e)
+	}
 
 	fmt.Println("after:", node("ceph health"), "|", flags(), "|", osdIn())
 	if failed {
@@ -363,6 +400,116 @@ func main() {
 }
 
 func asList(v any) []any { l, _ := v.([]any); return l }
+
+// audit lists the commands of the users omniview-* in the audit log of the cluster since the time mark (seconds), one
+// line per command and state (dispatch, finished), without the reads.
+func audit(mark string) []string {
+	script := `import json,sys,datetime
+mark=int(sys.argv[1])
+reads=("status","health","osd dump","osd crush dump","osd tree","osd df","pg dump","pg ls","osd pool ls","df","osd pool stats","osd erasure-code-profile ls","osd erasure-code-profile get","osd pool autoscale-status","balancer status","progress json","config dump","osd metadata","mon dump","mgr dump","fs dump","versions","device ls","crash ls","log last")
+for e in json.load(sys.stdin):
+    t=datetime.datetime.strptime(e["stamp"][:19],"%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
+    m=e["message"]
+    if t<mark or "entity='client.omniview" not in m: continue
+    ent=m.split("entity='")[1].split("'")[0]
+    cmd=json.loads(m.split("cmd=",1)[1].rsplit(":",1)[0].strip().strip("'"))
+    c=cmd[0] if isinstance(cmd,list) else cmd
+    if c.get("prefix") in reads: continue
+    args={k:v for k,v in c.items() if k not in ("prefix","format")}
+    print(e["stamp"][11:19], ent, c.get("prefix"), json.dumps(args,sort_keys=True), m.rsplit(":",1)[1].strip())`
+	out := node("ceph log last 10000 info audit -f json | python3 -c " + shellQuote(script) + " " + mark)
+	if out == "" {
+		return nil
+	}
+	return strings.Split(out, "\n")
+}
+
+// moving proves that a second out waits while the data of the first still moves, after the 60 s: the 64 MiB of the
+// sandbox move in seconds, so the admin holds the movement back with nobackfill and norecover before the first out.
+func moving(h *harness, expected *[]string) {
+	time.Sleep(70 * time.Second)
+	node("ceph osd set nobackfill; ceph osd set norecover")
+	waitSnapshot()
+	p := h.preview("out-osds", map[string]any{"osds": []any{2}})
+	out, err := h.run("out-osds", map[string]any{"osds": []any{2}}, p.Revision)
+	row("moving: run out osd.2", err == nil && out["outcome"] == "done", "preview %s | %v | %s | truth %s", show(p), out["message"], errText(err), osdIn())
+	if err == nil {
+		*expected = append(*expected, "osd out [2]")
+	}
+	time.Sleep(70 * time.Second)
+	truth := node("ceph pg stat")
+	second := h.preview("out-osds", map[string]any{"osds": []any{1}})
+	row("moving: second out while data moves", len(second.Blockers) > 0 && second.Revision == "", "%s | truth: %s", show(second), truth)
+	p = h.preview("in-osds", map[string]any{"osds": []any{2}})
+	_, err = h.run("in-osds", map[string]any{"osds": []any{2}}, p.Revision)
+	row("moving: in osd.2", err == nil, "%s | truth %s", errText(err), osdIn())
+	if err == nil {
+		*expected = append(*expected, "osd in [2]")
+	}
+	node("ceph osd unset nobackfill; ceph osd unset norecover")
+	fmt.Println("after moving:", waitClean(10*time.Minute))
+}
+
+// guards proves the limits of the change gate with the real plugin: an out and in of one OSD at size 2, a second out
+// while the first still moves, a list of all OSDs, noout with norecover. Each dry run that the gate refuses must say
+// so in its words; expected gets each write that the gate let through.
+func guards(h *harness, expected *[]string) {
+	node("ceph osd pool set sbpool size 2 --yes-i-really-mean-it; ceph osd pool set .mgr size 2 --yes-i-really-mean-it; ceph osd pool set sbpool min_size 1; ceph osd pool set .mgr min_size 1")
+	fmt.Println("pools at size 2:", waitClean(5*time.Minute))
+	time.Sleep(70 * time.Second)
+
+	// Before the out: the dry run of a second out, green now.
+	early := h.preview("out-osds", map[string]any{"osds": []any{1}})
+	p := h.preview("out-osds", map[string]any{"osds": []any{2}})
+	row("guards: preview out osd.2", len(p.Blockers) == 0 && p.Revision != "", "%s", show(p))
+	out, err := h.run("out-osds", map[string]any{"osds": []any{2}}, p.Revision)
+	row("guards: run out osd.2", err == nil && out["outcome"] == "done", "%v | %s | truth %s", out["message"], errText(err), osdIn())
+	if err == nil {
+		*expected = append(*expected, "osd out [2]")
+	}
+	// Within 60 s of the out, by the cluster's clock: a second out is refused by the dry run, in the gate's words.
+	waitSnapshot()
+	second := h.preview("out-osds", map[string]any{"osds": []any{1}})
+	row("guards: second out within 60 s", len(second.Blockers) > 0 && second.Revision == "", "%s", show(second))
+	_, err = h.run("out-osds", map[string]any{"osds": []any{1}}, early.Revision)
+	row("guards: its run with the early dry run", resource.IsWriteRefused(err), "%s | truth %s", errText(err), osdIn())
+	fmt.Println("after out:", waitClean(10*time.Minute))
+	time.Sleep(70 * time.Second)
+	p = h.preview("in-osds", map[string]any{"osds": []any{2}})
+	out, err = h.run("in-osds", map[string]any{"osds": []any{2}}, p.Revision)
+	row("guards: in osd.2", err == nil && out["outcome"] == "done", "preview %s | %v | %s | truth %s", show(p), out["message"], errText(err), osdIn())
+	if err == nil {
+		*expected = append(*expected, "osd in [2]")
+	}
+	fmt.Println("after in:", waitClean(10*time.Minute))
+	time.Sleep(70 * time.Second)
+
+	// Every OSD at once: refused by the dry run and its run; five ids are not even read.
+	all := h.preview("out-osds", map[string]any{"osds": []any{0, 1, 2, 3}})
+	row("guards: out of all OSDs", len(all.Blockers) > 0 && all.Revision == "", "%s", show(all))
+	_, err = h.c.PreviewAction(h.pinned, h.req("out-osds", map[string]any{"osds": []any{0, 1, 2, 3, 4}}, ""))
+	row("guards: five OSDs", err != nil, "%v", err)
+
+	// noout, then norecover with it: the dry run refuses, in the gate's words.
+	p = h.preview("set-flag", map[string]any{"flag": "noout"})
+	_, err = h.run("set-flag", map[string]any{"flag": "noout"}, p.Revision)
+	row("guards: set noout", err == nil, "%s | truth flags=%s", errText(err), flags())
+	if err == nil {
+		*expected = append(*expected, "osd set noout")
+	}
+	waitSnapshot()
+	p = h.preview("set-flag", map[string]any{"flag": "norecover"})
+	row("guards: norecover with noout", len(p.Blockers) > 0 && p.Revision == "", "%s | truth flags=%s", show(p), flags())
+	p = h.preview("unset-flag", map[string]any{"flag": "noout"})
+	_, err = h.run("unset-flag", map[string]any{"flag": "noout"}, p.Revision)
+	row("guards: unset noout", err == nil, "%s | truth flags=%s", errText(err), flags())
+	if err == nil {
+		*expected = append(*expected, "osd unset noout")
+	}
+	waitSnapshot()
+	node("ceph osd pool set sbpool size 3; ceph osd pool set .mgr size 3; ceph osd pool set sbpool min_size 2; ceph osd pool set .mgr min_size 2")
+	fmt.Println("pools at size 3:", waitClean(5*time.Minute))
+}
 
 func mustValue(m map[string]any) resource.Value {
 	v, err := resource.ValueFromNative(m)
