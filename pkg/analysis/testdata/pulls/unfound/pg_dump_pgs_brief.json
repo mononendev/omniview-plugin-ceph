@@ -1,0 +1,325 @@
+{
+  "pg_ready": true,
+  "pg_stats": [
+    {
+      "pgid": "2.0",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        0,
+        2,
+        1
+      ],
+      "acting": [
+        0,
+        2,
+        1
+      ],
+      "up_primary": 0,
+      "acting_primary": 0
+    },
+    {
+      "pgid": "2.1",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        1,
+        0,
+        2
+      ],
+      "acting": [
+        1,
+        0,
+        2
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    },
+    {
+      "pgid": "2.5",
+      "state": "active+undersized+degraded+remapped+backfill_wait",
+      "up": [
+        2,
+        0,
+        1
+      ],
+      "acting": [
+        2,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.6",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        2,
+        0,
+        1
+      ],
+      "acting": [
+        2,
+        0,
+        1
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.9",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        1,
+        0,
+        2
+      ],
+      "acting": [
+        1,
+        0,
+        2
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    },
+    {
+      "pgid": "2.a",
+      "state": "active+recovering",
+      "up": [
+        2,
+        1,
+        0
+      ],
+      "acting": [
+        2,
+        1,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.b",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        2,
+        1,
+        0
+      ],
+      "acting": [
+        2,
+        1,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.c",
+      "state": "active+undersized+degraded+remapped+backfill_wait",
+      "up": [
+        2,
+        0,
+        1
+      ],
+      "acting": [
+        2,
+        1
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.d",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        2,
+        1,
+        0
+      ],
+      "acting": [
+        2,
+        1,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.e",
+      "state": "active+undersized+degraded+remapped+backfill_wait",
+      "up": [
+        2,
+        0,
+        1
+      ],
+      "acting": [
+        2,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.f",
+      "state": "active+undersized+degraded+remapped+backfill_wait",
+      "up": [
+        2,
+        0,
+        1
+      ],
+      "acting": [
+        2,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.12",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        1,
+        0,
+        2
+      ],
+      "acting": [
+        1,
+        0,
+        2
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    },
+    {
+      "pgid": "2.15",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        1,
+        0,
+        2
+      ],
+      "acting": [
+        1,
+        0,
+        2
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    },
+    {
+      "pgid": "2.17",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        1,
+        2,
+        0
+      ],
+      "acting": [
+        1,
+        2,
+        0
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    },
+    {
+      "pgid": "2.18",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        2,
+        1,
+        0
+      ],
+      "acting": [
+        2,
+        1,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "2.19",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        0,
+        2,
+        1
+      ],
+      "acting": [
+        0,
+        2,
+        1
+      ],
+      "up_primary": 0,
+      "acting_primary": 0
+    },
+    {
+      "pgid": "2.1a",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        0,
+        1,
+        2
+      ],
+      "acting": [
+        0,
+        1,
+        2
+      ],
+      "up_primary": 0,
+      "acting_primary": 0
+    },
+    {
+      "pgid": "2.1c",
+      "state": "active+recovery_wait+degraded",
+      "up": [
+        2,
+        1,
+        0
+      ],
+      "acting": [
+        2,
+        1,
+        0
+      ],
+      "up_primary": 2,
+      "acting_primary": 2
+    },
+    {
+      "pgid": "34.0",
+      "state": "active+recovering",
+      "up": [
+        0
+      ],
+      "acting": [
+        0
+      ],
+      "up_primary": 0,
+      "acting_primary": 0
+    },
+    {
+      "pgid": "34.3",
+      "state": "active+recovery_wait",
+      "up": [
+        1
+      ],
+      "acting": [
+        1
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    },
+    {
+      "pgid": "34.6",
+      "state": "active+recovering",
+      "up": [
+        1
+      ],
+      "acting": [
+        1
+      ],
+      "up_primary": 1,
+      "acting_primary": 1
+    }
+  ]
+}

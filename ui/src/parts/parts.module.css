@@ -1,0 +1,596 @@
+/* The layout of the plugin's own parts. Colours, spacing and type come from the kit's tokens, so they follow the theme and the density. */
+@layer ov.plugin {
+  /* ---- text that is copied ---- */
+  .commands {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .command {
+    display: flex;
+    align-items: center;
+    gap: var(--ov-spacing-8);
+    min-width: 0;
+    padding: var(--ov-spacing-2) var(--ov-spacing-4) var(--ov-spacing-2) var(--ov-spacing-8);
+    border: 1px solid var(--ov-border-subtle);
+    border-radius: var(--ov-radius-control);
+    background: var(--ov-bg-editor);
+  }
+
+  .command code {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--ov-font-code);
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-18);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  /* ---- next actions ---- */
+  .actions {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .action {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--ov-spacing-4);
+    padding: var(--ov-spacing-8) var(--ov-spacing-12);
+    border-block-start: 1px solid var(--ov-border-subtle);
+  }
+
+  .action:first-child {
+    border-block-start: 0;
+  }
+
+  .actionHead {
+    display: flex;
+    align-items: baseline;
+    gap: var(--ov-spacing-8);
+    min-width: 0;
+  }
+
+  .actionState {
+    flex: 0 0 76px;
+  }
+
+  .actionTitle {
+    min-width: 0;
+    margin: 0;
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .actionBody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+    min-width: 0;
+    padding-inline-start: calc(76px + var(--ov-spacing-8));
+  }
+
+  .prose {
+    max-width: 88ch;
+    margin: 0;
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+    overflow-wrap: anywhere;
+  }
+
+  .muted {
+    color: var(--ov-fg-muted);
+  }
+
+  .evidence {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-2);
+    margin: 0;
+    padding-inline-start: var(--ov-spacing-16);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+    overflow-wrap: anywhere;
+  }
+
+  .subjects {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ov-spacing-2) var(--ov-spacing-12);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  /* A tab that fills its page, under a banner. */
+  .filled {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-12);
+    box-sizing: border-box;
+    height: 100%;
+    min-height: 0;
+    padding-block-start: var(--ov-spacing-8);
+  }
+
+  .filled > :last-child {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .examples {
+    display: flex;
+    gap: var(--ov-spacing-12);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  /* ---- the map ---- */
+  .map {
+    position: relative;
+    inline-size: 100%;
+    block-size: 100%;
+    min-block-size: 240px;
+    outline: none;
+    overflow: hidden;
+  }
+
+  .frame {
+    position: absolute;
+    box-sizing: border-box;
+    border: 1px solid var(--ov-border-subtle);
+    border-radius: var(--ov-radius-mark);
+    background: transparent;
+    pointer-events: none;
+  }
+
+  .caption {
+    position: absolute;
+    inset-block-start: 1px;
+    inset-inline: 4px;
+    display: block;
+    overflow: hidden;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--ov-fg-secondary);
+    font: inherit;
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    text-align: start;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    pointer-events: auto;
+    cursor: default;
+  }
+
+  .caption[data-selected] {
+    color: var(--ov-fg);
+    font-weight: 600;
+  }
+
+  .cell {
+    position: absolute;
+    box-sizing: border-box;
+    overflow: hidden;
+    border: 1px solid var(--ov-border-control);
+    border-radius: 2px;
+    background: var(--ov-surface-content-cover);
+    color: var(--ov-fg);
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    cursor: default;
+    --_fill: var(--ov-tint-blue);
+    --_edge: var(--ov-data-blue);
+  }
+
+  .cell[data-level='nearfull'] {
+    --_fill: var(--ov-tint-amber);
+    --_edge: var(--ov-data-amber);
+  }
+
+  .cell[data-level='backfillfull'],
+  .cell[data-level='full'] {
+    --_fill: var(--ov-tint-red);
+    --_edge: var(--ov-data-red);
+  }
+
+  .fill {
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: 0;
+    border-block-start: 2px solid var(--_edge);
+    background: var(--_fill);
+  }
+
+  /* Down, out and unknown are told by the edge, the pattern and the mark, not by the colour alone. */
+  .cell[data-state='down'] {
+    border: 2px solid var(--ov-status-error);
+    background: repeating-linear-gradient(45deg, transparent 0 4px, var(--ov-status-error-tint) 4px 8px), var(--ov-surface-content-cover);
+  }
+
+  .cell[data-state='out'] {
+    border: 2px dashed var(--ov-status-attention);
+  }
+
+  .cell[data-state='gone'] {
+    border-style: dotted;
+  }
+
+  .cell[data-dim] {
+    opacity: 0.28;
+  }
+
+  .cell[data-selected] {
+    outline: 2px solid var(--ov-focus-ring);
+    outline-offset: -1px;
+    z-index: 1;
+  }
+
+  .map:focus-visible .cell[data-active] {
+    outline: 3px solid var(--ov-focus-ring);
+    outline-offset: -1px;
+    z-index: 2;
+  }
+
+  .cellText {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding: 1px 3px;
+    pointer-events: none;
+  }
+
+  .cellText span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mark {
+    position: absolute;
+    inset-block-end: 1px;
+    inset-inline-end: 1px;
+    display: grid;
+    place-items: center;
+    border-radius: 2px;
+    background: var(--ov-surface-content-cover);
+    pointer-events: none;
+  }
+
+  .copies {
+    position: absolute;
+    inset-block-start: 2px;
+    inset-inline-end: 2px;
+    inline-size: 8px;
+    block-size: 8px;
+    border: 1px solid var(--ov-surface-content-cover);
+    border-radius: 50%;
+    background: var(--ov-data-purple);
+    pointer-events: none;
+  }
+
+  /* ---- the key of the map ---- */
+  .key {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--ov-spacing-4) var(--ov-spacing-16);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    color: var(--ov-fg-secondary);
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+  }
+
+  .key li {
+    display: flex;
+    align-items: center;
+    gap: var(--ov-spacing-4);
+  }
+
+  .swatch {
+    position: relative;
+    inset: auto;
+    flex: none;
+    inline-size: 18px;
+    block-size: 18px;
+  }
+
+  /* ---- the tree of the hierarchy ---- */
+  .treePane {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+    block-size: 100%;
+  }
+
+  .treeHead,
+  .treeCells {
+    display: grid;
+    grid-template-columns: 92px 56px 148px 72px;
+    align-items: center;
+    column-gap: var(--ov-spacing-12);
+  }
+
+  .treeHead[data-use],
+  .treeCells[data-use] {
+    grid-template-columns: 92px 56px 148px 72px 88px;
+  }
+
+  .treeHead {
+    flex: none;
+    justify-content: end;
+    padding-block: var(--ov-spacing-4);
+    padding-inline: var(--ov-row-inset);
+    border-block-end: 1px solid var(--ov-border-subtle);
+    color: var(--ov-fg-muted);
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+  }
+
+  .treeRows {
+    flex: 1 1 auto;
+    min-block-size: 0;
+  }
+
+  .treeCells {
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .clip {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .end {
+    text-align: end;
+    white-space: nowrap;
+  }
+
+  .usage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 44px;
+    align-items: center;
+    gap: var(--ov-spacing-8);
+  }
+
+  /* What the page is as wide as decides if its panes stand side by side. */
+  .container {
+    container: ceph-page / inline-size;
+    block-size: 100%;
+  }
+
+  /* A page that fills its frame, under a banner. */
+  .bannered {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-12);
+  }
+
+  .bannered > :last-child {
+    flex: 1 1 auto;
+    min-block-size: 0;
+  }
+
+  /* ---- the explorer and the simulator: what is chosen beside what it means ---- */
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 360px);
+    gap: var(--ov-spacing-12);
+    block-size: 100%;
+    min-block-size: 0;
+  }
+
+  .splitWide {
+    display: grid;
+    grid-template-columns: minmax(436px, 2fr) minmax(0, 3fr);
+    gap: var(--ov-spacing-12);
+    block-size: 100%;
+    min-block-size: 0;
+  }
+
+  /* The levels of the simulator stand over both halves: seven of them do not fit over the left one in the smallest window. */
+  .levels {
+    display: grid;
+    grid-template-rows: max-content minmax(0, 1fr);
+    gap: var(--ov-spacing-8);
+    block-size: 100%;
+    min-block-size: 0;
+  }
+
+  .pane {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-8);
+    min-inline-size: 0;
+    min-block-size: 0;
+  }
+
+  .scroll {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-12);
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow-y: auto;
+    padding-block-end: var(--ov-spacing-12);
+  }
+
+  .grow {
+    flex: 1 1 auto;
+    min-block-size: 0;
+  }
+
+  .box {
+    border: 1px solid var(--ov-border-subtle);
+    border-radius: var(--ov-radius-control);
+    overflow: hidden;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--ov-spacing-8) var(--ov-spacing-12);
+    padding-block-end: var(--ov-spacing-8);
+  }
+
+  .field {
+    inline-size: 260px;
+    max-inline-size: 100%;
+  }
+
+  .pad {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-8);
+    padding: var(--ov-spacing-8) var(--ov-spacing-12) var(--ov-spacing-12);
+  }
+
+  /* ---- the path of a placement ---- */
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-12);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    counter-reset: step;
+  }
+
+  .step {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    gap: var(--ov-spacing-8);
+    counter-increment: step;
+  }
+
+  .step::before {
+    content: counter(step);
+    inline-size: 20px;
+    block-size: 20px;
+    border-radius: 50%;
+    background: var(--ov-bg-inline);
+    font-size: var(--ov-fs-12);
+    line-height: 20px;
+    text-align: center;
+  }
+
+  .stepBody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+    min-width: 0;
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  .stepTitle {
+    font-weight: 600;
+  }
+
+  .copyList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .copyRow {
+    display: flex;
+    flex-direction: column;
+    padding: var(--ov-spacing-4) var(--ov-spacing-8);
+    border: 1px solid var(--ov-border-subtle);
+    border-radius: var(--ov-radius-control);
+    overflow-wrap: anywhere;
+  }
+
+  .copyHead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0 var(--ov-spacing-8);
+  }
+
+  /* ---- choices of the simulator ---- */
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ov-spacing-4);
+    max-block-size: 84px;
+    overflow-y: auto;
+  }
+
+  /* A narrow pane puts what a choice means under the choice, and the page scrolls. */
+  @container ceph-page (width < 860px) {
+    .split,
+    .splitWide {
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-rows: max-content;
+      overflow-y: auto;
+    }
+
+    .split > .pane:first-child,
+    .splitWide > .pane:first-child {
+      block-size: 420px;
+    }
+
+    .split > .scroll,
+    .splitWide > .scroll {
+      overflow: visible;
+    }
+
+    /* The names matter more than the class and the count, which the details repeat. */
+    .treeHead,
+    .treeCells {
+      grid-template-columns: 56px 128px;
+    }
+
+    .treeHead[data-use],
+    .treeCells[data-use] {
+      grid-template-columns: 56px 128px 80px;
+    }
+
+    .treeHead > :nth-child(1),
+    .treeHead > :nth-child(4),
+    .treeCells > :nth-child(1),
+    .treeCells > :nth-child(4) {
+      display: none;
+    }
+  }
+
+  .notOpen {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .passed {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .paused {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-4);
+  }
+}

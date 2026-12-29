@@ -4,3 +4,7 @@ build/
 .tickets/
 *.test
 coverage*
+.tools/
+__pycache__/
+/pkg/broker/embedded/*
+!/pkg/broker/embedded/.gitkeep

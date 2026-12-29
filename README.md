@@ -1,0 +1,321 @@
+# Ceph plugin
+
+Read-only Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Rook or manual. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
+
+It needs Omniview 0.37.0 or later. It is built on plugin-sdk v0.86.0 and the UI packages (`@omniviewdev/kit`, `@omniviewdev/runtime`, `@omniviewdev/vite-plugin`) 0.37.0.
+
+## Pages
+
+- **Clusters**: the start page of the plugin, where it opens. Every cluster of the plugin's files as a card with Open, Connect and **Check host key**, and for each cluster that did not start, why, in the plugin's own words with the advice (an unknown host key, an unsafe key file and the command that fixes it, a refused login), and the time of the failure. The window says a failed start in one line of its own ("Access denied"), so this page is where the reason is read. An approved key connects the cluster at once. A page of a cluster opened with no cluster chosen says so and leads here.
+- **Overview**: the health, the next actions with their evidence and commands to copy, capacity, recovery, client I/O and what could not be read.
+- **CRUSH map**: the hierarchy as a tree or as a map of areas. Choose a pool or a rule to see which OSDs it can use and where its copies are; look up a placement group or an object to see each step to its OSDs.
+- **Failure simulator**: what a short outage or the loss of the disks of any hosts, buckets or OSDs does to each pool, and what recovery then moves and fills. It is a calculation on what was read.
+- **Shelves**: the disk shelves and slots of the OSDs, with `ssh.broker.enabled` (see [Shelves and slots](#shelves-and-slots)). Each slot shows its OSDs with their state, use and class, or that it is empty or not known and why. The page of an OSD shows the slot of its data, DB and WAL devices, and the failure simulator offers the loss of a shelf and the loss of the disks behind a host.
+- **Lists with a page for each object**: pools, OSDs, placement groups with problems, monitors, managers, metadata servers and file systems.
+
+A server that fails is not the same as lost disks: its disks can be in a shelf that another host reaches. The pages say "if the disks of this host are lost" for the second. A prediction says whether the cluster confirms it; one that is unconfirmed, uncertain or approximate is never shown as safe.
+
+Releases 18 (Reef), 19 (Squid) and 20 (Tentacle) are supported.
+
+## How it reads a cluster
+
+The plugin runs a fixed table of typed `ceph ... --format json` commands. The table holds no command that can change state; `balancer execute`, `balancer optimize`, `config-key`, `auth`, `tell` and `daemon` are left out although Ceph marks some of them as reads. A test compares the table with an explicit allowlist.
+
+Create a cephx user for it from that table instead of `allow r`, which would also permit `config-key get` and `balancer execute`. cephx matches the command prefix, so `health detail` needs `health`, `osd df tree` needs `osd df`, `pg dump pgs_brief` needs `pg dump`, `pg ls degraded …` needs `pg ls`, `osd pool ls detail` needs `osd pool ls` and `df detail` needs `df`. Monitor and manager commands are allowed separately:
+
+```sh
+ceph auth get-or-create client.omniview-ro \
+  mon 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow service mon r' \
+  mgr 'allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "device ls", allow command "crash ls"'
+```
+
+`cephcmd.Capabilities()` produces these two lists from the table, and a refused read names the capability it needs. `allow service mon r` is the smallest right that lets the user subscribe to the monitors' maps: monitors refuse the subscription without a read right on `mon`, and without it every manager command hangs (seen on Tentacle 20.2). **It is more than the table.** The user can also read `log last … audit` (the audit log: the commands other users ran, with their arguments, such as the values of `config set`), `report`, `mon metadata` and `node ls`. The plugin never runs these commands, but whoever holds the keyring can: treat it as a secret that may read the audit log. The user cannot change anything, and cannot read `config-key` or `auth` (checked against a Tentacle cluster).
+
+A cluster is identified by its `fsid`. The plugin states it as the link key `ceph.fsid`; hosts, pools and images state `ceph.host`, `ceph.pool` and `ceph.rbd.image`, so Omniview joins them to the records of the Proxmox VE plugin that name the same things.
+
+Absent, denied, stale and zero are different things everywhere: a part that the cluster refused is `denied`, one that the release does not have is `unsupported`, one not read yet is `pending`, one whose last read failed is `stale` (it keeps older data, with its time) or `failed` (no data), and a zero is a measured zero.
+
+**How it refreshes.** `ceph status` has its own lane and runs every 10 seconds; the first snapshot is published right after it, so a connection starts in seconds and the other parts follow one at a time. A cluster without an active manager (`mgrmap.available` false) does not get the manager commands; their parts say `no_active_manager`. When `status` fails, every part becomes `stale` with the time of its data and the cause, and no prediction is then `verified`. The connection is `lost` when the hosts do not answer, `no_quorum` when `ceph` itself gives up waiting for the monitors (they have no quorum or are not reachable, or `ceph` hangs on the host: it prints the same `timed out` for both), and `no_answer` when the plugin's time limit ends `status` without an answer. When `status` fails for another reason (malformed, refused, too large), the hosts did answer: the connection stays `ok`, and the parts take the cause of that failure. A cluster that answers with another fsid ends the session: reads fail with `CONFLICT` and no data of either cluster is shown.
+
+## Load on the cluster
+
+Besides `status`, a part is read when `status` shows that it changed, and at most once every 30 seconds, longer after a slow or large read (up to 10 minutes). A part that nothing in `status` versions is read on an interval: usage and pool I/O every 30 seconds; autoscale, balancer, OSD metadata and versions follow the OSD map epoch and are otherwise read every 5 minutes; devices and crashes follow the health checks; the stored configuration has no version in `status` and is read every 5 minutes, so an answer that uses it can be up to 5 minutes old and says so in its `data` member. When `status` reports a change of the OSD map, the PG states or the health, those parts are read again after 10 seconds instead, longer after a slow or large read, so that an OSD that just failed shows within seconds. A failed read waits 30 seconds, then twice as long each time, up to 5 minutes; a denied or unsupported one waits 5 minutes. The reads are spread by up to 20 % so that connections do not read in step. The monitor parts are read before the manager parts; after a manager command times out, the other manager parts wait for the next pass, which starts with the ones tried longest ago. Answers that carry no fsid are kept only after `status`, read after them, still reports the cluster's fsid. In the worst case, a cluster whose maps change every few seconds:
+
+| Reads | Commands per minute |
+| --- | --- |
+| `status` | 6 |
+| `status` after a pass, to confirm the fsid (at most 2 per pass) | 12 |
+| OSD map on change: `osd dump`, `osd crush dump`, `osd dump`, `osd tree` every 10 s; a read that needed another attempt (the CRUSH map changed meanwhile) waits 2.5 s for each of its commands | 33 |
+| PGs, PG details and health on change, every 10 s (`pg ls` of the PGs in a state that can leave objects outside their sets, only while `pg dump pgs_brief` shows one) | 18 |
+| 14 other parts, at most 2 reads each | 28 |
+| **Worst case** (`cluster.WorstCaseCommandsPerMinute`) | **97** |
+
+No other command runs: there are no on-demand queries. Each `ceph` command costs about one CPU second on the host it runs on (it starts a Python interpreter): measured on a small cluster, 11 commands a minute took 19.4 % of one core on the host, and the monitor 0.7 to 0.8 percentage points of one core more. At most one large read runs at a time for each connection. Object names and configuration values are off until a connection opts in.
+
+## Connections
+
+| Setting | Default | Holds |
+| --- | --- | --- |
+| Ceph cluster files | `~/.config/omniview-ceph/clusters.yaml` | Direct clusters, strict schema below |
+| Proxmox VE cluster files | `~/.config/omniview-proxmox/clusters.yaml` | The file of the Proxmox VE plugin |
+
+A change of a setting loads the connections again; a listed file that does not exist is skipped.
+
+**Both files use the same `ssh` section.** It is the shared section of the Proxmox VE plugin (`user` is required; `port`, `agent`, `identity_files`, `ssh_config`, `known_hosts_files`, `host_keys` and `nodes` with `address`, `port`, `user`, `alias`, `jump`). It is decoded strictly, by the same code: an unknown key, a duplicate or a wrong type is an error that names the line, and the old `identity_file` key is one of them. A cluster without an `ssh` section is listed and starts with a message that says exactly that; nothing is contacted. A cluster whose section is refused is listed too, and the connection says why.
+
+**Proxmox VE file.** Only `id`, `name`, the host of `url` and the `ssh` section are read. The plugin dials only what the file names as a node of the cluster: the nodes of `ssh.nodes`, and the host of `url` when it is a name (`pve1.lan` is the node `pve1`). When `url` holds an address (`https://10.0.0.5:8006`, or a port forward such as `https://127.0.0.1:28006`) and `ssh.nodes` names nodes, only those are dialled; an address with no `ssh.nodes` is dialled as `n1`; a loopback address or `localhost` with no `ssh.nodes` is never dialled, and the cluster says to name its nodes under `ssh.nodes`. The host-key dialog says where each address came from (`ssh.nodes.<node>.address`, or the host of the url). A cluster gets the connection id the Proxmox VE plugin gives it, so Omniview shows one cluster. The API token of that file is never read into a value of this plugin and never used. Minimal example, in the file of the Proxmox VE plugin (the plugin adds nothing else to it):
+
+```yaml
+clusters:
+  - id: home
+    url: https://pve1.lan:8006
+    token_id: root@pam!omniview        # not read by the Ceph plugin
+    token_secret: ...                  # not read by the Ceph plugin
+    ssh:
+      user: root
+      host_keys:
+        pve1: ["ssh-ed25519 AAAA... root@pve1"]   # or approve the key on the Clusters page: Check host key
+      nodes:
+        pve2: {address: 192.0.2.12}    # tried after pve1 when pve1 does not answer
+```
+
+When both files list the same cluster, the connection that starts second finds the fsid already connected and does not start (`CONFLICT`, naming the other connection): one cluster is not read twice.
+
+**Own file** (direct clusters: cephadm, manual packages). Every field that is not listed is an error. A minimal example:
+
+```yaml
+clusters:
+  - id: lab
+    hosts: [ceph1.lan, ceph2.lan]
+    ssh:
+      user: ceph-ro
+```
+
+All fields:
+
+```yaml
+clusters:
+  - id: lab                       # required: lower case letters, digits, '-', '.', '_'
+    name: Lab                     # optional
+    fsid: 6d8c3a1e-0b6f-4a8e-9a53-1f2f4c0d7b11   # optional: refuse a cluster that answers with another one
+    sensitive: false              # optional: show the values of the stored configuration (secret options stay hidden)
+    hosts: [ceph1.lan, ceph2.lan] # required unless run.mode is rook: the nodes to run ceph on, in the order they are tried
+    ssh:                          # the shared section, see above
+      user: ceph-ro
+      identity_files: [~/.ssh/id_ed25519]
+      host_keys: {ceph1: ["ssh-ed25519 AAAA..."]}
+    run:
+      mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook
+      user: omniview              # cephx user, as `--id`; client.admin when absent
+      cluster: ceph               # plain only: `--cluster`
+      rook:                       # rook only, see "How `ceph` is run in a Rook cluster"
+        kubeconfig: ~/.kube/config  # required: no default, not even $KUBECONFIG
+        context: prod             # required
+        namespace: rook-ceph      # default rook-ceph
+        deployment: rook-ceph-tools  # default rook-ceph-tools; or selector: <label selector of the toolbox pods>
+        container: ceph           # optional: the pod's default container when absent
+```
+
+Object names and configuration values are sensitive: they stay off until `sensitive: true`, which only this file can give. A connection without a pinned `fsid` learns it on its first start and refuses a different cluster afterwards. A connection carries no secret and no path of a key; the files the section names are read when a connection starts. A Rook cluster has no `hosts` and no `ssh` section; the path of its kubeconfig is not part of the connection either.
+
+## How `ceph` is run over SSH
+
+- **Nodes.** The nodes are the `hosts` of the cluster in the order the file lists them (for a Proxmox VE cluster: the host of its `url` when that is a name, see above), then the nodes that only `ssh.nodes` names, by name. A host is named by its first label in lower case (`ceph1.lan` is `ceph1`); an address, or a name that is not a valid label, is named by its position, `n1`, `n2`. These names are what `ssh.nodes` and `ssh.host_keys` use, and what the dialog shows.
+- **One connection.** One SSH connection to one node is kept for the life of the connection; the refresh, the analyses and the actions share it, each command in a session of its own. The node that runs `ceph` is shown on the cluster record (`transport.node`) and in the connection facts (`ceph.node`).
+- **Failover.** When the node does not answer (network, jump host, a connection lost), the next node is tried, round the list once; the node that answers stays in use. A refused host key, a refused login, a mistake of the section and a node that is in another cluster (its `fsid` differs) are not reasons to try the next node: the person must see them. After every node failed, the next attempt waits, 1 s doubling up to 30 s.
+- **Commands.** Only the commands of the table, with typed parameters: the complete argument vector is compared with what the typed constructors of the table build (extra arguments, other orders and other values are refused), passed to `sshshell` as arguments and never as a shell string. `plain` runs `ceph [--cluster c] [--id u] --connect-timeout 15 <command> --format json`, where 15 s is below the time limit of every command, so that monitors without quorum give Ceph's own answer (exit 1, "timed out") instead of the limit ending the command; `cephadm` runs `cephadm shell [--fsid f] -- ceph [--id u] ...`. The session has a terminal, so that cancel, a timeout or the output limit hang up on the node and the command ends there; output above the limit is refused while it streams, standard error is kept apart (at most 64 KiB), and the exit status is the command's.
+- **Ending a command.** A command that is cancelled, times out, exceeds its output limit or whose connection is stopped ends on the node too, with what it started: the script runs `ceph` as a background job in a group of its own and waits for it; the plugin sends ^C on the terminal, closing the session hangs up on it, and a watcher in the script (shell only, no `timeout` program needed) ends the command when a limit a little above the plugin's own is reached, which covers a network that went away without a reset. A key with the `no-pty` option, or `PermitTTY no`, is refused with its own message: the plugin needs the terminal. At most four commands run at once on the connection, because sshd allows ten sessions per connection (`MaxSessions`); a node that still refuses one says so in its own message. Checked against OpenSSH with `ash`, `bash`, `zsh`, `fish` and `tcsh` as the login shell (before the watcher replaced `timeout -k`) and against the sandbox cluster; `cephadm shell` (the container must end too) has not been run.
+- **Host keys.** A key that no `known_hosts` file and no pin holds is refused and offered to a person: **Check host key** on the Clusters page (and the SSH host key button of a cluster's pages) opens the same dialog as the Proxmox VE plugin (the address and where it came from, the fingerprint, where it will be written, how to compare it on the node itself) and approves exactly the key that was offered, after the window's own confirmation. While a key waits, the focus is on Cancel, never on Trust. The actions (`ssh-state`, `ssh-check-host-key`, `ssh-trust-host-key`, and `start-failures`, which gives the last failed start of each cluster) are hidden from menus and the palette and never offered to an agent. A changed, revoked or refused key is shown and never approved.
+- **A start that fails.** The window replaces the words of some classes by its own ("Access denied", "The provider could not complete the operation") and drops a reason that names a file in the home directory. A failed start therefore reaches the window as a connection error with the plugin's sentence and its advice in one message, and the Clusters page reads the whole reason, with its title and advice, from `start-failures`.
+- **An SSH account that is not root.** `ceph` needs a keyring that the account can read, and the keyring of `client.admin` is root's. Make a read-only cephx user that may run exactly the commands of the plugin (the text is generated from the table: `go run ./hack/caps <id>`; never `allow r`, which also allows `balancer execute` and the stored secrets). The monitors' caps also hold `allow service mon r`, the smallest right that lets a client subscribe to the monitors' maps (without it every manager command waits for ever). It reaches beyond the plugin: the user can read the audit log (`log last … audit`, with the arguments of old commands), `report`, `mon metadata` and `node ls`. The plugin never runs them; keep the keyring secret all the same. The plugin never reads or shows a keyring.
+
+  ```sh
+  # on a node, as root
+  ceph auth get-or-create client.omniview mon 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow service mon r' mgr 'allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "device ls", allow command "crash ls"' -o /etc/ceph/ceph.client.omniview.keyring
+  chgrp <ssh user> /etc/ceph/ceph.client.omniview.keyring && chmod 0640 /etc/ceph/ceph.client.omniview.keyring
+  ```
+
+  Then set `run: {user: omniview}` in the cluster's entry. On Proxmox VE two more steps are needed, because its `ceph.conf` is root's and names the keyring of every client under `/etc/pve/priv`: add `[client.omniview]` with `keyring = /etc/ceph/$cluster.$name.keyring` to `/etc/pve/ceph.conf`, and give the SSH user its own `~/.ceph/ceph.conf` with the `fsid` and `mon_host` of the cluster and the same `[client.omniview]` section. The error of a refused account says what is wrong in one message; the commands are here.
+
+## How `ceph` is run in a Rook cluster
+
+A cluster with `run: {mode: rook}` needs no SSH and no Proxmox VE: the plugin runs `ceph` in a pod of the toolbox deployment, through the exec API of Kubernetes, with the same guarantees as over SSH.
+
+- **Kubernetes access.** Only the kubeconfig that `run.rook.kubeconfig` names is read (`~/` is the home directory; `$KUBECONFIG` and `~/.kube/config` are not used unless named), and only the context that `run.rook.context` names. It is read again whenever the toolbox is searched, so a new login is picked up. A login program of the kubeconfig (an `exec` plugin such as `aws eks get-token` or `kubelogin`) runs as it does for kubectl, without a terminal: a program that needs one to log in fails with "No login", and a login in a terminal (`kubectl --kubeconfig … --context … get pods`) fixes it. What the login program writes to its standard error goes to the log of the host, not to the person: a device code or a login link that it prints is not shown, so log in once in a terminal instead. The plugin uses client-go in its own process; no `kubectl` is needed. A context with `insecure-skip-tls-verify` works, and the Overview's card warns that the certificate of the API server is not checked (`transport.insecure_tls`).
+- **The pod.** The pods of the deployment (`run.rook.deployment`, found by the replica set the pod belongs to, so no right on deployments is needed) or of a label selector (`run.rook.selector`) are listed; the first one by name that runs, is ready and answers `ceph status` is used, in `run.rook.container` or the default container of the pod. A pod with the labels of the toolbox that cannot be one is passed over for the next: the command does not start in it (an image without `sh`), it has no `ceph` (exit 126 or 127), its `ceph` refuses the cephx user or has no keyring, or it reaches another cluster than the fsid of the connection. When no pod is left, the error names the first such pod and why ("pod X is not a toolbox: …"); a command that fails inside a pod is never reported as an API server that does not answer. A pod that is deleted or replaced, or whose container restarts while a command runs, is noticed: the command is asked once more in the pod that is ready then, and when none is ready yet the run fails with that reason and a later one uses the new pod. The pod in use is the cluster record's `transport.node` (with `transport.via: kubernetes`) and the connection fact `ceph.node`.
+- **Commands.** The same table, refused before any request when the vector is not one of its commands. The exec request carries the same fixed script and the command as its argument vector, word by word: the pod runs it without a shell in between, and no shell string is built from data. The exec has a terminal: a command that is cancelled, times out, exceeds its output limit or whose connection is stopped gets ^C on it and ends in the pod with what it started; the watcher of the script ends it after a limit a little above the plugin's own when the API server went away and nobody can send ^C. Exec goes over WebSocket, and over SPDY when the API server does not offer WebSockets or refuses them (see the Role below); after one refusal the runner uses SPDY at once. At most four commands run at once.
+- **Errors.** Each says what to do: no kubeconfig, not a kubeconfig, no such context, login refused (401) or no login (the login program failed), certificate not trusted, not permitted in Kubernetes (403, with the right that is missing), no toolbox (no pod of the deployment or selector), not a toolbox (a pod with its labels that cannot run `ceph`, with the reason), toolbox not ready (with the phase or the reason of its container), toolbox pod gone, and Kubernetes API not reachable. A Kubernetes API that does not answer is a lost connection (`lost`); a toolbox whose `ceph` cannot reach a quorum is `no_quorum`, as on SSH. `ceph` that refuses the cephx user of the toolbox, or a container without `ceph`, has its own message. After a failure the next search waits, 1 s doubling up to 30 s. No message quotes a text of client-go, of its kubeconfig loader or of Go's HTTP client: those repeat values of the kubeconfig (a proxy-url with its password, the address of the server with a token in it). Each message is the plugin's own words with typed facts only: the kind of fault (refused, timeout, name not found, reset, TLS handshake, certificate), the HTTP status, the API server as scheme, host and port, the name of the context and the path of the kubeconfig, and a `kubectl` command, quoted for a POSIX shell, that shows the whole reason in a terminal. A waiting container is named by its one-word reason (such as `ImagePullBackOff`) only. The pod in use is the connection fact `ceph.node`, read again when the runner moves to another pod (or, over SSH, to another node).
+
+**Least rights.** The toolbox of Rook (`rook-ceph-tools`) holds the keyring of `client.admin`, which can change and delete everything. To read with the capabilities of the table instead, create a `CephClient` and run a small toolbox of your own that mounts its key; then point `run.rook` at it with `run.user` set to the name of the client. The `CephClient` and the toolbox below were tested with Rook v1.21.5 in external mode against a Tentacle cluster: the client became ready with exactly these capabilities, Rook keeps its key in the secret `rook-ceph-client-<name>` under the key `<name>`, and the toolbox read the cluster while writes and `config-key` were refused. The CRDs of Rook v1.21.5 do not install on Kubernetes 1.31 as they are: two of their validation rules must be removed first. A full Rook with its own OSDs was not tested.
+
+```yaml
+apiVersion: ceph.rook.io/v1
+kind: CephClient
+metadata: {name: omniview, namespace: rook-ceph}   # Rook keeps its key in the secret rook-ceph-client-omniview
+spec:
+  caps:
+    mon: 'allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow service mon r'
+    mgr: 'allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "device ls", allow command "crash ls"'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omniview-ceph-toolbox
+  namespace: rook-ceph
+  labels: {app: omniview-ceph-toolbox}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: omniview-ceph-toolbox}
+  template:
+    metadata:
+      labels: {app: omniview-ceph-toolbox}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext: {runAsUser: 167, runAsGroup: 167, fsGroup: 167, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: ceph
+          image: quay.io/ceph/ceph:v20
+          command: [/bin/bash, -c]
+          args:
+            - |
+              set -e
+              hosts=$(sed 's/[a-z0-9_-]*=//g' /etc/rook/mon-endpoints)
+              printf '[global]\nmon_host = %s\n[client.omniview]\nkeyfile = /etc/omniview/key\n' "$hosts" > /etc/ceph/ceph.conf
+              trap 'exit 0' TERM INT
+              sleep infinity & wait
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: conf, mountPath: /etc/ceph}
+            - {name: tmp, mountPath: /tmp}
+            - {name: run, mountPath: /var/run/ceph}
+            - {name: mons, mountPath: /etc/rook, readOnly: true}
+            - {name: key, mountPath: /etc/omniview, readOnly: true}
+      volumes:
+        - {name: conf, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+        - {name: run, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - name: mons
+          configMap: {name: rook-ceph-mon-endpoints, items: [{key: data, path: mon-endpoints}]}
+        - name: key
+          secret: {secretName: rook-ceph-client-omniview, defaultMode: 0440, items: [{key: omniview, path: key}]}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: omniview-ceph, namespace: rook-ceph}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: omniview-ceph, namespace: rook-ceph}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: omniview-ceph, namespace: rook-ceph}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: omniview-ceph}
+subjects:
+  - {kind: ServiceAccount, name: omniview-ceph, namespace: rook-ceph}
+```
+
+```yaml
+clusters:
+  - id: prod-ceph
+    run:
+      mode: rook
+      user: omniview
+      rook: {kubeconfig: ~/.kube/omniview-ceph.yaml, context: prod-ceph, deployment: omniview-ceph-toolbox}
+```
+
+The toolbox runs as the `ceph` user with a read-only root, no capabilities and no service account token; it writes its `ceph.conf` from Rook's mon endpoints when it starts (restart it after the monitors move). Give the plugin a kubeconfig for the service account `omniview-ceph` (for example with a token from `kubectl -n rook-ceph create token omniview-ceph`), and nothing else: the Role allows `get` and `list` on pods and `create` on `pods/exec` in that namespace only. **`create` on `pods/exec` lets whoever holds the kubeconfig run any program in any pod of the namespace**, not just `ceph` in the toolbox, with the rights of that pod; the cephx caps then bound what that toolbox can do to Ceph, and the plugin itself runs only its table. Use a namespace of its own for the toolbox when the other pods of `rook-ceph` (the operator, the monitors, with their keyrings) must stay out of reach: a Role cannot name single pods for exec by label. Before Kubernetes 1.35 an exec over WebSocket is authorized as `get` on `pods/exec`; with the Role above it is refused and the plugin uses SPDY, which `create` allows. `get` on `pods/exec` would let it use WebSocket and gives no more than `create` already does.
+
+What else these rights mean:
+
+- **`list` on pods shows every pod of the namespace whole**: images, commands and arguments, and the literal values of their environment variables (a value that a pod takes from a secret or a config map is shown as that reference, not its content). Another reason for a namespace that holds only the toolbox.
+- **They cannot be narrowed to the toolbox.** A Role limits `get` and `create` to pods by name (`resourceNames`), but the pods of a deployment get a new name on every start, and `list` by label, which the plugin needs to find the pod, cannot be limited by name or by label. The namespace is the only bound.
+- **Whoever can create pods in that namespace can pose as the toolbox.** The plugin takes a pod for the toolbox by what the pod itself says: its labels and, for a deployment, its owner reference to the deployment's replica set, both of which whoever creates the pod writes. It uses the first such pod, by name, that is ready and answers `ceph status` with the fsid of the connection. A pod made that way receives the commands and can give false answers with the right fsid. That person can also mount the key of the `CephClient` and read the cluster directly, so the plugin adds no new right; but its answers are only as true as the namespace is closed: let only the administrators of the cluster create or change pods, replica sets and deployments there.
+
+## Resource types
+
+Every type states the fsid as its environment (`ceph.fsid.v1`, strong and exclusive), so history follows a cluster across connections. The lists come from the newest snapshot of the cluster, which is read at an interval; a watch sends the records that changed and the ones that appeared or went, and nothing for a snapshot in which a kind did not change.
+
+| Type | Id | Link keys |
+| --- | --- | --- |
+| `ceph::v1::Cluster` | fsid | holds `ceph.fsid` |
+| `ceph::v1::Host` | host name | holds `ceph.host` |
+| `ceph::v1::OSD` | `osd.<n>` | |
+| `ceph::v1::Pool` | pool id | holds `ceph.pool` |
+| `ceph::v1::CrushBucket` | CRUSH bucket id | |
+| `ceph::v1::CrushRule` | rule id | |
+| `ceph::v1::PlacementGroup` | pg id; the list holds the problem PGs only, a get finds any PG | |
+| `ceph::v1::Monitor`, `Manager`, `MetadataServer` | name | |
+| `ceph::v1::Filesystem` | name | |
+
+A key is written only when the SDK's kind accepts the value: a host bucket named by a fully qualified name has no `ceph.host`. Relationships: OSD is a member of its host, a pool uses its CRUSH rule, a bucket is a member of its parent, a PG is a member of its pool, a metadata server is a member of its file system, a file system uses its pools.
+
+**Absent, denied, stale and zero.** A member that the cluster did not report is absent, never zero. A kind whose part has no data has no list: the read says `FORBIDDEN` with the command that was refused, `UNSUPPORTED` for a command the release or an unloaded module lacks, or `UNAVAILABLE` for a part that was not read yet. A part that failed after it had data keeps that data, and the `unread` member of each record names the parts that are not fresh, with the time of their data. A part is `ok` only when it was read after the last interruption of the connection or the manager and at the version that the newest `status` reports; otherwise it is `stale` with the cause `interrupted` or `changed`. The cluster record also holds `data_as_of` (the snapshot time to the minute, so that the record of a quiet cluster does not change with every read), the state of every part with its cause (`connection_lost`, `no_quorum`, `wrong_cluster`, `no_active_manager`, `changed`, `interrupted`, `denied`, `unsupported`, `not_found`, `timeout`, `too_large`, `malformed`, `inconsistent`, `failed`) and, for a part that is not ok, the time of its data, the connection (`ok`, `lost`, `no_quorum` or `mismatch`, since when) and the manager (`ok`, `none` or `unknown`). The placement group list holds at most the first problem PGs; when it is cut, its count is the real total and its coverage is partial.
+
+## Metrics
+
+Finite metrics of the newest snapshot, with the time the cluster was read, in the `current` shape only: the plugin keeps no history. Cluster: raw capacity, used and available, stored by clients, client read and write throughput and IOPS, recovery throughput and objects, the degraded and misplaced fractions. Pool: stored, used, available, objects, used fraction, read and write throughput and IOPS. OSD: size, used, available, utilization, placement groups. A value that Ceph did not report is `missing`; a refused part is `denied`. OSD latency is not offered: no command of the table reads it.
+
+## Read actions
+
+Connection actions that a window and an agent both run. They change nothing, and the commands they suggest are text. Every answer holds `data`: the snapshot time, the oldest read time of the parts it used, the connection state and whether any of them is stale. An answer larger than 512 KiB is refused.
+
+| Agent tool | Action | Parameters |
+| --- | --- | --- |
+| `ceph_survival` | `survival` | `pool` (optional): what survives the loss of a failure domain, for each pool, and how far to trust it |
+| `ceph_next_actions` | `next_actions` | none: what to do next, most urgent first |
+| `ceph_explain_osd` | `explain_osd` | `osd` (required): why it is down, out, slow or full, CRUSH path, devices, pools, problem PGs, and its stored configuration (values only with `sensitive: true`) |
+| `ceph_simulate_loss` | `simulate_loss` | `mode` (required): `outage` or `permanent`; `osds`, `buckets` or `groups` (sets of OSDs that fail together, such as a shelf): the effect on each pool (`survives`, `io_stops`, `may_lose_data`, `data_lost`, `uncertain`), and for `permanent` what recovery moves and fills, and whether Ceph marks the lost OSDs out by itself (not with `noout`, when a whole subtree of `mon_osd_down_out_subtree_limit` or larger is down, or below `mon_osd_min_in_ratio`). `other_osds_may_be_on_the_disks` (optional, `true` when other OSDs than those named may be on the lost disks, such as OSDs of a shelf that are not placed) is repeated in the answer. For `permanent`, `down_may_need` of a pool counts placement groups that are not active, have unfound objects or have no current state and may need a lost OSD their sets do not name: because a lost OSD is down (named in `osds`), or because other OSDs may be on the disks; such a pool is never `survives`. A placement group that is not clean and keeps too few copies or chunks by Ceph's own account of where its objects are counts in `pgs_lose_data` and the verdict (`data_lost` for `permanent`), not only in `uncertain_all_lost`; `uncertain_all_lost` counts each placement group that is not clean and that the pull verdict of the same OSDs calls `maybe_last`, so the list and the simulator agree. A pool the engine cannot compute is `uncertain`, never safe. One simulation runs at a time for each connection |
+| `ceph_locate_pg` | `locate_pg` | `pg` (required): the OSDs of a placement group and how CRUSH chose them |
+| `ceph_pool_placement` | `pool_placement` | `pool` (required), `after`, `epoch`: how many placement groups of the pool each OSD holds, 2,000 OSDs per answer; `next_after` starts the next page, and `epoch` of the previous page makes the answer say `epoch_changed` when the pages do not fit together |
+| `ceph_shelves` | `shelves` | `osd`, `shelf`, `since` (optional): without `osd` and `shelf` an overview: the hosts whose drives were read or why not, the shelves without their slots, the OSDs not placed, the OSDs that are down or out with the slot of their data drive, and the OSDs that CRUSH puts in another shelf than their disk. `shelf` gives one shelf with its slots, drives and OSDs; `osd` gives one OSD with its slots; `since` (milliseconds since 1970) uses no read of the drives older than that time. Serial numbers and WWNs only with `sensitive: true` |
+| `ceph_locate_object` | `locate_object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged. A pool that the placement engine cannot compute is `UNSUPPORTED` with the reason |
+
+## Shelves and slots
+
+Ceph does not know which disks share a shelf. With `broker: {enabled: true}` in the `ssh` section of a cluster (off by default), the plugin starts the systems broker on each host that carries OSDs and that it reaches over SSH, on the connection it already has, and reads `host.drive-topology` with the drive topology grant alone: the broker reads the kernel's files and sends no command to a drive or an enclosure. A host's drives are read when a view needs them and at most every five minutes, or again when a person asks. A broker that no view used for five minutes stops. A start that failed is tried again after 5 s, 15 s, 1 min and then every 5 min; a refused login or key, a failed upload or a host that cannot run the broker waits for the person's Try again.
+
+A person pulls a disk because of these views, so a slot is never guessed; "not known, because …" is the answer whenever the rule below does not hold.
+
+- **One rule gives a drive its slot**, on the slot and on the OSD alike: the slot is occupied by exactly this drive; every host that reports the slot or names the drive in a slot agrees (no host names another drive, reports it empty, finds conflicting evidence, or reports a drive there that it does not present while it presents this one); and the drive is in one bay. A drive named in two slots of one numbering, or in two shelves, has no slot, and neither have those slots. Hosts may number one shelf in two ways (the enclosure's numbers and the host bus adapter's). The two numberings are proven to pair up only when at least two drives named in both give the same difference of numbers and no drive gives another; the slots of one bay in both numberings are then merged before the hosts are compared, so a host that names another drive in the bay or calls it empty in its own numbering makes the bay not known, and each slot lists the others in `same`. Without that proof no slot of the shelf is known: an empty slot in one numbering may be a filled one in the other, and one drive may have moved between the reads of two hosts.
+- **What was not read is never free.** A drive shows "no OSD" only when every OSD whose devices are not all known is proven to be elsewhere by Ceph's device id: the id names another drive that a host presents, or it does not contain this drive's serial number while an id has confirmed a drive of the same vendor and model on this cluster. An OSD of a host that was not read, or one without device ids, otherwise makes the use "not known", is listed as maybe lost with each shelf it may be in (a shelf is ruled out only when every slot of it is known and its hosts list every slot), and the shelf says which host was not read.
+- **Device ids.** Ceph writes `VENDOR_MODEL_SERIAL` with spaces as `_`, ATA disks often without the vendor, virtio disks as the serial alone. An id confirms a drive in these forms, or when it ends with `_` and the drive's whole serial number of at least 6 characters (vendor and model written otherwise, as on SAS disks of a storage vendor); a serial `1` does not confirm `…_SN_1`. An id that does not contain the serial number at all names another drive.
+- **Answers.** The overview has no slots and lists at most 200 OSDs not placed and 200 disks to look at; each shelf is its own answer. The overview and the view of a shelf read every host that carries OSDs, because a slot needs the agreement of all of them; the view of an OSD reads fewer (see Load). A drive is named once in an answer and referred to by `ref`, and the OSDs that may be in every shelf and behind every host are listed once, in `anywhere`, instead of in each shelf's `unplaced` and each host's `behind_unplaced`. This keeps a cluster of 2,000 OSDs in 84 shelves of 24 bays under the 512 KiB of an answer, also with half of its hosts not read and half of its OSDs without device ids; a larger cluster in that state can exceed it, and the answer then says so.
+- **What a pull does to the data.** Each entry of the disks to look at, each slot with a drive or one whose drive no host presents (in the view of a shelf or an OSD), and the OSD of the view of an OSD say what pulling that drive does: the loss of every OSD on it (data, DB and WAL) at once, from the acting set and state of each placement group as the cluster reports them, with the copies counted by hand. For a placement group that is not clean, Ceph's own account of where each object is decides (`pg ls`, read only while such PGs exist: the members that miss no object and the members that hold each object): objects that only the drive holds are a last copy, also on an OSD that is in neither the up nor the acting set (after an upmap, a CRUSH weight of 0 or `out`), objects Ceph cannot find are `maybe_last`, and the members that miss no object count against `min_size`; when nothing is lost, unfound or different and those members keep `min_size`, a placement group that only moves (a rebalance: misplaced, not degraded or undersized) leaves the drive `in_use`, with words that data is moving. Without that account (the key may not run `pg ls`, the answer is too large, or it is older than the PG list and says otherwise), such a placement group gives `maybe_last` when it keeps k copies or chunks or fewer, else `unknown`, never a good word. `last_copy`: placement groups keep too few copies (none for replicas) or chunks (fewer than k for erasure coding, counted by position) to read their data, do not pull; `maybe_last`: it may hold the only copy: placement groups with a copy on it are not active, have unfound objects or have no current state (stale, unknown), a scrub found copies that differ (`repair` lists up to 10 `ceph pg repair` commands: the copy on this drive may be the good one, repair first), or they are still recovering and keep exactly the copies or chunks they need without it; or placement groups of the cluster are not active while an OSD on the drive is down, or while other OSDs may be on it ("data may be lost: N placement groups are down and may need osd.X", the same rule as the simulator's `down_may_need`); `stops_io`: placement groups keep their data but fall below `min_size`, so their I/O stops, do not pull now (with a lost copy, `stops_io` counts these too); `missing`: copies are missing, recovery is not done, or data still moves, wait for recovery; `in_use`: the placement groups on it are clean and keep another copy and `min_size`; `elsewhere`: no placement group has a copy on it and every one is clean (only with current data and a verified placement); `unknown`, with the reason (also for a state token that Ceph does not list, and while a placement group of the cluster has no current state). `partial` marks every verdict for which the OSDs on the drive are not all known. Every verdict holds for that drive alone: two drives that are each `in_use` can together lose data; the simulator answers for several drives at once. Data that is not current never gives `in_use` or `elsewhere`, and a last copy seen in it is `maybe_last`. A verdict that only an OSD not known to be on the drive gives names it in `assumed`. The views offer `ceph osd safe-to-destroy` for the OSDs as a last check to copy; the plugin runs nothing.
+- **The disks to look at**, in this order: entries whose pull loses or may lose the last copy, then those that stop I/O (unless only `assumed`); an OSD that runs, is not placed and holds the last copy; a DB or WAL drive whose OSDs are all down (one entry, and the data drives of those OSDs point to it; with one OSD, either of its drives may have failed and both entries say so, and a DB or WAL device that no host presents any more is named in the entry of the data drive); the data drive of each OSD that is down; each slot whose drive no host presents; the data drive of each OSD that is out.
+- **Load.** An answer waits at most 20 s for the reads of the hosts; a host still read then is `reading`, counts as not read, and its read goes on for the next view. At most 4 hosts of a cluster are read at once (the broker starts at most 3 at once, and runs at most 8). The view of an OSD reads its host first, then the hosts that reached one of its shelves at their last read and those never read; a host whose last read reached none of its shelves cannot contradict one of its slots.
+- **Serial numbers and WWNs** are asset data: they are in the answers, which agents can read, only with `sensitive: true` in the cluster file. Without it drives have no serial number or WWN, texts name a drive by its model and the host's device, shelves and slots have ids derived from the enclosure id (`shelf-` and 16 hex digits) and the shelf name ends with those, and the answer says `sensitive: false`. The action cannot tell a person from an agent, so the setting holds for both.
+- An OSD is joined to a drive only through the devices that `osd metadata` names (`bluestore_bdev_devices`, the DB and WAL devices), followed through partitions, LVM, dm-crypt and multipath, and only when Ceph's device id or by-path name agrees with the drive that the host presents under that name now. Otherwise the OSD is not placed, with the reason; nothing is guessed.
+- Hosts that share a shelf report the same enclosure id and the same WWNs: the shelf is one shelf, reached by both. Losing it loses the OSDs of both hosts. The disks behind a host are every drive it reaches; losing them loses the OSDs of every host that uses them.
+- A slot number is the number of the enclosure or of the host bus adapter, which need not be the label printed on the shelf. A slot that no host can tell is not known, never empty.
+- When CRUSH has buckets of type `shelf`, `enclosure`, `jbod` or `jbof`, each is matched to the physical shelf that holds the data of more than half of all its OSDs, placed or not; the OSDs whose disk is in another shelf are a next action on the Shelves page, one for each bucket and shelf, with the counts ("7 of 12; 3 are in other shelves, 2 have no known shelf").
+- Without the broker everything else works as before, and the views say how to turn it on. `make broker` embeds the linux/amd64 broker of the version `go.mod` pins (`hack/package.sh` runs it); a build without it says "not bundled".
+
+## Development
+
+```sh
+# the shared SSH packages (github.com/omniviewdev/systems-broker) are in a private repository
+export GOWORK=off GOPRIVATE='github.com/omniviewdev/*'
+go build ./... && go vet ./... && go test ./...
+cd ui && pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build
+hack/package.sh 0.0.0 linux_amd64        # builds, packs and verifies dist/ceph-linux_amd64.tar.gz
+```
+
+`pkg/placement` computes CRUSH placement offline; `pkg/cephcmd`, `pkg/cluster` and `pkg/analysis` read and analyse a cluster; `pkg/connections` and `pkg/plugin` are the plugin; `pkg/sshrunner` runs `ceph` over SSH and in the toolbox of a Rook cluster (`sshrunner/sshdtest` is the in-process SSH server and Kubernetes API server of the tests). `hack/sandbox` runs the transport, every command of the table and the analyses against a real cluster (see its header; `SANDBOX_TRANSPORT=rook` for a toolbox, see `hack/sandbox/rook.go`).
+
+## Releases
+
+Every release needs release notes in `docs/releases/<version>.md`, committed before tagging. The publish workflow fails before the build if the file is missing or has only headings. The plugin is built on plugin-sdk v0.86.0, the SDK of Omniview 0.37.0, which holds the `ceph.*` link kinds; an older host is not sent them. `ov plugin verify` checks the archive against the contract index of the host (`--host-sdk` for its SDK).

@@ -1,0 +1,662 @@
+tunable choose_local_tries 0
+tunable choose_local_fallback_tries 0
+tunable choose_total_tries 50
+tunable chooseleaf_descend_once 1
+tunable chooseleaf_vary_r 1
+tunable chooseleaf_stable 1
+tunable straw_calc_version 1
+tunable allowed_bucket_algs 54
+
+device 0 osd.0 class hdd
+device 1 osd.1 class hdd
+device 2 osd.2 class hdd
+device 3 osd.3 class nvme
+device 4 osd.4 class ssd
+device 5 osd.5 class nvme
+device 6 osd.6 class hdd
+device 7 osd.7 class hdd
+device 8 osd.8 class hdd
+device 9 osd.9 class nvme
+device 10 osd.10 class ssd
+device 11 osd.11 class hdd
+device 12 osd.12 class hdd
+device 13 osd.13 class hdd
+device 14 osd.14 class hdd
+device 15 osd.15 class nvme
+device 16 osd.16 class ssd
+device 17 osd.17 class nvme
+device 18 osd.18 class hdd
+device 19 osd.19 class hdd
+device 20 osd.20 class hdd
+device 21 osd.21 class nvme
+device 22 osd.22 class hdd
+device 23 osd.23 class nvme
+device 24 osd.24 class hdd
+device 25 osd.25 class hdd
+device 26 osd.26 class hdd
+device 27 osd.27 class nvme
+device 28 osd.28 class hdd
+device 29 osd.29 class hdd
+device 30 osd.30 class hdd
+device 31 osd.31 class hdd
+device 32 osd.32 class hdd
+device 33 osd.33 class nvme
+device 34 osd.34 class ssd
+device 35 osd.35 class nvme
+type 0 osd
+type 1 shelf
+type 2 host
+type 3 rack
+type 4 room
+type 11 root
+shelf shelf000 {
+	id -1
+	alg straw2
+	hash 0
+	item osd.0 weight 3.00000
+	item osd.1 weight 0.25000
+	item osd.2 weight 1.00000
+}
+shelf shelf001 {
+	id -2
+	alg straw2
+	hash 0
+	item osd.3 weight 1.00000
+	item osd.4 weight 1.00000
+	item osd.5 weight 0.00000
+}
+host host00 {
+	id -3
+	alg straw2
+	hash 0
+	item shelf000 weight 4.25000
+	item shelf001 weight 2.00000
+}
+shelf shelf010 {
+	id -4
+	alg straw2
+	hash 0
+	item osd.6 weight 3.00000
+	item osd.7 weight 0.50000
+	item osd.8 weight 0.50000
+}
+shelf shelf011 {
+	id -5
+	alg straw2
+	hash 0
+	item osd.9 weight 1.00000
+	item osd.10 weight 2.00000
+	item osd.11 weight 0.50000
+}
+host host01 {
+	id -6
+	alg straw2
+	hash 0
+	item shelf010 weight 4.00000
+	item shelf011 weight 3.50000
+}
+rack rack0 {
+	id -7
+	alg straw2
+	hash 0
+	item host00 weight 6.25000
+	item host01 weight 7.50000
+}
+shelf shelf100 {
+	id -8
+	alg straw2
+	hash 0
+	item osd.12 weight 4.00000
+	item osd.13 weight 0.25000
+	item osd.14 weight 1.00000
+}
+shelf shelf101 {
+	id -9
+	alg straw2
+	hash 0
+	item osd.15 weight 3.00000
+	item osd.16 weight 1.00000
+	item osd.17 weight 1.00000
+}
+host host10 {
+	id -10
+	alg straw2
+	hash 0
+	item shelf100 weight 5.25000
+	item shelf101 weight 5.00000
+}
+shelf shelf110 {
+	id -11
+	alg straw2
+	hash 0
+	item osd.18 weight 1.00000
+	item osd.19 weight 1.00000
+	item osd.20 weight 0.00000
+}
+shelf shelf111 {
+	id -12
+	alg straw2
+	hash 0
+	item osd.21 weight 1.00000
+	item osd.22 weight 0.50000
+	item osd.23 weight 0.50000
+}
+host host11 {
+	id -13
+	alg straw2
+	hash 0
+	item shelf110 weight 2.00000
+	item shelf111 weight 2.00000
+}
+rack rack1 {
+	id -14
+	alg straw2
+	hash 0
+	item host10 weight 10.25000
+	item host11 weight 4.00000
+}
+shelf shelf200 {
+	id -15
+	alg straw2
+	hash 0
+	item osd.24 weight 1.00000
+	item osd.25 weight 0.50000
+	item osd.26 weight 4.00000
+}
+shelf shelf201 {
+	id -16
+	alg straw2
+	hash 0
+	item osd.27 weight 1.00000
+	item osd.28 weight 1.00000
+	item osd.29 weight 4.00000
+}
+host host20 {
+	id -17
+	alg straw2
+	hash 0
+	item shelf200 weight 5.50000
+	item shelf201 weight 6.00000
+}
+shelf shelf210 {
+	id -18
+	alg straw2
+	hash 0
+	item osd.30 weight 1.00000
+	item osd.31 weight 1.00000
+	item osd.32 weight 1.00000
+}
+shelf shelf211 {
+	id -19
+	alg straw2
+	hash 0
+	item osd.33 weight 2.00000
+	item osd.34 weight 3.00000
+	item osd.35 weight 4.00000
+}
+host host21 {
+	id -20
+	alg straw2
+	hash 0
+	item shelf210 weight 3.00000
+	item shelf211 weight 9.00000
+}
+rack rack2 {
+	id -21
+	alg straw2
+	hash 0
+	item host20 weight 11.50000
+	item host21 weight 12.00000
+}
+room room0 {
+	id -22
+	alg straw2
+	hash 0
+	item rack0 weight 13.75000
+	item rack1 weight 14.25000
+	item rack2 weight 23.50000
+}
+root default {
+	id -23
+	alg straw2
+	hash 0
+	item room0 weight 51.50000
+}
+rule rep_host {
+	id 0
+	type replicated
+	step take default
+	step chooseleaf firstn 0 type host
+	step emit
+}
+rule rep_rack {
+	id 1
+	type replicated
+	step take default
+	step chooseleaf firstn 0 type rack
+	step emit
+}
+rule rep_shelf {
+	id 2
+	type replicated
+	step take default
+	step chooseleaf firstn 0 type shelf
+	step emit
+}
+rule ec_host_indep {
+	id 3
+	type erasure
+	step set_chooseleaf_tries 5
+	step set_choose_tries 100
+	step take default
+	step chooseleaf indep 0 type host
+	step emit
+}
+rule ec_rack_host {
+	id 4
+	type erasure
+	step set_chooseleaf_tries 5
+	step set_choose_tries 100
+	step take default
+	step choose indep 3 type rack
+	step chooseleaf indep 2 type host
+	step emit
+}
+rule rep_ssd_host {
+	id 5
+	type replicated
+	step take default class ssd
+	step chooseleaf firstn 0 type host
+	step emit
+}
+rule hybrid {
+	id 6
+	type replicated
+	step take default class ssd
+	step chooseleaf firstn 1 type host
+	step emit
+	step take default class hdd
+	step chooseleaf firstn -1 type host
+	step emit
+}
+rule two_step_firstn {
+	id 7
+	type replicated
+	step take default
+	step choose firstn 2 type rack
+	step choose firstn 2 type host
+	step chooseleaf firstn 1 type shelf
+	step emit
+}
+rule choose_osd {
+	id 8
+	type replicated
+	step take default
+	step choose firstn 0 type osd
+	step emit
+}
+rule rep_tries {
+	id 9
+	type replicated
+	step set_choose_tries 7
+	step set_chooseleaf_tries 2
+	step set_chooseleaf_vary_r 0
+	step set_chooseleaf_stable 0
+	step take default
+	step chooseleaf firstn 0 type host
+	step emit
+}
+rule ec_nvme_osd {
+	id 10
+	type erasure
+	step take default class nvme
+	step choose indep 0 type osd
+	step emit
+}
+rule take_osd_direct {
+	id 11
+	type replicated
+	step take osd.3
+	step emit
+}
+rule ec_shelf_indep {
+	id 12
+	type erasure
+	step take default
+	step chooseleaf indep 0 type shelf
+	step emit
+}
+rule choose_leaf_vary {
+	id 13
+	type replicated
+	step set_chooseleaf_vary_r 2
+	step take default
+	step chooseleaf firstn 0 type host
+	step emit
+}
+rule firstn_neg {
+	id 14
+	type replicated
+	step take default
+	step chooseleaf firstn -1 type host
+	step emit
+}
+
+choose_args 0 {
+  {
+    bucket_id -1
+    weight_set [
+      [ 3.68999 0.31499 0.81999 ]
+      [ 3.81000 0.28499 1.28000 ]
+      [ 1.89000 0.12500 1.42000 ]
+    ]
+  }
+  {
+    bucket_id -2
+    weight_set [
+      [ 1.09999 1.07999 0.00000 ]
+      [ 1.06000 1.03999 0.00000 ]
+      [ 1.09999 1.34999 0.00000 ]
+    ]
+  }
+  {
+    bucket_id -3
+    weight_set [
+      [ 4.92999 2.84000 ]
+      [ 3.18750 1.78000 ]
+      [ 5.22749 2.21999 ]
+    ]
+  }
+  {
+    bucket_id -4
+    weight_set [
+      [ 2.42999 0.25499 0.46500 ]
+      [ 2.81999 0.70499 0.48000 ]
+      [ 1.62000 0.59000 0.42499 ]
+    ]
+  }
+  {
+    bucket_id -5
+    weight_set [
+      [ 0.93999 1.50000 0.50999 ]
+      [ 0.68999 1.50000 0.64499 ]
+      [ 0.71999 2.03999 0.34499 ]
+    ]
+  }
+  {
+    bucket_id -6
+    weight_set [
+      [ 2.64000 4.26999 ]
+      [ 4.31999 1.92499 ]
+      [ 4.00000 4.20000 ]
+    ]
+  }
+  {
+    bucket_id -7
+    weight_set [
+      [ 3.50000 8.09999 ]
+      [ 5.37500 6.22499 ]
+      [ 9.06250 5.25000 ]
+    ]
+  }
+  {
+    bucket_id -8
+    weight_set [
+      [ 3.75999 0.16499 0.65999 ]
+      [ 4.64000 0.23499 1.37999 ]
+      [ 2.48000 0.28499 1.07999 ]
+    ]
+  }
+  {
+    bucket_id -9
+    weight_set [
+      [ 4.17000 0.50999 0.84000 ]
+      [ 4.31999 0.95000 1.18999 ]
+      [ 2.78999 1.23000 1.48999 ]
+    ]
+  }
+  {
+    bucket_id -10
+    weight_set [
+      [ 5.25000 5.45000 ]
+      [ 7.19249 2.89999 ]
+      [ 5.03999 3.25000 ]
+    ]
+  }
+  {
+    bucket_id -11
+    weight_set [
+      [ 0.84000 0.59999 0.00000 ]
+      [ 1.15999 1.31000 0.00000 ]
+      [ 1.48000 1.42999 0.00000 ]
+    ]
+  }
+  {
+    bucket_id -12
+    weight_set [
+      [ 1.34999 0.46500 0.62500 ]
+      [ 1.43999 0.74500 0.51999 ]
+      [ 0.84999 0.42499 0.47499 ]
+    ]
+  }
+  {
+    bucket_id -13
+    weight_set [
+      [ 1.75999 1.73999 ]
+      [ 1.53999 1.93999 ]
+      [ 1.45999 1.45999 ]
+    ]
+  }
+  {
+    bucket_id -14
+    weight_set [
+      [ 7.48250 3.67999 ]
+      [ 5.32999 3.12000 ]
+      [ 14.45250 3.20000 ]
+    ]
+  }
+  {
+    bucket_id -15
+    weight_set [
+      [ 1.09999 0.45999 3.59999 ]
+      [ 0.62999 0.69499 3.95999 ]
+      [ 1.23000 0.42000 2.43999 ]
+    ]
+  }
+  {
+    bucket_id -16
+    weight_set [
+      [ 0.93999 0.81999 2.03999 ]
+      [ 1.34000 1.03999 3.39999 ]
+      [ 0.95999 0.90999 3.20000 ]
+    ]
+  }
+  {
+    bucket_id -17
+    weight_set [
+      [ 5.77499 4.20000 ]
+      [ 4.95000 3.84000 ]
+      [ 5.11499 7.85999 ]
+    ]
+  }
+  {
+    bucket_id -18
+    weight_set [
+      [ 0.87000 0.50999 0.81999 ]
+      [ 0.67999 1.31000 0.95000 ]
+      [ 1.29999 1.34000 1.04999 ]
+    ]
+  }
+  {
+    bucket_id -19
+    weight_set [
+      [ 2.42000 4.31999 2.39999 ]
+      [ 1.70000 1.98000 2.71999 ]
+      [ 1.57999 2.34000 2.67999 ]
+    ]
+  }
+  {
+    bucket_id -20
+    weight_set [
+      [ 2.90999 5.67000 ]
+      [ 3.68999 9.98999 ]
+      [ 3.62999 7.10999 ]
+    ]
+  }
+  {
+    bucket_id -21
+    weight_set [
+      [ 6.89999 9.00000 ]
+      [ 9.08499 7.07999 ]
+      [ 15.06499 12.59999 ]
+    ]
+  }
+  {
+    bucket_id -23
+    weight_set [
+      [ 65.92000 ]
+      [ 37.07999 ]
+      [ 35.53499 ]
+    ]
+  }
+}
+choose_args 18446744073709551615 {
+  {
+    bucket_id -1
+    weight_set [
+      [ 3.00000 0.26250 0.51999 ]
+    ]
+  }
+  {
+    bucket_id -2
+    weight_set [
+      [ 1.00000 1.42999 0.00000 ]
+    ]
+  }
+  {
+    bucket_id -3
+    weight_set [
+      [ 2.76250 2.14000 ]
+    ]
+    ids [ 1020 1021 ]
+  }
+  {
+    bucket_id -4
+    weight_set [
+      [ 3.20999 0.48999 0.50000 ]
+    ]
+  }
+  {
+    bucket_id -5
+    weight_set [
+      [ 0.95000 1.57999 0.59999 ]
+    ]
+  }
+  {
+    bucket_id -6
+    weight_set [
+      [ 3.67999 3.53499 ]
+    ]
+    ids [ 1050 1051 ]
+  }
+  {
+    bucket_id -7
+    weight_set [
+      [ 8.81250 8.47499 ]
+    ]
+  }
+  {
+    bucket_id -8
+    weight_set [
+      [ 4.64000 0.26500 1.01999 ]
+    ]
+  }
+  {
+    bucket_id -9
+    weight_set [
+      [ 2.54999 1.01999 0.89999 ]
+    ]
+  }
+  {
+    bucket_id -10
+    weight_set [
+      [ 3.35999 4.00000 ]
+    ]
+    ids [ 1090 1091 ]
+  }
+  {
+    bucket_id -11
+    weight_set [
+      [ 1.37999 0.85999 0.00000 ]
+    ]
+  }
+  {
+    bucket_id -12
+    weight_set [
+      [ 0.98000 0.45999 0.43999 ]
+    ]
+  }
+  {
+    bucket_id -13
+    weight_set [
+      [ 2.45999 1.28000 ]
+    ]
+    ids [ 1120 1121 ]
+  }
+  {
+    bucket_id -14
+    weight_set [
+      [ 15.17000 2.64000 ]
+    ]
+  }
+  {
+    bucket_id -15
+    weight_set [
+      [ 0.92999 0.30499 2.75999 ]
+    ]
+  }
+  {
+    bucket_id -16
+    weight_set [
+      [ 0.65999 0.79999 5.23999 ]
+    ]
+  }
+  {
+    bucket_id -17
+    weight_set [
+      [ 3.40999 6.53999 ]
+    ]
+    ids [ 1160 1161 ]
+  }
+  {
+    bucket_id -18
+    weight_set [
+      [ 0.73000 0.85999 1.03000 ]
+    ]
+  }
+  {
+    bucket_id -19
+    weight_set [
+      [ 1.70000 2.81999 4.28000 ]
+    ]
+  }
+  {
+    bucket_id -20
+    weight_set [
+      [ 2.42999 10.43999 ]
+    ]
+    ids [ 1190 1191 ]
+  }
+  {
+    bucket_id -21
+    weight_set [
+      [ 7.35999 14.87999 ]
+    ]
+  }
+  {
+    bucket_id -23
+    weight_set [
+      [ 57.67999 ]
+    ]
+  }
+}

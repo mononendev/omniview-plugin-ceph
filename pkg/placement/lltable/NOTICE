@@ -1,0 +1,30 @@
+Package lltable: provenance and licence of ln_ll_table.json
+
+What it is
+  256 unsigned integers, key "LL" in ln_ll_table.json. They are the low-order
+  correction table of the fixed-point base-2 logarithm used by the CRUSH straw2
+  bucket selection (specification: docs/placement/SPEC.md section 6.2-6.3).
+  They are intended to approximate 2^48*log2(1 + j/2^15), j = 0..255, but they
+  are not equal to that value and no formula reproduces them.
+
+Where it comes from
+  The file is a byte-for-byte copy of data/ln_ll_table.json of the clean-room
+  CRUSH specification package (docs/placement/README.md). The specification
+  author obtained the numbers from the read-only data section of the official
+  libceph-common.so.2 of Ceph 18.2.8, 19.2.8 and 20.2.6 (identical in all three);
+  they were not typed from source code. SHA-256 of the table as 256 little-endian
+  uint64 values: 56fecbea65b1d35d0d20f0327d783a870652a56356e9a5326b6ab16d6c31b6ca
+  (checked by the tests of package placement).
+
+Original copyright notice of the source of the table
+  Copyright (C) 2015 Intel Corporation
+
+Licence
+  SPDX-License-Identifier: LGPL-2.1-only
+  The table comes from Ceph, which is licensed under the GNU Lesser General
+  Public License version 2.1. Because these numbers are copied data with no
+  independent derivation, this package (the JSON file and the Go code that
+  reads it) is distributed under the LGPL-2.1 only, whose text is in LICENSE in
+  this directory. The rest of the module is
+  Apache-2.0. Whether such a table is copyrightable at all is an open legal
+  question for the project owner (see docs/placement/README.md, open point 1).

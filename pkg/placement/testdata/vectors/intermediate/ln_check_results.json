@@ -1,0 +1,32 @@
+{
+ "generated_by": "tools/ln_check.py <release> data/ln_ll_table.json (in-process libceph-common, see the script header)",
+ "results": [
+  {
+   "release": "squid",
+   "inputs": 1346,
+   "decisions": 11638,
+   "mismatches": 0,
+   "signed_weight_decisions": 2000,
+   "signed_weight_mismatches": 0,
+   "decisions_where_exact_log_would_differ": 4368,
+   "min_hits_per_LL_index": 6,
+   "min_hits_per_RH_LH_index": 6,
+   "uncovered_LL": [],
+   "uncovered_RHLH": []
+  },
+  {
+   "release": "tentacle",
+   "inputs": 1346,
+   "decisions": 11638,
+   "mismatches": 0,
+   "signed_weight_decisions": 2000,
+   "signed_weight_mismatches": 0,
+   "decisions_where_exact_log_would_differ": 4368,
+   "min_hits_per_LL_index": 6,
+   "min_hits_per_RH_LH_index": 6,
+   "uncovered_LL": [],
+   "uncovered_RHLH": []
+  }
+ ],
+ "note": "reef is not run in-process (its library does not export the work-space size function); reef uses the same tables, see tools/verify_ln.py and crush/*.mappings.json"
+}

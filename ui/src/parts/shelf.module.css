@@ -1,0 +1,201 @@
+/* The slots of a shelf: one tile for each slot, in the order of their numbers. Colours, spacing and type come from the kit's tokens, so they follow the theme and the density. */
+@layer ov.plugin {
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+    gap: var(--ov-spacing-4);
+    border-radius: var(--ov-radius-control);
+  }
+
+  .grid:focus-visible {
+    outline: 2px solid var(--ov-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .slot {
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    justify-content: space-between;
+    gap: 0 var(--ov-spacing-4);
+    min-width: 0;
+    min-block-size: 50px;
+    box-sizing: border-box;
+    padding: var(--ov-spacing-4) var(--ov-spacing-8);
+    border: 1px solid var(--ov-border-control);
+    border-radius: var(--ov-radius-control);
+    background: var(--ov-bg-editor);
+    cursor: default;
+  }
+
+  /* The number is never cut: "2" for slot 22 would send a person to the wrong disk. What does not fit beside it goes under it. */
+  .number {
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .word {
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-18);
+    white-space: nowrap;
+  }
+
+  .text {
+    flex: 0 0 100%;
+    min-width: 0;
+    overflow: hidden;
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    color: var(--ov-fg-secondary);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The one sentence under a verdict that nobody must miss. */
+  .alone {
+    font-weight: 600;
+  }
+
+  /* The disks that are chosen, and what to ask of them together. */
+  .together {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--ov-spacing-4) var(--ov-spacing-12);
+    padding: var(--ov-spacing-8) var(--ov-spacing-12);
+    border-block-end: 1px solid var(--ov-border-subtle);
+  }
+
+  .choose {
+    display: flex;
+    align-items: center;
+    gap: var(--ov-spacing-8);
+  }
+
+  .stay {
+    flex: 0 0 100%;
+    font-size: var(--ov-fs-12);
+    line-height: var(--ov-lh-16);
+    color: var(--ov-fg-secondary);
+  }
+
+  /* What a person looks for has a thick frame. */
+  .slot[data-look='down'],
+  .slot[data-look='out'],
+  .slot[data-look='unseen'] {
+    border-width: 2px;
+    padding: calc(var(--ov-spacing-4) - 1px) calc(var(--ov-spacing-8) - 1px);
+  }
+
+  /* The last copy of some data stands out from the many disks that only have to wait, whatever else is wrong with it. */
+  .slot[data-last] {
+    border: 2px solid var(--ov-status-error);
+    padding: calc(var(--ov-spacing-4) - 1px) calc(var(--ov-spacing-8) - 1px);
+  }
+
+  .slot[data-last] .stay {
+    font-weight: 600;
+    color: var(--ov-fg);
+  }
+
+  .slot[data-look='down'] {
+    border-color: var(--ov-status-error);
+    background: var(--ov-status-error-tint);
+  }
+
+  .slot[data-look='down'] .text {
+    color: var(--ov-fg);
+  }
+
+  .slot[data-look='out'] {
+    border-color: var(--ov-status-attention);
+  }
+
+  .slot[data-look='unseen'] {
+    border-color: var(--ov-status-attention);
+    border-style: dashed;
+  }
+
+  /* An empty slot is a hole: no ground, a dotted edge. A slot that is not known is struck through with lines. */
+  .slot[data-look='empty'] {
+    border-style: dotted;
+    background: transparent;
+  }
+
+  .slot[data-look='empty'] .number,
+  .slot[data-look='empty'] .word {
+    font-weight: 400;
+    color: var(--ov-fg-muted);
+  }
+
+  .slot[data-look='unknown'],
+  .slot[data-look='unsure'],
+  .slot[data-look='hidden'] {
+    background: repeating-linear-gradient(135deg, var(--ov-bg-editor) 0 6px, var(--ov-bg-inline) 6px 12px);
+  }
+
+  .slot[data-look='unknown'] .word {
+    font-weight: 600;
+  }
+
+  .slot[aria-selected='true'] {
+    outline: 2px solid var(--ov-accent);
+    outline-offset: 1px;
+  }
+
+  /* The disks to look at. */
+  .where {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--ov-spacing-2) var(--ov-spacing-12);
+    min-width: 0;
+  }
+
+  .drive {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ov-spacing-2) var(--ov-spacing-12);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  .ask {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--ov-spacing-2) var(--ov-spacing-8);
+    font-size: var(--ov-fs-13);
+    line-height: var(--ov-lh-18);
+  }
+
+  .ask > ul {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .mono {
+    font-family: var(--ov-font-code);
+    font-size: var(--ov-fs-12);
+    user-select: all;
+    overflow-wrap: anywhere;
+  }
+
+  .slot,
+  .detail {
+    scroll-margin-block: var(--ov-spacing-12);
+  }
+
+  .detail {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ov-spacing-8);
+    padding-block-start: var(--ov-spacing-8);
+    border-block-start: 1px solid var(--ov-border-subtle);
+  }
+}
