@@ -8,7 +8,8 @@ import { doubtWords } from '../model/protection';
 import { Aged } from './Banner';
 
 /** What a failed answer means, in the plugin's words: the host does not repeat the words of a backend. */
-export function answerWords(answer: Pick<Answer<unknown>, 'code' | 'message'>, notFound: string): string {
+export function answerWords(answer: Pick<Answer<unknown>, 'code' | 'message' | 'reason'>, notFound: string): string {
+  if (answer.reason !== undefined && answer.code !== 'NOT_FOUND') return answer.reason;
   switch (answer.code) {
     case 'NOT_FOUND':
       return notFound;

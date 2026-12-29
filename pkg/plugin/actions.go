@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"reflect"
 	"slices"
@@ -207,8 +208,9 @@ func descriptor(id, label, icon, description string, params *sdkaction.Schema, o
 
 func (p *provider) connectionActions() *resource.ConnectionActionRegistration[session] {
 	closed := &sdkaction.Schema{AdditionalProperties: new(false)}
-	return &resource.ConnectionActionRegistration[session]{
+	registration := &resource.ConnectionActionRegistration[session]{
 		Actions: append([]sdkaction.Descriptor{
+			readFailureDescriptor(),
 			descriptor(actionSurvival, "What survives a failure", "shield",
 				"Shows what survives the loss of the disks of one failure domain, for each pool. For OSDs, hosts and each higher level of the CRUSH hierarchy it says whether data stays available, io stops or data is lost, and how many placement groups are affected. A server that fails without its disks stops io and loses no data. It says how far the prediction can be trusted.",
 				&sdkaction.Schema{
@@ -282,8 +284,17 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.LossReport]()),
 		}, shelvesDescriptors()...),
-		Action: p.runConnectionAction,
 	}
+	outputs := make(map[string]*sdkaction.Validator, len(registration.Actions))
+	for _, d := range registration.Actions {
+		validator, err := resource.CompileSchema(*d.OutputSchema)
+		if err != nil {
+			panic("the output schema of action " + d.ID + ": " + err.Error())
+		}
+		outputs[d.ID] = validator
+	}
+	registration.Action = p.runKept(outputs)
+	return registration
 }
 
 func invalidInput(field, message string) error {
@@ -477,8 +488,10 @@ func wholeNumber(v any, key string) (int32, error) {
 	return int32(n), nil
 }
 
+// answer writes the JSON of an action's answer. A nil slice or map is an empty one: the schemas of the answers have no
+// null, and the SDK refuses an answer that breaks its schema.
 func answer(v any) (resource.Value, error) {
-	raw, err := json.Marshal(v)
+	raw, err := jsonv2.Marshal(v, json.DefaultOptionsV1(), jsonv2.FormatNilSliceAsNull(false), jsonv2.FormatNilMapAsNull(false))
 	if err != nil {
 		return resource.Value{}, err
 	}

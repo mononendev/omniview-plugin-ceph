@@ -17,7 +17,7 @@ import { CommandList } from '../parts/CommandList';
 import { LookList } from '../parts/LookList';
 import { NotOpen } from '../parts/NotOpen';
 import styles from '../parts/parts.module.css';
-import { Answered } from '../parts/Shared';
+import { Answered, answerWords } from '../parts/Shared';
 import shelf from '../parts/shelf.module.css';
 import { ShelfSlots } from '../parts/ShelfSlots';
 import { PLUGIN_NAME, TILE } from '../plugin';
@@ -269,7 +269,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const show = (shelfID: string, slot: string) => setParams({ shelf: shelfID, slot });
   const refresh = () => setSince(Date.now());
   const busy = press !== undefined && retried.state === 'loading' ? press.host : undefined;
-  const error = press !== undefined && retried.state === 'failed' ? retried.message : undefined;
+  const error = press !== undefined && retried.state === 'failed' ? answerWords(retried, 'This cluster does not have this host.') : undefined;
   const slotsOf = (item: Shelf, asked: number, noDB: ReadonlySet<number>) => (
     <Slots connection={connection} cluster={cluster} item={item} noDB={noDB} since={after} selected={atShelf === item.id ? atSlot : undefined} asked={asked} onSelect={(slot) => show(item.id, slot)} />
   );

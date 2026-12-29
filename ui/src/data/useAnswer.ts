@@ -5,6 +5,7 @@ import { clusterOf, type AnswerData } from '../ceph';
 import { CLUSTER_TYPE } from '../ids';
 import { readKey, withHeldDoubt } from '../model/freshness';
 import type { CephConnection } from './connection';
+import { useReadFailure } from './readFailure';
 import { useAgain } from './useAgain';
 import { useDue, type Wait } from './useDue';
 import { useHeld } from './useHeld';
@@ -22,6 +23,8 @@ export type Answer<T> = {
   /** The code of the failure, for the page to say what it means. */
   readonly code: string | undefined;
   readonly message: string | undefined;
+  /** Why it failed, in the plugin's words; undefined until they are read, or when the plugin does not know. The host's `message` never says why. */
+  readonly reason?: string | undefined;
   readonly retry: () => void;
 };
 
@@ -52,12 +55,14 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
   const late = useDue(stale ? [{ id: 'answer', from: told.at, ms: 0 }] : NO_WAITS).length > 0;
   const held = useHeld(stale ? STALE : NOTHING, `${id ?? ''} ${action} ${input ?? ''}`).length > 0;
   const data = useMemo(() => (answer === undefined || !held ? answer : late ? { ...answer, data: { ...told, late } } : withHeldDoubt(answer)), [answer, told, held, late]);
+  const { phase, error } = result.state;
+  const broken = id !== undefined && input !== undefined && binding !== undefined && phase !== 'ready' && phase !== 'idle' && phase !== 'loading' && error?.code !== 'CONFLICT';
+  const reason = useReadFailure(broken ? { plugin, connection: id, action, input, code: error?.code } : undefined);
   if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry };
   if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry };
   if (binding === undefined) return { data: undefined, state: 'loading', code: undefined, message: undefined, retry };
-  const { phase, error } = result.state;
   if (error?.code === 'CONFLICT') return { data: undefined, state: 'failed', code: error.code, message: error.message, retry };
   if (phase === 'ready') return { data, state: 'ready', code: undefined, message: undefined, retry };
   if (phase === 'idle' || phase === 'loading') return { data, state: data === undefined ? 'loading' : 'ready', code: undefined, message: undefined, retry };
-  return { data, state: 'failed', code: error?.code, message: error?.message ?? 'The answer could not be read.', retry };
+  return { data, state: 'failed', code: error?.code, message: error?.message ?? 'The answer could not be read.', reason, retry };
 }

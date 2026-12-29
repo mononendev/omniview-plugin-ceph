@@ -41,4 +41,5 @@ export const ACTIONS = {
   simulateLoss: 'simulate_loss',
   shelves: 'shelves',
   shelvesRetry: 'shelves-retry',
+  readFailure: 'read-failure',
 } as const;

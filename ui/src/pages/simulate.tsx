@@ -19,7 +19,7 @@ import { sentence } from '../parts/ReasonList';
 import { stoppedOf, type Stopped } from '../model/stopped';
 import { Banner, Paused } from '../parts/Banner';
 import { NotOpen } from '../parts/NotOpen';
-import { Answered, Trust } from '../parts/Shared';
+import { Answered, answerWords, Trust } from '../parts/Shared';
 import { PLUGIN_NAME, TILE } from '../plugin';
 
 const TITLE = 'Failure simulator';
@@ -72,7 +72,7 @@ const behindColumns = (anywhere: number): ReadonlyArray<DataTableColumn<ShelfHos
 function PhysicalTable({ at, answer, chosen, write }: { readonly at: string; readonly answer: Answer<Shelves>; readonly chosen: Chosen; readonly write: (next: Chosen) => void }) {
   const data = answer.data;
   if (data === undefined) {
-    return answer.state === 'failed' ? <EmptyState compact icon="octagon-x" title="The shelves could not be read" hint={answer.message} action={{ label: 'Retry', onSelect: answer.retry }} /> : <EmptyState compact icon="loader" title="Reading the shelves" />;
+    return answer.state === 'failed' ? <EmptyState compact icon="octagon-x" title="The shelves could not be read" hint={answerWords(answer, 'This cluster does not have it.')} action={{ label: 'Retry', onSelect: answer.retry }} /> : <EmptyState compact icon="loader" title="Reading the shelves" />;
   }
   const off = brokerWords(data);
   if (off !== undefined) return <EmptyState compact icon="server" title={off.title} hint={off.hint} />;
