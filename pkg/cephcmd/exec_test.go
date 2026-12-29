@@ -17,7 +17,8 @@ type fakeRunner struct {
 	lim   Limits
 }
 
-func (f *fakeRunner) Run(ctx context.Context, argv []string, l Limits) (Output, error) {
+func (f *fakeRunner) Run(ctx context.Context, v Vector, l Limits) (Output, error) {
+	argv := v.Words()
 	f.argv, f.lim = argv, l
 	if f.block {
 		<-ctx.Done()

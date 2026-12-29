@@ -260,7 +260,8 @@ func changeUser(run connections.Run, change bool) string {
 }
 
 // Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
-func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
@@ -526,7 +527,8 @@ type onLease struct {
 
 func (o onLease) Close() error { return nil }
 
-func (o onLease) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (o onLease) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := o.r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err

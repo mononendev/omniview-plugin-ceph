@@ -1265,6 +1265,13 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	for _, w := range pl.writes {
 		out, err := cephgate.Send(ctx, target, release, w)
 		var no *cephgate.Refusal
+		var stopped *cephgate.Stopped
+		if errors.As(err, &stopped) {
+			// An out or an in went one OSD at a time and stopped after its first: the read after tells what is out.
+			said = appendSaid(said, out)
+			failure = err
+			break
+		}
 		if done == 0 && errors.As(err, &no) {
 			// The gate sent nothing: the cluster is as before.
 			return resource.Value{}, refused("CONFLICT", "Refused by the change limits", no.Error())
@@ -1277,9 +1284,7 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 			// The runner refused the approval before anything left this computer.
 			return resource.Value{}, refused("FORBIDDEN", "Not sent", "The runner of this connection refused the change before it left this computer. Nothing was changed.")
 		}
-		if w := strings.TrimSpace(string(out.Stderr)); w != "" {
-			said = append(said, previewText(w))
-		}
+		said = appendSaid(said, out)
 		if err != nil {
 			failure = err
 			break
@@ -1294,6 +1299,14 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 		s.wrote.Store(after.Epoch)
 	}
 	return judgeOutcome(actx, pl, now, failure, done, said, after, rawAfter, aerr)
+}
+
+// appendSaid adds what Ceph said on its error stream to said.
+func appendSaid(said []string, out cephcmd.Output) []string {
+	if w := strings.TrimSpace(string(out.Stderr)); w != "" {
+		said = append(said, previewText(w))
+	}
+	return said
 }
 
 // togetherWith are the blockers of an out together with the OSDs that somebody else marked out between the read
@@ -1396,8 +1409,12 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 		return answer(out)
 	case none && failure != nil && cephRefused(failure) && done == 0 && state.revision() == before.revision():
 		// Ceph refused it, and the read after proves that nothing changed.
+		hint := ""
+		if ce := (*cephcmd.Error)(nil); errors.As(failure, &ce) && ce.Kind == cephcmd.KindDenied {
+			hint = " Check the capabilities of the change user (README)."
+		}
 		return resource.Value{}, refused("PERMISSION_DENIED", "Ceph refused the change",
-			"Not changed: Ceph refused it ("+commandWords(failure)+"), and a read afterwards shows the cluster as before. Check the capabilities of the change user (README).")
+			"Not changed: Ceph refused it ("+commandWords(failure)+"), and a read afterwards shows the cluster as before."+hint)
 	case none && failure == nil:
 		return resource.Value{}, notKnown("Ceph accepted the change, but the OSD map read afterwards does not show it: " + strings.Join(items, "; ") + ". Look at the cluster before you try again.")
 	case none && cephRefused(failure):
@@ -1408,7 +1425,11 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 			". A command that was sent can still arrive, so it is not known whether it will be made. Look at the cluster before you try again.")
 	}
 	what := "Only part of the change shows: " + strings.Join(items, "; ") + "."
-	if failure != nil {
+	var stopped *cephgate.Stopped
+	switch {
+	case errors.As(failure, &stopped):
+		what += " It was sent one OSD at a time: " + analysisIDs(stopped.Sent) + " went, and " + analysisIDs(stopped.Rest) + " not, because " + commandWords(stopped.Err) + "."
+	case failure != nil:
 		what += " The rest failed: " + commandWords(failure) + "."
 	}
 	return resource.Value{}, &resource.ResourceOperationError{Code: "PARTIAL_RESULT", Title: "Part of the change was made", Message: what}
@@ -1488,11 +1509,14 @@ func doneMessage(pl *plan, flags []string) string {
 	case actionSetFlag:
 		return string(pl.req.flag) + " is set. Clear it when the maintenance is over (Clear a flag); the check flag-left-set tells after two hours."
 	case actionUnsetFlag:
+		if pl.req.flag == cephcmd.FlagNoOut {
+			return "noout is cleared. Setting it again does not bring back in an OSD that Ceph marked out meanwhile: mark it in."
+		}
 		return string(pl.req.flag) + " is cleared."
 	case actionOutOSDs:
 		return analysisIDs(pl.req.osds) + " out. Ceph moves their data now; mark them in to move it back."
 	case actionInOSDs:
-		return analysisIDs(pl.req.osds) + " in. Ceph moves data to them now."
+		return analysisIDs(pl.req.osds) + " in. Ceph moves data to them now. An out of them again waits a minute after this in, as after every in or out."
 	}
 	return fmt.Sprintf("Removed %d upmap entries.", len(pl.entries))
 }

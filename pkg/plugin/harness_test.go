@@ -97,7 +97,8 @@ func (f *fakeRunner) status() []byte {
 	return raw
 }
 
-func (f *fakeRunner) Run(ctx context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
+func (f *fakeRunner) Run(ctx context.Context, v cephcmd.Vector, _ cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := ctx.Err(); err != nil {

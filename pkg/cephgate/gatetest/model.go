@@ -153,7 +153,8 @@ func (m *Model) now() time.Time {
 }
 
 // Run answers the reads of the gate. A change never comes here: the runners take changes only through Write.
-func (m *Model) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (m *Model) Run(ctx context.Context, vec cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := vec.Words()
 	spec, _, err := cephcmdtest.Resolve(argv)
 	if err != nil {
 		return cephcmd.Output{}, fmt.Errorf("model: %w: %v", cephcmd.ErrNotAllowed, err)

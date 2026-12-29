@@ -162,7 +162,7 @@ func TestARunnerWithTheOptInRunsChangesAsTheChangeUser(t *testing.T) {
 		return cephcmd.Output{}, nil
 	})
 	// Reads stay with the read-only user.
-	remote, err := plain.command(statusArgv)
+	remote, err := plain.command(statusArgv.Words())
 	if err != nil || !slices.Equal(remote[:3], []string{"ceph", "--id", "ro"}) {
 		t.Errorf("status: %v %v", remote, err)
 	}

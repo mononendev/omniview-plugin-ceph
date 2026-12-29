@@ -3,8 +3,10 @@ package cephgate_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
@@ -30,7 +32,13 @@ func send(t *testing.T, m *gatetest.Model, w cephgate.Write) error {
 	beforeModel := m.Copy()
 	_, err := cephgate.Send(context.Background(), m, cephcmd.Tentacle, w)
 	var refusal *cephgate.Refusal
+	var stopped *cephgate.Stopped
 	switch {
+	case errors.As(err, &stopped):
+		// Sent one OSD at a time, and stopped: each OSD that went was one command, judged on the state before it.
+		if len(m.Writes) != n+len(stopped.Sent) {
+			t.Fatalf("%s: stopped after %v, and %d writes reached the cluster", w.Words(), stopped.Sent, len(m.Writes)-n)
+		}
 	case errors.As(err, &refusal):
 		if len(m.Writes) != n {
 			t.Fatalf("%s: refused (%v) after a write reached the cluster", w.Words(), err)
@@ -153,6 +161,14 @@ func TestFailClosed(t *testing.T) {
 		"unfound":       func(m *gatetest.Model) { m.Unfound = 1 },
 		"no such OSD":   func(m *gatetest.Model) { m.OSDs = m.OSDs[1:] },
 		"destroyed OSD": func(m *gatetest.Model) { m.OSDs[0].Destroyed = true },
+		// An OSD went out between the status and the OSD map: the counts of the status are from before it.
+		"status older than the map": func(m *gatetest.Model) {
+			m.OnRead = func(n cephcmd.Name, count int) {
+				if n == cephcmd.CmdOSDDump && count == 1 {
+					m.OSDs[5].In = false
+				}
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := gatetest.Hosts(1, 8, 2)
@@ -358,4 +374,149 @@ func TestStretchModeRefusesAnOut(t *testing.T) {
 	m := gatetest.Hosts(1, 4, 2)
 	m.Stretch = true
 	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "stretch mode")
+}
+
+// An out of several OSDs goes one OSD at a time, each a command of its own on a judgement of its own. The data its own
+// earlier OSDs move, and their own in or out, do not hold back the next; anything else that changed the OSD map since
+// the first stops the rest, and the error says which OSDs went and which did not.
+func TestAnOutOfSeveralOSDsGoesOneAtATime(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 4)
+	if err := send(t, m, must(t)(cephgate.Out([]int32{0, 1, 2, 3}))); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Writes) != 4 || m.Reads[cephcmd.CmdStatus] != 4 {
+		t.Fatalf("%d writes on %d reads of the status: %v", len(m.Writes), m.Reads[cephcmd.CmdStatus], m.Writes)
+	}
+	for name, change := range map[string]func(m *gatetest.Model){
+		"an out":      func(m *gatetest.Model) { m.OSDs[6].In = false; m.InSince = time.Now() },
+		"an in":       func(m *gatetest.Model) { m.OSDs[15].In = true },
+		"a flag":      func(m *gatetest.Model) { m.Flags = append(m.Flags, "noscrub") },
+		"a pool size": func(m *gatetest.Model) { m.Pools[0].MinSize = 1 },
+	} {
+		m := gatetest.Hosts(1, 4, 4)
+		m.OSDs[15].In = false
+		m.Settle()
+		m.OnRead = func(n cephcmd.Name, count int) {
+			if n == cephcmd.CmdStatus && count == 2 {
+				change(m)
+				m.Epoch++
+			}
+		}
+		_, err := cephgate.Send(context.Background(), m, cephcmd.Tentacle, must(t)(cephgate.Out([]int32{0, 1, 2})))
+		var stopped *cephgate.Stopped
+		if !errors.As(err, &stopped) || !slices.Equal(stopped.Sent, []int32{0}) || !slices.Equal(stopped.Rest, []int32{1, 2}) || len(m.Writes) != 1 {
+			t.Fatalf("%s: %v, %v", name, err, m.Writes)
+		}
+		refused(t, stopped.Err, "changed after osd.0 went out, besides this change")
+	}
+}
+
+// The exception for an out whose OSDs are all down, while data is not clean, keeps every other limit.
+func TestAnOutOfDownOSDsOnUncleanDataKeepsEveryOtherLimit(t *testing.T) {
+	down := func(m *gatetest.Model, ids ...int32) {
+		for _, id := range ids {
+			m.OSDs[id].Up = false
+		}
+		m.Settle() // Degraded stays: the down OSDs are in.
+	}
+	// The out of the down OSDs of one host passes, one at a time.
+	m := gatetest.Hosts(1, 8, 2)
+	down(m, 0, 1)
+	if err := send(t, m, must(t)(cephgate.Out([]int32{0, 1}))); err != nil {
+		t.Fatal(err)
+	}
+	// The sum over time: the next out, also of a down OSD, waits until data is clean, since OSDs are out.
+	down(m, 2)
+	m.Lock()
+	m.InSince = time.Now().Add(-time.Hour)
+	m.Unlock()
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{2}))), "osd.0, osd.1 are out, and the cluster has not finished")
+	// An up OSD with the down one: refused.
+	m = gatetest.Hosts(1, 8, 2)
+	down(m, 0)
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0, 1}))), "No OSD is out, and the cluster has not finished")
+	// The failure domain: down OSDs of two hosts are lost together.
+	m = gatetest.Hosts(1, 8, 2)
+	down(m, 0, 2)
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "different hosts")
+	// The 75 % floor.
+	m = gatetest.Hosts(1, 2, 3)
+	m.Pools[0].Size, m.Pools[0].MinSize = 2, 1
+	down(m, 0, 1, 2)
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0, 1, 2}))), "below 75 %")
+	// min_size and CRUSH weight: a down OSD serves no copy, so its out takes no place; the pool at its min_size keeps it.
+	// The judge's invariants (in send) check the places after the out.
+	m = gatetest.Hosts(1, 4, 1)
+	m.Pools[0].Size, m.Pools[0].MinSize = 3, 3
+	m.OSDs[3].Weightless = true
+	down(m, 0)
+	if err := send(t, m, must(t)(cephgate.Out([]int32{0}))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The refusals added in 0.2.0 come from Check, which a dry run shows, in the same words as from Send.
+func TestCheckGivesTheNewRefusalsAsSendDoes(t *testing.T) {
+	for name, c := range map[string]struct {
+		prep  func(m *gatetest.Model)
+		w     func(t *testing.T) cephgate.Write
+		words string
+	}{
+		"weight 0": {func(m *gatetest.Model) {
+			m.OSDs[2].Weightless, m.OSDs[3].Weightless, m.OSDs[4].Weightless = true, true, true
+		},
+			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "places its min_size needs"},
+		"unclean data": {func(m *gatetest.Model) { m.Degraded = 5000 },
+			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "No OSD is out, and the cluster has not finished"},
+		"inconsistent": {func(m *gatetest.Model) { m.Inconsistent = 1 },
+			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "active+clean+inconsistent"},
+		"noout with 5 down": {func(m *gatetest.Model) {
+			m.Flags = []string{"noout"}
+			for i := range 5 {
+				m.OSDs[i].Up = false
+			}
+		}, func(t *testing.T) cephgate.Write { return must(t)(cephgate.UnsetFlag(cephcmd.FlagNoOut)) }, "5 OSDs are down and in"},
+	} {
+		m := gatetest.Hosts(1, 5, 1)
+		c.prep(m)
+		check := cephgate.Check(context.Background(), m, cephcmd.Tentacle, c.w(t))
+		if check == nil || !strings.Contains(check.Error(), c.words) {
+			t.Fatalf("%s: %v", name, check)
+		}
+		sent := send(t, m, c.w(t))
+		if sent == nil || sent.Error() != check.Error() || len(m.Writes) != 0 {
+			t.Fatalf("%s: check %q, send %v", name, check, sent)
+		}
+	}
+}
+
+// The approval of the gate holds 20 seconds from the start of its read, and no longer: a runner that takes longer to
+// connect gets ErrTicketOld and sends nothing.
+func TestTheApprovalRunsOutAfterTwentySeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := gatetest.Hosts(1, 4, 1)
+		k := &keeper{Model: m}
+		if _, err := cephgate.Send(context.Background(), k, cephcmd.Tentacle, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub))); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(19 * time.Second)
+		if err := k.ticket.Usable(); err != nil {
+			t.Fatalf("after 19 s: %v", err)
+		}
+		time.Sleep(2 * time.Second)
+		if _, err := k.ticket.Argv(); !errors.Is(err, cephgate.ErrTicketOld) {
+			t.Fatalf("after 21 s: %v", err)
+		}
+	})
+}
+
+// keeper keeps the ticket it gets, as a runner that is still connecting.
+type keeper struct {
+	*gatetest.Model
+	ticket *cephgate.Ticket
+}
+
+func (k *keeper) Write(_ context.Context, tk *cephgate.Ticket, _ cephcmd.Limits) (cephcmd.Output, error) {
+	k.ticket = tk
+	return cephcmd.Output{}, nil
 }

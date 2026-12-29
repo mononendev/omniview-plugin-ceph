@@ -143,6 +143,14 @@ func (w Write) equal(o Write) bool {
 // Verb is what the write does.
 func (w Write) Verb() Verb { return w.verb }
 
+// verbWord is "out" or "in" for an out or an in.
+func (w Write) verbWord() string {
+	if w.verb == VerbIn {
+		return "in"
+	}
+	return "out"
+}
+
 // Name is the entry of the change table.
 func (w Write) Name() cephcmd.Name { return names[w.verb] }
 

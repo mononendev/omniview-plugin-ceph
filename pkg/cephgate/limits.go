@@ -124,8 +124,10 @@ func judgeOut(v *view, ids []int32) error {
 		// All of them are out already: nothing changes.
 		return nil
 	}
-	// Both times are the cluster's: the monitors' for the in or out, the manager's for the statistics.
+	// Both times are the cluster's: the monitors' for the in or out, the manager's for the statistics. After the first
+	// OSD of this change the last in or out is its own (anything else stops the rest before the judgement).
 	switch age := v.now.Sub(v.changed); {
+	case len(v.own) > 0:
 	case age < 0:
 		return refuse("The managers' placement-group statistics are from before the last in or out of an OSD, so the counts of moving data do not show it yet. Try again in a minute.")
 	case age < Settle:
@@ -135,10 +137,14 @@ func judgeOut(v *view, ids []int32) error {
 	if v.unfound > 0 {
 		return refuse(fmt.Sprintf("%d objects are unfound: an out can take away the last copy that is looked for.", v.unfound))
 	}
-	unfinished := v.degraded > 0 || v.misplaced > 0 || v.notClean > 0
+	// The data this change's own earlier OSDs move does not count: whether data moved is as its first OSD found it.
+	unfinished := v.unfinished()
+	if len(v.own) > 0 {
+		unfinished = v.wasUnfinished
+	}
 	var out, down []int32
 	for id, o := range v.osds {
-		if !o.in {
+		if !o.in && !slices.Contains(v.own, id) {
 			out = append(out, id)
 		}
 		if !o.up {
@@ -178,7 +184,8 @@ func judgeOut(v *view, ids []int32) error {
 	if err := t.keepsClassesAndRoots(gone); err != nil {
 		return err
 	}
-	affected := slices.Clone(take)
+	// This change's own earlier OSDs are out with it: all of them lie in one failure domain.
+	affected := slices.Concat(take, v.own)
 	if unfinished {
 		// Data is missing already: what is down counts as lost with the out.
 		for _, id := range down {

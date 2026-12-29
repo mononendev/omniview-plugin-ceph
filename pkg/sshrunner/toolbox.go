@@ -176,7 +176,8 @@ func (t *Toolbox) remote(argv []string, change bool) []string {
 }
 
 // Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
-func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (t *Toolbox) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := t.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
@@ -579,7 +580,8 @@ type onPod struct {
 
 func (o onPod) Close() error { return nil }
 
-func (o onPod) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (o onPod) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := o.t.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err

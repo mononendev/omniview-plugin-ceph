@@ -44,6 +44,7 @@ func verbs() string {
 	fmt.Fprintf(&b, "caps mon: %s\n", cephcmd.ChangeCapabilities())
 	b.WriteString("\n## Limits of the gate\n")
 	fmt.Fprintf(&b, "OSDs per out or in: %d\n", cephcmd.MaxChangeOSDs)
+	fmt.Fprintf(&b, "OSDs per command, each judged on a read of its own: %d\n", cephgate.OSDsPerCommand)
 	fmt.Fprintf(&b, "protections off at once: %d\n", cephgate.MaxProtectionsOff)
 	fmt.Fprintf(&b, "wait after an OSD went in or out: %s\n", cephgate.Settle)
 	fmt.Fprintf(&b, "share of OSDs that stays in: %g\n", cephgate.MinInFloor)

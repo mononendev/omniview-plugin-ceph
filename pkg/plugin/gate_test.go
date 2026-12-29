@@ -157,3 +157,29 @@ func TestThePreviewSaysWhatTheGateRefuses(t *testing.T) {
 		t.Fatalf("%d writes were sent", w.sent)
 	}
 }
+
+// The dry run shows the refusals that the gate added in 0.2.0, in the gate's own words: data that is not clean while no
+// OSD is out, and clearing noout while more than 4 OSDs are down and in. (CRUSH weight 0: pkg/cephgate, where Check and
+// Send are compared.)
+func TestThePreviewSaysTheNewRefusalsOfTheGate(t *testing.T) {
+	// No OSD is out, and the recorded placement groups are degraded.
+	h, _, s := startWrites(t, changesFile, func(w *cephWrites) { setOSD(w, []int{8}, new(true), nil, "") })
+	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
+	if !slices.ContainsFunc(p.Blockers, func(b string) bool { return strings.HasPrefix(b, "No OSD is out, and the cluster has not finished") }) || p.Revision != "" {
+		t.Fatalf("unclean data: %+v", p.Blockers)
+	}
+	// noout is set, and osd.3 and osd.14 are down and in as recorded: three more make five.
+	h, w, s := startWrites(t, changesFile, func(w *cephWrites) {
+		w.edit(func(d map[string]any) { d["flags_set"] = append(d["flags_set"].([]any), "noout") })
+		setOSD(w, []int{0, 1, 2}, nil, new(false), "")
+	})
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
+	if !slices.ContainsFunc(p.Blockers, func(b string) bool {
+		return strings.HasPrefix(b, "5 OSDs are down and in (osd.0, osd.1, osd.2, osd.3 and 1 more)")
+	}) || p.Revision != "" {
+		t.Fatalf("noout: %+v", p.Blockers)
+	}
+	if w.sent != 0 {
+		t.Fatalf("%d writes were sent", w.sent)
+	}
+}

@@ -220,7 +220,7 @@ type AnyCommand interface {
 	Name() Name
 	Spec() Spec
 	// Argv is the argument vector given to the Runner.
-	Argv() []string
+	Argv() Vector
 	// DecodeAny decodes the output; the error is an *Error of KindMalformed.
 	DecodeAny(stdout []byte) (any, error)
 }
@@ -247,14 +247,22 @@ func (c Command[T]) Spec() Spec {
 }
 
 // Argv returns --connect-timeout, prefix, typed parameters and "--format json".
-func (c Command[T]) Argv() []string {
+func (c Command[T]) Argv() Vector {
 	out := make([]string, 0, len(c.spec.Prefix)+len(c.spec.Args)+len(c.args)+4)
 	out = append(out, c.spec.ConnectArgs()...)
 	out = append(out, c.spec.Prefix...)
 	out = append(out, c.spec.Args...)
 	out = append(out, c.args...)
-	return append(out, "--format", "json")
+	return Vector{words: append(out, "--format", "json")}
 }
+
+// Vector is the argument vector of a built command of the read table. Only this package makes one (Command.Argv), so a
+// runner cannot be given a vector built of strings; a write reaches a runner only as a ticket of the change gate. The
+// zero Vector is no command, and every runner refuses it.
+type Vector struct{ words []string }
+
+// Words are the words of the vector, a copy. Empty for the zero Vector.
+func (v Vector) Words() []string { return slices.Clone(v.words) }
 
 // Decode decodes standard output. The error is an *Error of KindMalformed
 // whose Path names the bad location.

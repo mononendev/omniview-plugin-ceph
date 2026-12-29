@@ -31,7 +31,8 @@ type cephWrites struct {
 	writes [][]string
 	// sent are those that were sent, also when the connection was lost before they reached it.
 	sent    int
-	refuse  bool // Ceph answers EACCES
+	refuse  bool // Ceph answers EACCES, or einval when it is set
+	einval  bool
 	cutPre  bool // the connection is lost before the command reaches the monitors
 	cutPost bool // the command is applied, and the connection is lost before the answer
 	deaf    bool // after a write, nothing answers any more
@@ -70,10 +71,19 @@ func (r *cephWrites) edit(change func(dump map[string]any)) {
 	dump["epoch"] = dump["epoch"].(float64) + 1
 	raw, _ := json.Marshal(dump)
 	r.Set("osd_dump.json", raw)
-	// status says the new epoch, so that the connection reads the map again.
+	// status says the new epoch, so that the connection reads the map again, and counts the OSDs of the map.
 	var status map[string]any
 	_ = json.Unmarshal(r.File("status.json"), &status)
-	status["osdmap"].(map[string]any)["epoch"] = dump["epoch"]
+	var counts struct {
+		OSDs []struct{ Up, In int } `json:"osds"`
+	}
+	_ = json.Unmarshal(raw, &counts)
+	up, in := 0, 0
+	for _, o := range counts.OSDs {
+		up, in = up+o.Up, in+o.In
+	}
+	osdmap := status["osdmap"].(map[string]any)
+	osdmap["epoch"], osdmap["num_up_osds"], osdmap["num_in_osds"] = dump["epoch"], up, in
 	raw, _ = json.Marshal(status)
 	r.Set("status.json", raw)
 }
@@ -120,7 +130,8 @@ func (r *cephWrites) apply(spec cephcmd.Spec, args []string) {
 }
 
 // Run answers the reads; a change is refused here, as the runners of the plugin refuse it.
-func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (r *cephWrites) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	if _, _, change := isChange(argv); change {
 		return cephcmd.Output{}, cephcmd.ErrNotAllowed
 	}
@@ -130,7 +141,7 @@ func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limi
 	if gone {
 		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
 	}
-	return r.Runner.Run(ctx, argv, limits)
+	return r.Runner.Run(ctx, v, limits)
 }
 
 // Write takes a change only as an approval of the change gate.
@@ -156,6 +167,8 @@ func (r *cephWrites) Write(ctx context.Context, t *cephgate.Ticket, limits cephc
 	switch {
 	case r.cutPre:
 		return cephcmd.Output{}, fmt.Errorf("connection lost: %w", cephcmd.ErrTransport)
+	case r.refuse && r.einval:
+		return cephcmd.Output{ExitCode: 22, Stderr: []byte("Error EINVAL: invalid command")}, nil
 	case r.refuse:
 		return cephcmd.Output{ExitCode: 13, Stderr: []byte("Error EACCES: access denied")}, nil
 	}
@@ -357,9 +370,17 @@ func TestCephsRefusalIsNotChangedOnlyAfterTheRead(t *testing.T) {
 		t.Fatalf("%+v", p)
 	}
 	_, err := run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"}, p.Revision)
-	if !resource.IsWriteRefused(err) || codeOf(err) != "PERMISSION_DENIED" || !strings.Contains(fmt.Sprint(err), "EACCES") {
+	if !resource.IsWriteRefused(err) || codeOf(err) != "PERMISSION_DENIED" || !strings.Contains(fmt.Sprint(err), "EACCES") || !strings.Contains(fmt.Sprint(err), "capabilities of the change user") {
 		t.Fatalf("%v", err)
 	}
+	// A refusal that is not of the capabilities does not send the person to them.
+	w.einval = true
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
+	_, err = run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"}, p.Revision)
+	if codeOf(err) != "PERMISSION_DENIED" || !strings.Contains(fmt.Sprint(err), "EINVAL") || strings.Contains(fmt.Sprint(err), "capabilities") {
+		t.Fatalf("%v", err)
+	}
+	w.einval = false
 	// Ceph refuses, and somebody else changed the cluster meanwhile: nothing proves that nothing was made.
 	w.before = func(r *cephWrites) {
 		r.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "nodeep-scrub"} })
@@ -646,6 +667,27 @@ func TestAPartialChangeNamesEachOSD(t *testing.T) {
 	}
 }
 
+// An in or an out of several OSDs goes one OSD at a time. A change by somebody else after the first stops the rest, and
+// the outcome says which OSDs went and which did not, and why.
+func TestAChangeOfSeveralOSDsStopsAtAChangeBySomebodyElse(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.before = func(r *cephWrites) {
+		if r.sent == 1 {
+			r.edit(func(dump map[string]any) { dump["flags_set"] = append(dump["flags_set"].([]any), "noscrub") })
+		}
+	}
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	for _, words := range []string{"osd.8 is in", "osd.9 is out", "It was sent one OSD at a time: osd.8 went, and osd.9 not, because the change gate refused it (The OSD map changed after osd.8 went in, besides this change"} {
+		if !strings.Contains(fmt.Sprint(err), words) {
+			t.Errorf("%q does not say %q", err, words)
+		}
+	}
+	if codeOf(err) != "PARTIAL_RESULT" || resource.IsWriteRefused(err) || w.sent != 1 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
 // Texts of a person's review: norecover stops backfill too; an in waits while a flag holds data back, and an OSD that is
 // down takes nothing; a device that Ceph predicts to fail is named.
 func TestTheWordsOfFlagsAndIns(t *testing.T) {
@@ -821,5 +863,31 @@ func TestAnOutSaysTheFlagsThatHoldItsDataBack(t *testing.T) {
 	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
 	if !slices.Contains(p.Warnings, "norebalance is set: norebalance holds back data that is only misplaced until it is cleared.") {
 		t.Fatalf("%q", p.Warnings)
+	}
+}
+
+// The opt-in is read again before each change: a cluster file that no longer says changes: true, and is otherwise the
+// same (the change user is the user), stops the next change before anything is sent.
+func TestAChangeStopsWhenTheFileNoLongerOptsIn(t *testing.T) {
+	file := strings.Replace(changesFile, ", change_user: rw", "", 1)
+	h, w, s := startWrites(t, file)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	if err := os.WriteFile(h.ceph, []byte(strings.Replace(file, "changes: true, ", "", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision)
+	if codeOf(err) != "FORBIDDEN" || !strings.Contains(fmt.Sprint(err), "no longer says changes: true") || w.sent != 0 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// The outcome says what its way back does not do: noout set again leaves out what Ceph marked out, and an out right
+// after an in waits a minute.
+func TestTheOutcomeSaysWhatTheWayBackDoesNot(t *testing.T) {
+	if m := doneMessage(&plan{req: changeRequest{action: actionUnsetFlag, flag: cephcmd.FlagNoOut}}, nil); !strings.Contains(m, "does not bring back in an OSD that Ceph marked out") {
+		t.Errorf("noout: %s", m)
+	}
+	if m := doneMessage(&plan{req: changeRequest{action: actionInOSDs, osds: []int32{3}}}, nil); !strings.Contains(m, "waits a minute after this in") {
+		t.Errorf("in: %s", m)
 	}
 }

@@ -34,7 +34,7 @@ func commands(t testing.TB) []cephcmd.AnyCommand {
 }
 
 func fileOf(t testing.TB, c cephcmd.AnyCommand) string {
-	spec, params, err := cephcmdtest.Resolve(c.Argv())
+	spec, params, err := cephcmdtest.Resolve(c.Argv().Words())
 	if err != nil {
 		t.Fatal(err)
 	}

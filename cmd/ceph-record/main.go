@@ -79,7 +79,11 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-func (r *cliRunner) Run(ctx context.Context, argv []string, l cephcmd.Limits) (cephcmd.Output, error) {
+func (r *cliRunner) Run(ctx context.Context, v cephcmd.Vector, l cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
+	if len(argv) == 0 {
+		return cephcmd.Output{}, cephcmd.ErrNotAllowed
+	}
 	ctx, cancel := context.WithTimeout(ctx, l.Timeout)
 	defer cancel()
 	args := append(append([]string{}, r.opts...), argv...)
@@ -116,7 +120,7 @@ type result struct {
 
 func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.Writer) error {
 	run := func(c cephcmd.AnyCommand) result {
-		spec, params, err := cephcmdtest.Resolve(c.Argv())
+		spec, params, err := cephcmdtest.Resolve(c.Argv().Words())
 		if err != nil {
 			return result{cmd: c, err: err}
 		}

@@ -46,6 +46,7 @@ caps mon: allow command "osd set" with key="noout", allow command "osd set" with
 
 ## Limits of the gate
 OSDs per out or in: 4
+OSDs per command, each judged on a read of its own: 1
 protections off at once: 2
 wait after an OSD went in or out: 1m0s
 share of OSDs that stays in: 0.75

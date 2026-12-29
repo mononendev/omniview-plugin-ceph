@@ -29,6 +29,11 @@ type view struct {
 	// whether the upmap tables are among them.
 	facts  string
 	tables bool
+	// dump is the OSD map as read; own are the OSDs that the same out or in already sent, one at a time, and
+	// wasUnfinished whether data moved when its first OSD was judged.
+	dump          *cephcmd.OSDDumpReport
+	own           []int32
+	wasUnfinished bool
 
 	// What an out needs besides.
 	crush *cephcmd.CrushDump
@@ -118,15 +123,28 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 		}
 	}
 	v.tables = w.Table() != ""
-	v.facts = mapFacts(dump, v.upmaps)
+	v.dump = dump
+	v.facts = mapFacts(dump, v.upmaps, nil)
 	if !out {
 		return v, nil
+	}
+	up, in := 0, 0
+	for _, o := range v.osds {
+		if o.up {
+			up++
+		}
+		if o.in {
+			in++
+		}
 	}
 	switch {
 	case status.FSID != "" && dump.FSID != "" && status.FSID != dump.FSID:
 		return nil, &unread{what: "the OSD map", why: "it is of another cluster than the status"}
 	case dump.Epoch < status.OSDMap.Epoch:
 		return nil, &unread{what: "the OSD map", why: fmt.Sprintf("its epoch %d is older than the %d of the status", dump.Epoch, status.OSDMap.Epoch)}
+	case status.OSDMap.NumUpOSDs == nil || status.OSDMap.NumInOSDs == nil || *status.OSDMap.NumUpOSDs != up || *status.OSDMap.NumInOSDs != in:
+		// An OSD went up, down, in or out between the two reads: the counts of the status may be from before it.
+		return nil, &unread{what: "the OSD map", why: "the status counts other OSDs up or in, so one of the two is old"}
 	case status.MgrMap == nil || !status.MgrMap.Available:
 		return nil, &unread{what: "the placement-group counts", why: "no manager is active, so they are old"}
 	}
@@ -176,16 +194,19 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	return v, nil
 }
 
-// mapFacts is what the judgement of a write uses of an OSD map: every OSD's state, the flags, the pools' sizes and
-// rules, and the upmap entries when the write names one. The epoch is not among them: it moves with every backfill.
-func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps) string {
+// mapFacts is what the judgement of a write uses of an OSD map: every OSD's state but those of skip, the flags, the
+// pools' sizes and rules, and the upmap entries when the write names one. The epoch is not among them: it moves with
+// every backfill.
+func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps, skip []int32) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "max %d;", d.MaxOSD)
 	flags := slices.Clone(d.Flags)
 	slices.Sort(flags)
 	fmt.Fprintf(&b, "flags %s;", strings.Join(flags, ","))
 	for _, o := range d.OSDs {
-		fmt.Fprintf(&b, "osd %d %v %v %v;", o.ID, o.Up, o.In, o.State)
+		if !slices.Contains(skip, o.ID) {
+			fmt.Fprintf(&b, "osd %d %v %v %v;", o.ID, o.Up, o.In, o.State)
+		}
 	}
 	for _, p := range d.Pools {
 		fmt.Fprintf(&b, "pool %d %d %d %d;", p.ID, p.Size, p.MinSize, p.CrushRule)
@@ -222,12 +243,16 @@ func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.
 			return refuse("The upmap tables of the OSD map could not be read right before the change, so it was not made.")
 		}
 	}
-	if mapFacts(dump, upmaps) != v.facts {
+	if mapFacts(dump, upmaps, nil) != v.facts {
 		return refuse(fmt.Sprintf("The OSD map changed while the change was judged (epoch %d, now %d): somebody else changed the cluster at the same moment. Nothing was sent; look at the dry run again.",
 			v.epoch, dump.Epoch))
 	}
 	return nil
 }
+
+// unfinished says whether data moves or misses on v: degraded or misplaced objects, or a placement group that is not
+// active+clean.
+func (v *view) unfinished() bool { return v.degraded > 0 || v.misplaced > 0 || v.notClean > 0 }
 
 // minInRatio is mon_osd_min_in_ratio of the monitors: the stored value of mon, else of global, else Ceph's default.
 func minInRatio(config []cephcmd.ConfigEntry) (float64, bool) {
