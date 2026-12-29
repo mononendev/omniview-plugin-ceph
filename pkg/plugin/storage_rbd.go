@@ -19,8 +19,8 @@ import (
 // The read actions of the block images. They read nothing until a person or an agent asks, and each ask is bounded by
 // the reader (pkg/rbdread): at most 30 rbd commands a minute, one at a time, answers kept for 60 seconds.
 const (
-	actionStorageImages = "storage-images"
-	actionStorageImage  = "storage-image"
+	actionStorageImages = "storage_images"
+	actionStorageImage  = "storage_image"
 )
 
 func rbdActionDescriptors() []sdkaction.Descriptor {
@@ -33,7 +33,7 @@ func rbdActionDescriptors() []sdkaction.Descriptor {
 	}
 	return []sdkaction.Descriptor{
 		read(actionStorageImages, "List block images", "hard-drive",
-			"Lists the RBD images of the pools that have the application rbd, as pages of names with sizes. It reads the names of a pool with one `rbd ls` and the header of an image only for the images on the page, a few at a time: when part of the page has no header yet, `pending` says how many and asking again reads more. Pass cursor (next_cursor of the page before) for the next page, and search for part of an id (pool/namespace/image). Snapshots, clones and watchers are not here: storage-image gives them. When pool is given the trash of that pool and its mirroring are read too. `part` says whether the answer is whole: off (no rbd user in the cluster file), denied (cephx refused), missing (rbd is not on the node), unsupported, partial (with the reason), none (no pool with rbd, or no image) or ok. `looks_like` is a guess from the name of the image only (a Proxmox VE disk, a Kubernetes volume): never a fact.",
+			"Lists the RBD images of the pools with the application rbd, a page at a time. It reads the names of a pool with one `rbd ls` and the header of an image only for the images on the page, a few at a time: when part of the page has no header yet, `pending` says how many and asking again reads more. Pass cursor (next_cursor of the page before) for the next page, and search for part of an id (pool/namespace/image). Snapshots, clones and watchers are not here: storage_image gives them. When pool is given the trash of that pool and its mirroring are read too. `part` says whether the answer is whole: off (no rbd user in the cluster file), denied (cephx refused), missing (rbd is not on the node), unsupported, partial (with the reason), none (no pool with rbd, or no image) or ok. `looks_like` is a guess from the name of the image only (a Proxmox VE disk, a Kubernetes volume): never a fact.",
 			&sdkaction.Schema{
 				Properties: map[string]sdkaction.SchemaProperty{
 					"pool":      {Type: sdkaction.SchemaString, Description: "Only this pool. Every pool with the application rbd when omitted.", MinLength: new(uint64(1))},
@@ -44,7 +44,7 @@ func rbdActionDescriptors() []sdkaction.Descriptor {
 				AdditionalProperties: new(false),
 			}, reflect.TypeFor[imagesOutput]()),
 		read(actionStorageImage, "Block image", "hard-drive",
-			"Shows one RBD image: its header, snapshots, clones, who has it open and, when fast-diff is on, the bytes it uses (without fast-diff rbd would read every object, so it is not measured and the answer says so). Addresses of the clients that have the image open are in the answer only with sensitive: true in the cluster file. Each part says why it is missing when it could not be read. `looks_like` is a guess from the name only, never a fact.",
+			"Shows one RBD image with its header, snapshots, clones and watchers. When fast-diff is on it gives the bytes the image uses; without it rbd would read every object, so the bytes are not measured and the answer says so. Addresses of the clients that have the image open are in the answer only with sensitive: true in the cluster file. Each part says why it is missing when it could not be read. `looks_like` is a guess from the name only, never a fact.",
 			&sdkaction.Schema{
 				Properties: map[string]sdkaction.SchemaProperty{
 					"pool":      {Type: sdkaction.SchemaString, Description: "The pool of the image.", MinLength: new(uint64(1))},
