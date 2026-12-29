@@ -239,81 +239,93 @@ func main() {
 	}
 	row("cluster actions", err == nil && len(actions) == 5, "%v %v", ids, err)
 
-	// 1. set and unset a flag: the dry run, the run, the truth, the undo.
-	p := h.preview("set-flag", map[string]any{"flag": "noscrub"})
-	row("preview set noscrub", len(p.Blockers) == 0 && p.Revision != "", "%s", show(p))
-	out, err := h.run("set-flag", map[string]any{"flag": "noscrub"}, p.Revision)
-	row("run set noscrub", err == nil, "%v | %v | truth flags=%s", out, errText(err), flags())
-	waitSnapshot()
-	p = h.preview("unset-flag", map[string]any{"flag": "noscrub"})
-	_, err = h.run("unset-flag", map[string]any{"flag": "noscrub"}, p.Revision)
-	row("undo: unset noscrub", err == nil, "preview %s | %v | truth flags=%s", show(p), errText(err), flags())
-	waitSnapshot()
+	var p sdkaction.Preview
+	var out map[string]any
+	only := os.Getenv("SANDBOX_ONLY")
+	want := func(name string) bool { return only == "" || strings.Contains(only, name) }
+	if want("flags") {
+		// 1. set and unset a flag: the dry run, the run, the truth, the undo.
+		p := h.preview("set-flag", map[string]any{"flag": "noscrub"})
+		row("preview set noscrub", len(p.Blockers) == 0 && p.Revision != "", "%s", show(p))
+		out, err = h.run("set-flag", map[string]any{"flag": "noscrub"}, p.Revision)
+		row("run set noscrub", err == nil, "%v | %v | truth flags=%s", out, errText(err), flags())
+		waitSnapshot()
+		p = h.preview("unset-flag", map[string]any{"flag": "noscrub"})
+		_, err = h.run("unset-flag", map[string]any{"flag": "noscrub"}, p.Revision)
+		row("undo: unset noscrub", err == nil, "preview %s | %v | truth flags=%s", show(p), errText(err), flags())
+		waitSnapshot()
 
-	// 2. conflict: somebody sets another flag between the dry run and the run.
-	p = h.preview("set-flag", map[string]any{"flag": "norebalance"})
-	node("ceph osd set nodeep-scrub")
-	_, err = h.run("set-flag", map[string]any{"flag": "norebalance"}, p.Revision)
-	row("conflict", resource.IsWriteRefused(err), "%s | truth flags=%s", errText(err), flags())
-	node("ceph osd unset nodeep-scrub")
-	waitSnapshot()
+		// 2. conflict: somebody sets another flag between the dry run and the run.
+		p = h.preview("set-flag", map[string]any{"flag": "norebalance"})
+		node("ceph osd set nodeep-scrub")
+		_, err = h.run("set-flag", map[string]any{"flag": "norebalance"}, p.Revision)
+		row("conflict", resource.IsWriteRefused(err), "%s | truth flags=%s", errText(err), flags())
+		node("ceph osd unset nodeep-scrub")
+		waitSnapshot()
 
-	// 3. double run: two presses at once with the same dry run.
-	p = h.preview("set-flag", map[string]any{"flag": "noscrub"})
-	var wg sync.WaitGroup
-	errs := make([]error, 2)
-	for i := range errs {
-		wg.Go(func() { _, errs[i] = h.run("set-flag", map[string]any{"flag": "noscrub"}, p.Revision) })
+		// 3. double run: two presses at once with the same dry run.
+		p = h.preview("set-flag", map[string]any{"flag": "noscrub"})
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range errs {
+			wg.Go(func() { _, errs[i] = h.run("set-flag", map[string]any{"flag": "noscrub"}, p.Revision) })
+		}
+		wg.Wait()
+		audit := node(`ceph log last 50 info audit | grep -c 'client.omniview-rw.*osd set.*noscrub.*finished'`)
+		row("double run", (errs[0] == nil) != (errs[1] == nil), "%s / %s | truth flags=%s, audit lines of the set=%s", errText(errs[0]), errText(errs[1]), flags(), audit)
+		node("ceph osd unset noscrub")
+		waitSnapshot()
+
 	}
-	wg.Wait()
-	audit := node(`ceph log last 50 info audit | grep -c 'client.omniview-rw.*osd set.*noscrub.*finished'`)
-	row("double run", (errs[0] == nil) != (errs[1] == nil), "%s / %s | truth flags=%s, audit lines of the set=%s", errText(errs[0]), errText(errs[1]), flags(), audit)
-	node("ceph osd unset noscrub")
-	waitSnapshot()
+	if want("cut") {
+		// 4. a cut connection during the write: the node kills the plugin's SSH session as soon as the command runs.
+		p = h.preview("set-flag", map[string]any{"flag": "norecover"})
+		watch := exec.CommandContext(ctx, "bash", "-c", nodeSH+" "+shellQuote(`for i in $(seq 600); do pid=$(pgrep -f "osd set norecove[r]" | head -1); if [ -n "$pid" ]; then sid=$(ps -o sid= -p $pid | tr -d " "); sshd=$(ps -o ppid= -p $sid | tr -d " "); kill -9 $sshd; echo "killed sshd $sshd of ceph $pid"; exit 0; fi; sleep 0.02; done; echo missed`))
+		var watched []byte
+		wd := make(chan struct{})
+		go func() { watched, _ = watch.CombinedOutput(); close(wd) }()
+		time.Sleep(2 * time.Second)
+		out, err = h.run("set-flag", map[string]any{"flag": "norecover"}, p.Revision)
+		<-wd
+		row("cut connection during the write", true, "watcher=%s | %v | %s | truth flags=%s", strings.TrimSpace(string(watched)), out, errText(err), flags())
+		node("ceph osd unset norecover")
+		time.Sleep(40 * time.Second)
 
-	// 4. a cut connection during the write: the node kills the plugin's SSH session as soon as the command runs.
-	p = h.preview("set-flag", map[string]any{"flag": "norecover"})
-	watch := exec.CommandContext(ctx, "bash", "-c", nodeSH+" "+shellQuote(`for i in $(seq 400); do if pgrep -f "osd set norecove[r]" >/dev/null; then pkill -f "sshd: root@pts" ; echo killed; exit 0; fi; sleep 0.05; done; echo missed`))
-	var watched []byte
-	wd := make(chan struct{})
-	go func() { watched, _ = watch.CombinedOutput(); close(wd) }()
-	time.Sleep(2 * time.Second)
-	out, err = h.run("set-flag", map[string]any{"flag": "norecover"}, p.Revision)
-	<-wd
-	row("cut connection during the write", true, "watcher=%s | %v | %s | truth flags=%s", strings.TrimSpace(string(watched)), out, errText(err), flags())
-	node("ceph osd unset norecover")
-	time.Sleep(40 * time.Second)
+	}
+	if want("out") {
+		// 5. an out that leaves no place: 3 OSDs, pools of size 3.
+		pl := h.plan(map[string]any{"action": "out-osds", "osds": []any{2}})
+		row("out with no place is refused", len(asList(pl["blockers"])) > 0, "blockers=%v", pl["blockers"])
+		p = h.preview("out-osds", map[string]any{"osds": []any{2}})
+		_, err = h.run("out-osds", map[string]any{"osds": []any{2}}, "c1:none")
+		row("its run is refused", resource.IsWriteRefused(err), "%s | truth %s", errText(err), osdIn())
 
-	// 5. an out that leaves no place: 3 OSDs, pools of size 3.
-	pl := h.plan(map[string]any{"action": "out-osds", "osds": []any{2}})
-	row("out with no place is refused", len(asList(pl["blockers"])) > 0, "blockers=%v", pl["blockers"])
-	p = h.preview("out-osds", map[string]any{"osds": []any{2}})
-	_, err = h.run("out-osds", map[string]any{"osds": []any{2}}, "c1:none")
-	row("its run is refused", resource.IsWriteRefused(err), "%s | truth %s", errText(err), osdIn())
+		// 6. an out that can run: the pools at size 2, then the dry run beside what moved.
+		node("ceph osd pool set sbpool size 2 --yes-i-really-mean-it; ceph osd pool set .mgr size 2 --yes-i-really-mean-it; ceph osd pool set sbpool min_size 1; ceph osd pool set .mgr min_size 1")
+		fmt.Println("pools at size 2:", waitClean(5*time.Minute))
+		time.Sleep(45 * time.Second)
+		before := node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`)
+		pl = h.plan(map[string]any{"action": "out-osds", "osds": []any{2}})
+		detail, _ := pl["detail"].(map[string]any)
+		row("plan out osd.2", len(asList(pl["blockers"])) == 0, "pgs_move=%v bytes_move=%v short=%v below_min=%v blockers=%v warnings=%v | truth on osd.2 now (PGs bytes objects): %s",
+			detail["pgs_move"], detail["bytes_move"], detail["pgs_short"], detail["pgs_below_min_size"], pl["blockers"], pl["warnings"], before)
+		rev, _ := pl["revision"].(string)
+		out, err = h.run("out-osds", map[string]any{"osds": []any{2}}, rev)
+		row("run out osd.2", err == nil, "%v | %s | truth %s", out, errText(err), osdIn())
+		time.Sleep(20 * time.Second)
+		fmt.Println("after out:", waitClean(10*time.Minute), "| PGs on osd.2 now:", node(`ceph pg ls-by-osd 2 2>/dev/null | grep -c active`))
+		time.Sleep(45 * time.Second)
+		pl = h.plan(map[string]any{"action": "in-osds", "osds": []any{2}})
+		detail, _ = pl["detail"].(map[string]any)
+		rev, _ = pl["revision"].(string)
+		_, err = h.run("in-osds", map[string]any{"osds": []any{2}}, rev)
+		row("undo: in osd.2", err == nil, "plan pgs_move=%v bytes_move=%v | %s | truth %s", detail["pgs_move"], detail["bytes_move"], errText(err), osdIn())
+		time.Sleep(20 * time.Second)
+		fmt.Println("after in:", waitClean(10*time.Minute), "| osd.2 now:", node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`))
+		node("ceph osd pool set sbpool size 3; ceph osd pool set .mgr size 3; ceph osd pool set sbpool min_size 2; ceph osd pool set .mgr min_size 2")
+		fmt.Println("pools at size 3:", waitClean(5*time.Minute))
 
-	// 6. an out that can run: the pools at size 2, then the dry run beside what moved.
-	node("ceph osd pool set sbpool size 2 --yes-i-really-mean-it; ceph osd pool set .mgr size 2 --yes-i-really-mean-it; ceph osd pool set sbpool min_size 1; ceph osd pool set .mgr min_size 1")
-	fmt.Println("pools at size 2:", waitClean(5*time.Minute))
-	time.Sleep(45 * time.Second)
-	before := node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`)
-	pl = h.plan(map[string]any{"action": "out-osds", "osds": []any{2}})
-	detail, _ := pl["detail"].(map[string]any)
-	row("plan out osd.2", len(asList(pl["blockers"])) == 0, "pgs_move=%v bytes_move=%v short=%v below_min=%v blockers=%v warnings=%v | truth on osd.2 now (PGs bytes objects): %s",
-		detail["pgs_move"], detail["bytes_move"], detail["pgs_short"], detail["pgs_below_min_size"], pl["blockers"], pl["warnings"], before)
-	rev, _ := pl["revision"].(string)
-	out, err = h.run("out-osds", map[string]any{"osds": []any{2}}, rev)
-	row("run out osd.2", err == nil, "%v | %s | truth %s", out, errText(err), osdIn())
-	fmt.Println("after out:", waitClean(10*time.Minute), "| osd.2 now:", node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s))'`))
-	time.Sleep(45 * time.Second)
-	pl = h.plan(map[string]any{"action": "in-osds", "osds": []any{2}})
-	detail, _ = pl["detail"].(map[string]any)
-	rev, _ = pl["revision"].(string)
-	_, err = h.run("in-osds", map[string]any{"osds": []any{2}}, rev)
-	row("undo: in osd.2", err == nil, "plan pgs_move=%v bytes_move=%v | %s | truth %s", detail["pgs_move"], detail["bytes_move"], errText(err), osdIn())
-	fmt.Println("after in:", waitClean(10*time.Minute), "| osd.2 now:", node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`))
-	node("ceph osd pool set sbpool size 3; ceph osd pool set .mgr size 3; ceph osd pool set sbpool min_size 2; ceph osd pool set .mgr min_size 2")
-	fmt.Println("pools at size 3:", waitClean(5*time.Minute))
-
+	}
 	// 7. upmap leftovers: none in the sandbox.
 	p = h.preview("remove-upmap-leftovers", map[string]any{})
 	row("upmap leftovers", len(p.Blockers) == 1, "%s", show(p))

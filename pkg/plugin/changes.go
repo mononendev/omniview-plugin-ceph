@@ -565,6 +565,10 @@ var flagStops = map[cephcmd.Flag]string{
 	cephcmd.FlagNoDeepScrub: "Deep scrubs stop: data damaged on a disk (bit rot) is no longer found.",
 }
 
+// operatorFlags are the cluster flags that a person sets and clears.
+var operatorFlags = map[string]bool{"noout": true, "norebalance": true, "nobackfill": true, "norecover": true, "noscrub": true, "nodeep-scrub": true,
+	"pause": true, "pauserd": true, "pausewr": true, "noup": true, "nodown": true, "noin": true, "notieragent": true, "noautoscale": true}
+
 func flagSince(snap *cluster.Snapshot, f string) string {
 	if at, ok := snap.Times.Flags[f]; ok {
 		return "since " + at.UTC().Format(time.RFC3339) + " (cluster log)"
@@ -639,7 +643,8 @@ func (s *session) planFlag(ctx context.Context, snap *cluster.Snapshot, req chan
 		return nil, err
 	}
 	for _, other := range snap.Flags {
-		if other != f {
+		// Only the flags of an operator: sortbitwise, recovery_deletes and the like are set for good by an upgrade.
+		if other != f && operatorFlags[other] {
 			pl.warnings = append(pl.warnings, "Also set: "+other+" ("+flagSince(snap, other)+").")
 		}
 	}
@@ -1086,9 +1091,12 @@ func judgeOutcome(pl *plan, before facts, failure error, done int, said []string
 			"Not changed: Ceph refused it ("+commandWords(failure)+"), and a read afterwards shows the cluster as before. Check the capabilities of the change user (README).")
 	case none && failure == nil:
 		return resource.Value{}, notKnown("Ceph accepted the change, but the OSD map read afterwards does not show it: " + strings.Join(items, "; ") + ". Look at the cluster before you try again.")
-	case none:
-		return resource.Value{}, notKnown("The change failed (" + commandWords(failure) + ") and the read afterwards does not show it, but the cluster changed meanwhile, so it is not proven that nothing was made: " +
+	case none && cephRefused(failure):
+		return resource.Value{}, notKnown("Ceph refused the change (" + commandWords(failure) + ") and the read afterwards does not show it, but the cluster changed meanwhile, so it is not proven that nothing was made: " +
 			strings.Join(window, "; ") + ".")
+	case none:
+		return resource.Value{}, notKnown("The change was sent and " + commandWords(failure) + " before Ceph answered. The read afterwards does not show it: " + strings.Join(items, "; ") +
+			". A command that was sent can still arrive, so it is not known whether it will be made. Look at the cluster before you try again.")
 	}
 	what := "Only part of the change shows: " + strings.Join(items, "; ") + "."
 	if failure != nil {
