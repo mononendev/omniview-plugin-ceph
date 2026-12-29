@@ -126,6 +126,9 @@ func stampOf(path string) (fileStamp, error) {
 	if err != nil {
 		return fileStamp{}, err
 	}
+	if !info.Mode().IsRegular() {
+		return fileStamp{}, errors.New("it is not a file")
+	}
 	return fileStamp{exists: true, mod: info.ModTime(), size: info.Size()}, nil
 }
 

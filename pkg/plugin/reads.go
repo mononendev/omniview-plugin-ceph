@@ -148,13 +148,17 @@ func (p *provider) runKeptWith(outputs map[string]*sdkaction.Validator, run runA
 			s.failedReads.forget(key)
 			return resource.Value{}, err
 		}
-		kept := failedRead{key: key, code: "PROVIDER_ERROR", title: "Could not be read", message: err.Error()}
-		var op *resource.ResourceOperationError
-		if errors.As(classifier{}.classify(err), &op) {
-			kept.code, kept.title, kept.message = op.Code, op.Title, foldAdvice(op.Message, op.Suggestions)
+		op := &resource.ResourceOperationError{Code: "PROVIDER_ERROR", Title: "Could not be read", Message: "The cluster could not be read."}
+		_ = errors.As(classifier{}.classify(err), &op)
+		// The page takes the reason only for the code that it sees. The SDK gives an error with a time limit anywhere in
+		// its chain, and any error of a call that ran out of time, the code TIMEOUT: the chain does not cross.
+		wire := *op
+		wire.Err, wire.Message, wire.Suggestions = nil, foldAdvice(op.Message, op.Suggestions), nil
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			wire.Code = "TIMEOUT"
 		}
-		s.failedReads.keep(kept)
-		return resource.Value{}, err
+		s.failedReads.keep(failedRead{key: key, code: wire.Code, title: wire.Title, message: wire.Message})
+		return resource.Value{}, &wire
 	}
 }
 

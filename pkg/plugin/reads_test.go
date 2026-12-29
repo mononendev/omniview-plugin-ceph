@@ -3,6 +3,8 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/shelves"
 )
 
@@ -211,5 +214,28 @@ func TestACancelledReadForgetsTheReasonBefore(t *testing.T) {
 	}
 	if _, ok := s.failedReads.of(key); ok {
 		t.Fatal("the reason of an earlier run is told for a cancelled one")
+	}
+}
+
+// The page takes a reason only for the code that the window shows. The SDK calls every error with a time limit in its
+// chain a TIMEOUT, so what crosses the wire must carry the code of the kept reason and nothing of that chain.
+func TestTheWindowSeesTheCodeOfTheKeptReason(t *testing.T) {
+	p := newHarness(t).provider
+	input := mustValue(t, map[string]any{})
+	for name, cause := range map[string]error{
+		"no answer in time": fmt.Errorf("%w: %w", &cephcmd.Error{Command: "status", Kind: cephcmd.KindUnavailable, TimeLimit: true}, context.DeadlineExceeded),
+		"no sign of life":   fmt.Errorf("%w: %w", &cephcmd.Error{Command: "status", Kind: cephcmd.KindTransport}, context.DeadlineExceeded),
+		"its own limit":     context.DeadlineExceeded,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &session{}
+			_, err := p.runKeptWith(nil, func(context.Context, *session, resource.ActionRequest) (resource.Value, error) {
+				return resource.Value{}, cause
+			})(t.Context(), s, resource.ActionRequest{Action: actionShelves, Input: input})
+			kept, ok := s.failedReads.of(readKeyOf(actionShelves, nil))
+			if !ok || kept.message == "" || errors.Is(err, context.DeadlineExceeded) || codeOf(err) != kept.code {
+				t.Fatalf("returned %v, kept %+v", err, kept)
+			}
+		})
 	}
 }
