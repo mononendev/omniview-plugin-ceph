@@ -35,6 +35,8 @@ type session struct {
 	life context.Context
 
 	entries entryCache
+	// storage is what the storage explorer read (storage.go).
+	storage storageStore
 	// problems are the facts that the checks read (facts.go).
 	problems problemCache
 	reports  reportCache

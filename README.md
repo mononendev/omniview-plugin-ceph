@@ -352,6 +352,42 @@ Connection actions that a window and an agent both run. They change nothing, and
 | `ceph_shelves` | `shelves` | `osd`, `shelf`, `since` (optional): without `osd` and `shelf` an overview: the hosts whose drives were read or why not, the shelves without their slots, the OSDs not placed, the OSDs that are down or out with the slot of their data drive, and the OSDs that CRUSH puts in another shelf than their disk. `shelf` gives one shelf with its slots, drives and OSDs; `osd` gives one OSD with its slots; `since` (milliseconds since 1970) uses no read of the drives older than that time. Serial numbers and WWNs only with `sensitive: true` |
 | `ceph_locate_object` | `locate_object` | `pool`, `name` (required), `namespace`: the PG and the OSDs of an object. The name is used for the hash and is not returned or logged. A pool that the placement engine cannot compute is `UNSUPPORTED` with the reason |
 
+## Storage explorer: block images and S3 (0.3.0)
+
+Which RBD images and S3 buckets exist, how big they are, who owns and who uses them. It only reads, and it reads nothing before a person opens its pages (Storage → Block images, S3 buckets, S3 users) or an agent calls its read tool. Two other programs do the reading, each as its **own** cephx user with read-only rights; without that user its part is off, with that reason on the page. They never run as `run.user` or `client.admin`.
+
+```yaml
+    run:
+      user: omniview          # the read user of ceph, as above
+      rbd_user: omniview-rbd  # optional: block images
+      rgw_user: omniview-rgw  # optional: S3 buckets (and users, see below)
+```
+
+- **Commands.** A table of their own, held to the same rules as the `ceph` table: fixed words, typed options in a fixed order, names from the cluster checked against a strict character set (a name that fails is listed without details), no shell, `--format json`. The runner refuses, by a list of its own that no edit of the table can pass, every vector with a writing verb or one that prints or changes a key: `radosgw-admin user info`, `metadata get` of anything but a bucket instance, `key`, `caps`, `subuser`, `role`, `zone get` (it prints the multisite system key), `--secret*`, `--access-key*`, `--sync-stats`, and `rbd ls -l`. The complete list of commands is `hack/changesafety/testdata/commands.golden`.
+- **Where the programs are.** `cephadm shell` and the Rook toolbox have both. On a plain node `rbd` comes with `ceph-common`, but `radosgw-admin` is in the package of the gateway (`radosgw`), which a Proxmox VE node usually lacks: the S3 pages then say "program missing".
+- **Load.** One command of these programs at a time on a connection (the health reads keep the other three sessions, and a hanging `rbd` never takes their place); each has its own time limit (30–120 s) and waits at most 15 s for the monitors and 25–115 s for one OSD operation. `rbd ls` gives the names of a pool at once; the headers (`rbd info`) are read for the visible page only. `rbd status`, `rbd snap ls` and `rbd children` run for an opened image only; `rbd du` only for an image with a valid fast-diff (otherwise it reads every object; the page says "not measured" and why).
+
+> **Warning:** The commands below make keys; keep each keyring file readable only by the SSH account. They grant reads only.
+
+```sh
+# rbd: the pools that hold images (or `osd 'profile rbd-read-only'` for every pool)
+(umask 077; ceph auth get-or-create client.omniview-rbd mon 'allow service mon r, allow service osd r, allow service pg r' osd 'profile rbd-read-only pool=rbd, profile rbd-read-only pool=vms' -o /etc/ceph/ceph.client.omniview-rbd.keyring)
+# radosgw-admin, buckets only (recommended), for the zone "default"
+(umask 077; ceph auth get-or-create client.omniview-rgw mon 'allow service mon r, allow service osd r' osd 'allow r pool=.rgw.root, allow r class-read pool=default.rgw.meta namespace=root, allow r class-read pool=default.rgw.buckets.index, allow r class-read pool=default.rgw.log' -o /etc/ceph/ceph.client.omniview-rgw.keyring)
+```
+
+The mon rights are `profile rbd` without its `osd blocklist`; never `allow r`, which also reads `config-key`. No manager right is needed.
+
+**S3 keys.** `radosgw-admin` reads the gateway's pools directly, so its rights are rights on RADOS objects, and the user records with every S3 access and secret key lie in the meta pool, namespace `users.uid`. The recommended user above cannot read that namespace: the buckets are shown, the **S3 users page is off**. To show the users (their ids, number of buckets and use), add `, allow r class-read pool=default.rgw.meta namespace=users.uid` — then **whoever holds that keyring can read every S3 key** with `rados`, even though the plugin never prints one. `.rgw.root` holds the zone's `system_key` in a multisite setup, which the user can read too. The choices:
+
+| | Buckets | Users | Who can read S3 keys |
+| --- | --- | --- | --- |
+| buckets only (recommended) | yes | off | nobody new on a single site; with multisite, the zone's system key in `.rgw.root` |
+| with `users.uid` | yes | ids, buckets, use | the holder of the keyring |
+| Admin Ops API (`users=read;buckets=read`) | yes | also display name, suspended, quota | the holder of the API key — not built: the plugin stores no S3 or admin key |
+
+What a user page cannot show without `user info` (which prints the keys): the display name, whether the user is suspended, its quota and its maximum of buckets.
+
 ## Shelves and slots
 
 Ceph does not know which disks share a shelf. With `broker: {enabled: true}` in the `ssh` section of a cluster (off by default), the plugin starts the systems broker on each host that carries OSDs and that it reaches over SSH, on the connection it already has, and reads `host.drive-topology` with the drive topology grant alone: the broker reads the kernel's files and sends no command to a drive or an enclosure. A host's drives are read when a view needs them and at most every five minutes, or again when a person asks. A broker that no view used for five minutes stops. A start that failed is tried again after 5 s, 15 s, 1 min and then every 5 min; a refused login or key, a failed upload or a host that cannot run the broker waits for the person's Try again.

@@ -32,6 +32,33 @@ mon  ceph log last <num (500 or 10000)> <level (info)> <channel (cluster)>
 caps mon: allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow command "log last", allow service mon r
 caps mgr: allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "device ls", allow command "crash ls"
 
+## Reads of other programs (each its own read-only user; off without it)
+rbd namespace ls --pool <pool>
+rbd ls --pool <pool> [--namespace <namespace>]
+rbd info --pool <pool> [--namespace <namespace>] --image <image>
+rbd snap ls --all --pool <pool> [--namespace <namespace>] --image <image>
+rbd children --all --pool <pool> [--namespace <namespace>] --image <image>
+rbd status --pool <pool> [--namespace <namespace>] --image <image>
+rbd trash ls --all --long --pool <pool> [--namespace <namespace>]
+rbd du --pool <pool> [--namespace <namespace>] --image <image>
+rbd mirror pool status --pool <pool> [--namespace <namespace>]
+radosgw-admin realm list
+radosgw-admin zonegroup list
+radosgw-admin zone list
+radosgw-admin bucket list
+radosgw-admin bucket stats --bucket <bucket> [--tenant <tenant>]
+radosgw-admin bucket limit check
+radosgw-admin reshard list
+radosgw-admin user list
+radosgw-admin user stats --uid <uid> [--tenant <tenant>]
+radosgw-admin metadata get <bucket instance key>
+radosgw-admin policy --bucket <bucket> [--tenant <tenant>]
+caps rbd mon: allow service mon r, allow service osd r, allow service pg r
+caps rbd osd: profile rbd-read-only pool=<pool>
+caps radosgw-admin mon: allow service mon r, allow service osd r
+caps radosgw-admin osd: allow r pool=.rgw.root, allow r class-read pool=<zone>.rgw.meta namespace=root, allow r class-read pool=<zone>.rgw.buckets.index, allow r class-read pool=<zone>.rgw.log
+caps radosgw-admin osd with users (reads S3 keys): allow r pool=.rgw.root, allow r class-read pool=<zone>.rgw.meta namespace=root, allow r class-read pool=<zone>.rgw.buckets.index, allow r class-read pool=<zone>.rgw.log, allow r class-read pool=<zone>.rgw.meta namespace=users.uid
+
 ## Writes (the change user, only through the change gate)
 mon  ceph osd set <flag (one of ChangeFlags)>
 mon  ceph osd unset <flag (one of ChangeFlags)>

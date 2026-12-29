@@ -28,6 +28,31 @@ func verbs() string {
 	}
 	mon, mgr := cephcmd.Capabilities()
 	fmt.Fprintf(&b, "\ncaps mon: %s\ncaps mgr: %s\n", mon, mgr)
+	b.WriteString("\n## Reads of other programs (each its own read-only user; off without it)\n")
+	for _, s := range cephcmd.ToolTable() {
+		words := append(append([]string{string(s.Program)}, s.Prefix...), s.Args...)
+		for _, o := range s.Options {
+			v := "<" + string(o.Kind) + ">"
+			if !o.Positional {
+				v = o.Flag + " " + v
+			}
+			if o.Optional {
+				v = "[" + v + "]"
+			}
+			words = append(words, v)
+		}
+		fmt.Fprintf(&b, "%s\n", strings.Join(words, " "))
+	}
+	for _, p := range cephcmd.Programs {
+		place := "<pool>"
+		if p == cephcmd.ProgramRGW {
+			place = "<zone>"
+		}
+		mon, osd := cephcmd.ToolCapabilities(p, []string{place}, false)
+		fmt.Fprintf(&b, "caps %s mon: %s\ncaps %s osd: %s\n", p, mon, p, osd)
+	}
+	_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"<zone>"}, true)
+	fmt.Fprintf(&b, "caps %s osd with users (reads S3 keys): %s\n", cephcmd.ProgramRGW, osd)
 	b.WriteString("\n## Writes (the change user, only through the change gate)\n")
 	for _, s := range cephcmd.ChangeTable() {
 		words := append([]string{"ceph"}, s.Prefix...)
@@ -82,6 +107,9 @@ func commandsOf(t *testing.T) [][]string {
 	for _, s := range cephcmd.ChangeTable() {
 		out = append(out, append([]string{"ceph"}, s.Prefix...))
 	}
+	for _, s := range cephcmd.ToolTable() {
+		out = append(out, append(append([]string{string(s.Program)}, s.Prefix...), s.Args...))
+	}
 	var writes []cephgate.Write
 	add := func(w cephgate.Write, err error) {
 		if err != nil {
@@ -122,7 +150,14 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 		}
 	}
 	mon, mgr := cephcmd.Capabilities()
-	for _, caps := range []string{mon, mgr, cephcmd.ChangeCapabilities()} {
+	caps := []string{mon, mgr, cephcmd.ChangeCapabilities()}
+	for _, p := range cephcmd.Programs {
+		for _, users := range []bool{false, true} {
+			tm, to := cephcmd.ToolCapabilities(p, []string{"rbd"}, users)
+			caps = append(caps, tm, to)
+		}
+	}
+	for _, caps := range caps {
 		for _, bad := range []string{"allow *", "allow rw", "allow w", "auth", "config-key", "osd purge", "osd destroy", "osd crush rm", "osd lost", `"osd set" with key="pause"`, "injectargs"} {
 			if strings.Contains(caps, bad) {
 				t.Errorf("capabilities hold %q: %s", bad, caps)

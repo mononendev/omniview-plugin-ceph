@@ -33,6 +33,8 @@ const maxFileBytes = 1 << 20
 //	      mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook (the toolbox deployment)
 //	      user: omniview-ro           # the cephx user (`--id`); client.admin when absent
 //	      change_user: omniview-rw    # changes: true only: the cephx user of the changes; user when absent
+//	      rbd_user: omniview-rbd      # optional: the cephx user of rbd (block images); without it they are off
+//	      rgw_user: omniview-rgw      # optional: the cephx user of radosgw-admin (S3 buckets); without it they are off
 //	      cluster: ceph               # plain only: the name of the cluster, for a host with more than one
 //	      rook:                       # rook only
 //	        kubeconfig: ~/.kube/config  # required: no default, not even the KUBECONFIG of the environment
@@ -68,6 +70,8 @@ type RunEntry struct {
 	Mode       string     `yaml:"mode"`
 	User       string     `yaml:"user"`
 	ChangeUser string     `yaml:"change_user"`
+	RBDUser    string     `yaml:"rbd_user"`
+	RGWUser    string     `yaml:"rgw_user"`
 	Cluster    string     `yaml:"cluster"`
 	Rook       *RookEntry `yaml:"rook"`
 }
@@ -230,7 +234,7 @@ func (e ClusterEntry) spec(path string, index int) (Spec, error) {
 }
 
 func (r RunEntry) run() (Run, error) {
-	run := Run{Mode: RunMode(r.Mode), User: r.User, ChangeUser: r.ChangeUser, Cluster: r.Cluster}
+	run := Run{Mode: RunMode(r.Mode), User: r.User, ChangeUser: r.ChangeUser, RBDUser: r.RBDUser, RGWUser: r.RGWUser, Cluster: r.Cluster}
 	switch run.Mode {
 	case "":
 		run.Mode = RunPlain
@@ -243,6 +247,12 @@ func (r RunEntry) run() (Run, error) {
 	}
 	if run.ChangeUser != "" && !validToken(run.ChangeUser) {
 		return Run{}, errors.New("run.change_user is not a cephx user name")
+	}
+	if run.RBDUser != "" && !validToken(run.RBDUser) {
+		return Run{}, errors.New("run.rbd_user is not a cephx user name")
+	}
+	if run.RGWUser != "" && !validToken(run.RGWUser) {
+		return Run{}, errors.New("run.rgw_user is not a cephx user name")
 	}
 	if run.Cluster != "" {
 		if run.Mode != RunPlain {

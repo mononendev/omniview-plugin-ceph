@@ -83,6 +83,9 @@ func TestBodiesFollowTheirSchemas(t *testing.T) {
 		if err := json.Unmarshal(document, &schema); err != nil {
 			t.Fatal(err)
 		}
+		if k.own != "" {
+			continue // served from the store of the explorer: TestStorageBodiesFollowTheirSchemas
+		}
 		entries, err := k.build(snap)
 		if err != nil {
 			t.Fatal(err)

@@ -1,0 +1,130 @@
+package plugin
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/storage"
+)
+
+const storageFSID = "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f"
+
+// The storage kinds are never read when a connection starts: the host would otherwise acquire them at once.
+func TestStorageKindsAreNotAcquiredOnConnect(t *testing.T) {
+	for _, typ := range []string{typeRBDImage, typeS3Bucket, typeS3User} {
+		k, ok := kindByType(typ)
+		if !ok {
+			t.Fatalf("%s is not registered", typ)
+		}
+		if rt := k.resourceType(storageFSID); rt.AcquireOnConnect {
+			t.Errorf("%s is acquired on connect", typ)
+		}
+	}
+	pool, _ := kindByType(typePool)
+	if !pool.resourceType(storageFSID).AcquireOnConnect {
+		t.Error("the pools are no longer acquired on connect")
+	}
+}
+
+func TestImageRecordHoldsTheLinkKey(t *testing.T) {
+	for _, tc := range []struct {
+		pool, ns, name, id, key string
+	}{
+		{"vms", "", "vm-100-disk-0", "vms/vm-100-disk-0", storageFSID + "/vms/vm-100-disk-0"},
+		{"k8s", "csi", "csi-vol-1", "k8s/csi/csi-vol-1", storageFSID + "/k8s/csi/csi-vol-1"},
+	} {
+		img := storage.Image{ID: imageID(tc.pool, tc.ns, tc.name), Pool: tc.pool, Namespace: tc.ns, Name: tc.name, Readable: true}
+		e, err := imageEntry(storageFSID, img)
+		if err != nil || e.ID != tc.id {
+			t.Fatalf("%v %v", e.ID, err)
+		}
+		var body struct {
+			Keys struct {
+				RBDImage string `json:"rbd_image"`
+			} `json:"keys"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(e.Raw, &body); err != nil || body.Keys.RBDImage != tc.key || body.Name != tc.name {
+			t.Errorf("%s: %+v %v", tc.id, body, err)
+		}
+	}
+}
+
+// A record of the explorer is what its schema says, also when its lists are empty and it has no parent.
+func TestStorageBodiesFollowTheirSchemas(t *testing.T) {
+	img, err := imageEntry(storageFSID, storage.Image{ID: "vms/a", Pool: "vms", Name: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := jsonEntry("photos", "photos", storage.Bucket{ID: "photos", Name: "photos"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := jsonEntry("alice", "alice", storage.S3User{ID: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for typ, e := range map[string]entry{typeRBDImage: img, typeS3Bucket: b, typeS3User: u} {
+		document, ok := schemaDocument(typ)
+		if !ok {
+			t.Fatalf("no schema for %s", typ)
+		}
+		var schema map[string]any
+		var body any
+		if err := json.Unmarshal(document, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(e.Raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		if problem := conforms(schema, body, typ); problem != "" {
+			t.Error(problem)
+		}
+	}
+}
+
+// The ids of the records are the contract of the pages and the agents: pool[/namespace]/image, [tenant/]bucket.
+func TestStorageRecordIDs(t *testing.T) {
+	if imageID("vms", "", "a") != "vms/a" || imageID("vms", "k8s", "a") != "vms/k8s/a" {
+		t.Error("image ids")
+	}
+	if bucketID("", "photos") != "photos" || bucketID("acme", "photos") != "acme/photos" {
+		t.Error("bucket ids")
+	}
+}
+
+func TestStorageStoreKeepsWhatWasRead(t *testing.T) {
+	var st storageStore
+	if list, part, _, _ := st.list(typeRBDImage); len(list) != 0 || part.State != storage.StateNotRead {
+		t.Fatalf("an empty store: %v %+v", list, part)
+	}
+	_, _, v0, changed := st.list(typeRBDImage)
+	st.putList(typeRBDImage, []entry{{ID: "b"}, {ID: "a"}}, storage.Part{State: storage.StatePartial, Reason: "pool x denied"})
+	select {
+	case <-changed:
+	default:
+		t.Error("a put did not wake the watchers")
+	}
+	st.putOne(typeRBDImage, entry{ID: "c", Raw: []byte(`{}`)})
+	st.putOne(typeRBDImage, entry{ID: "a", Raw: []byte(`{"x":1}`)})
+	list, part, v, _ := st.list(typeRBDImage)
+	if v <= v0 || len(list) != 3 || list[0].ID != "a" || string(list[0].Raw) != `{"x":1}` || list[2].ID != "c" || part.State != storage.StatePartial {
+		t.Errorf("%v %+v %d", list, part, v)
+	}
+	if other, _, _, _ := st.list(typeS3Bucket); len(other) != 0 {
+		t.Error("the kinds share a list")
+	}
+}
+
+func TestStorageOffWithoutItsUser(t *testing.T) {
+	s := &session{spec: connections.Spec{Run: connections.Run{User: "ro", RBDUser: "ro-rbd"}}}
+	if storageOff(s, cephcmd.ProgramRBD) != "" {
+		t.Error("rbd is off with rbd_user")
+	}
+	if off := storageOff(s, cephcmd.ProgramRGW); !strings.Contains(off, "rgw_user") {
+		t.Errorf("rgw: %q", off)
+	}
+}

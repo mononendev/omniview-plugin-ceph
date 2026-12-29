@@ -36,6 +36,8 @@ const (
 	KindTransport
 	// KindCanceled: the caller's context ended.
 	KindCanceled
+	// KindMissing: the program (rbd, radosgw-admin) is not on the node or in the container that runs it.
+	KindMissing
 )
 
 func (k Kind) String() string {
@@ -56,6 +58,8 @@ func (k Kind) String() string {
 		return "transport"
 	case KindCanceled:
 		return "canceled"
+	case KindMissing:
+		return "program missing"
 	}
 	return "failed"
 }
@@ -70,6 +74,7 @@ var (
 	ErrMalformed   = errors.New("cephcmd: malformed output")
 	ErrTooLarge    = errors.New("cephcmd: output too large")
 	ErrCanceled    = errors.New("cephcmd: canceled")
+	ErrMissing     = errors.New("cephcmd: program missing")
 )
 
 func (k Kind) sentinel() error {
@@ -90,6 +95,8 @@ func (k Kind) sentinel() error {
 		return ErrTransport
 	case KindCanceled:
 		return ErrCanceled
+	case KindMissing:
+		return ErrMissing
 	}
 	return ErrFailed
 }
@@ -112,7 +119,9 @@ type Error struct {
 
 func (e *Error) Error() string {
 	var b strings.Builder
-	b.WriteString("ceph ")
+	if !isToolName(e.Command) {
+		b.WriteString("ceph ")
+	}
 	b.WriteString(string(e.Command))
 	b.WriteString(": ")
 	b.WriteString(e.Kind.String())

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -63,6 +62,9 @@ type Toolbox struct {
 	changeUser string
 	changes    bool
 	backoff    Backoff
+	// run names the cephx users of rbd and radosgw-admin; tools is their lane (MaxToolSessions).
+	run   connections.Run
+	tools chan struct{}
 
 	life   context.Context
 	cancel context.CancelFunc
@@ -111,7 +113,7 @@ func NewToolbox(o ToolboxOptions) (*Toolbox, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Toolbox{
 		rook: *o.Spec.Run.Rook, user: o.Spec.Run.User, changeUser: o.Spec.Run.ChangeUser, changes: o.Spec.Changes, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel,
-		sessions: make(chan struct{}, MaxSessions), nowFn: time.Now,
+		sessions: make(chan struct{}, MaxSessions), nowFn: time.Now, run: o.Spec.Run, tools: make(chan struct{}, MaxToolSessions),
 	}, nil
 }
 
@@ -150,12 +152,16 @@ func (t *Toolbox) Close() error {
 }
 
 // command is the argument vector of ceph in the pod. argv must be the complete vector of a command of the table.
+// A vector of the tool table runs rbd or radosgw-admin in the pod as its own cephx user: see Runner.command.
 func (t *Toolbox) command(argv []string) ([]string, error) {
-	if !validVector(argv) {
-		// The plugin built it: its fault, never a reason to doubt the connection.
-		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
+	if validVector(argv) {
+		return t.remote(argv, false), nil
 	}
-	return t.remote(argv, false), nil
+	program, user, err := toolCommand(t.run, argv)
+	if err != nil {
+		return nil, err
+	}
+	return remoteAs(string(program), user, argv[1:]), nil
 }
 
 // changeCommand is the vector of ceph in the pod for an approval of the change gate: see Runner.changeCommand.
@@ -168,8 +174,13 @@ func (t *Toolbox) changeCommand(ticket *cephgate.Ticket) ([]string, error) {
 }
 
 func (t *Toolbox) remote(argv []string, change bool) []string {
-	out := []string{"ceph"}
-	if user := changeUser(connections.Run{User: t.user, ChangeUser: t.changeUser}, change); user != "" {
+	return remoteAs("ceph", changeUser(connections.Run{User: t.user, ChangeUser: t.changeUser}, change), argv)
+}
+
+// remoteAs is the vector of program in the pod, as the cephx user.
+func remoteAs(program, user string, argv []string) []string {
+	out := []string{program}
+	if user != "" {
 		out = append(out, "--id", user)
 	}
 	return append(out, argv...)
@@ -181,6 +192,11 @@ func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
+	release, err := toolLane(ctx, t.tools, argv)
+	if err != nil {
+		return cephcmd.Output{}, err
+	}
+	defer release()
 	return t.send(ctx, remote, limits)
 }
 
