@@ -86,7 +86,7 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 		acc := b.shelves[shelf]
 		scale := scaleWord(e.GetSlotNumberSource())
 		if acc == nil {
-			acc = &shelfAcc{hosts: map[string]bool{}, osds: map[int32]bool{}, listsAll: true, shelf: Shelf{
+			acc = &shelfAcc{hosts: map[string]bool{}, osds: map[int32]bool{}, listsAll: true, sesList: true, shelf: Shelf{
 				ID: shelf, Vendor: e.GetVendor(), Product: e.GetProduct(), Scale: scale,
 			}}
 			if !own {
@@ -99,6 +99,7 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 		}
 		acc.hosts[h.name] = true
 		acc.listsAll = acc.listsAll && len(e.GetProcessors()) > 0 && !h.partial
+		acc.sesList = acc.sesList && len(e.GetProcessors()) > 0
 		he := hostEnclosure{shelf: shelf, pcis: map[string]bool{}, drivers: map[string]bool{}, raid: len(e.GetProcessors()) > 0}
 		for _, p := range e.GetProcessors() {
 			he.pcis[p.GetControllerPci()] = true

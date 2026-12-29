@@ -43,12 +43,17 @@ func (b *builder) complete(shelf string) bool {
 }
 
 // linked: the shelf lists slots, none of which is empty or unknown: each holds a drive that the slot rule proves, and
-// every enclosure processor was read completely, so that the slots listed are the slots there are. A drive of strong
+// every enclosure processor was read completely. The slots listed are then the slots there are, provided that every
+// host's enclosure lists its own slots (a processor), or that no host of the shelf missed a device: a shelf known only
+// from the bays that hold a drive lacks the bay of a drive that a partial host did not see. A drive of strong
 // identity (a WWN or a serial number, the same on every host) that is in none of them is not in the shelf.
 func (b *builder) linked(shelf string) bool {
 	acc := b.shelves[shelf]
 	if acc.linked == nil {
 		linked := len(acc.slots) > 0 && !acc.badRead
+		for host := range acc.hosts {
+			linked = linked && (acc.sesList || !b.hosts[host].partial)
+		}
 		for _, id := range acc.slots {
 			if s := b.slots[id]; s.slot.State != SlotOccupied || s.drive == "" || !b.strong(s.drive) {
 				linked = false
@@ -73,7 +78,8 @@ func (b *builder) strong(key string) bool {
 	return false
 }
 
-// driveMayBeIn: a drive whose bay is not proven may be in the shelf, unless every slot of the shelf holds another drive.
+// driveMayBeIn: a drive whose bay is not proven may be in the shelf, unless every slot of the shelf holds another drive
+// or the drive is concluded to be behind the RAID controller of another shelf (raid.go).
 func (b *builder) driveMayBeIn(key, shelf string) bool {
 	d := b.drives[key]
 	if d.placed() {
@@ -84,7 +90,7 @@ func (b *builder) driveMayBeIn(key, shelf string) bool {
 			return true
 		}
 	}
-	return !b.complete(shelf) && !(b.strong(key) && b.linked(shelf))
+	return !b.complete(shelf) && !(b.strong(key) && (b.linked(shelf) || d.behind != "" && d.behind != shelf))
 }
 
 // mayBeIn: the OSD may have a device in the shelf, beyond the devices the slot rule places in it.

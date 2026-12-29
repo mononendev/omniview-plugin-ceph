@@ -506,6 +506,9 @@ type shelfAcc struct {
 	// listsAll: every host's enclosure lists every slot (it has an enclosure processor); a shelf known only from the
 	// HBA lists only the bays that hold a drive it sees.
 	listsAll bool
+	// sesList: every host's enclosure has a processor, so its slots are those of the enclosure, not only the bays that
+	// hold a drive the host sees. Unlike listsAll it does not depend on the host having seen every device.
+	sesList bool
 	// complete and linked cache builder.complete and builder.linked.
 	complete *bool
 	linked   *bool
@@ -732,8 +735,8 @@ func (b *builder) shelfOut(id string) Shelf {
 		s.Notes = []string{}
 	}
 	for _, host := range s.Hosts {
-		// A host that could not see every device may not list every slot, but a shelf in which every slot holds a drive
-		// that is identified has none left to be unknown.
+		// True while the shelf is not proven to list every slot: a host that could not see every device does not list a
+		// bay whose drive it did not see, unless the enclosure itself lists the slots (linked).
 		if b.hosts[host].partial && !b.linked(id) {
 			s.Notes = appendOnce(s.Notes, host+" could not see every device: a slot it does not list is not known to be empty.")
 		}

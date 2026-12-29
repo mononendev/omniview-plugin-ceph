@@ -131,6 +131,13 @@ func newLayout() *layout {
 	return l
 }
 
+// plain adds osd.300 on a drive of strong identity that no slot names and no RAID controller holds.
+func (l *layout) plain() *layout {
+	l.b.disk("sdq", 400).drive(400, "sdq")
+	l.osds = append(l.osds, osdSpec{id: 300, host: "hostb", data: []string{"sdq"}, ids: map[string]int{"sdq": 400}})
+	return l
+}
+
 func (l *layout) build(t *testing.T) *Report {
 	t.Helper()
 	return build(t, l.osds, nil, l.a, l.b)
@@ -209,7 +216,10 @@ func TestDrivesBehindARAIDControllerAreListedUnderItsOnlyEnclosureWithoutASlot(t
 		}
 	}
 	noMaybe(t, r, shared)
-	noMaybe(t, r, own)
+	// The enclosure of the host bus adapter lists only the bays that hold a drive a partial host sees: its note is true.
+	if len(own.Unplaced) != 0 || !slices.ContainsFunc(own.Notes, func(n string) bool { return strings.Contains(n, "could not see every device") }) {
+		t.Fatalf("own enclosure %+v", own)
+	}
 	// Neither the RAID backplane's drives nor any other is said to be in the shared shelf.
 	for _, id := range want {
 		if mayBeInShelf(r, shared, id) || mayBeInShelf(r, raid, id) {
@@ -255,20 +265,20 @@ func TestAShelfWithAnUnidentifiedOrEmptySlotKeepsTheWarning(t *testing.T) {
 	for name, change := range map[string]func(*layout){
 		"a slot without drive identity": func(l *layout) { l.a.unnameSlot(23); l.b.unnameSlot(23) },
 		"a slot drive of weak identity": func(l *layout) { l.a.weaken(110); l.b.weaken(110) },
-		"an OSD drive of weak identity": func(l *layout) { l.b.weaken(raidFirst) },
+		"an OSD drive of weak identity": func(l *layout) { l.b.weaken(400) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			l := newLayout()
+			l := newLayout().plain()
 			change(l)
 			r := l.build(t)
-			if shared := shelfNamed(t, r, "SHELF24"); !mayBeInShelf(r, shared, 100) {
-				t.Fatalf("osd.100 is said not to be in %+v", shared)
+			if shared := shelfNamed(t, r, "SHELF24"); !mayBeInShelf(r, shared, 300) {
+				t.Fatalf("osd.300 is said not to be in %+v", shared)
 			}
 		})
 	}
 	// An empty slot is also not a linked one.
-	l := newLayout()
+	l := newLayout().plain()
 	for _, h := range []*host{l.a, l.b} {
 		for _, rec := range h.recs {
 			if s := rec.GetDriveSlot(); s != nil && rec.GetId() == "slot/"+hexOf(sharedID)+"/b23" {
@@ -277,15 +287,15 @@ func TestAShelfWithAnUnidentifiedOrEmptySlotKeepsTheWarning(t *testing.T) {
 		}
 	}
 	r := l.build(t)
-	if shared := shelfNamed(t, r, "SHELF24"); !mayBeInShelf(r, shared, 100) {
-		t.Fatalf("osd.100 is said not to be in %+v although a slot is empty", shared)
+	if shared := shelfNamed(t, r, "SHELF24"); !mayBeInShelf(r, shared, 300) {
+		t.Fatalf("osd.300 is said not to be in %+v although a slot is empty", shared)
 	}
 }
 
 // A processor that was not read completely may leave slots out, so the shelf is open.
 func TestAShelfWhoseProcessorWasNotReadCompletelyKeepsTheWarning(t *testing.T) {
 	t.Parallel()
-	l := newLayout()
+	l := newLayout().plain()
 	for _, h := range []*host{l.a, l.b} {
 		for _, rec := range h.recs {
 			if e := rec.GetEnclosure(); e != nil && e.GetLogicalIdentifier() == sharedID {
@@ -294,8 +304,8 @@ func TestAShelfWhoseProcessorWasNotReadCompletelyKeepsTheWarning(t *testing.T) {
 		}
 	}
 	r := l.build(t)
-	if shared := shelfNamed(t, r, "SHELF24"); !mayBeInShelf(r, shared, 100) {
-		t.Fatalf("osd.100 is said not to be in %+v", shared)
+	if shared := shelfNamed(t, r, "SHELF24"); !mayBeInShelf(r, shared, 300) {
+		t.Fatalf("osd.300 is said not to be in %+v", shared)
 	}
 }
 
@@ -374,5 +384,51 @@ func TestAShelfWithoutAModelIsNamedByItsHostAndSlots(t *testing.T) {
 	own := shelfNamed(t, r, "Enclosure in hosta")
 	if !strings.HasPrefix(own.Name, "Enclosure in hosta, 8 slots") || strings.Count(own.Name, "…") != 1 {
 		t.Fatalf("name %q", own.Name)
+	}
+}
+
+// A shelf known only from the bays that hold a drive says nothing about a drive that is in no bay of it, when its host
+// could not see every device: the bay of that drive may be the one that is missing.
+func TestAnAdapterShelfOfAPartialHostKeepsTheWarningForADriveWithoutASlot(t *testing.T) {
+	t.Parallel()
+	h := newHost("hosta").bareEnclosure(ownID, 1, 2).disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc")
+	h.partial = true
+	r := build(t, []osdSpec{{id: 0, host: "hosta", data: []string{"sdc"}, ids: map[string]int{"sdc": 3}}}, nil, h)
+	own := shelfNamed(t, r, "Enclosure in hosta")
+	if !mayBeInShelf(r, own, 0) || !slices.ContainsFunc(own.Notes, func(n string) bool { return strings.Contains(n, "could not see every device") }) {
+		t.Fatalf("shelf %+v", own)
+	}
+	// With every device seen, nothing is missing from the list.
+	h.partial = false
+	r = build(t, []osdSpec{{id: 0, host: "hosta", data: []string{"sdc"}, ids: map[string]int{"sdc": 3}}}, nil, h)
+	if own = shelfNamed(t, r, "Enclosure in hosta"); mayBeInShelf(r, own, 0) {
+		t.Fatalf("shelf %+v", own)
+	}
+}
+
+// Two hosts reach a shelf under different SCSI addresses: it is one shelf by its logical id. If one host reports a slot
+// of it without a drive, that slot is not known, and a drive in no slot may be in it.
+func TestASharedShelfWithOneSlotNotKnownKeepsTheWarning(t *testing.T) {
+	t.Parallel()
+	l := newLayout()
+	l.a.partial, l.b.partial = false, false
+	for i, h := range []*host{l.a, l.b} {
+		for _, rec := range h.recs {
+			if e := rec.GetEnclosure(); e != nil && e.GetLogicalIdentifier() == sharedID {
+				e.Processors[0].ScsiAddress = "5:0:" + itoa(40+i) + ":0"
+			}
+		}
+	}
+	l.plain()
+	r := l.build(t)
+	shared := shelfNamed(t, r, "SHELF24")
+	if shared.SlotCount != 24 || shared.Hosts == nil || len(shared.Hosts) != 2 || mayBeInShelf(r, shared, 300) {
+		t.Fatalf("a shelf that every host lists completely, with every slot linked: %+v", shared)
+	}
+	l.a.unnameSlot(23)
+	r = l.build(t)
+	shared = shelfNamed(t, r, "SHELF24")
+	if len(shared.Hosts) != 2 || !mayBeInShelf(r, shared, 300) {
+		t.Fatalf("one slot not known, and the warning is gone: %+v", shared)
 	}
 }
