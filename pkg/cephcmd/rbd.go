@@ -2,10 +2,17 @@ package cephcmd
 
 import (
 	"slices"
+	"strings"
 )
 
 // The rbd part of the tool table: constructors and the reports they decode. The reports keep the fields the plugin
 // shows; the decoders read one JSON value and refuse anything else.
+//
+// Each report follows the formatter calls of src/tools/rbd/action/*.cc of Ceph 18 (reef), 19 (squid) and 20 (tentacle)
+// as they were read in those branches; testdata/rbd/sources.json names the function and the confidence of each
+// fixture. A member that a release adds is ignored; a member of the wrong type is refused. Every number that rbd
+// prints with dump_unsigned is a non-negative integer here; every time is the text of ctime(3) ("Mon Jan  2 15:04:05
+// 2006"), which the plugin shows as it is.
 
 // PoolRef names a pool and a namespace of RBD ("" is the default namespace). Only NewPoolRef makes a valid one.
 type PoolRef struct {
@@ -87,25 +94,34 @@ type RBDMirroring struct {
 	Primary  bool   `json:"primary"`
 }
 
-// RBDInfo is `rbd info` of one image: its header.
+// RBDInfo is `rbd info` of one image: its header. A format 1 image has no features, op_features, flags and its id is
+// empty; the data pool is present only for an image whose data is in another pool.
 type RBDInfo struct {
-	Name          string        `json:"name"`
-	ID            string        `json:"id"`
-	Size          uint64        `json:"size"`
-	Objects       uint64        `json:"objects"`
-	Order         int           `json:"order"`
-	ObjectSize    uint64        `json:"object_size"`
-	SnapshotCount int           `json:"snapshot_count"`
-	Format        int           `json:"format"`
-	Features      []string      `json:"features"`
-	OpFeatures    []string      `json:"op_features"`
-	Flags         []string      `json:"flags"`
-	DataPool      string        `json:"data_pool"`
-	Created       string        `json:"create_timestamp"`
-	Accessed      string        `json:"access_timestamp"`
-	Modified      string        `json:"modify_timestamp"`
-	Parent        *RBDParent    `json:"parent"`
-	Mirroring     *RBDMirroring `json:"mirroring"`
+	Name            string   `json:"name"`
+	ID              string   `json:"id"`
+	Size            uint64   `json:"size"`
+	Objects         uint64   `json:"objects"`
+	Order           int      `json:"order"`
+	ObjectSize      uint64   `json:"object_size"`
+	SnapshotCount   int      `json:"snapshot_count"`
+	Format          int      `json:"format"`
+	BlockNamePrefix string   `json:"block_name_prefix"`
+	Features        []string `json:"features"`
+	OpFeatures      []string `json:"op_features"`
+	Flags           []string `json:"flags"`
+	DataPool        string   `json:"data_pool"`
+	// Group is "<pool>/[<namespace>/]<group>" when the image is in a group.
+	Group    string `json:"group"`
+	Created  string `json:"create_timestamp"`
+	Accessed string `json:"access_timestamp"`
+	Modified string `json:"modify_timestamp"`
+	// SnapshotLimit is present only when a limit is set.
+	SnapshotLimit *uint64 `json:"snapshot_limit"`
+	// StripeUnit and StripeCount are present only with the striping feature.
+	StripeUnit  *uint64       `json:"stripe_unit"`
+	StripeCount *uint64       `json:"stripe_count"`
+	Parent      *RBDParent    `json:"parent"`
+	Mirroring   *RBDMirroring `json:"mirroring"`
 }
 
 // FastDiff says whether `rbd du` of the image is cheap: fast-diff and object-map are on and neither map is flagged
@@ -120,12 +136,19 @@ func RBDInfoOf(i ImageRef) (Command[*RBDInfo], error) {
 	return imageCmd(CmdRBDInfo, decodeObject[RBDInfo], i)
 }
 
-// RBDSnapNamespace says what kind of snapshot an entry of `rbd snap ls --all` is: user, trash, group or mirror.
+// RBDSnapNamespace says what kind of snapshot an entry of `rbd snap ls --all` is: user, trash, group or mirror (reef
+// writes "Unknown" and squid and later "unknown (<n>)" for a kind they do not know). The members after the type depend
+// on it.
 type RBDSnapNamespace struct {
 	Type string `json:"type"`
+	// OriginalName is the name of a trashed snapshot before it was trashed.
+	OriginalName string `json:"original_name"`
+	// State is primary, non-primary or demoted for a mirror snapshot.
+	State string `json:"state"`
 }
 
-// RBDSnap is one snapshot of `rbd snap ls --all`.
+// RBDSnap is one snapshot of `rbd snap ls --all`. Protected is "true" or "false" and only a user snapshot can be
+// protected; Timestamp is empty when the snapshot has no time.
 type RBDSnap struct {
 	ID        uint64           `json:"id"`
 	Name      string           `json:"name"`
@@ -161,9 +184,25 @@ type RBDWatcher struct {
 	Cookie  uint64 `json:"cookie"`
 }
 
-// RBDStatus is `rbd status` of one image.
+// RBDMigration is the live migration of an image, present in `rbd status` while the image is being migrated. The
+// source is named by its pool, namespace, image and id, or by SourceSpec for a source outside of RBD.
+type RBDMigration struct {
+	SourceSpec      string `json:"source_spec"`
+	SourcePool      string `json:"source_pool_name"`
+	SourceNamespace string `json:"source_pool_namespace"`
+	SourceImage     string `json:"source_image_name"`
+	DestPool        string `json:"dest_pool_name"`
+	DestNamespace   string `json:"dest_pool_namespace"`
+	DestImage       string `json:"dest_image_name"`
+	State           string `json:"state"`
+	StateText       string `json:"state_description"`
+}
+
+// RBDStatus is `rbd status` of one image: who has it open and, while it moves, its migration. The persistent cache
+// that a release may add is not read (it names a host path).
 type RBDStatus struct {
-	Watchers []RBDWatcher `json:"watchers"`
+	Watchers  []RBDWatcher  `json:"watchers"`
+	Migration *RBDMigration `json:"migration"`
 }
 
 // RBDStatusOf builds `rbd status` of one image.
@@ -171,14 +210,25 @@ func RBDStatusOf(i ImageRef) (Command[*RBDStatus], error) {
 	return imageCmd(CmdRBDStatus, decodeObject[RBDStatus], i)
 }
 
-// RBDTrash is one entry of `rbd trash ls --all --long`.
+// RBDTrash is one entry of `rbd trash ls --all --long`. Source is USER, MIRRORING, MIGRATION, REMOVING or USER_PARENT.
+// Status is "protected until <time>" while the deferment runs, and "expired at <time>" after it: rbd prints no other
+// form of the end of the deferment. Parent is present when the trashed image is a clone.
 type RBDTrash struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Source      string `json:"source"`
-	DeletedAt   string `json:"deleted_at"`
-	Status      string `json:"status"`
-	DefermentAt string `json:"deferment_end_time"`
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Source    string     `json:"source"`
+	DeletedAt string     `json:"deleted_at"`
+	Status    string     `json:"status"`
+	Parent    *RBDParent `json:"parent"`
+}
+
+// Deferment says until when the trashed image is protected from a purge, as rbd wrote the time; "" when it may be
+// purged at once or when the status is in words this release does not use.
+func (t RBDTrash) Deferment() string {
+	if at, ok := strings.CutPrefix(t.Status, "protected until "); ok {
+		return at
+	}
+	return ""
 }
 
 // RBDTrashLs builds `rbd trash ls --all --long` of a pool and namespace.
@@ -186,19 +236,23 @@ func RBDTrashLs(p PoolRef) (Command[[]RBDTrash], error) {
 	return poolCmd(CmdRBDTrashLs, decodeList[RBDTrash], p)
 }
 
-// RBDDuImage is one line of `rbd du`: the image or one of its snapshots.
+// RBDDuImage is one line of `rbd du`: the image (no Snapshot) or one of its user snapshots.
 type RBDDuImage struct {
-	Name        string `json:"name"`
-	Snapshot    string `json:"snapshot"`
+	Name       string `json:"name"`
+	ID         string `json:"id"`
+	Snapshot   string `json:"snapshot"`
+	SnapshotID uint64 `json:"snapshot_id"`
+	// Provisioned is the size of the image or snapshot; Used is what only it holds since the snapshot before it.
 	Provisioned uint64 `json:"provisioned_size"`
 	Used        uint64 `json:"used_size"`
 }
 
-// RBDDu is `rbd du` of one image.
+// RBDDu is `rbd du` of one image. rbd prints the totals only when it reads a whole pool, so they are absent here: the
+// reader sums the lines.
 type RBDDu struct {
 	Images           []RBDDuImage `json:"images"`
-	TotalProvisioned uint64       `json:"total_provisioned_size"`
-	TotalUsed        uint64       `json:"total_used_size"`
+	TotalProvisioned *uint64      `json:"total_provisioned_size"`
+	TotalUsed        *uint64      `json:"total_used_size"`
 }
 
 // RBDDuOf builds `rbd du` of one image, and only of one whose info shows that it is cheap (RBDInfo.FastDiff): without
