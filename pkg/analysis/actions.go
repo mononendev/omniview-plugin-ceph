@@ -27,6 +27,11 @@ type Action struct {
 	Muted    bool     `json:"muted"`
 	// Truncated: evidence or subjects were cut to MaxExamples.
 	Truncated bool `json:"truncated"`
+	// Accept offers to accept a risk of the design, with a sentence for each scope; absent for every other action
+	// (accept.go).
+	Accept *Offer `json:"accept,omitempty"`
+	// Back says that a person accepted this risk, and why it is shown again.
+	Back *Returned `json:"back,omitempty"`
 
 	effect int // PGs affected, orders actions of equal rank
 }
@@ -186,6 +191,37 @@ func flagActions(snap *cluster.Snapshot) []Action {
 			}
 			out = append(out, a)
 		}
+	}
+	return append(out, settingActions(snap)...)
+}
+
+// settingActions are the choices of the design that the checks judge and Ceph raises nothing for: replicated pools that
+// take writes with one copy left, and a cluster of one host.
+func settingActions(snap *cluster.Snapshot) []Action {
+	var out []Action
+	a := Action{ID: "POOL_MIN_SIZE_ONE", Severity: "warning", Title: "Pools take writes with one copy left",
+		Reason:   "a replicated pool with min_size 1 still takes writes when all but one copy are down: those writes exist once, and a further failure loses them",
+		Evidence: []string{}, Commands: []string{}, Subjects: []string{}}
+	b := actionBuilder{&a}
+	for _, p := range snap.Pools {
+		if minSizeOne(p) {
+			b.evidence(fmt.Sprintf("pool %s: size %d, min_size 1", p.Name, p.Size))
+			b.subject("pool:" + p.Name)
+			if name, ok := shellWord(p.Name); ok && len(a.Commands) == 0 {
+				a.Commands = append(a.Commands, fmt.Sprintf("ceph osd pool set %s min_size %d   # I/O stops while fewer copies are up", name, p.Size/2+1))
+			}
+		}
+	}
+	if len(a.Subjects) == 1 {
+		a.Title = "A pool takes writes with one copy left"
+	}
+	if len(a.Subjects) > 0 {
+		out = append(out, a)
+	}
+	if host, ok := onlyHost(snap); ok {
+		out = append(out, Action{ID: "ONE_HOST", Severity: "info", Title: "Every OSD is on host " + host,
+			Reason:   "when the disks of this host are lost, every pool is lost, and while it is off no I/O is served. This is a limit of the design, not a fault",
+			Evidence: []string{}, Commands: []string{"ceph osd tree"}, Subjects: []string{"host:" + host}})
 	}
 	return out
 }
@@ -621,7 +657,7 @@ func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 		usersOfRule[p.CrushRule]++
 	}
 	recovery := map[string]*PoolCapacity{}
-	if rep.Capacity != nil {
+	if _, one := onlyHost(snap); rep.Capacity != nil && !one {
 		for i := range rep.Capacity.Pools {
 			c := &rep.Capacity.Pools[i]
 			if c.LostHost != "" && (c.CannotRecover > 0 || len(c.RecoveryBlocked) > 0) {
@@ -637,7 +673,8 @@ func hostLossActions(snap *cluster.Snapshot, rep *Report) []Action {
 	groups := map[string]*group{}
 	var order []string
 	merged := map[string]bool{}
-	if rep.Survival != nil {
+	// On a cluster of one host, ONE_HOST says it once: every pool depends on that host.
+	if _, one := onlyHost(snap); rep.Survival != nil && !one {
 		for _, ps := range rep.Survival.Pools {
 			for _, pr := range ps.Protections {
 				if pr.Kind != "crush" || pr.Name != "host" || pr.Verdict != DataLost || ps.Size < 2 {

@@ -271,6 +271,9 @@ func nativeRepresentation() resource.Representation {
 // resourceType declares the kind for the cluster with the given fsid.
 func (k *kind) resourceType(fsid string) resource.ResourceType {
 	operations := []resource.Operation{resource.OperationGet, resource.OperationEnumerate}
+	if k.typ == typeCluster {
+		operations = append(operations, resource.OperationAction) // the accepted risks (accepted.go)
+	}
 	capabilities := make([]resource.Capability, 0, len(operations)+1)
 	for _, op := range operations {
 		capabilities = append(capabilities, resource.Capability{Operation: op, Scope: scopeAny()})

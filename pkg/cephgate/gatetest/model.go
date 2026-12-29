@@ -29,6 +29,8 @@ type OSD struct {
 	Class      string
 	Up, In     bool
 	Destroyed  bool
+	// Weightless: the CRUSH item weight of the OSD is 0, so it takes no data.
+	Weightless bool
 }
 
 // Pool is one pool. Rule is one of the rules of the model: RuleHost, RuleRack, RuleOSD, RuleSSD.
@@ -60,6 +62,10 @@ type Model struct {
 	Misplaced uint64
 	Degraded  uint64
 	Unfound   uint64
+	// Stretch: the cluster is in stretch mode.
+	Stretch bool
+	// Inconsistent placement groups: active+clean+inconsistent, with no object degraded or misplaced.
+	Inconsistent uint64
 	// MinIn is the stored mon_osd_min_in_ratio, "" for none.
 	MinIn string
 	// Items are the pg_upmap_items entries: pgid to from/to pairs. Upmap and Primaries are the other two tables.
@@ -240,6 +246,10 @@ func (m *Model) status() any {
 		notClean = min(pgs, 8)
 		states = append(states, map[string]any{"state_name": "active+remapped+backfill_wait", "count": notClean})
 	}
+	if bad := min(m.Inconsistent, pgs-notClean); bad > 0 {
+		states = append(states, map[string]any{"state_name": "active+clean+inconsistent", "count": bad})
+		notClean += bad
+	}
 	if pgs-notClean > 0 {
 		states = append(states, map[string]any{"state_name": "active+clean", "count": pgs - notClean})
 	}
@@ -312,7 +322,7 @@ func (m *Model) osdDump() any {
 		"require_osd_release": "tentacle", "require_min_compat_client": "luminous", "max_osd": m.MaxOSD, "pool_max": 10,
 		"pools": nonNil(pools), "osds": nonNil(osds), "osd_xinfo": []any{}, "pg_upmap": nonNil(upmap), "pg_upmap_items": nonNil(items),
 		"pg_upmap_primaries": nonNil(primaries), "pg_temp": []any{}, "primary_temp": []any{}, "erasure_code_profiles": map[string]any{},
-		"crush_node_flags": map[string]any{}, "device_class_flags": map[string]any{}, "stretch_mode": map[string]any{"stretch_mode_enabled": false}}
+		"crush_node_flags": map[string]any{}, "device_class_flags": map[string]any{}, "stretch_mode": map[string]any{"stretch_mode_enabled": m.Stretch}}
 }
 
 func b2i(b bool) int {
@@ -382,7 +392,11 @@ func (m *Model) crushDump() any {
 	for _, b := range bs {
 		var items []map[string]any
 		for i, it := range b.items {
-			items = append(items, map[string]any{"id": it, "weight": 65536, "pos": i})
+			w := 65536
+			if it >= 0 && slices.ContainsFunc(m.OSDs, func(o OSD) bool { return o.ID == it && o.Weightless }) {
+				w = 0
+			}
+			items = append(items, map[string]any{"id": it, "weight": w, "pos": i})
 		}
 		buckets = append(buckets, map[string]any{"id": b.id, "name": b.name, "type_id": typeID[b.typ], "type_name": b.typ, "weight": 65536 * len(b.items),
 			"alg": "straw2", "hash": "rjenkins1", "items": nonNil(items)})

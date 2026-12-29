@@ -254,8 +254,22 @@ export type NextAction = {
   readonly subjects: readonly string[];
   readonly muted: boolean;
   readonly truncated: boolean;
+  /** A risk of the design that a person can accept, with a sentence for each scope. Absent for every fault. */
+  readonly accept?: { readonly scopes: readonly { readonly scope: string; readonly label: string; readonly sentence: string }[] };
+  /** A person accepted it, and it is shown again: why. */
+  readonly back?: { readonly key: string; readonly at: string; readonly reason: string };
 };
-export type NextActions = Dated & { readonly actions: readonly NextAction[] };
+/** An acceptance of a risk of the design (`analysis.AcceptedView`). */
+export type AcceptedRisk = {
+  readonly key: string;
+  readonly at: string;
+  readonly note?: string;
+  readonly sentence: string;
+  /** The titles of the next actions that it hides now. */
+  readonly hides: readonly string[];
+  readonly new_pools: readonly string[];
+};
+export type NextActions = Dated & { readonly actions: readonly NextAction[]; readonly accepted: readonly AcceptedRisk[]; readonly accepted_file?: string; readonly accepted_problem?: string };
 
 /** `uncertain`: no placement group of which the state is sure is hurt, but there are others. */
 /** `may_lose_data` only in the simulator's permanent mode: no PG is shown to lose its data, but some can (what a pull calls `maybe_last`); it ranks above `io_stops`. */

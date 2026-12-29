@@ -39,19 +39,19 @@ var factFields = map[string][]resource.FactField{
 		stringMap("healthText", "Ceph's message of each code of healthOther."),
 		stringMap("healthSince", "When Ceph raised each code of healthOther, by the cluster log."),
 		stringMap("healthSeen", "When this connection first saw each code of healthOther that the log does not date."),
-		stringMap("oneHost", "Every OSD is on one host: state, host."),
-		stringMap("upmapLeftover", "Exceptions of the OSD map for OSDs that do not exist: state, count."),
+		stringMap("oneHost", "Every OSD is on one host: state (ok, fault, accepted), host; accepted (when) and scope where a person accepted it."),
+		stringMap("upmapLeftover", "Exceptions of the OSD map for OSDs that do not exist: state (ok, fault, accepted), count; accepted (when) and scope where a person accepted them."),
 	},
 	typeHost: {
 		stringMap("hostDown", "Every OSD of the host is down: state, osds, noout, since or seen."),
-		stringMap("singlePoint", "Pools that lose data if the disks of the host are lost: state, pools, count."),
+		stringMap("singlePoint", "Pools that lose data if the disks of the host are lost: state (ok, fault, accepted, one-host), pools, count; accepted (when) and scope where a person accepted every one of them."),
 	},
 	typeOSD: {
 		stringMap("osdDown", "The OSD is down: state, host, hostDown, noout, in, since or seen."),
 		stringMap("osdUsage", "How full the OSD is: state (ok, nearfull, backfillfull, full), used, limit."),
 	},
 	typePool: {
-		stringMap("poolRedundancy", "How many copies the pool keeps: state (ok, one-copy, min-size-one), size, min_size."),
+		stringMap("poolRedundancy", "How many copies the pool keeps: state (ok, one-copy, min-size-one, accepted), pool, size, min_size; accepted (when) and scope where a person accepted it."),
 		stringMap("poolFull", "Whether the pool takes writes: state (ok, nearfull, full), why."),
 	},
 }
@@ -64,12 +64,38 @@ type problemCache struct {
 	problems  *analysis.Problems
 	designKey analysis.DesignKey
 	design    *analysis.Design
+	// accepted are problems with the accepted risks marked, for the snapshot seq and the file's generation gen.
+	accepted      *analysis.Problems
+	acceptedSeq   uint64
+	acceptedGen   uint64
+	acceptedValid bool
 }
 
 // designTimeout bounds the work of the placement engine for the facts of one snapshot.
 const designTimeout = 30 * time.Second
 
+// problemsOf are the facts of snap, with the risks of the design that people accepted marked accepted. Only those facts
+// read the acceptances (analysis.AcceptedProblems); the facts of every fault are those of analysis.ProblemsOf.
 func (s *session) problemsOf(snap *cluster.Snapshot) *analysis.Problems {
+	base := s.faultProblems(snap)
+	st := s.acceptedOf(snap.FSID)
+	c := &s.problems
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.acceptedValid && c.acceptedSeq == snap.Seq && c.acceptedGen == st.gen {
+		return c.accepted
+	}
+	accepted := base
+	if len(st.list) > 0 {
+		risks := c.design.Risks(snap)
+		accepted = analysis.AcceptedProblems(base, risks, analysis.JudgeAccepted(snap, risks, st.list))
+	}
+	c.accepted, c.acceptedSeq, c.acceptedGen, c.acceptedValid = accepted, snap.Seq, st.gen, true
+	return accepted
+}
+
+// faultProblems are the facts of snap as analysis.ProblemsOf computes them.
+func (s *session) faultProblems(snap *cluster.Snapshot) *analysis.Problems {
 	c := &s.problems
 	c.mu.Lock()
 	defer c.mu.Unlock()

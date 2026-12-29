@@ -200,6 +200,17 @@ func changeReq(t *testing.T, s *session, action string, input map[string]any) re
 	return resource.ActionRequest{Route: resource.AccessRoute{Connection: "full"}, Reference: clusterRef(s), Action: action, Input: mustValue(t, input)}
 }
 
+// changeIDs are the ids of the changes among ds: the bookkeeping of accepted risks is offered on every connection.
+func changeIDs(ds []sdkaction.Descriptor) []string {
+	var out []string
+	for _, id := range actionIDs(ds) {
+		if slices.Contains([]string{actionSetFlag, actionUnsetFlag, actionOutOSDs, actionInOSDs, actionRemoveLeftover, actionOSDOut, actionOSDIn}, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func actionIDs(ds []sdkaction.Descriptor) []string {
 	var out []string
 	for _, d := range ds {
@@ -218,7 +229,7 @@ func TestAConnectionWithoutTheOptInStaysReadOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(ds) != 0 {
+		if len(changeIDs(ds)) != 0 {
 			t.Errorf("%s offers %v", typ, actionIDs(ds))
 		}
 	}
@@ -255,7 +266,7 @@ func TestTheChangeActionsAreForPeopleOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := actionIDs(cl); !slices.Equal(got, []string{actionSetFlag, actionUnsetFlag, actionOutOSDs, actionInOSDs, actionRemoveLeftover}) {
+	if got := changeIDs(cl); !slices.Equal(got, []string{actionSetFlag, actionUnsetFlag, actionOutOSDs, actionInOSDs, actionRemoveLeftover}) {
 		t.Fatalf("cluster actions %v", got)
 	}
 	all := append(cl, osd...)
@@ -263,6 +274,9 @@ func TestTheChangeActionsAreForPeopleOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range all {
+		if isAcceptAction(d.ID) {
+			continue
+		}
 		if d.AgentEligible() || d.Effect != sdkaction.EffectWrite || d.Preview != sdkaction.PreviewDryRun || d.Confirmation == nil {
 			t.Errorf("%s: %+v", d.ID, d)
 		}
@@ -404,16 +418,15 @@ func TestTwoChangesAtOnceMakeOne(t *testing.T) {
 // The catalog declares actions on the Cluster and OSD types only where changes are on, and a change goes through the
 // SDK's dispatch with its pinned revision as a host sends it.
 func TestTheCatalogAndTheDispatchFollowTheOptIn(t *testing.T) {
+	// The accepted risks are offered on every connection; the changes only with the opt-in.
 	declares := func(h *harness) bool {
-		catalog, err := h.provider.catalog(context.Background(), resource.CatalogRequest{Route: resource.AccessRoute{Connection: "full"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, ty := range catalog.Types {
-			for _, c := range ty.Capabilities {
-				if c.Operation == resource.OperationAction {
-					return true
-				}
+		for _, typ := range []string{typeCluster, typeOSD} {
+			ds, err := h.provider.GetActions(context.Background(), resource.AccessRoute{Connection: "full"}, typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(changeIDs(ds)) > 0 {
+				return true
 			}
 		}
 		return false
@@ -566,7 +579,7 @@ func TestTheOptInIsReadBeforeEachChange(t *testing.T) {
 	} {
 		change()
 		ds, err := h.provider.GetActions(ctx, resource.AccessRoute{Connection: "full"}, typeCluster)
-		if err != nil || len(ds) != 0 {
+		if err != nil || len(changeIDs(ds)) != 0 {
 			t.Errorf("%s: offers %v (%v)", name, actionIDs(ds), err)
 		}
 		req := changeReq(t, s, actionSetFlag, map[string]any{"flag": "noscrub"})

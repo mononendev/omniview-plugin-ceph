@@ -107,7 +107,7 @@ test('a host whose broker waits for a person offers Try again, with why', () => 
   show(answer());
   expect(screen.getByText(/ceph2 is not read: Login refused/)).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
-  expect(screen.getByText(/devices of osd\.12 are not all known/)).toBeInTheDocument();
+  expect(screen.getByText(/Not every device of osd\.12 has a known slot/)).toBeInTheDocument();
 });
 
 test('without the broker the page says how to turn it on', () => {

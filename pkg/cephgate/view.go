@@ -255,8 +255,8 @@ func clean(state string) bool {
 	}
 	for _, p := range parts {
 		switch p {
-		case "active", "clean", "scrubbing", "deep", "snaptrim", "snaptrim_wait", "inconsistent", "laggy", "wait",
-			"scrub_wait", "repair":
+		// inconsistent and repair are not clean: a copy is damaged, and an out can take away a good one.
+		case "active", "clean", "scrubbing", "deep", "snaptrim", "snaptrim_wait", "laggy", "wait", "scrub_wait":
 		default:
 			return false
 		}

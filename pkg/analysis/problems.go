@@ -12,6 +12,7 @@ import (
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
 )
 
 // The checks of the plugin (checks/ceph.yaml) judge what this file computes, so that a rule lives in Go once and the
@@ -83,6 +84,16 @@ type Design struct {
 	Survival  *SurvivalReport
 	Err       string
 	Leftovers int
+	// leftovers are the exceptions that Leftovers counts: what an acceptance of them recorded is compared with them.
+	leftovers []placement.LeftoverUpmap
+}
+
+// Risks are the risks of the design that a person can accept (accept.go); nil for a nil Design.
+func (d *Design) Risks(snap *cluster.Snapshot) []Risk {
+	if d == nil {
+		return DesignRisks(snap, nil, nil, nil)
+	}
+	return DesignRisks(snap, d.Survival, d.leftovers, nil)
 }
 
 // DesignKey names the inputs of a Design: the OSD map epoch and the PG list it was computed from, by the list's own
@@ -116,7 +127,7 @@ func DesignOf(ctx context.Context, snap *cluster.Snapshot) *Design {
 	}
 	d.Survival = surv
 	if l, err := snap.Placement().LeftoverUpmaps(ctx); err == nil {
-		d.Leftovers = len(l)
+		d.Leftovers, d.leftovers = len(l), l
 	} else {
 		d.Leftovers = -1
 	}
@@ -846,6 +857,8 @@ var ActionChecks = map[string]string{
 	"POOL_BACKFILLFULL":  "ceph/pool.nearfull",
 	"POOL_NO_REDUNDANCY": "ceph/pool.one-copy",
 	"POOL_SIZE_ONE":      "ceph/pool.one-copy",
+	"POOL_MIN_SIZE_ONE":  "ceph/pool.min-size-one",
+	"ONE_HOST":           "ceph/cluster.one-host",
 	"UPMAP_LEFTOVER":     "ceph/cluster.upmap-leftover",
 	"HOST_SINGLE_POINT":  "ceph/host.single-point",
 	"OBJECT_MISPLACED":   "- data that moves to where CRUSH wants it is a normal rebalance",

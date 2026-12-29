@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"reflect"
 	"slices"
@@ -192,6 +193,12 @@ type nextActionsOutput struct {
 	FSID    string            `json:"fsid"`
 	Seq     uint64            `json:"seq"`
 	Actions []analysis.Action `json:"actions"`
+	// Accepted are the risks of the design that a person accepted for this cluster, with what each hides now. Their
+	// actions are not in Actions.
+	Accepted []analysis.AcceptedView `json:"accepted"`
+	// AcceptedFile is the file that holds them; AcceptedProblem says why it accepts nothing, when it cannot be read.
+	AcceptedFile    string `json:"accepted_file,omitempty"`
+	AcceptedProblem string `json:"accepted_problem,omitempty"`
 }
 
 func descriptor(id, label, icon, description string, params *sdkaction.Schema, output reflect.Type) sdkaction.Descriptor {
@@ -207,8 +214,9 @@ func descriptor(id, label, icon, description string, params *sdkaction.Schema, o
 
 func (p *provider) connectionActions() *resource.ConnectionActionRegistration[session] {
 	closed := &sdkaction.Schema{AdditionalProperties: new(false)}
-	return &resource.ConnectionActionRegistration[session]{
+	registration := &resource.ConnectionActionRegistration[session]{
 		Actions: append([]sdkaction.Descriptor{
+			readFailureDescriptor(),
 			descriptor(actionSurvival, "What survives a failure", "shield",
 				"Shows what survives the loss of the disks of one failure domain, for each pool. For OSDs, hosts and each higher level of the CRUSH hierarchy it says whether data stays available, io stops or data is lost, and how many placement groups are affected. A server that fails without its disks stops io and loses no data. It says how far the prediction can be trusted.",
 				&sdkaction.Schema{
@@ -216,7 +224,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[survivalOutput]()),
 			descriptor(actionNextActions, "Next actions", "list-checks",
-				"Lists what an administrator should do next, most urgent first. It comes from the health checks and the analyses. The commands in it are text to read; this plugin never runs them.",
+				"Lists what an administrator should do next, most urgent first. It comes from the health checks and the analyses. The commands in it are text to read; this plugin never runs them. Risks of the design that a person accepted are listed under accepted instead, with what each hides; a fault of now is never hidden.",
 				closed, reflect.TypeFor[nextActionsOutput]()),
 			descriptor(actionExplainOSD, "Explain OSD", "hard-drive",
 				"Explains one OSD. It gives its state, its place in the CRUSH hierarchy, what it holds for each pool, whether it is full or unbalanced and why, the problem placement groups that involve it, and the next actions that name it.",
@@ -282,8 +290,17 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.LossReport]()),
 		}, append(append(shelvesDescriptors(), planDescriptor()), storageActionDescriptors()...)...),
-		Action: p.runConnectionAction,
 	}
+	outputs := make(map[string]*sdkaction.Validator, len(registration.Actions))
+	for _, d := range registration.Actions {
+		validator, err := resource.CompileSchema(*d.OutputSchema)
+		if err != nil {
+			panic("the output schema of action " + d.ID + ": " + err.Error())
+		}
+		outputs[d.ID] = validator
+	}
+	registration.Action = p.runKept(outputs)
+	return registration
 }
 
 func invalidInput(field, message string) error {
@@ -477,8 +494,10 @@ func wholeNumber(v any, key string) (int32, error) {
 	return int32(n), nil
 }
 
+// answer writes the JSON of an action's answer. A nil slice or map is an empty one: the schemas of the answers have no
+// null, and the SDK refuses an answer that breaks its schema.
 func answer(v any) (resource.Value, error) {
-	raw, err := json.Marshal(v)
+	raw, err := jsonv2.Marshal(v, json.DefaultOptionsV1(), jsonv2.FormatNilSliceAsNull(false), jsonv2.FormatNilMapAsNull(false))
 	if err != nil {
 		return resource.Value{}, err
 	}
@@ -528,11 +547,19 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if _, err := parameters(req.Input); err != nil {
 			return resource.Value{}, err
 		}
-		_, rep, err := s.report(ctx)
+		snap, rep, err := s.report(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
-		return answer(nextActionsOutput{Data: rep.Data, FSID: rep.FSID, Seq: rep.Seq, Actions: nonNil(rep.Actions)})
+		st := s.acceptedOf(rep.FSID)
+		judged := analysis.JudgeAccepted(snap, rep.Risks, st.list)
+		titles := make(map[string]string, len(rep.Actions))
+		for _, a := range rep.Actions {
+			titles[a.ID] = a.Title
+		}
+		return answer(nextActionsOutput{Data: rep.Data, FSID: rep.FSID, Seq: rep.Seq,
+			Actions:  nonNil(analysis.WithAcceptances(rep.Actions, judged, analysis.Offers(snap, rep.Survival, rep.Risks))),
+			Accepted: analysis.AcceptedViews(st.list, judged, titles), AcceptedFile: st.path, AcceptedProblem: st.problem})
 	case actionExplainOSD:
 		params, err := parameters(req.Input, "osd")
 		if err != nil {

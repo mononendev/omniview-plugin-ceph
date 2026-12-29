@@ -449,11 +449,11 @@ types:
         track: ""
       - name: oneHost
         kind: stringMap
-        description: 'Every OSD is on one host: state, host.'
+        description: 'Every OSD is on one host: state (ok, fault, accepted), host; accepted (when) and scope where a person accepted it.'
         track: ""
       - name: upmapLeftover
         kind: stringMap
-        description: 'Exceptions of the OSD map for OSDs that do not exist: state, count.'
+        description: 'Exceptions of the OSD map for OSDs that do not exist: state (ok, fault, accepted), count; accepted (when) and scope where a person accepted them.'
         track: ""
     identityDimensions: []
     queryDimensions: []
@@ -473,7 +473,7 @@ types:
         track: ""
       - name: singlePoint
         kind: stringMap
-        description: 'Pools that lose data if the disks of the host are lost: state, pools, count.'
+        description: 'Pools that lose data if the disks of the host are lost: state (ok, fault, accepted, one-host), pools, count; accepted (when) and scope where a person accepted every one of them.'
         track: ""
     identityDimensions: []
     queryDimensions: []
@@ -509,7 +509,7 @@ types:
     facts:
       - name: poolRedundancy
         kind: stringMap
-        description: 'How many copies the pool keeps: state (ok, one-copy, min-size-one), size, min_size.'
+        description: 'How many copies the pool keeps: state (ok, one-copy, min-size-one, accepted), pool, size, min_size; accepted (when) and scope where a person accepted it.'
         track: ""
       - name: poolFull
         kind: stringMap

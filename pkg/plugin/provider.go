@@ -56,6 +56,8 @@ type Options struct {
 	// Dial replaces the transport: tests give it a fake runner. Nil reaches the hosts over SSH, and the toolbox of a
 	// Rook cluster through the Kubernetes API.
 	Dial Dialer
+	// AcceptedDir is where the files of accepted risks are: DefaultAcceptedDir when empty.
+	AcceptedDir string
 }
 
 // Register adds the resource and metric capabilities to plugin.
@@ -92,6 +94,8 @@ type provider struct {
 	sessions *registry
 	accesses *accesses
 	starts   *startFailures
+	// accepted are the risks of the design that people accepted, by fsid (accepted.go).
+	accepted *acceptedStore
 
 	mu      sync.RWMutex
 	fsids   map[string]string   // fsid of each started connection
@@ -106,9 +110,11 @@ var (
 )
 
 func newProvider(files func() (connections.Files, error), opts Options) (*provider, error) {
-	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), accesses: newAccesses(), starts: newStartFailures(), fsids: map[string]string{}, owners: map[string]*session{}}
+	p := &provider{files: files, dial: opts.Dial, sessions: newRegistry(), accesses: newAccesses(), starts: newStartFailures(), fsids: map[string]string{}, owners: map[string]*session{},
+		accepted: newAcceptedStore(opts.AcceptedDir)}
 	registrations := make([]resource.Registration[session], len(kinds))
 	for i, k := range kinds {
+		// The actions of the cluster (accepted risks, and the changes with the opt-in) come from resolveRegistration.
 		registrations[i] = k.registration()
 	}
 	controller, err := resource.NewController(resource.Config[session]{
@@ -210,7 +216,9 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 	id := conn.ID
 	// The node or the pod in use is a fact: when the runner moves to another, the facts are read again.
 	moved := func() { _ = p.InvalidateConnectionMetadata(context.WithoutCancel(ctx), id) }
-	return newSession(spec, runner, acc, c, moved), nil
+	s := newSession(spec, runner, acc, c, moved)
+	s.accepted = p.accepted
+	return s, nil
 }
 
 func (p *provider) destroyClient(ctx context.Context, s *session) error {
