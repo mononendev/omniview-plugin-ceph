@@ -378,7 +378,7 @@ Which RBD images and S3 buckets exist, how big they are, who owns and who uses t
 
 The mon rights are `profile rbd` without its `osd blocklist`; never `allow r`, which also reads `config-key`. No manager right is needed.
 
-**S3 keys.** `radosgw-admin` reads the gateway's pools directly, so its rights are rights on RADOS objects, and the user records with every S3 access and secret key lie in the meta pool, namespace `users.uid`. The recommended user above cannot read that namespace: the buckets are shown, the **S3 users page is off**. To show the users (their ids, number of buckets and use), add `, allow r class-read pool=default.rgw.meta namespace=users.uid` — then **whoever holds that keyring can read every S3 key** with `rados`, even though the plugin never prints one. `.rgw.root` holds the zone's `system_key` in a multisite setup, which the user can read too. The choices:
+**S3 keys.** `radosgw-admin` reads the gateway's pools directly, so its rights are rights on RADOS objects, and the user records with every S3 access and secret key lie in the meta pool, namespace `users.uid`. The recommended user above cannot read that namespace: the buckets are shown, the **S3 users page is off** (`user list`, `user stats` and `bucket limit check`, which lists the users, need it; so the index shards' fill is shown with the users right only). To show the users (their ids, number of buckets and use), add `, allow r class-read pool=default.rgw.meta namespace=users.uid` — then **whoever holds that keyring can read every S3 key** with `rados`, even though the plugin never prints one. `.rgw.root` holds the zone's `system_key` in a multisite setup, which the user can read too. The choices:
 
 | | Buckets | Users | Who can read S3 keys |
 | --- | --- | --- | --- |
