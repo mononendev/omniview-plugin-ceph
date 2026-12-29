@@ -37,7 +37,7 @@ export function NotOpen({ connection, openPage }: { readonly connection: Pick<Ce
         <Button variant="ghost" onClick={ssh}>SSH host key</Button>
       )}
       {clusters === undefined ? null : (
-        <Button variant="ghost" onClick={clusters}>Why it did not start</Button>
+        <Button variant="ghost" onClick={clusters}>Why it is not open</Button>
       )}
     </div>
   );

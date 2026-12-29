@@ -1,0 +1,472 @@
+# The checks of the Ceph plugin. pkg/analysis computes every fact that they read (problems.go): a rule lives in Go once,
+# and a check compares a state, a time and a param. A fact is absent while the data it needs is not fresh, so a check
+# cannot tell then, and a finding stays open. A time is "since" when the cluster says it, and "seen" when only the
+# connection does: when it first saw the problem. checks/README.md says from when each check counts.
+schema: omniview.checks/v1
+checks:
+  - id: ceph/cluster.data-unavailable
+    version: 1.0.0
+    title: Placement groups serve no I/O
+    description: Ceph has reported inactive placement groups (PG_AVAILABILITY) for two minutes. Clients that read or write their objects wait. A few seconds of peering after an OSD goes down is normal and is left alone.
+    category: availability
+    class: ceph.pgs.unavailable
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 2}
+    when: >-
+      self.facts.pgsInactive.state == 'fault'
+      && now - timestamp('since' in self.facts.pgsInactive ? self.facts.pgsInactive.since : self.facts.pgsInactive.seen) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      message: self.facts.pgsInactive.message
+      cause: >-
+        'cause' in self.facts.pgsInactive ? 'Placement groups by cause: ' + self.facts.pgsInactive.cause + '.'
+        : ('noneInactive' in self.facts.pgsInactive ? (self.facts.pgsInactive.noneInactive == 'current' ? "The latest read of the placement groups finds none inactive: Ceph's health is behind it."
+        : 'The latest read of the placement groups finds none inactive, but it is older than the health: one of the two reads is behind; the placement groups are read again.')
+        : 'Their causes are not read yet: the placement groups are read again.')
+      since: "'since' in self.facts.pgsInactive ? self.facts.pgsInactive.since : self.facts.pgsInactive.seen"
+    message: '{evidence.message}: clients wait for these placement groups. {evidence.cause}'
+    fixes:
+      - {id: find-cause, title: 'Find why the placement groups are inactive', steps: docs/checks/data-unavailable.md}
+    docs: docs/checks/data-unavailable.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.objects-unfound
+    version: 1.0.0
+    title: Objects have no known copy
+    description: Ceph reports unfound objects (OBJECT_UNFOUND). No OSD that is up holds a current copy of them, and I/O to them waits. Data may be lost.
+    category: availability
+    class: ceph.objects.unfound
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    when: self.facts.objectsUnfound.state == 'fault'
+    evidence:
+      message: self.facts.objectsUnfound.message
+    message: '{evidence.message}: I/O to these objects waits until an OSD with a copy comes back.'
+    fixes:
+      - {id: find-copies, title: 'Find the OSDs that may hold the objects', steps: docs/checks/objects-unfound.md}
+    docs: docs/checks/objects-unfound.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.data-damaged
+    version: 1.0.0
+    title: Scrubs found damaged data
+    description: A scrub found copies that differ (OSD_SCRUB_ERRORS or PG_DAMAGED). Until it is repaired, a read can return the damaged copy and a further failure can lose the good one.
+    category: reliability
+    class: ceph.data.damaged
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    when: self.facts.dataDamaged.state == 'fault'
+    evidence:
+      message: self.facts.dataDamaged.message
+    message: '{evidence.message}.'
+    fixes:
+      - {id: inspect-repair, title: 'Inspect the damaged objects before a repair', steps: docs/checks/data-damaged.md}
+    docs: docs/checks/data-damaged.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.client-io-paused
+    version: 1.0.0
+    title: Client I/O is stopped by a flag
+    description: The pauserd or pausewr flag has been set for a minute. Every client read or write of every pool waits until it is cleared.
+    category: availability
+    class: ceph.io.paused
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 1}
+    when: >-
+      self.facts.ioPaused.state == 'fault'
+      && now - timestamp('since' in self.facts.ioPaused ? self.facts.ioPaused.since : self.facts.ioPaused.seen) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      what: self.facts.ioPaused.what
+      said: self.facts.ioPaused.said
+      since: "'since' in self.facts.ioPaused ? self.facts.ioPaused.since : self.facts.ioPaused.seen"
+    message: 'No client {evidence.what} are served: {evidence.said}.'
+    fixes:
+      - {id: unset-pause, title: 'Clear the pause flags', steps: docs/checks/client-io-paused.md}
+    docs: docs/checks/client-io-paused.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.flag-left-set
+    version: 1.0.0
+    title: A maintenance flag is still set
+    description: A cluster flag that a maintenance sets, such as noout, has been set for two hours. While it is set, Ceph reacts to failures differently, for example it does not rebuild the data of a failed disk.
+    category: configuration
+    class: ceph.flags.left-set
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 10080}, default: 120}
+    each: {in: self.facts.flagsSet, as: flag, key: flag, part: flag}
+    when: >-
+      now - timestamp(flag in self.facts.flagSince ? self.facts.flagSince[flag] : self.facts.flagSeen[flag]) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      since: "flag in self.facts.flagSince ? self.facts.flagSince[flag] : self.facts.flagSeen[flag]"
+      dated: "flag in self.facts.flagSince ? 'since' : 'first seen by this connection at'"
+    message: 'The {flag} flag is set ({evidence.dated} {evidence.since}).'
+    fixes:
+      - {id: unset-flag, title: 'Clear the flag when the maintenance is over', steps: docs/checks/flag-left-set.md}
+    docs: docs/checks/flag-left-set.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.recovery-blocked
+    version: 1.0.0
+    title: Recovery stops at a full OSD
+    description: For ten minutes, placement groups have waited to move data to OSDs above the backfillfull ratio (backfill_toofull, recovery_toofull). Copies that are missing stay missing until there is room.
+    category: reliability
+    class: ceph.recovery.blocked
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 10}
+    when: >-
+      self.facts.recoveryBlocked.state == 'fault'
+      && now - timestamp('since' in self.facts.recoveryBlocked ? self.facts.recoveryBlocked.since : self.facts.recoveryBlocked.seen) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      count: self.facts.recoveryBlocked.count
+      osds: self.facts.recoveryBlocked.osds
+    message: '{evidence.count} placement groups wait for room on {evidence.osds}.'
+    fixes:
+      - {id: make-room, title: 'Make room on the full OSDs', steps: docs/checks/recovery-blocked.md}
+    docs: docs/checks/recovery-blocked.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.cannot-place
+    version: 1.0.0
+    title: The CRUSH rule cannot place every copy
+    description: For ten minutes, placement groups have had fewer copies than their pool wants although no OSD of them is down, because the CRUSH rule finds too few places, such as too few hosts for the pool's size.
+    category: reliability
+    class: ceph.pgs.cannot-place
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 10}
+    when: >-
+      self.facts.cannotPlace.state == 'fault'
+      && now - timestamp('since' in self.facts.cannotPlace ? self.facts.cannotPlace.since : self.facts.cannotPlace.seen) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      count: self.facts.cannotPlace.count
+      pools: self.facts.cannotPlace.pools
+    message: '{evidence.count} placement groups of {evidence.pools} have fewer copies than the pool size: the rule finds too few places.'
+    fixes:
+      - {id: check-rule, title: 'Compare the rule with the CRUSH tree', steps: docs/checks/cannot-place.md}
+    docs: docs/checks/cannot-place.md
+    tests: {fires: [fixtures/ceph.one-host.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.redundancy-reduced
+    version: 1.0.0
+    title: Data stays with fewer copies
+    description: For an hour, Ceph has reported placement groups with fewer copies or chunks than their pool wants (PG_DEGRADED), with every OSD up or out for an hour, no full OSD in the way and a rule that places every copy, and the count of degraded objects has not fallen for an hour. A recovery that is stuck, a peering that hangs or a recovery throttled to nothing does that. A recovery that makes progress is left alone, as is degraded data that a down OSD that is still in (or was marked out less than an hour ago), a full OSD or the rule explains (osd.down, cluster.recovery-blocked, cluster.cannot-place).
+    category: reliability
+    class: ceph.pgs.redundancy-reduced
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 10080}, default: 60}
+    when: >-
+      self.facts.redundancyReduced.state == 'fault'
+      && now - timestamp('since' in self.facts.redundancyReduced ? self.facts.redundancyReduced.since : self.facts.redundancyReduced.seen) > duration(string(params.waitMinutes) + 'm')
+      && (!('progress' in self.facts.redundancyReduced) || now - timestamp(self.facts.redundancyReduced.progress) > duration(string(params.waitMinutes) + 'm'))
+      && (!('downOut' in self.facts.redundancyReduced) || now - timestamp(self.facts.redundancyReduced.downOut) > duration(string(params.waitMinutes) + 'm'))
+    evidence:
+      message: self.facts.redundancyReduced.message
+      since: "'since' in self.facts.redundancyReduced ? self.facts.redundancyReduced.since : self.facts.redundancyReduced.seen"
+      dated: "'since' in self.facts.redundancyReduced ? 'since' : 'first seen by this connection at'"
+      progress: "'progress' in self.facts.redundancyReduced ? ' The count of degraded objects last fell at ' + self.facts.redundancyReduced.progress + '.' : ' This connection has not seen the count of degraded objects fall.'"
+      osds: "'downOut' in self.facts.redundancyReduced ? 'every OSD up or out since ' + self.facts.redundancyReduced.downOut : 'every OSD up'"
+    message: '{evidence.message}, with {evidence.osds} ({evidence.dated} {evidence.since}).{evidence.progress}'
+    fixes:
+      - {id: find-stuck, title: 'Find why recovery does not go on', steps: docs/checks/redundancy-reduced.md}
+    docs: docs/checks/redundancy-reduced.md
+    tests: {fires: [fixtures/ceph.redundancy.yaml, fixtures/ceph.redundancy-out.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.fires.yaml, fixtures/ceph.redundancy-rebuilds.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.health-error
+    version: 1.0.0
+    title: Ceph reports an error
+    description: Ceph has raised a health check of severity HEALTH_ERR for a minute that no other check of the plugin judges, one of a later release among them. A check that somebody muted in Ceph is left alone.
+    category: availability
+    class: ceph.health.error
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 1}
+    each: {in: "self.facts.healthOther.filter(c, self.facts.healthSeverity[c] == 'error')", as: code, key: code, part: code}
+    when: >-
+      now - timestamp(code in self.facts.healthSince ? self.facts.healthSince[code] : self.facts.healthSeen[code]) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      text: self.facts.healthText[code]
+    message: '{evidence.text} ({code}).'
+    fixes:
+      - {id: health-detail, title: 'Read what Ceph says of the check', steps: docs/checks/health.md}
+    docs: docs/checks/health.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.health-warning
+    version: 1.0.0
+    title: Ceph reports a warning
+    description: Ceph has raised a health check of severity HEALTH_WARN for five minutes that no other check of the plugin judges, such as a monitor out of quorum, no active manager, clock skew, slow operations, a failing device or a recent crash. A check that somebody muted in Ceph is left alone.
+    category: reliability
+    class: ceph.health.warning
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 5}
+    each: {in: "self.facts.healthOther.filter(c, self.facts.healthSeverity[c] == 'warning')", as: code, key: code, part: code}
+    when: >-
+      now - timestamp(code in self.facts.healthSince ? self.facts.healthSince[code] : self.facts.healthSeen[code]) > duration(string(params.waitMinutes) + 'm')
+    evidence:
+      text: self.facts.healthText[code]
+    message: '{evidence.text} ({code}).'
+    fixes:
+      - {id: health-detail, title: 'Read what Ceph says of the check', steps: docs/checks/health.md}
+    docs: docs/checks/health.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.one-host
+    version: 1.0.0
+    title: Every OSD is on one host
+    description: All OSDs are on one host, so every pool is lost with its disks, and stops while it is off. This is a limit of the design, not a fault. host.single-point is not judged then.
+    category: reliability
+    class: ceph.design.one-host
+    severity: info
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    when: self.facts.oneHost.state == 'fault'
+    evidence:
+      host: self.facts.oneHost.host
+    message: 'Every OSD is on host {evidence.host}: when its disks are lost, every pool is lost.'
+    fixes:
+      - {id: add-host, title: 'Add a host, or accept the limit', steps: docs/checks/one-host.md}
+    docs: docs/checks/one-host.md
+    tests: {fires: [fixtures/ceph.one-host.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/cluster.upmap-leftover
+    version: 1.0.0
+    title: The OSD map has leftover exceptions
+    description: Exceptions of the OSD map (upmap) name OSDs that no longer exist. Most have no effect, but one can take effect when an OSD with the same id is made again.
+    category: hygiene
+    class: ceph.upmap.leftover
+    severity: info
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Cluster"}
+    when: self.facts.upmapLeftover.state == 'fault'
+    evidence:
+      count: self.facts.upmapLeftover.count
+    message: '{evidence.count} exceptions of the OSD map name OSDs that do not exist.'
+    fixes:
+      - {id: remove-leftovers, title: 'Remove the exceptions that have no effect', steps: docs/checks/upmap-leftover.md}
+    docs: docs/checks/upmap-leftover.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/host.down
+    version: 1.0.0
+    title: Every OSD of a host is down
+    description: Every OSD of the host has been down for five minutes, or for thirty while noout keeps Ceph from marking them out, as during a planned maintenance. Its OSDs are listed under it, and their placement groups run with fewer copies.
+    category: availability
+    class: ceph.host.down
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Host"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 5}
+      maintenanceMinutes: {schema: {type: integer, minimum: 0, maximum: 10080}, default: 30}
+    when: >-
+      self.facts.hostDown.state == 'fault'
+      && now - timestamp('since' in self.facts.hostDown ? self.facts.hostDown.since : self.facts.hostDown.seen)
+      > duration(string(self.facts.hostDown.noout == 'true' ? params.maintenanceMinutes : params.waitMinutes) + 'm')
+    evidence:
+      osds: self.facts.hostDown.osds
+      since: "'since' in self.facts.hostDown ? self.facts.hostDown.since : self.facts.hostDown.seen"
+      dated: "'since' in self.facts.hostDown ? 'since' : 'first seen by this connection at'"
+      note: "self.facts.hostDown.noout == 'true' ? ' noout is set: Ceph does not rebuild their data on other OSDs.' : ''"
+    message: 'All {evidence.osds} OSDs of host {self.facts.name} are down ({evidence.dated} {evidence.since}).{evidence.note}'
+    fixes:
+      - {id: bring-back, title: 'Bring the host back or let Ceph rebuild', steps: docs/checks/host-down.md}
+    docs: docs/checks/host-down.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/host.single-point
+    version: 1.0.0
+    title: Pools depend on the disks of one host
+    description: Some placement groups keep every copy, or more chunks than the pool can lose, on the disks of this host, although the cluster has more hosts. If those disks are lost, the pools lose data. It is judged while nothing is down or moving, never on a cluster of one host (cluster.one-host).
+    category: reliability
+    class: ceph.design.single-point
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Host"}
+    when: self.facts.singlePoint.state == 'fault'
+    evidence:
+      pools: self.facts.singlePoint.pools
+    message: 'Pools {evidence.pools} lose data if the disks of host {self.facts.name} are lost.'
+    fixes:
+      - {id: spread, title: 'Spread the copies over hosts', steps: docs/checks/single-point.md}
+    docs: docs/checks/single-point.md
+    tests: {fires: [fixtures/ceph.single-point.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.one-host.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/osd.down
+    version: 1.0.0
+    title: An OSD is down
+    description: The OSD has been down for five minutes, or for thirty while noout keeps Ceph from marking it out, as during a planned maintenance. Its placement groups run with fewer copies. An OSD that was destroyed to be replaced is left alone. When its whole host is down, it is listed under the host.
+    category: availability
+    class: ceph.osd.down
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::OSD"}
+    clock: 1m
+    params:
+      waitMinutes: {schema: {type: integer, minimum: 0, maximum: 1440}, default: 5}
+      maintenanceMinutes: {schema: {type: integer, minimum: 0, maximum: 10080}, default: 30}
+    when: >-
+      self.facts.osdDown.state == 'fault'
+      && now - timestamp('since' in self.facts.osdDown ? self.facts.osdDown.since : self.facts.osdDown.seen)
+      > duration(string(self.facts.osdDown.noout == 'true' ? params.maintenanceMinutes : params.waitMinutes) + 'm')
+    evidence:
+      host: self.facts.osdDown.host
+      since: "'since' in self.facts.osdDown ? self.facts.osdDown.since : self.facts.osdDown.seen"
+      dated: "'since' in self.facts.osdDown ? 'since' : 'first seen by this connection at'"
+      note: >-
+        self.facts.osdDown.noout == 'true' ? ' noout is set: Ceph does not rebuild its data on other OSDs.'
+        : (self.facts.osdDown['in'] == 'true' ? ('staysIn' in self.facts.osdDown ? ' Ceph does not mark it out by itself: ' + self.facts.osdDown.staysIn + '.'
+        : ' Ceph marks it out and rebuilds its data elsewhere after mon_osd_down_out_interval.') : ' It is out: Ceph rebuilds its data on other OSDs, as far as the rule finds places for it.')
+      ownerKind: "self.facts.osdDown.hostDown == 'true' ? 'Host' : ''"
+      ownerName: "self.facts.osdDown.hostDown == 'true' ? self.facts.osdDown.host : ''"
+      whole: "self.facts.osdDown.hostDown == 'true' ? ' Every OSD of host ' + self.facts.osdDown.host + ' is down.' : ''"
+    message: '{self.facts.name} on host {evidence.host} is down ({evidence.dated} {evidence.since}).{evidence.note}{evidence.whole}'
+    fixes:
+      - {id: restart-or-replace, title: 'Find why the OSD is down, restart it or replace its disk', steps: docs/checks/osd-down.md}
+    docs: docs/checks/osd-down.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/osd.full
+    version: 1.0.0
+    title: An OSD is full
+    description: The OSD is used at or above the full ratio. Ceph stops writes to every placement group that has a copy on it.
+    category: availability
+    class: ceph.osd.full
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::OSD"}
+    when: self.facts.osdUsage.state == 'full'
+    evidence:
+      used: self.facts.osdUsage.used
+      limit: self.facts.osdUsage.limit
+    message: '{self.facts.name} is {evidence.used} used, at or above the full ratio of {evidence.limit}: writes to its placement groups stop.'
+    fixes:
+      - {id: make-room, title: 'Make room on the OSD', steps: docs/checks/osd-full.md}
+    docs: docs/checks/osd-full.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/osd.nearfull
+    version: 1.0.0
+    title: An OSD is nearly full
+    description: The OSD is used at or above the nearfull or the backfillfull ratio. Above backfillfull, data no longer moves to it; at full, writes stop. The plugin does not know how fast it fills.
+    category: reliability
+    class: ceph.osd.nearfull
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::OSD"}
+    when: self.facts.osdUsage.state in ['nearfull', 'backfillfull']
+    evidence:
+      used: self.facts.osdUsage.used
+      limit: self.facts.osdUsage.limit
+      ratio: self.facts.osdUsage.state
+    message: '{self.facts.name} is {evidence.used} used, at or above the {evidence.ratio} ratio of {evidence.limit}.'
+    fixes:
+      - {id: make-room, title: 'Balance or add capacity', steps: docs/checks/osd-full.md}
+    docs: docs/checks/osd-full.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/pool.one-copy
+    version: 1.0.0
+    title: A pool keeps one copy
+    description: The pool keeps one copy of its data (size 1, or erasure coding with m = 0), so it loses data when any one of its disks fails. A scratch pool can be meant so; mute POOL_NO_REDUNDANCY in Ceph and the check leaves it alone.
+    category: reliability
+    class: ceph.pool.one-copy
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Pool"}
+    when: self.facts.poolRedundancy.state == 'one-copy'
+    evidence:
+      pool: self.facts.poolRedundancy.pool
+    message: 'Pool {evidence.pool} keeps one copy: it loses data when one of its disks fails.'
+    fixes:
+      - {id: more-copies, title: 'Keep more copies', steps: docs/checks/pool-redundancy.md}
+    docs: docs/checks/pool-redundancy.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/pool.min-size-one
+    version: 1.0.0
+    title: A pool takes writes with one copy
+    description: The replicated pool has min_size 1. When all but one copy are down, it still takes writes that exist only once, and a further failure loses them.
+    category: reliability
+    class: ceph.pool.min-size-one
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Pool"}
+    when: self.facts.poolRedundancy.state == 'min-size-one'
+    evidence:
+      pool: self.facts.poolRedundancy.pool
+      size: self.facts.poolRedundancy.size
+    message: 'Pool {evidence.pool} has size {evidence.size} and min_size 1: it takes writes that exist only once.'
+    fixes:
+      - {id: min-size, title: 'Raise min_size', steps: docs/checks/pool-redundancy.md}
+    docs: docs/checks/pool-redundancy.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/pool.full
+    version: 1.0.0
+    title: A pool takes no writes
+    description: Ceph marks the pool full, because it reached its quota or because an OSD it uses is full. Writes to it stop.
+    category: availability
+    class: ceph.pool.full
+    severity: error
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Pool"}
+    when: self.facts.poolFull.state == 'full'
+    evidence:
+      pool: self.facts.poolFull.pool
+      why: self.facts.poolFull.why
+    message: 'Pool {evidence.pool} takes no writes: {evidence.why}.'
+    fixes:
+      - {id: make-room, title: 'Raise the quota or make room', steps: docs/checks/pool-full.md}
+    docs: docs/checks/pool-full.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+
+  - id: ceph/pool.nearfull
+    version: 1.0.0
+    title: A pool is nearly full
+    description: Ceph marks the pool nearfull or backfillfull, because an OSD it uses is near full.
+    category: reliability
+    class: ceph.pool.nearfull
+    severity: warning
+    maturity: stable
+    target: {provider: ceph, type: "ceph::v1::Pool"}
+    when: self.facts.poolFull.state == 'nearfull'
+    evidence:
+      pool: self.facts.poolFull.pool
+      why: self.facts.poolFull.why
+    message: 'Pool {evidence.pool} is nearly full: {evidence.why}.'
+    fixes:
+      - {id: make-room, title: 'Make room before writes stop', steps: docs/checks/pool-full.md}
+    docs: docs/checks/pool-full.md
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}

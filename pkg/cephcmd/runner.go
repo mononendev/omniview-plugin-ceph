@@ -65,6 +65,11 @@ type Output struct {
 // monitors that do not answer.
 var ErrTransport = errors.New("cephcmd: transport failure")
 
+// ErrNotAllowed marks a command that the runner's own allowlist refuses: a fault of the plugin, which built a command
+// that its runners do not run. The command did not leave this computer and the connection is not in doubt: Exec reports
+// a failed command, never a lost connection.
+var ErrNotAllowed = errors.New("cephcmd: the runner does not allow this command")
+
 // ErrOutputTooLarge is returned by a runner when standard output exceeds
 // Limits.MaxBytes.
 var ErrOutputTooLarge = errors.New("cephcmd: output exceeds limit")

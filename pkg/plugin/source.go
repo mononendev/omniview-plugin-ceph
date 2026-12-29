@@ -44,12 +44,16 @@ func (c *entryCache) get(k *kind, snap *cluster.Snapshot, s *session) ([]entry, 
 	var err error
 	if k.typ == typeCluster {
 		entries, err = buildCluster(snap, tr)
+		for i := range entries {
+			entries[i].Name = s.spec.Name
+		}
 	} else {
 		entries, err = k.build(snap)
 	}
 	if err != nil {
 		return nil, err
 	}
+	entries = withFacts(k.typ, entries, s.problemsOf(snap))
 	slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.ID, b.ID) })
 	c.seqs[k.typ], c.keys[k.typ], c.byID[k.typ] = snap.Seq, key, entries
 	return entries, nil
@@ -82,7 +86,11 @@ func (k *kind) record(ref resource.ResourceReference, e entry) (resource.Record,
 	if err != nil {
 		return resource.Record{}, &resource.ResourceOperationError{Err: err, Code: "PROVIDER_ERROR", Title: "Unreadable record", Message: "The record of " + k.noun + " " + e.ID + " is not a JSON object."}
 	}
-	return resource.Record{Reference: ref, Body: body, Representation: nativeRepresentation(), Coverage: resource.Coverage{Kind: "complete"}}, nil
+	rec := resource.Record{Reference: ref, Body: body, Representation: nativeRepresentation(), Coverage: resource.Coverage{Kind: "complete"}}
+	if e.Facts != nil {
+		rec.Derived = &resource.DerivedFacts{Facts: e.Facts}
+	}
+	return rec, nil
 }
 
 // newest returns the newest snapshot. A session whose hosts reach another cluster is over: it serves nothing.
@@ -196,8 +204,9 @@ func (k *kind) enumerate(_ context.Context, s *session, req resource.EnumerateRe
 }
 
 type seenRecord struct {
-	raw []byte
-	ref resource.ResourceReference
+	raw, facts []byte
+	name       string
+	ref        resource.ResourceReference
 }
 
 // source gives the records of the kind from the newest snapshot, then each record that a later snapshot changed, added
@@ -235,7 +244,7 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 		next := make(map[string]seenRecord, len(current))
 		for _, e := range current {
 			prev, known := seen[e.ID]
-			if known && bytes.Equal(prev.raw, e.Raw) {
+			if known && bytes.Equal(prev.raw, e.Raw) && bytes.Equal(prev.facts, e.FactsRaw) && prev.name == e.Name {
 				next[e.ID] = prev
 				continue
 			}
@@ -243,8 +252,13 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 			if err != nil {
 				return err
 			}
-			next[e.ID] = seenRecord{raw: e.Raw, ref: rec.Reference}
-			observation := resource.SourceObservation{Record: resource.CompactSourceRecord(rec)}
+			next[e.ID] = seenRecord{raw: e.Raw, facts: e.FactsRaw, name: e.Name, ref: rec.Reference}
+			// The facts go with the record: the host's checks read those of the stream (CephChecksProof).
+			observation := resource.SourceObservation{Record: resource.CompactSourceRecord(rec), Derived: rec.Derived}
+			if e.Name != "" {
+				name := e.Name
+				observation.DisplayName = &name
+			}
 			observations = append(observations, observation)
 			changes = append(changes, resource.SourceChange{Kind: resource.SourceChangeUpsert, Observation: &observation})
 		}

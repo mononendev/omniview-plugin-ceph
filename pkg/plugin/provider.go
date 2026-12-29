@@ -131,6 +131,7 @@ func newProvider(files func() (connections.Files, error), opts Options) (*provid
 			CheckConnection: checkConnection,
 			OnStart:         p.startSession,
 			OnStop: func(_ context.Context, conn types.Connection, s *session) error {
+				p.starts.stopped(conn.ID)
 				p.forget(conn.ID, s)
 				return nil
 			},

@@ -1,0 +1,203 @@
+# Made by TestChecks of pkg/plugin from the records of a fixture cluster: do not edit, run it with -update.
+expect:
+  - subject: cluster
+    check: ceph/cluster.cannot-place
+    outcome: fire
+  - subject: cluster
+    check: ceph/cluster.one-host
+    outcome: fire
+  - subject: host-1
+    check: ceph/host.single-point
+    outcome: clear
+now: "2026-12-28T20:00:00Z"
+subjects:
+  - id: cluster
+    type: ceph::v1::Cluster
+    provider: ceph
+    address:
+      id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+      scope: {}
+    facts:
+      cannotPlace:
+        count: "32"
+        pools: sbpool
+        seen: "2026-12-28T16:00:00Z"
+        state: fault
+      dataDamaged:
+        state: ok
+      flagSeen: {}
+      flagSince: {}
+      flagsSet: []
+      healthOther: []
+      healthSeen: {}
+      healthSeverity: {}
+      healthSince: {}
+      healthText: {}
+      ioPaused:
+        state: ok
+      objectsUnfound:
+        state: ok
+      oneHost:
+        host: host-1
+        state: fault
+      pgsInactive:
+        state: ok
+      recoveryBlocked:
+        state: ok
+      redundancyReduced:
+        by: cluster.cannot-place
+        state: explained
+      upmapLeftover:
+        state: ok
+  - id: host-1
+    type: ceph::v1::Host
+    provider: ceph
+    address:
+      id: host-1
+      scope: {}
+    facts:
+      hostDown:
+        state: ok
+      singlePoint:
+        state: one-host
+types:
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: Cluster
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: pgsInactive
+        kind: stringMap
+        description: 'Ceph''s PG_AVAILABILITY: state, message, cause, since or seen.'
+        track: ""
+      - name: objectsUnfound
+        kind: stringMap
+        description: 'Ceph''s OBJECT_UNFOUND: state, message, since or seen.'
+        track: ""
+      - name: dataDamaged
+        kind: stringMap
+        description: 'Ceph''s OSD_SCRUB_ERRORS or PG_DAMAGED: state, message, since or seen.'
+        track: ""
+      - name: ioPaused
+        kind: stringMap
+        description: 'The pause flags: state, flags, what, since or seen.'
+        track: ""
+      - name: flagsSet
+        kind: strings
+        description: The cluster flags that are set and that are usually cleared after a maintenance.
+        track: ""
+      - name: flagSince
+        kind: stringMap
+        description: When each flag of flagsSet was set, by the cluster log.
+        track: ""
+      - name: flagSeen
+        kind: stringMap
+        description: When this connection first saw each flag of flagsSet that the log does not date.
+        track: ""
+      - name: recoveryBlocked
+        kind: stringMap
+        description: 'Placement groups whose recovery stops at an OSD that is too full: state, count, osds, since or seen.'
+        track: ""
+      - name: cannotPlace
+        kind: stringMap
+        description: 'Placement groups that the CRUSH rule cannot place: state, count, pools, since or seen.'
+        track: ""
+      - name: redundancyReduced
+        kind: stringMap
+        description: 'Ceph''s PG_DEGRADED that no down OSD that is in, full OSD or rule explains: state (ok, explained, fault), by, message, since or seen, progress (when the count of degraded objects last fell), downOut (when Ceph marked out the last down OSD, taken as mon_osd_down_out_interval after it went down).'
+        track: ""
+      - name: healthOther
+        kind: strings
+        description: The raised health checks of Ceph that no other check judges, or whose check finds nothing that explains them; past 64, the last entry MORE says how many more.
+        track: ""
+      - name: healthSeverity
+        kind: stringMap
+        description: 'The severity of each code of healthOther: error or warning.'
+        track: ""
+      - name: healthText
+        kind: stringMap
+        description: Ceph's message of each code of healthOther.
+        track: ""
+      - name: healthSince
+        kind: stringMap
+        description: When Ceph raised each code of healthOther, by the cluster log.
+        track: ""
+      - name: healthSeen
+        kind: stringMap
+        description: When this connection first saw each code of healthOther that the log does not date.
+        track: ""
+      - name: oneHost
+        kind: stringMap
+        description: 'Every OSD is on one host: state, host.'
+        track: ""
+      - name: upmapLeftover
+        kind: stringMap
+        description: 'Exceptions of the OSD map for OSDs that do not exist: state, count.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::Cluster
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: Host
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: hostDown
+        kind: stringMap
+        description: 'Every OSD of the host is down: state, osds, noout, since or seen.'
+        track: ""
+      - name: singlePoint
+        kind: stringMap
+        description: 'Pools that lose data if the disks of the host are lost: state, pools, count.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::Host
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: OSD
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: osdDown
+        kind: stringMap
+        description: 'The OSD is down: state, host, hostDown, noout, in, since or seen.'
+        track: ""
+      - name: osdUsage
+        kind: stringMap
+        description: 'How full the OSD is: state (ok, nearfull, backfillfull, full), used, limit.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::OSD
+  - acquireOnConnect: false
+    capabilities: []
+    displayName: Pool
+    environment:
+      - id: d6b2b6a4-5f3c-4c8e-9a51-2f0c1e7b9a10
+        scheme: ceph.fsid.v1
+        strength: strong
+    facts:
+      - name: poolRedundancy
+        kind: stringMap
+        description: 'How many copies the pool keeps: state (ok, one-copy, min-size-one), size, min_size.'
+        track: ""
+      - name: poolFull
+        kind: stringMap
+        description: 'Whether the pool takes writes: state (ok, nearfull, full), why.'
+        track: ""
+    identityDimensions: []
+    queryDimensions: []
+    representations: []
+    type: ceph::v1::Pool

@@ -32,6 +32,32 @@ test.each([
   expect(told.text).toMatch(words);
 });
 
+test('copies that the rule cannot place with the OSDs that are left are not waited for', () => {
+  const told = pullTold(pull('missing', { pgs: 33, cannot_place: { pgs: 33, down: [2] } }), facts({ osds: [{ id: 2, up: false, in: false }] }));
+  expect(told.title).toBe('Copies are missing: waiting does not bring them back');
+  expect(told.text).toMatch(/Ceph cannot place every copy with the OSDs it has: waiting does not help\. Bring osd\.2 back, or add an OSD where the rule can use it\./);
+  expect(told.text).not.toMatch(/wait for recovery|marks .* out/);
+  expect(pullTold(pull('missing', { pgs: 1, cannot_place: { pgs: 1, down: [] } }), facts()).text).toMatch(/waiting does not help\. Add an OSD where the rule can use it\./);
+});
+
+test('a down OSD that Ceph keeps in says why, and the way on depends on whether the rule has room without it', () => {
+  const kept = pullTold(pull('missing', { pgs: 33, cannot_place: { pgs: 33, down: [2], stays_in: 'every OSD of shelf2 is down, and Ceph does not mark out the OSDs of a down shelf or larger' } }), facts({ osds: [{ id: 2, up: false, in: true }] }));
+  expect(kept.title).toBe('Copies are missing: waiting does not bring them back');
+  expect(kept.text).toMatch(/Ceph does not mark osd\.2 out by itself: every OSD of shelf2 is down, .*: waiting does not help\. Bring osd\.2 back, or add an OSD where the rule can use it\./);
+  expect(kept.text).not.toMatch(/when it marks/);
+  const room = pullTold(pull('missing', { pgs: 1, cannot_place: { pgs: 1, down: [2], stays_in: 'x', room: true } }), facts());
+  expect(room.text).toMatch(/Bring osd\.2 back\. If that is not possible, look in the failure simulator first/);
+  expect(room.text).not.toContain('ceph osd out');
+});
+
+test('where only some groups cannot be placed, the others are still waited for, and a flag is said too', () => {
+  const some = pullTold(pull('missing', { pgs: 5, cannot_place: { pgs: 2, down: [2] } }), facts());
+  expect(some.title).toBe('Copies are missing: waiting brings back only some of them');
+  expect(some.text).toMatch(/cannot place every copy of 2 placement groups with the OSDs it has: waiting does not help them\. Bring osd\.2 back.*when it marks osd\.4 out/);
+  const flagged = pullTold(pull('missing', { pgs: 2, cannot_place: { pgs: 2, down: [2] } }), facts({ flags: ['norecover'] }));
+  expect(flagged.text).toMatch(/waiting does not help\. Bring osd\.2 back.*norecover is set/);
+});
+
 test('good news names an OSD that still runs on the disk', () => {
   expect(pullTold(pull('elsewhere'), facts({ osds: [{ id: 4, up: true, in: false }] })).text).toMatch(/osd\.4 still runs on it: stop it before/);
   expect(pullTold(pull('elsewhere'), facts())).toMatchObject({ keep: false, state: { role: 'healthy' }, title: 'Ceph holds all its data elsewhere' });

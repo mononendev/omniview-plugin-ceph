@@ -35,6 +35,7 @@ var allowlist = []string{
 	"versions",
 	"device ls",
 	"crash ls",
+	"log last",
 }
 
 // forbidden words never appear in a prefix: state-changing verbs, secret
@@ -96,7 +97,7 @@ func allCommands(t *testing.T) []AnyCommand {
 	return []AnyCommand{Status(), HealthDetail(), OSDDump(), OSDCrushDump(), OSDTree(0), OSDTree(41), OSDDFTree(),
 		PGDumpBrief(), PGLsNotClean(), PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
 		BalancerStatus(), Progress(), ConfigDump(), OSDMetadata(), MonDump(), MgrDump(), FSDump(), Versions(),
-		DeviceLs(), CrashLs()}
+		DeviceLs(), CrashLs(), LogLast(LogShort), LogLast(LogLong)}
 }
 
 func TestArgvShape(t *testing.T) {
@@ -153,7 +154,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 		CmdProgress: {"progress json", ServiceMgr}, CmdConfigDump: {"config dump", ServiceMon}, CmdOSDMetadata: {"osd metadata", ServiceMon},
 		CmdMonDump: {"mon dump", ServiceMon}, CmdMgrDump: {"mgr dump", ServiceMon}, CmdFSDump: {"fs dump", ServiceMon},
 		CmdVersions: {"versions", ServiceMon},
-		CmdDeviceLs: {"device ls", ServiceMgr}, CmdCrashLs: {"crash ls", ServiceMgr},
+		CmdDeviceLs: {"device ls", ServiceMgr}, CmdCrashLs: {"crash ls", ServiceMgr}, CmdLogLast: {"log last", ServiceMon},
 	}
 	for _, s := range Table() {
 		w, ok := want[s.Name]

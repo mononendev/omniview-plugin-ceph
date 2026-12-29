@@ -34,13 +34,15 @@ const (
 	PartVersions  Part = "versions"   // versions
 	PartDevices   Part = "devices"    // device ls
 	PartCrashes   Part = "crashes"    // crash ls
+	// PartLog: the health lines of the cluster log, read at the start and when the raised checks or the flags change.
+	PartLog Part = "log" // log last N info cluster
 )
 
 // Parts lists every part in a fixed order.
 func Parts() []Part {
 	return []Part{PartStatus, PartHealth, PartOSDMap, PartUsage, PartPGs, PartPGDetails, PartPoolUsage, PartPoolIO,
 		PartAutoscale, PartBalancer, PartProgress, PartConfig, PartMetadata, PartMons, PartMgrs, PartFS,
-		PartVersions, PartDevices, PartCrashes}
+		PartVersions, PartDevices, PartCrashes, PartLog}
 }
 
 // State is the state of a part.
@@ -266,6 +268,8 @@ type Snapshot struct {
 	Config         []ConfigOption `json:"config"`  // PartConfig
 	Devices        []Device       `json:"devices"` // PartDevices
 	Crashes        []Crash        `json:"crashes"` // PartCrashes
+	// Times says from when the raised health checks, the set flags and the down OSDs have been so.
+	Times Times `json:"times"`
 
 	// PlacementError explains why Placement is nil while PartOSDMap has
 	// data (the engine refused or could not load the maps).
@@ -325,6 +329,40 @@ func (s *Snapshot) OSDMetadata() []cephcmd.OSDMeta { return s.meta }
 
 // Part returns the status of a part.
 func (s *Snapshot) Part(p Part) Status { return s.Parts[p] }
+
+// Times says from when what is wrong now has been so. The cluster dates a down OSD (osd_xinfo down_stamp) and, in
+// its log, a health check and a flag of the OSD map; Seen holds when this connection first saw each of them, for what
+// the cluster does not date. Only what is raised, set or down now is in them.
+type Times struct {
+	// Checks maps the code of a raised health check to when Ceph raised it, as the cluster log says.
+	Checks map[string]time.Time `json:"checks"`
+	// Flags maps a cluster flag that is set to when it was set, as the cluster log says.
+	Flags map[string]time.Time `json:"flags"`
+	// Seen maps "check:CODE", "flag:NAME" and "down:ID" to when this connection first saw it. It starts again with
+	// the connection.
+	Seen map[string]time.Time `json:"seen"`
+	// DegradedFell is when the count of degraded objects last fell while PG_DEGRADED is raised, as this connection saw
+	// it: a recovery that makes progress. nil when it has not fallen since the connection began or the check was raised.
+	DegradedFell *time.Time `json:"degraded_fell,omitempty"`
+}
+
+// Since is when a thing of Times began: the cluster's time, or else when this connection first saw it (seen true).
+// The cluster's time is never later than when this connection first saw it, nor later than now: the monitors' clock
+// can differ from this computer's. ok is false when neither is known.
+func (t Times) Since(key string, cluster *time.Time, now time.Time) (at time.Time, seen, ok bool) {
+	first, known := t.Seen[key]
+	if cluster != nil {
+		at = *cluster
+		if known && first.Before(at) {
+			at = first
+		}
+		if at.After(now) {
+			at = now
+		}
+		return at, false, true
+	}
+	return first, true, known
+}
 
 // MaxProblemPGs bounds Snapshot.ProblemPGs.
 const MaxProblemPGs = 2000
@@ -447,10 +485,12 @@ type OSD struct {
 	Destroyed bool   `json:"destroyed"`
 	// NoOut: Ceph does not mark the OSD out while it is down, because of a noout flag on the OSD, on its device class
 	// or on a CRUSH bucket above it. The cluster-wide flag is in Snapshot.Flags.
-	NoOut           bool     `json:"noout,omitempty"`
-	CrushWeight     *float64 `json:"crush_weight,omitempty"` // TiB-based
-	Reweight        *float64 `json:"reweight,omitempty"`     // 0..1
-	PrimaryAffinity *float64 `json:"primary_affinity,omitempty"`
+	NoOut bool `json:"noout,omitempty"`
+	// DownSince is when the monitors marked the OSD down, for an OSD that is down and whose map says it.
+	DownSince       *time.Time `json:"down_since,omitempty"`
+	CrushWeight     *float64   `json:"crush_weight,omitempty"` // TiB-based
+	Reweight        *float64   `json:"reweight,omitempty"`     // 0..1
+	PrimaryAffinity *float64   `json:"primary_affinity,omitempty"`
 	// Usage (PartUsage).
 	KB          *uint64  `json:"kb,omitempty"`
 	KBUsed      *uint64  `json:"kb_used,omitempty"`

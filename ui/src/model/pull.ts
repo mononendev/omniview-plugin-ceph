@@ -1,4 +1,4 @@
-import { counted, isUpdating, type AnswerData, type ClusterBody, type Pull } from '../ceph';
+import { counted, isUpdating, type AnswerData, type CannotPlace, type ClusterBody, type Pull } from '../ceph';
 import { ageOf, isSettled, isWaiting, partOf } from './freshness';
 import { namesOf, type Told } from './shelves';
 
@@ -50,6 +50,29 @@ function waits({ flags, osds }: PullFacts): string {
   return flags.includes('noout')
     ? ` The flag noout is set, so Ceph does not mark ${namesOf(held)} out and does not rebuild the copies: waiting alone does not help.`
     : ` Ceph starts to rebuild the copies when it marks ${held.length > 2 ? 'them' : namesOf(held)} out.`;
+}
+
+/** Copies that waiting does not give back: Ceph keeps a down OSD in, or the rule has no room without it. `all`: every group of the verdict is one. */
+function unplaced({ pgs, down, stays_in: staysIn, room }: CannotPlace, all: boolean): string {
+  const them = all ? '' : ' them';
+  const of = all ? '' : ` of ${counted(pgs, 'placement group')}`;
+  if (staysIn !== undefined) {
+    const names = namesOf(down);
+    // Marked out by hand, their data goes to the OSDs that are left, which can fill them: the reason why Ceph keeps them in. So no command here.
+    const way =
+      room === true
+        ? `Bring ${names} back. If that is not possible, look in the failure simulator first: what the lost disks do to the OSDs that are left, before somebody marks an OSD out by hand.`
+        : `Bring ${names} back, or add an OSD where the rule can use it.`;
+    return ` Ceph does not mark ${names} out by itself: ${staysIn.replace(/[.\s]+$/, '')}. So it rebuilds nothing${of}: waiting does not help${them}. ${way}`;
+  }
+  return ` Ceph cannot place every copy${of} with the OSDs it has: waiting does not help${them}. ${down.length === 0 ? 'Add' : `Bring ${namesOf(down)} back, or add`} an OSD where the rule can use it.`;
+}
+
+/** Whether waiting brings the copies back: not for the groups that the rule cannot place, and not while a flag stops recovery, both said where both hold. */
+function waitWords(facts: PullFacts, pgs: number, cannot: Pull['cannot_place']): string {
+  if (cannot === undefined) return waits(facts);
+  const all = cannot.pgs >= pgs;
+  return `${unplaced(cannot, all)}${all ? stopped(facts.flags) : waits(facts)}`;
 }
 
 /** How the data gets off a disk whose OSDs run. An OSD that is out already is only waited for. `moving`: once all of them are out, data moves off the disk. */
@@ -128,11 +151,14 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         // Waiting is no way out for a pool that needs all its copies: the data must move off.
         text: `Too few copies would be left, so clients that use this data stand still. ${moveOff(facts)}${stopped(facts.flags) === '' && facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : ''}${read}`,
       };
-    case 'missing':
+    case 'missing': {
+      const cannot = pull?.cannot_place;
+      const title = cannot === undefined ? 'Copies are missing: wait for recovery' : cannot.pgs >= pgs ? 'Copies are missing: waiting does not bring them back' : 'Copies are missing: waiting brings back only some of them';
       return {
-        keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
-        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd() + dated,
+        keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title,
+        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waitWords(facts, pgs, cannot).trimStart()}`.trimEnd() + dated,
       };
+    }
     // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while norecover, nobackfill or norebalance holds it; else it is `missing`.
     case 'in_use':
       if (facts.aged) break;

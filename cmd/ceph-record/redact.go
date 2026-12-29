@@ -282,6 +282,17 @@ func (r *redactor) apply(name cephcmd.Name, b []byte) ([]byte, error) {
 				m["value"] = "<redacted>"
 			}
 		}
+	case cephcmd.CmdLogLast:
+		// Only the health lines, with their time: the other lines name daemons, hosts and addresses.
+		kept := []any{}
+		for _, e := range asList(v) {
+			m, _ := e.(map[string]any)
+			msg, _ := m["message"].(string)
+			if strings.HasPrefix(msg, "Health check ") {
+				kept = append(kept, map[string]any{"stamp": m["stamp"], "channel": m["channel"], "priority": m["priority"], "message": msg})
+			}
+		}
+		v = kept
 	case cephcmd.CmdCrashLs:
 		for i, e := range asList(v) {
 			m, _ := e.(map[string]any)

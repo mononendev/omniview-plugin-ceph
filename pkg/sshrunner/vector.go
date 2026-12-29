@@ -3,6 +3,7 @@ package sshrunner
 import (
 	"regexp"
 	"slices"
+	"strconv"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 )
@@ -39,6 +40,10 @@ func validParams(name cephcmd.Name, rest []string) bool {
 		return len(rest) == 0 || (len(rest) == 1 && number.MatchString(rest[0]))
 	case cephcmd.CmdECProfileGet:
 		return len(rest) == 1 && profileName.MatchString(rest[0])
+	case cephcmd.CmdLogLast:
+		// The two lengths of cephcmd.LogLast, the info level, the cluster channel: the vectors it builds, nothing else.
+		return len(rest) == 3 && (rest[0] == strconv.Itoa(cephcmd.LogShort) || rest[0] == strconv.Itoa(cephcmd.LogLong)) &&
+			rest[1] == "info" && rest[2] == "cluster"
 	default:
 		return len(rest) == 0
 	}

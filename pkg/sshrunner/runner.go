@@ -169,7 +169,8 @@ var ErrClosed = errors.New("sshrunner: closed")
 // `--format json`; anything else is refused before a connection is used.
 func (r *Runner) command(argv []string) ([]string, error) {
 	if !validVector(argv) {
-		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", os.ErrInvalid)
+		// The plugin built it: its fault, never a reason to doubt the connection.
+		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
 	}
 	r.mu.Lock()
 	fsid := r.fsid

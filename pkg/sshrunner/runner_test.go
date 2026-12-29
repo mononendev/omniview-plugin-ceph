@@ -674,3 +674,49 @@ func TestNodeWithoutTemporarySpaceSaysSo(t *testing.T) {
 		t.Error("ceph ran without a place for its standard error")
 	}
 }
+
+// Every command that the plugin can send passes the allowlist of every runner: plain ceph and cephadm on a node over
+// SSH, and the Rook toolbox. Every entry of the typed table is among them, in each form its constructor writes
+// (CephChecksProof: `log last` was refused, and the refusal dropped the connection every 30 to 60 s).
+func TestEveryCommandOfThePluginPassesEveryRunner(t *testing.T) {
+	profile, err := cephcmd.ECProfileGet("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := []cephcmd.AnyCommand{
+		cephcmd.Status(), cephcmd.HealthDetail(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(), cephcmd.OSDTree(0), cephcmd.OSDTree(4242),
+		cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(), cephcmd.PoolStats(),
+		cephcmd.ECProfileLs(), profile, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(), cephcmd.Progress(), cephcmd.ConfigDump(),
+		cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(), cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(),
+		cephcmd.CrashLs(), cephcmd.LogLast(cephcmd.LogShort), cephcmd.LogLast(cephcmd.LogLong),
+	}
+	runners := map[string]func([]string) ([]string, error){
+		"plain":   (&Runner{run: connections.Run{Mode: connections.RunPlain}}).command,
+		"cephadm": (&Runner{run: connections.Run{Mode: connections.RunCephadm}}).command,
+		"toolbox": (&Toolbox{}).command,
+	}
+	covered := map[cephcmd.Name]bool{}
+	for _, c := range commands {
+		covered[c.Spec().Name] = true
+		for name, command := range runners {
+			if _, err := command(c.Argv()); err != nil {
+				t.Errorf("%s refuses %v: %v", name, c.Argv(), err)
+			}
+		}
+	}
+	for _, spec := range cephcmd.Table() {
+		if !covered[spec.Name] {
+			t.Errorf("%s: no command of it is checked here", spec.Name)
+		}
+	}
+	// A refusal is the plugin's fault, never the connection's: it is not a transport error.
+	_, err = (&Runner{run: connections.Run{Mode: connections.RunPlain}}).command([]string{"--connect-timeout", "15", "osd", "ok-to-stop", "1", "--format", "json"})
+	if !errors.Is(err, cephcmd.ErrNotAllowed) || errors.Is(err, cephcmd.ErrTransport) {
+		t.Errorf("a refused vector: %v", err)
+	}
+	for _, v := range [][]string{{"log", "last", "1000", "info", "cluster"}, {"log", "last", "500", "debug", "cluster"}, {"log", "last", "500", "info", "audit"}, {"log", "last", "500"}} {
+		if validVector(append(append([]string{"--connect-timeout", "15"}, v...), "--format", "json")) {
+			t.Errorf("accepted %v", v)
+		}
+	}
+}

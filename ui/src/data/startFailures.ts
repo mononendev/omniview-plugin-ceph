@@ -52,25 +52,39 @@ export function startFailuresOf(answer: unknown): ReadonlyMap<string, StartFailu
 /** The classes of a failure that the SSH host-key dialog is the way out of. */
 export const HOST_KEY_CLASSES: ReadonlySet<string> = new Set(['host_key_unknown', 'host_key_changed', 'host_key_revoked', 'host_key_refused']);
 
+/** Reads when each connection that runs started (ISO 8601), by connection key, from the answer of `start-failures`. */
+export function startedOf(answer: unknown): ReadonlyMap<string, string> {
+  const listed = objectOf(objectOf(answer)?.started);
+  const out = new Map<string, string>();
+  for (const [connection, at] of Object.entries(listed ?? {})) {
+    if (typeof at === 'string' && at !== '') out.set(connection, at);
+  }
+  return out;
+}
+
 export type StartFailuresRead = {
   /** By connection key; undefined until the first answer. */
   readonly failures: ReadonlyMap<string, StartFailure> | undefined;
+  /** When each connection that runs started, by connection key: one that started and then lost its cluster did not fail to start. */
+  readonly started: ReadonlyMap<string, string>;
   /** Why they could not be read. */
   readonly failed: string | undefined;
 };
 
 /** The last failed start of each connection, read again whenever `version` changes: the page passes what it knows of the connections' states, so a start that ended is read at once. */
 export function useStartFailures(version: string): StartFailuresRead {
-  const [read, setRead] = useState<StartFailuresRead>({ failures: undefined, failed: undefined });
+  const [read, setRead] = useState<StartFailuresRead>({ failures: undefined, started: new Map(), failed: undefined });
   useEffect(() => {
     const abort = new AbortController();
     const request: PluginActionRequest = { route: { connection: '' }, action: ACTION, input: jsonToValue({}) };
     callAction({ pluginID: PROVIDER, request, signal: abort.signal })
       .then((answer) => {
-        if (!abort.signal.aborted) setRead({ failures: startFailuresOf(valueToJSON(answer)), failed: undefined });
+        if (abort.signal.aborted) return;
+        const json = valueToJSON(answer);
+        setRead({ failures: startFailuresOf(json), started: startedOf(json), failed: undefined });
       })
       .catch((failure: unknown) => {
-        if (!abort.signal.aborted) setRead((previous) => ({ failures: previous.failures, failed: parseAppError(failure).detail }));
+        if (!abort.signal.aborted) setRead((previous) => ({ failures: previous.failures, started: previous.started, failed: parseAppError(failure).detail }));
       });
     return () => abort.abort();
   }, [version]);

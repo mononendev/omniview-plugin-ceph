@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
 )
 
 // PullVerdict says what pulling a drive does to the data of the cluster, worst first.
@@ -66,6 +68,20 @@ type Pull struct {
 	// ChangedSinceRead: Ceph reports changes since the read, but none that takes an OSD down, up, in or out, raises a
 	// failure or makes more placement groups bad (settled data): the verdict stands as computed.
 	ChangedSinceRead bool `json:"changed_since_read,omitempty"`
+	// CannotPlace is set on a verdict of missing copies when the rule cannot place every copy with the OSDs that are
+	// left: waiting does not bring them back.
+	CannotPlace *CannotPlace `json:"cannot_place,omitempty"`
+}
+
+// CannotPlace: PGs placement groups of the drive have fewer copies than their pool wants, and waiting does not give them
+// back. Down are the OSDs of the cause: those that are down and that their rules take from. StaysIn is set where Ceph
+// does not mark a down OSD of their CRUSH result out by itself, with why (the words of osd.down); Room says that with
+// those OSDs out the rule would place every copy of them, so that a mark-out by hand is a way on.
+type CannotPlace struct {
+	PGs     int     `json:"pgs"`
+	Down    []int32 `json:"down"`
+	StaysIn string  `json:"stays_in,omitempty"`
+	Room    bool    `json:"room,omitempty"`
 }
 
 // MaxRepairs bounds Pull.Repair.
@@ -77,6 +93,9 @@ type pullPool struct {
 	k, minSize   int
 	known        bool
 	name, reason string
+	// size is the copies or chunks the pool wants, and rule its CRUSH rule.
+	size int
+	rule int64
 }
 
 type pullPG struct {
@@ -256,6 +275,23 @@ type PullJudge struct {
 	now    func() time.Time
 	// lastVerified: the last full placement check of the connection was verified (PlacementMemory).
 	lastVerified bool
+	// snap is what the judge was made from, for the CRUSH result of the placement groups that miss copies (raws, made
+	// once and only for those).
+	snap    *cluster.Snapshot
+	rawOnce sync.Once
+	raws    *rawSets
+	// outs are the CRUSH results with the down OSDs that are in taken as out, made once (nil where they cannot be).
+	outOnce sync.Once
+	outs    *placement.Snapshot
+}
+
+// unplacedPG is why one group of the drive does not get its copies back by waiting.
+type unplacedPG struct {
+	pg pullPG
+	// down are the OSDs of the cause; staysIn why Ceph keeps one of them in, room that out they would give room.
+	down    []int32
+	staysIn string
+	room    bool
 }
 
 // LastCheck tells the judge whether the last full placement check of the connection was verified
@@ -265,7 +301,7 @@ func (j *PullJudge) LastCheck(verified bool) { j.lastVerified = verified }
 
 // NewPullJudge prepares the judgement of pulls from snap.
 func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
-	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags, now: time.Now}
+	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags, now: time.Now, snap: snap}
 	for _, p := range []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartPGDetails} {
 		if at := snap.Part(p).DataAt; !at.IsZero() && (j.dataAt.IsZero() || at.Before(j.dataAt)) {
 			j.dataAt = at
@@ -279,7 +315,7 @@ func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 		}
 	}
 	for _, p := range snap.Pools {
-		pp := pullPool{erasure: p.Type == "erasure", k: 1, minSize: p.MinSize, known: true, name: p.Name}
+		pp := pullPool{erasure: p.Type == "erasure", k: 1, minSize: p.MinSize, known: true, name: p.Name, size: p.Size, rule: p.CrushRule}
 		if pp.erasure {
 			if p.K == nil || *p.K < 1 {
 				pp.known, pp.reason = false, "the erasure code profile of pool "+p.Name+" gives no k"
@@ -685,7 +721,7 @@ func (j *PullJudge) othersComplete(pg pullPG, gone map[int32]bool) []int32 {
 }
 
 // Judge says what pulling a drive does when osds are on it. complete: no other OSD is on it.
-func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
+func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull {
 	osds = slices.Compact(slices.Sorted(slices.Values(osds)))
 	p := Pull{OSDs: append([]int32{}, osds...), Partial: !complete}
 	if !j.read {
@@ -730,10 +766,16 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	chunks := false // objects of erasure coding are lost: too few chunks are left, not one copy
 	var unreadWhy []string
 	var others []int32 // the OSDs that Ceph says miss no object of a PG whose objects it also counts only on the drive
+	var unplaced []unplacedPG // the drive's groups that miss copies or recover and that waiting does not give them back
 	for i := range held {
 		pg := j.pgs[i]
 		e, objects := j.effectOf(pg, gone)
 		count[e]++
+		if e == effMissing || e == effRecovering {
+			if u, ok := j.unplaceable(ctx, pg); ok {
+				unplaced = append(unplaced, u)
+			}
+		}
 		lostObjects += objects
 		chunks = chunks || objects > 0 && j.pools[pg.pool].erasure
 		switch e {
@@ -769,6 +811,12 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		}
 		if !held[i] && !pg.kind.waits() && pg.kind != kindClean && len(need.down) > 0 {
 			otherMissing++
+			// A group that CRUSH still gives an OSD of the drive, which is down, is the drive's own too.
+			if j.rawHolds(ctx, pg, gone) {
+				if u, ok := j.unplaceable(ctx, pg); ok {
+					unplaced = append(unplaced, u)
+				}
+			}
 		}
 	}
 	var why []string
@@ -833,7 +881,8 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	missing := count[effMissing] + otherMissing
 	if missing > 0 {
 		why = append(why, pgs(missing)+pick(otherMissing > 0, " of the cluster", " with a copy on it")+" "+pick(missing == 1, "misses copies or moves", "miss copies or move")+" data")
-		if len(need.down) > 0 && maybe == 0 {
+		// Not "yet" where the rule cannot place any of them: waiting does not rebuild them (CannotPlace says so).
+		if len(need.down) > 0 && maybe == 0 && len(unplaced) < missing {
 			why = append(why, and(names(need.down))+" "+pick(len(need.down) == 1, "is", "are")+" down: Ceph has not rebuilt everything without "+pick(len(need.down) == 1, "it", "them")+" yet")
 		}
 	}
@@ -929,6 +978,7 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		}
 	case missing > 0 || recovering > 0 || len(draining) > 0:
 		p.Verdict, p.PGs, p.Reason = PullMissing, missing+recovering, reason
+		p.CannotPlace = j.cannotPlaceOf(unplaced)
 	case len(unknownPools) > 0:
 		slices.Sort(unknownPools)
 		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+strings.Join(slices.Compact(unknownPools), "; ")+"."
@@ -970,6 +1020,156 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	return p
 }
 
+// unplaceable says why waiting does not give a group of the drive its copies back, or false where it does or that is
+// not known. Only a group whose up set is smaller than the size of its pool counts. Its CRUSH result before down OSDs
+// are taken out tells:
+//   - smaller than the size: the rule has no room now;
+//   - with down OSDs that are in: Ceph rebuilds only once it marks them out. Where its mark-out model (markOut) says
+//     that it does not, waiting does not help; where it does, the result with them out tells whether the rule has room.
+//
+// Known gap: the CRUSH results are of the OSD map that the engine read, and are not known (the group is not counted)
+// where that epoch differs from the one of the PG list (rawSets).
+func (j *PullJudge) unplaceable(ctx context.Context, pg pullPG) (unplacedPG, bool) {
+	p, ok := j.pools[pg.pool]
+	if !ok || j.snap == nil || live(pg.up) >= p.size {
+		return unplacedPG{}, false
+	}
+	j.rawOnce.Do(func() { j.raws = newRawSets(ctx, j.snap) })
+	raw, known := j.raws.raw(pg.id)
+	if !known {
+		return unplacedPG{}, false
+	}
+	if live(raw) < p.size {
+		return unplacedPG{pg: pg, down: j.downOfRule(p.rule)}, true
+	}
+	var downIn []int32
+	for _, o := range raw {
+		if x := j.osds[o]; o != cephcmd.NoOSD && x != nil && !x.Up && x.In {
+			downIn = append(downIn, o)
+		}
+	}
+	if len(downIn) == 0 {
+		return unplacedPG{}, false
+	}
+	gone := map[int32]bool{}
+	for _, o := range downIn {
+		gone[o] = true
+	}
+	room := j.roomWithout(ctx, pg, p.size)
+	if mo := markOut(j.snap, gone); mo.Automatic < len(downIn) {
+		why := "Ceph keeps it in"
+		if len(mo.Reasons) > 0 {
+			why = mo.Reasons[0]
+		}
+		return unplacedPG{pg: pg, down: downIn, staysIn: cut(why), room: room}, true
+	}
+	if !room {
+		return unplacedPG{pg: pg, down: downIn}, true
+	}
+	return unplacedPG{}, false
+}
+
+// rawHolds says that the CRUSH result of a group, before down OSDs are taken out, names an OSD of the drive.
+func (j *PullJudge) rawHolds(ctx context.Context, pg pullPG, gone map[int32]bool) bool {
+	if j.snap == nil {
+		return false
+	}
+	j.rawOnce.Do(func() { j.raws = newRawSets(ctx, j.snap) })
+	raw, known := j.raws.raw(pg.id)
+	return known && slices.ContainsFunc(raw, func(o int32) bool { return gone[o] })
+}
+
+// roomWithout says that the rule places every copy of a group once the down OSDs that are in are out.
+func (j *PullJudge) roomWithout(ctx context.Context, pg pullPG, size int) bool {
+	j.outOnce.Do(func() {
+		base := j.snap.Placement()
+		if base == nil {
+			return
+		}
+		var changes []placement.Change
+		for _, o := range j.snap.OSDs {
+			if o.Exists && !o.Up && o.In {
+				changes = append(changes, placement.MarkOut(o.ID))
+			}
+		}
+		if out, err := base.Derive(ctx, changes...); err == nil {
+			j.outs = out
+		}
+	})
+	if j.outs == nil {
+		return false
+	}
+	m, err := j.outs.MapPG(ctx, placement.PGID{Pool: pg.id.Pool, PS: pg.id.PS})
+	return err == nil && live(m.Raw) >= size
+}
+
+// cannotPlaceOf is what the groups that waiting does not help say together: how many they are, the OSDs of their
+// causes, why Ceph keeps one in, and whether a mark-out gives every one of them room. nil for none.
+func (j *PullJudge) cannotPlaceOf(groups []unplacedPG) *CannotPlace {
+	if len(groups) == 0 {
+		return nil
+	}
+	down := map[int32]bool{}
+	c := &CannotPlace{PGs: len(groups), Room: true}
+	for _, g := range groups {
+		for _, o := range g.down {
+			down[o] = true
+		}
+		if c.StaysIn == "" {
+			c.StaysIn = g.staysIn
+		}
+		c.Room = c.Room && g.staysIn != "" && g.room
+	}
+	c.Down = slices.Sorted(maps.Keys(down))
+	return c
+}
+
+// downOfRule are the OSDs that are down and that a rule takes from: those that would give it room again.
+func (j *PullJudge) downOfRule(rule int64) []int32 {
+	var out []int32
+	for _, o := range j.ruleOSDs(rule) {
+		if x := j.osds[o]; x != nil && x.Exists && !x.Up && !x.Destroyed {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// ruleOSDs are the OSDs that a rule takes from: those below its root bucket, of its device class.
+func (j *PullJudge) ruleOSDs(id int64) []int32 {
+	i := slices.IndexFunc(j.snap.CrushRules, func(r cluster.CrushRule) bool { return r.ID == id })
+	if i < 0 {
+		return nil
+	}
+	rule := j.snap.CrushRules[i]
+	buckets := map[int32]cluster.CrushBucket{}
+	var stack []int32
+	for _, b := range j.snap.CrushBuckets {
+		buckets[b.ID] = b
+		if b.Name == rule.Root {
+			stack = append(stack, b.ID)
+		}
+	}
+	var out []int32
+	seen := map[int32]bool{}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if id >= 0 {
+			if o := j.osds[id]; o != nil && (rule.Class == "" || o.Class == rule.Class) {
+				out = append(out, id)
+			}
+			continue
+		}
+		stack = append(stack, buckets[id].Children...)
+	}
+	return out
+}
+
 // age is how long ago the oldest data the judge uses were read: at least the age of settled data.
 func (j *PullJudge) age() time.Duration {
 	age := j.readAgo
@@ -993,6 +1193,8 @@ type settleFacts struct {
 	// now is the newest status; atMap, atPGs and atDetails what status said before the OSD map, the PG list and the
 	// details were read (atDetails nil when the details were never read).
 	now, atMap, atPGs, atDetails *cluster.StatusMark
+	// extra are the marks of other parts that the data use (the usage of the OSDs).
+	extra []*cluster.StatusMark
 	// mapEpoch is the epoch of the OSD map read; osds, up and in count its OSDs.
 	mapEpoch     uint32
 	osds, up, in int
@@ -1069,7 +1271,7 @@ func (f settleFacts) settled() (time.Duration, bool) {
 	// Each read is compared with now, not only the OSD map's: an OSD that goes down after the PG list read and before the
 	// OSD map read changes the map and status alike (CephReader round 20). The change times count seconds: a down and
 	// an up of two OSDs within the second of the last change before a read, with the same counts, are not seen.
-	for _, m := range []*cluster.StatusMark{f.atMap, f.atPGs, f.atDetails} {
+	for _, m := range append([]*cluster.StatusMark{f.atMap, f.atPGs, f.atDetails}, f.extra...) {
 		if m != nil && !unchanged(n, m) {
 			return 0, false
 		}

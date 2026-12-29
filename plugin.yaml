@@ -23,6 +23,10 @@ capabilities:
     - resource
     - metric
     - ui
+    - checks
+checks:
+    packs:
+        - checks/ceph.yaml
 accent:
     colors:
         primary: '#EF5C55'

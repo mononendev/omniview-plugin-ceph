@@ -32,8 +32,9 @@ import (
 //	OSD map on change: < 24 + one read of 10 commands    33
 //	PGs, PG details and health on change: 6 reads each   18
 //	14 other parts, at most 2 reads each                 28
+//	cluster log, at most 2 reads of 2 commands each       4
 //	                                                     --
-//	WorstCaseCommandsPerMinute                           97
+//	WorstCaseCommandsPerMinute                          101
 //
 // Nothing else runs: there are no on-demand queries.
 const (
@@ -53,7 +54,7 @@ const (
 	// each command it ran, after a read that needed another attempt.
 	mapCommandSpacing = changeFloor / 4
 
-	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 3*6 + 14*2
+	WorstCaseCommandsPerMinute = 6 + 2*6 + (24 - 1 + maxMapAttempts*3 + 1) + 3*6 + 14*2 + 2*2
 )
 
 // fastOnChange are the parts read after changeFloor when status reports a
@@ -150,6 +151,24 @@ type state struct {
 	versions  *cephcmd.VersionsReport
 	devices   []cephcmd.Device
 	crashes   []cephcmd.Crash
+	log       *cephcmd.LogReport
+	// logFlags are the flags of the OSD map when the log was read, and logDown its down OSDs: the log is read again when
+	// they change.
+	logFlags, logDown string
+	// osdUp maps each OSD to the time, by the monitors' clock, of the newest OSD map that this connection read with it up:
+	// it went down after that. osdDown maps each down OSD whose down epoch is a map that this connection read to that
+	// map's time: when it went down.
+	osdUp   map[int32]time.Time
+	osdDown map[int32]downMark
+	// firstSeen are the keys of Times.Seen: when this connection first saw each check, flag and down OSD.
+	firstSeen map[string]time.Time
+	// undated are the raised checks, set flags and down OSDs ("check:CODE", "flag:NAME", DownKey) that the long read of
+	// the log did not date: it is not read again for them until they clear.
+	undated map[string]bool
+	// degraded is the count of degraded objects of the last status while PG_DEGRADED is raised, and degradedFell when
+	// it last fell: whether a recovery makes progress.
+	degraded     *uint64
+	degradedFell *time.Time
 
 	// interval is the status cadence: values that change all the time are
 	// current while they are less than one interval older than a change.
@@ -432,6 +451,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	refused := st.refusal != ""
 	st.refusal = ""
 	st.status, st.statusAt = status, now
+	st.noteProgress(now)
 	st.see(now)
 	st.conn = Connection{State: ConnOK}
 	switch {
@@ -741,6 +761,9 @@ func (s *state) changed(p Part) bool {
 	case PartDevices, PartCrashes:
 		// A new crash or device warning raises a health check.
 		return before(in.checkCodes)
+	case PartLog:
+		// A check that is raised or cleared, and a flag that is set or cleared, is a line of the log.
+		return before(in.checkCodes) || (s.osd != nil && (s.logFlags != strings.Join(s.osd.Flags, ",") || s.logDown != downIDs(s.osd)))
 	}
 	return false
 }
@@ -854,6 +877,9 @@ func (c *Cluster) stepOf(p Part) (step, bool) {
 		return simple(opts.SlowInterval, st.changed(p), func(ctx context.Context, rel cephcmd.Release) error {
 			return readOne(c, ctx, rel, p, cephcmd.CrashLs(), func(v []cephcmd.Crash) { st.crashes = v })
 		})
+	case PartLog:
+		// Read at the start and when something changes, never by age: the log says nothing new of what did not change.
+		return simple(0, st.changed(p), c.readLog)
 	}
 	return step{}, false
 }
@@ -998,6 +1024,7 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		st := c.st
 		st.osd, st.crush, st.crushMap, st.crushErr, st.tree = dump, crush, crushMap, crushErr, tree
 		st.place, st.placeErr = place, placeErr
+		st.noteOSDs(dump)
 		now := c.now()
 		c.ok(p, now, time.Since(start), bytes)
 		st.parts[p].readStart, st.parts[p].readAfter, st.parts[p].mark = began, after, mark
@@ -1137,4 +1164,22 @@ func (st *state) remember(v *cephcmd.PGDetailReport) {
 		}
 	}
 	st.located = located
+}
+
+// noteProgress notes when the count of degraded objects last fell while PG_DEGRADED is raised. It starts again when the
+// check clears, and with the connection: before a second status, nothing is known of progress.
+func (st *state) noteProgress(now time.Time) {
+	s := st.status
+	raised := slices.ContainsFunc(s.Health.Checks, func(c cephcmd.HealthCheck) bool { return c.Code == "PG_DEGRADED" })
+	n := s.PGMap.DegradedObjects
+	if !raised || n == nil {
+		st.degraded, st.degradedFell = nil, nil
+		return
+	}
+	if st.degraded != nil && *n < *st.degraded {
+		at := now.UTC().Truncate(time.Second)
+		st.degradedFell = &at
+	}
+	v := *n
+	st.degraded = &v
 }

@@ -448,6 +448,9 @@ export type DeviceRole = 'data' | 'db' | 'wal';
 /** What pulling a drive does to the data, worst first: `last_copy` (do not pull: `pgs` keep too few copies or chunks to read their data), `maybe_last` (it may hold the only copy), `stops_io` (do not pull now: `pgs` fall below min_size), `missing` (wait for recovery), `in_use` (no data is lost, `pgs` keep another copy and min_size), `elsewhere` (no PG has a copy on it), `unknown` (`reason`). Every verdict holds for that drive alone. */
 export type PullVerdict = 'last_copy' | 'maybe_last' | 'stops_io' | 'missing' | 'in_use' | 'elsewhere' | 'unknown';
 /** What pulling one drive does: the loss of every OSD on it (data, DB and WAL) at once. `osds`: those known to stop. */
+/** Groups of a drive that waiting does not give their copies back: `down` the OSDs of the cause; `stays_in` why Ceph does not mark one of them out by itself; `room`: with them out the rule places every copy. */
+export type CannotPlace = { readonly pgs: number; readonly down: readonly number[]; readonly stays_in?: string; readonly room?: true };
+
 export type Pull = {
   readonly verdict: PullVerdict;
   readonly osds: readonly number[];
@@ -465,6 +468,8 @@ export type Pull = {
   readonly read_ago_s?: number;
   /** Ceph reports changes since the read, but none that takes an OSD down, up, in or out, raises a failure or makes more placement groups bad: the verdict stands as computed. */
   readonly changed_since_read?: true;
+  /** On a verdict of missing copies: the rule cannot place every copy with the OSDs that are left, so waiting does not bring them back; `down` are the OSDs that would give it room. */
+  readonly cannot_place?: CannotPlace;
 };
 
 /** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */
@@ -668,6 +673,7 @@ const PART_NAMES: Readonly<Record<string, string>> = {
   versions: 'Daemon versions',
   devices: 'Devices',
   crashes: 'Crash reports',
+  log: 'Health lines of the cluster log',
 };
 export const partName = (part: string): string => PART_NAMES[part] ?? part;
 

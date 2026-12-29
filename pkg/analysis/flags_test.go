@@ -59,7 +59,8 @@ func TestPauseStopsClientIO(t *testing.T) {
 }
 
 // TestPoolWithoutRedundancy: a pool of size 1 always gets an action, also
-// when Ceph's own warning is off or muted.
+// when Ceph's own warning is off or muted; a mute of the warning mutes it, as
+// it clears the check (CephChecksProof: the Overview still warned after a mute).
 func TestPoolWithoutRedundancy(t *testing.T) {
 	pools := append(designPools(), map[string]any{"pool": 3, "pool_name": "scratch", "type": 1, "size": 1, "min_size": 1, "crush_rule": 0, "pg_num": 8})
 	snap := *snapshotOf(t, buildCluster(t, designCase(), pools, designRules()), designFSID)
@@ -74,7 +75,7 @@ func TestPoolWithoutRedundancy(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := actionOf(rep.Actions, "POOL_SIZE_ONE")
-		if a == nil || a.Muted || !slices.Contains(a.Subjects, "pool:scratch") || len(a.Subjects) != 1 {
+		if a == nil || a.Muted != (name == "muted") || !slices.Contains(a.Subjects, "pool:scratch") || len(a.Subjects) != 1 {
 			t.Errorf("%s: %+v", name, rep.Actions)
 		}
 	}

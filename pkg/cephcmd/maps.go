@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ---- osd dump -------------------------------------------------------------------
@@ -12,8 +13,10 @@ import (
 // OSDDumpReport is the decoded output of `ceph osd dump`, the fields the
 // plugin shows. The placement engine decodes the same bytes itself.
 type OSDDumpReport struct {
-	FSID              string
-	Epoch             uint32
+	FSID  string
+	Epoch uint32
+	// Modified is when the monitors made this epoch of the map, by their clock; zero when the map does not say.
+	Modified          time.Time
 	CrushVersion      *uint64
 	Flags             []string // flags_set, sorted
 	FullRatio         float64
@@ -52,6 +55,11 @@ type OSDState struct {
 	DownAt          *uint64
 	LostAt          *uint64
 	State           []string // "exists", "up", "destroyed", ...
+	// DownStamp is osd_xinfo down_stamp; nil when the map gives no time. It is not always when the OSD last went down:
+	// OSDMap::apply_incremental sets it to the time of the epoch that marks the OSD down, and then copies the
+	// incremental's new_xinfo over it, which a clean stop (prepare_mark_me_down, "down and dead"), a refused connection
+	// (force_failure) and `osd down --definitely-dead` take from the old map. Then it keeps the time of an older down.
+	DownStamp *time.Time
 }
 
 // PoolType is the type of a pool.
@@ -90,6 +98,7 @@ type Pool struct {
 type osdDumpJSON struct {
 	FSID              *string                      `json:"fsid"`
 	Epoch             *uint32                      `json:"epoch"`
+	Modified          *string                      `json:"modified"`
 	CrushVersion      *flexUint                    `json:"crush_version"`
 	FlagsSet          []string                     `json:"flags_set"`
 	FullRatio         *float64                     `json:"full_ratio"`
@@ -100,6 +109,7 @@ type osdDumpJSON struct {
 	MaxOSD            *int32                       `json:"max_osd"`
 	Pools             json.RawMessage              `json:"pools"`
 	OSDs              json.RawMessage              `json:"osds"`
+	XInfo             []json.RawMessage            `json:"osd_xinfo"`
 	PGUpmap           []json.RawMessage            `json:"pg_upmap"`
 	PGUpmapItems      []json.RawMessage            `json:"pg_upmap_items"`
 	PGUpmapPrimaries  []json.RawMessage            `json:"pg_upmap_primaries"`
@@ -110,6 +120,12 @@ type osdDumpJSON struct {
 	StretchMode       *struct {
 		Enabled *flexBool `json:"stretch_mode_enabled"`
 	} `json:"stretch_mode"`
+}
+
+// osdXInfoJSON is the part of an entry of osd_xinfo that the plugin reads.
+type osdXInfoJSON struct {
+	OSD       *int64  `json:"osd"`
+	DownStamp *string `json:"down_stamp"`
 }
 
 type osdStateJSON struct {
@@ -158,6 +174,12 @@ func decodeOSDDump(b []byte) (*OSDDumpReport, error) {
 		PGUpmapPrimaryCount: len(d.PGUpmapPrimaries), PGTempCount: len(d.PGTemp)}
 	if out.Epoch, err = need(d.Epoch, "epoch"); err != nil {
 		return nil, err
+	}
+	// The time is an addition, like down_stamp: a map whose time cannot be read is read all the same.
+	if d.Modified != nil {
+		if at, err := time.Parse(logStamp, *d.Modified); err == nil && at.Unix() > 0 {
+			out.Modified = at.UTC()
+		}
 	}
 	if out.MaxOSD, err = need(d.MaxOSD, "max_osd"); err != nil {
 		return nil, err
@@ -239,6 +261,21 @@ func decodeOSDDump(b []byte) (*OSDDumpReport, error) {
 		return nil, err
 	}
 	slices.SortFunc(out.OSDs, func(a, b OSDState) int { return int(a.ID) - int(b.ID) })
+	// The time is an addition: an entry that cannot be read leaves its OSD without one, and the map is read all the same.
+	for _, raw := range d.XInfo {
+		var x osdXInfoJSON
+		if json.Unmarshal(raw, &x) != nil || x.OSD == nil || x.DownStamp == nil {
+			continue
+		}
+		at, err := time.Parse(logStamp, *x.DownStamp)
+		if err != nil || at.Unix() <= 0 {
+			continue // "0.000000": never marked down
+		}
+		at = at.UTC()
+		if i, ok := slices.BinarySearchFunc(out.OSDs, int32(*x.OSD), func(o OSDState, id int32) int { return int(o.ID) - int(id) }); ok && *x.OSD == int64(int32(*x.OSD)) {
+			out.OSDs[i].DownStamp = &at
+		}
+	}
 	return out, nil
 }
 

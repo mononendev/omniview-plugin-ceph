@@ -424,6 +424,7 @@ var partCommands = map[Part][]cephcmd.Name{
 	PartVersions:  {cephcmd.CmdVersions},
 	PartDevices:   {cephcmd.CmdDeviceLs},
 	PartCrashes:   {cephcmd.CmdCrashLs},
+	PartLog:       {cephcmd.CmdLogLast},
 }
 
 // partOrder is the order of a parts pass: the monitor parts, the OSD map

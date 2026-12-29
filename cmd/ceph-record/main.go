@@ -178,6 +178,7 @@ func record(ctx context.Context, r cephcmd.Runner, dir, fakeFSID string, log io.
 	add(cephcmd.FSDump())
 	add(cephcmd.DeviceLs())
 	add(cephcmd.CrashLs())
+	add(cephcmd.LogLast(cephcmd.LogLong))
 
 	red := newRedactor(fakeFSID)
 	for _, res := range results {

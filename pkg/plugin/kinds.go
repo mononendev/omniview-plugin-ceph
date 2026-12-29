@@ -288,6 +288,7 @@ func (k *kind) resourceType(fsid string) resource.ResourceType {
 		Environment:  []resource.EnvironmentIdentity{{Scheme: "ceph.fsid.v1", ID: fsid, Strength: resource.EnvironmentStrong, Exclusive: true}},
 		Keys:         k.keys,
 		Presentation: k.presentation,
+		Facts:        factFields[k.typ],
 	}
 }
 

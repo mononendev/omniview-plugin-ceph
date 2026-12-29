@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -23,6 +24,12 @@ import (
 type entry struct {
 	ID  string
 	Raw []byte
+	// Name is what a person calls the object where it is not its id: a pool's name, the connection's name of the
+	// cluster. Empty where the id is the name.
+	Name string
+	// Facts are what the checks read of the object (facts.go), and FactsRaw their bytes, to tell a change.
+	Facts    map[string]resource.FactValue
+	FactsRaw []byte
 }
 
 // partNote says that a part that fills a record is not fresh.
@@ -372,6 +379,7 @@ func buildPools(s *cluster.Snapshot) ([]entry, error) {
 		if err != nil {
 			return nil, err
 		}
+		e.Name = p.Name
 		out = append(out, e)
 	}
 	return out, nil

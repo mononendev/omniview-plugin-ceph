@@ -43,7 +43,7 @@ func TestToolboxRunsTheCommandOfTheTableAsItsVector(t *testing.T) {
 	k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
 	r := newToolbox(t, k, sshdtest.KubeconfigOptions{}, "omniview-ro", fsidA)
 
-	if _, err := r.Run(context.Background(), []string{"status", ";", "rm", "--format", "json"}, limits); !errors.Is(err, os.ErrInvalid) || k.Requests.Load() != 0 {
+	if _, err := r.Run(context.Background(), []string{"status", ";", "rm", "--format", "json"}, limits); !errors.Is(err, cephcmd.ErrNotAllowed) || k.Requests.Load() != 0 {
 		t.Fatalf("a vector that is not of the table is refused before any request: %v, %d requests", err, k.Requests.Load())
 	}
 	out, err := r.Run(context.Background(), statusArgv, limits)
