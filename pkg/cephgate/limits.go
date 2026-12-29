@@ -114,6 +114,9 @@ func judgeOut(v *view, ids []int32) error {
 	if v.stretch {
 		return refuse("The cluster or a pool is in stretch mode: the gate does not compute an out there.")
 	}
+	if len(v.crush.ChooseArgs) > 0 {
+		return refuse("The CRUSH map has weight sets (choose_args, as the crush-compat balancer writes them): the gate does not read them, so it does not compute an out there.")
+	}
 	var take []int32
 	for _, id := range ids {
 		if v.osds[id].in {

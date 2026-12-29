@@ -1263,7 +1263,8 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	var failure error
 	done := 0
 	for _, w := range pl.writes {
-		out, err := cephgate.Send(ctx, target, release, w)
+		// The opt-in is read again before each command, also between the OSDs of one change.
+		out, err := cephgate.Send(ctx, target, release, w, func(ctx context.Context) error { return optInWords(p.optIn(ctx, s)) })
 		var no *cephgate.Refusal
 		var stopped *cephgate.Stopped
 		if errors.As(err, &stopped) {
@@ -1299,6 +1300,42 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 		s.wrote.Store(after.Epoch)
 	}
 	return judgeOutcome(actx, pl, now, failure, done, said, after, rawAfter, aerr)
+}
+
+// optInWords is the refusal of optIn as a reason of the gate: its message alone.
+func optInWords(err error) error {
+	var e *resource.ResourceOperationError
+	if err == nil || !errors.As(err, &e) {
+		return err
+	}
+	return errors.New(e.Message)
+}
+
+// stoppedWords says how an out or an in of several OSDs that was sent one OSD at a time stopped: what went, what was
+// sent without an answer (and what the read afterwards shows of it, when after is not nil), and what was not sent.
+func stoppedWords(st *cephgate.Stopped, after *cephcmd.OSDDumpReport, out bool) string {
+	verb := map[bool]string{true: "out", false: "in"}
+	text := "It was sent one OSD at a time: " + analysisIDs(st.Sent) + " went"
+	for _, id := range st.Unknown {
+		text += "; osd." + strconv.Itoa(int(id)) + " was sent, but its answer was lost: "
+		i := -1
+		if after != nil {
+			i = slices.IndexFunc(after.OSDs, func(o cephcmd.OSDState) bool { return o.ID == id })
+		}
+		if i >= 0 {
+			text += "the read afterwards shows it " + map[bool]string{true: "in", false: "out"}[after.OSDs[i].In]
+		} else {
+			text += "it may be " + verb[out]
+		}
+	}
+	if len(st.Rest) == 0 {
+		return text + "."
+	}
+	why := commandWords(st.Err)
+	if len(st.Unknown) > 0 {
+		why = "the answer of " + analysisIDs(st.Unknown) + " was lost (" + why + ")"
+	}
+	return text + ", and " + analysisIDs(st.Rest) + " not, because " + why + "."
 }
 
 // appendSaid adds what Ceph said on its error stream to said.
@@ -1374,7 +1411,11 @@ func cephRefused(err error) bool {
 func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
 	if aerr != nil {
 		what := "The change was sent"
-		if failure != nil {
+		var stopped *cephgate.Stopped
+		switch {
+		case errors.As(failure, &stopped):
+			what = strings.TrimSuffix(stoppedWords(stopped, nil, pl.req.out()), ".")
+		case failure != nil:
 			what = "The change failed (" + commandWords(failure) + ")"
 		}
 		if len(said) > 0 {
@@ -1428,7 +1469,7 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 	var stopped *cephgate.Stopped
 	switch {
 	case errors.As(failure, &stopped):
-		what += " It was sent one OSD at a time: " + analysisIDs(stopped.Sent) + " went, and " + analysisIDs(stopped.Rest) + " not, because " + commandWords(stopped.Err) + "."
+		what += " " + stoppedWords(stopped, after, pl.req.out())
 	case failure != nil:
 		what += " The rest failed: " + commandWords(failure) + "."
 	}

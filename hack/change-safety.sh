@@ -27,7 +27,7 @@ if [ "$part" != checks ]; then
 	# One build of what the mutants share, before four of them build at once: -trimpath as the mutants build, also for
 	# the loads of the static tests on every platform of the release, so that each copy of the source finds them built.
 	export GOFLAGS=-trimpath
-	go test -run 'TestOnlyTheListedFilesStart' ./hack/changesafety/
+	go test -run 'TestOnlyTheListedFunctionsStart' ./hack/changesafety/
 	go test -run '^$' ./pkg/cephgate/ ./pkg/sshrunner/ ./pkg/plugin/
 	go run ./hack/mutants
 fi

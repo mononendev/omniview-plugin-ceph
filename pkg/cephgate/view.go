@@ -31,8 +31,12 @@ type view struct {
 	tables bool
 	// dump is the OSD map as read; own are the OSDs that the same out or in already sent, one at a time, and
 	// wasUnfinished whether data moved when its first OSD was judged.
-	dump          *cephcmd.OSDDumpReport
-	own           []int32
+	dump *cephcmd.OSDDumpReport
+	own  []int32
+	// moment is what the status said of the OSDs, for an out: the status is read again right before the write, and the
+	// write is refused unless it says the same, so that the wait, the counts of moving data and the OSD map are of one
+	// moment.
+	moment        string
 	wasUnfinished bool
 
 	// What an out needs besides.
@@ -148,6 +152,7 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	case status.MgrMap == nil || !status.MgrMap.Available:
 		return nil, &unread{what: "the placement-group counts", why: "no manager is active, so they are old"}
 	}
+	v.moment = momentOf(status)
 	pg := status.PGMap
 	v.pgs = pg.NumPGs
 	v.degraded, v.misplaced, v.unfound = deref(pg.DegradedObjects), deref(pg.MisplacedObjects), deref(pg.UnfoundObjects)
@@ -236,9 +241,21 @@ func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps, skip []int32) string 
 	return b.String()
 }
 
-// unchanged reads the OSD map once more, right before the write, and refuses when what the judgement used of it
+// unchanged reads the status (for an out) and the OSD map once more, right before the write, and refuses when what the judgement used of it
 // changed meanwhile: somebody else made a change while this one was judged.
 func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) error {
+	if v.moment != "" {
+		// The status once more, then the OSD map: an out and an in by somebody else between the first status and the
+		// map keep the counts, not the time of the last in or out. A status between two reads of the map that show the
+		// same OSDs is of the moment of that map; one that says the same as the status judged makes that one of it too.
+		status, _, err := cephcmd.Run(ctx, r, release, cephcmd.Status())
+		if err != nil {
+			return refuse(failedRead("the status", err).Error() + ", so it was not made.")
+		}
+		if momentOf(status) != v.moment {
+			return refuse("An OSD went in or out while the change was judged (the status read before and after the OSD map differs): somebody else changed the cluster at the same moment. Nothing was sent; look at the dry run again.")
+		}
+	}
 	dump, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
 	if err != nil {
 		return refuse(failedRead("the OSD map", err).Error() + ", so it was not made.")
@@ -254,6 +271,27 @@ func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.
 			v.epoch, dump.Epoch))
 	}
 	return nil
+}
+
+// momentOf is what a status says of the last change of the OSDs: when one last went up or down and in or out, and how
+// many are up and in.
+func momentOf(st *cephcmd.StatusReport) string {
+	m := st.OSDMap
+	return fmt.Sprintf("in since %d, up since %d, %d up, %d in", deref64(m.InSince), deref64(m.UpSince), derefInt(m.NumUpOSDs), derefInt(m.NumInOSDs))
+}
+
+func deref64(p *int64) int64 {
+	if p == nil {
+		return -1
+	}
+	return *p
+}
+
+func derefInt(p *int) int {
+	if p == nil {
+		return -1
+	}
+	return *p
 }
 
 // unfinished says whether data moves or misses on v: degraded or misplaced objects, or a placement group that is not

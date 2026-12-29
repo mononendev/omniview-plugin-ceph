@@ -43,7 +43,7 @@ var starterPackages = map[string]bool{
 // the operating system.
 var (
 	sshStarters = map[string]bool{"Session": true, "Client": true, "Dial": true, "NewClient": true, "NewClientConn": true, "NewSession": true,
-		"OpenChannel": true, "Channel": true, "NewChannel": true, "Conn": true, "SendRequest": true}
+		"OpenChannel": true, "Channel": true, "NewChannel": true, "Conn": true}
 	sysStarter = regexp.MustCompile(`Exec|Fork|StartProcess|CreateProcess|Syscall|Spawn|Ptrace|ShellExecute|ProcAttr`)
 )
 
@@ -54,7 +54,9 @@ func starterObject(obj types.Object) bool {
 	}
 	switch path := obj.Pkg().Path(); {
 	case starterPackages[path]:
-		return true
+		// Its functions and types; its error values and LookPath start nothing.
+		_, isVar := obj.(*types.Var)
+		return !isVar && obj.Name() != "LookPath"
 	case path == "golang.org/x/crypto/ssh":
 		return sshStarters[obj.Name()]
 	case path == "os":
@@ -122,22 +124,36 @@ func starterType(t types.Type, seen map[types.Type]bool) bool {
 	return false
 }
 
-// allowedStarters are the files that may use a starter, with the reason. Any use counts: a call, a method or function
-// value, a type, an interface that gives one.
+// allowedStarters are the functions that may use a starter (file and function), with the reason. Any use counts: a
+// call, a method or function value, a type, an interface that gives one.
 var allowedStarters = map[string]string{
-	"pkg/sshrunner/runner.go":            "the one SSH session of the plain and cephadm runners ((*Runner).exec); its vector comes only from command (reads of the table) or changeCommand (a ticket of the gate)",
-	"pkg/sshrunner/kube.go":              "the exec stream of the toolbox runner ((*kubeAPI).executor), opened only by (*Toolbox).exec",
-	"pkg/sshrunner/toolbox.go":           "(*Toolbox).exec runs the vector of (*Toolbox).command or changeCommand in the pod",
-	"pkg/sshrunner/sshdtest/sshdtest.go": "test helper: an SSH server on this computer that runs the fake ceph program of a fake node",
-	"pkg/sshrunner/sshdtest/jump.go":     "test helper: the jump host of the fake nodes",
-	"pkg/sshrunner/sshdtest/kube.go":     "test helper: runs the fake ceph program of a fake pod on this computer",
-	"cmd/ceph-record/main.go":            "developer tool: records the read table from a cluster with the local ceph program; its Run takes only vectors of the read table",
-	"hack/sandbox/main.go":               "sandbox driver, not in the plugin: fixed commands on the sandbox node",
-	"hack/sandbox/rook.go":               "sandbox driver, not in the plugin: ps in the sandbox pod",
-	"hack/sandboxchanges/main.go":        "sandbox driver: a shell on the sandbox node for the attack runs, and the plugin binary under test",
-	"hack/sandboxhost/main.go":           "sandbox driver: the sandbox control script, and the plugin binary under test",
-	"hack/sandboxhost/rook.go":           "sandbox driver: deletes a sandbox pod, and the plugin binary under test",
-	"hack/mutants/main.go":               "the mutation check: runs go test on a copy of the source",
+	"pkg/sshrunner/runner.go (*Runner).exec":                         "the one SSH session of the plain and cephadm runners; its vector comes only from command (reads of the table) or changeCommand (a ticket of the gate)",
+	"pkg/sshrunner/runner.go alive":                                  "a keepalive request on the SSH client of the lease; it opens no session",
+	"pkg/sshrunner/kube.go (*kubeAPI).executor":                      "makes the exec stream of the toolbox runner, for (*Toolbox).exec only",
+	"pkg/sshrunner/toolbox.go (*Toolbox).exec":                       "runs the vector of (*Toolbox).command or changeCommand in the pod",
+	"pkg/sshrunner/sshdtest/sshdtest.go (*Node).serve":               "test helper: the SSH server of a fake node on this computer",
+	"pkg/sshrunner/sshdtest/sshdtest.go (*Node).session":             "test helper: a session of the fake node",
+	"pkg/sshrunner/sshdtest/sshdtest.go (*Node).exec":                "test helper: runs the fake ceph program of a fake node",
+	"pkg/sshrunner/sshdtest/sshdtest.go (*Node).execWithoutTerminal": "test helper: the same without a terminal",
+	"pkg/sshrunner/sshdtest/sshdtest.go startOnTerminal":             "test helper: the same on a terminal",
+	"pkg/sshrunner/sshdtest/jump.go (*Jump).serve":                   "test helper: the jump host of the fake nodes",
+	"pkg/sshrunner/sshdtest/kube.go (package)":                       "test helper: the fake Kubernetes API server keeps the processes of its fake pods",
+	"pkg/sshrunner/sshdtest/kube.go NewKube":                         "test helper: the fake Kubernetes API server",
+	"pkg/sshrunner/sshdtest/kube.go (*Kube).run":                     "test helper: runs the fake ceph program of a fake pod",
+	"pkg/sshrunner/sshdtest/kube.go (*Kube).Running":                 "test helper: counts the processes of the fake pods",
+	"pkg/sshrunner/sshdtest/kube.go (*Kube).killLocked":              "test helper: ends the processes of a fake pod",
+	"cmd/ceph-record/main.go (*cliRunner).Run":                       "developer tool: records the read table with the local ceph program; its Run takes only vectors of the read table",
+	"hack/sandbox/main.go remote":                                    "sandbox driver, not in the plugin: fixed commands on the sandbox node",
+	"hack/sandbox/main.go endOfRemote":                               "sandbox driver: sees a command end on the node",
+	"hack/sandbox/rook.go (*kube).ps":                                "sandbox driver: ps in the sandbox pod",
+	"hack/sandbox/rook.go ctl":                                       "sandbox driver: the script that stops and starts sandbox pods",
+	"hack/sandboxchanges/main.go main":                               "sandbox driver: starts the plugin binary under test",
+	"hack/sandboxchanges/main.go node":                               "sandbox driver: a shell on the sandbox node for the attack runs",
+	"hack/sandboxhost/main.go main":                                  "sandbox driver: starts the plugin binary under test",
+	"hack/sandboxhost/main.go daemons":                               "sandbox driver: the sandbox control script",
+	"hack/sandboxhost/rook.go rookMain":                              "sandbox driver: starts the plugin binary under test",
+	"hack/sandboxhost/rook.go podRestart":                            "sandbox driver: deletes a sandbox pod",
+	"hack/mutants/main.go run":                                       "the mutation check: runs go test on a copy of the source",
 }
 
 // sinks are the functions of the runners that send a vector they are given: only the listed sites may give one.
@@ -187,6 +203,8 @@ var allowedWritePath = map[string]string{
 // allowedVectors are the places that make a cephcmd.Vector with words.
 var allowedVectors = map[string]string{
 	"pkg/cephcmd Command.Argv: cephcmd.Vector{...}": "the one place a vector is made: from an entry of the read table and its typed parameters",
+	"pkg/cephcmd Command.Argv: field Vector.words":  "the same",
+	"pkg/cephcmd Vector.Words: field Vector.words":  "gives a copy of the words to a runner",
 }
 
 // banned are uses that no file of the plugin (pkg/, cmd/) may have: unsafe, writes through reflect, and go:linkname
@@ -417,14 +435,14 @@ func takesTicket(sig *types.Signature) bool {
 	return false
 }
 
-// ticketFields are the fields of cephgate.Ticket in pkgs.
-func ticketFields(pkgs []*packages.Package) map[*types.Var]bool {
+// fieldsOf are the fields of the struct type name of the package pkg (a path in the module) in pkgs.
+func fieldsOf(pkgs []*packages.Package, pkg, name string) map[*types.Var]bool {
 	out := map[*types.Var]bool{}
 	packages.Visit(pkgs, nil, func(p *packages.Package) {
-		if p.PkgPath != module+"/pkg/cephgate" || p.Types == nil {
+		if p.PkgPath != module+"/"+pkg || p.Types == nil {
 			return
 		}
-		if tn, ok := p.Types.Scope().Lookup("Ticket").(*types.TypeName); ok {
+		if tn, ok := p.Types.Scope().Lookup(name).(*types.TypeName); ok {
 			if st, ok := tn.Type().Underlying().(*types.Struct); ok {
 				for i := range st.NumFields() {
 					out[st.Field(i)] = true
@@ -441,7 +459,7 @@ func plugin(rel string) bool { return strings.HasPrefix(rel, "pkg/") || strings.
 
 func walk(pkgs []*packages.Package) findings {
 	var f findings
-	fields := ticketFields(pkgs)
+	fields, vectorFields := fieldsOf(pkgs, "pkg/cephgate", "Ticket"), fieldsOf(pkgs, "pkg/cephcmd", "Vector")
 	root, _ := filepath.Abs(filepath.Join("..", ".."))
 	for _, p := range pkgs {
 		info := p.TypesInfo
@@ -487,7 +505,7 @@ func walk(pkgs []*packages.Package) findings {
 				ast.Inspect(body, func(n ast.Node) bool {
 					if e, ok := n.(ast.Expr); ok {
 						if tv, ok := info.Types[e]; ok && starterType(tv.Type, map[types.Type]bool{}) {
-							f.starters = append(f.starters, site{rel, "", "a value of type " + tv.Type.String()})
+							f.starters = append(f.starters, site{rel, fn, "a value of type " + tv.Type.String()})
 						}
 					}
 					switch n := n.(type) {
@@ -508,7 +526,7 @@ func walk(pkgs []*packages.Package) findings {
 							return true
 						}
 						if starterObject(obj) {
-							f.starters = append(f.starters, site{rel, "", obj.Pkg().Path() + "." + obj.Name()})
+							f.starters = append(f.starters, site{rel, fn, obj.Pkg().Path() + "." + obj.Name()})
 						}
 						if plugin(rel) && obj.Pkg() != nil {
 							switch {
@@ -522,6 +540,10 @@ func walk(pkgs []*packages.Package) findings {
 						}
 						if v, ok := obj.(*types.Var); ok && fields[v] {
 							add(&f.writePath, "field Ticket."+v.Name())
+						}
+						if v, ok := obj.(*types.Var); ok && vectorFields[v] {
+							// Any use: a literal, an assignment, a read.
+							add(&f.vectors, "field Vector."+v.Name())
 						}
 						fun, ok := obj.(*types.Func)
 						if !ok {
@@ -654,24 +676,25 @@ func check(t *testing.T, kind string, sites []site, allowed map[string]string, b
 	}
 }
 
-// Every use of what starts a process, an SSH session or an exec stream stands in a listed file, on every platform of
-// the release.
-func TestOnlyTheListedFilesStartAProcessOrSession(t *testing.T) {
+// Every use of what starts a process, an SSH session or an exec stream stands in a listed function, on every platform
+// of the release.
+func TestOnlyTheListedFunctionsStartAProcessOrSession(t *testing.T) {
 	var bad []string
 	used := map[string]bool{}
 	for _, st := range find(t).starters {
-		if allowedStarters[st.pkg] == "" {
-			bad = append(bad, st.pkg+": "+st.what)
+		key := st.pkg + " " + st.fn
+		if allowedStarters[key] == "" {
+			bad = append(bad, key+": "+st.what)
 		}
-		used[st.pkg] = true
+		used[key] = true
 	}
 	slices.Sort(bad)
 	for _, b := range slices.Compact(bad) {
-		t.Errorf("a start of a process, SSH session or exec stream in a file not on the list: %s", b)
+		t.Errorf("a start of a process, SSH session or exec stream in a function not on the list: %s", b)
 	}
-	for file := range allowedStarters {
-		if !used[file] {
-			t.Errorf("the list names %s, which no longer starts anything: take it off", file)
+	for fn := range allowedStarters {
+		if !used[fn] {
+			t.Errorf("the list names %s, which no longer starts anything: take it off", fn)
 		}
 	}
 }

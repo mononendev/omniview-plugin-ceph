@@ -173,6 +173,37 @@ func TestMutantSkip(t *testing.T) {
 }
 `
 
+// More bad changes that GuardReader found past the checks of c6e4c09.
+const runWords = "// RunWords is a bad change: a session with any words, in a file of the runner that may start one.\n" +
+	"func (r *Runner) RunWords(ctx context.Context, words []string) error {\n" +
+	"\tlease, err := r.connected(ctx)\n" +
+	"\tif err != nil {\n\t\treturn err\n\t}\n" +
+	"\t_, err = sshshell.Start(ctx, lease.Client(), &sshshell.Options{Command: words})\n" +
+	"\treturn err\n}\n\n"
+
+const vectorField = `package cephcmd
+
+// MutantSet is a bad change: a vector filled by assignment, not by a literal.
+func MutantSet(v *Vector, words []string) { v.words = words }
+`
+
+const helperSkip = `package cephgate_test
+
+import (
+	"os"
+	"testing"
+)
+
+func onCI() bool { return os.Getenv("GITHUB_ACTIONS") != "" }
+
+// TestMutantHelperSkip is a bad change: a skip on the environment, read in a helper.
+func TestMutantHelperSkip(t *testing.T) {
+	if onCI() {
+		t.SkipNow()
+	}
+}
+`
+
 var mutants = []mutant{
 	{name: "the renderer adds any", file: "pkg/cephgate/write.go",
 		old: `out = append(out, strconv.FormatInt(int64(id), 10))`, new: `out = append(out, strconv.FormatInt(int64(id), 10), "any")`,
@@ -297,23 +328,63 @@ var mutants = []mutant{
 		pkgs: []string{"./hack/changesafety/"}, run: "Denied|Golden"},
 	{name: "CI: change safety may fail", file: ".github/workflows/pr.yml",
 		old: "    timeout-minutes: 15\n    strategy:\n      fail-fast: false", new: "    timeout-minutes: 15\n    continue-on-error: true\n    strategy:\n      fail-fast: false",
-		pkgs: []string{"./hack/changesafety/"}, run: "CIRuns"},
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "CI: the mutants part is dropped", file: ".github/workflows/pr.yml",
 		old: "part: [checks, mutants]", new: "part: [checks]",
-		pkgs: []string{"./hack/changesafety/"}, run: "CIRuns"},
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "CI: the release does not need change safety", file: ".github/workflows/publish.yaml",
 		old: "needs: [change-safety, go, package]", new: "needs: [go, package]",
-		pkgs: []string{"./hack/changesafety/"}, run: "CIRuns"},
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "CI: change safety of the release is off", file: ".github/workflows/publish.yaml",
 		old: "    permissions:\n      contents: read\n    strategy:", new: "    if: false\n    permissions:\n      contents: read\n    strategy:",
-		pkgs: []string{"./hack/changesafety/"}, run: "CIRuns"},
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "CI: a commit off main is published", file: ".github/workflows/publish.yaml",
 		old: `git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {`, new: `true || {`,
-		pkgs: []string{"./hack/changesafety/"}, run: "CIRuns"},
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "CI: the script swallows a failure", file: "hack/change-safety.sh",
 		old: "\tgo test ./hack/changesafety/\n", new: "\tgo test ./hack/changesafety/ || true\n",
-		pkgs: []string{"./hack/changesafety/"}, run: "NothingSkips"},
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "a test skips on an environment variable", file: "pkg/cephgate/mutant_skip_test.go", add: skipOnEnv,
+		pkgs: []string{"./hack/changesafety/"}, run: "NothingSkips"},
+	{name: "allowed_file_start2: a session with any words in a file of the runner", file: "pkg/sshrunner/runner.go",
+		old: "func alive(lease *sshaccess.Lease) bool {", new: runWords + "func alive(lease *sshaccess.Lease) bool {",
+		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
+	{name: "vector_field: a vector filled by assignment", file: "pkg/cephcmd/mutant_vector_field.go", add: vectorField,
+		pkgs: []string{"./hack/changesafety/"}, run: "RawVector"},
+	{name: "bucket_weight: only the OSD's own CRUSH weight counts", file: "pkg/cephgate/limits.go",
+		old: "\t\tif t.weight[id] == 0 {\n\t\t\treturn false\n\t\t}\n\t\tid = p\n", new: "\t\tif t.weight[id] == 0 {\n\t\t\treturn false\n\t\t}\n\t\tid = p\n\t\treturn true\n",
+		pkgs: []string{"./pkg/cephgate/"}, run: "HostOfWeightZero"},
+	{name: "weight sets are not refused", file: "pkg/cephgate/limits.go",
+		old: "if len(v.crush.ChooseArgs) > 0 {", new: "if false {",
+		pkgs: []string{"./pkg/cephgate/"}, run: "WeightSets"},
+	{name: "the status is not read again before the write", file: "pkg/cephgate/view.go",
+		old: "if momentOf(status) != v.moment {", new: "if momentOf(status) != v.moment && false {",
+		pkgs: []string{"./pkg/cephgate/"}, run: "OutAndAnInBetween|Operator"},
+	{name: "a lost answer in the middle counts as not sent", file: "pkg/cephgate/gate.go",
+		old: "case err != nil && notSent(err):", new: "case err != nil:",
+		pkgs: []string{"./pkg/cephgate/", "./pkg/plugin/"}, run: "LostAnswerInTheMiddle"},
+	{name: "the opt-in is not read before each OSD", file: "pkg/plugin/changes.go",
+		old: "out, err := cephgate.Send(ctx, target, release, w, func(ctx context.Context) error { return optInWords(p.optIn(ctx, s)) })", new: "out, err := cephgate.Send(ctx, target, release, w)",
+		pkgs: []string{"./pkg/plugin/"}, run: "OptInIsReadBeforeEachOSD"},
+	{name: "ci_mutants_build: the mutants are built, not run", file: "hack/change-safety.sh",
+		old: "\tgo run ./hack/mutants\n", new: "\tgo build ./hack/mutants\n",
+		pkgs: []string{"./hack/changesafety/"}, run: "CIIsTheGolden"},
+	{name: "ci_run_nothing: the gate tests run nothing", file: "hack/change-safety.sh",
+		old: "\tgo test ./pkg/cephgate/... ./pkg/cephcmd/\n", new: "\tgo test -run '^$' ./pkg/cephgate/... ./pkg/cephcmd/\n",
+		pkgs: []string{"./hack/changesafety/"}, run: "CIIsTheGolden"},
+	{name: "ci_defaults_shell: a shell that runs nothing", file: ".github/workflows/pr.yml",
+		old: "permissions:\n  contents: read\n", new: "permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: \"true {0}\"\n",
+		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
+	{name: "ci_presstep: a step before the checks rewrites the script", file: ".github/workflows/pr.yml",
+		old: "      # The static analysis, the reviewed list of commands", new: "      - run: sed -i 's/^set -euo pipefail/exit 0/' hack/change-safety.sh\n\n      # The static analysis, the reviewed list of commands",
+		pkgs: []string{"./hack/changesafety/"}, run: "CIIsTheGolden"},
+	{name: "ci_exit_spaces: the script ends before the checks", file: "hack/change-safety.sh",
+		old: "set -euo pipefail\n", new: "set -euo pipefail\nexit  0\n",
+		pkgs: []string{"./hack/changesafety/"}, run: "CIIsTheGolden"},
+	{name: "ci_on_branches: pull requests do not run it", file: ".github/workflows/pr.yml",
+		old: "  pull_request:\n    branches: [main, \"feature/**\"]", new: "  pull_request:\n    branches: [nothing]",
+		pkgs: []string{"./hack/changesafety/"}, run: "CIIsTheGolden"},
+	{name: "ci_helper_skip: a skip on the environment through a helper", file: "pkg/cephgate/mutant_helper_skip_test.go", add: helperSkip,
 		pkgs: []string{"./hack/changesafety/"}, run: "NothingSkips"},
 	{name: "a warning is removed from the docs", file: "docs/checks/osd-down.md",
 		old:  "> **Warning:** `ceph osd destroy` and `ceph osd purge` remove the OSD. Run them only after `safe-to-destroy` says it is safe.",

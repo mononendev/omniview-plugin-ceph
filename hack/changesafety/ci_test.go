@@ -1,6 +1,7 @@
 package changesafety
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -70,61 +71,74 @@ func needs(j job) []string {
 	return nil
 }
 
-// checkChangeSafety says what is wrong with the job "Change safety" of a workflow: it must run both parts of
-// hack/change-safety.sh, unconditionally, and fail the workflow when they fail.
-func checkChangeSafety(t *testing.T, file string, w workflow) {
+// block is the lines of text from the line start up to the next line that is indented by indent spaces or less: a
+// top-level key with indent -1... 0, a job with indent 2. "" when start is not there.
+func block(text, start string, indent int) string {
+	lines := strings.SplitAfter(text, "\n")
+	i := slices.Index(lines, start+"\n")
+	if i < 0 {
+		return ""
+	}
+	end := i + 1
+	for end < len(lines) {
+		l := lines[end]
+		if trimmed := strings.TrimLeft(l, " "); trimmed != "\n" && trimmed != "" && len(l)-len(trimmed) <= indent {
+			break
+		}
+		end++
+	}
+	return strings.Join(lines[i:end], "")
+}
+
+// pinned is what of CI the golden file holds byte for byte: the triggers and the job "Change safety" of both workflows,
+// the needs of the publication, and the script.
+func pinned(t *testing.T) string {
 	t.Helper()
-	j, ok := w.Jobs["change-safety"]
-	if !ok {
-		t.Errorf("%s: the job change-safety is missing", file)
-		return
-	}
-	if !strings.HasPrefix(j.Name, "Change safety") {
-		t.Errorf("%s: the job change-safety is named %q, not Change safety: branch protection requires it by that name", file, j.Name)
-	}
-	if j.If != nil || j.ContinueOnError != nil {
-		t.Errorf("%s: the job change-safety has a condition (if: %v) or continue-on-error (%v)", file, j.If, j.ContinueOnError)
-	}
-	parts, _ := j.Strategy.Matrix["part"].([]any)
-	if len(parts) != 2 || !slices.Contains(parts, any("checks")) || !slices.Contains(parts, any("mutants")) || len(j.Strategy.Matrix) != 1 {
-		t.Errorf("%s: the job change-safety runs the parts %v, not checks and mutants", file, j.Strategy.Matrix)
-	}
-	if len(j.Env) > 0 || len(w.Env) > 0 && file != "publish.yaml" {
-		t.Errorf("%s: the job change-safety sets environment variables %v %v: none may change what it checks", file, j.Env, w.Env)
-	}
-	ran := false
-	for _, s := range j.Steps {
-		if s.If != nil || s.ContinueOnError != nil || len(s.Env) > 0 {
-			t.Errorf("%s: the step %q of change-safety has a condition, continue-on-error or an environment", file, cmp(s.Name, s.Uses))
+	read := func(name string) string {
+		raw, err := os.ReadFile(filepath.Join("..", "..", name))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if strings.TrimSpace(s.Run) == "hack/change-safety.sh ${{ matrix.part }}" {
-			ran = true
+		return string(raw)
+	}
+	var b strings.Builder
+	for _, name := range []string{".github/workflows/pr.yml", ".github/workflows/publish.yaml"} {
+		text := read(name)
+		for _, part := range []struct {
+			start  string
+			indent int
+		}{{"on:", 0}, {"  change-safety:", 2}} {
+			got := block(text, part.start, part.indent)
+			if got == "" {
+				t.Errorf("%s: no %q", name, strings.TrimSpace(part.start))
+			}
+			fmt.Fprintf(&b, "## %s %s\n%s\n", name, strings.TrimSpace(part.start), got)
 		}
 	}
-	if !ran {
-		t.Errorf("%s: no step of change-safety runs exactly `hack/change-safety.sh ${{ matrix.part }}`", file)
+	publish := block(read(".github/workflows/publish.yaml"), "  publish:", 2)
+	needs := regexp.MustCompile(`(?m)^    needs:.*$`).FindAllString(publish, -1)
+	fmt.Fprintf(&b, "## .github/workflows/publish.yaml publish needs\n%s\n\n", strings.Join(needs, "\n"))
+	fmt.Fprintf(&b, "## hack/change-safety.sh\n%s", read("hack/change-safety.sh"))
+	return b.String()
+}
+
+// What CI runs of the change safety is pinned byte for byte in testdata/ci.golden: a change of the triggers, of the
+// job, of the needs of the publication or of the script is a change of this file, by hand, for a reviewer to see.
+func TestCIIsTheGoldenOne(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("testdata", "ci.golden"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pinned(t); got != string(want) {
+		t.Fatalf("what CI runs of the change safety differs from testdata/ci.golden. If the change is meant, write this into the file by hand, for a reviewer to see:\n%s", got)
 	}
 }
 
-func cmp(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
-}
-
-// The job "Change safety" runs both parts on every pull request and before every release, and a release needs it, the
-// Go tests and the package, from a commit on main.
+// The release needs the change safety, the Go tests and the package, from a commit on main; no workflow has defaults
+// (a shell of its own changes every step) or continue-on-error, and no variable of a workflow reaches the steps but
+// the platforms of the release.
 func TestCIRunsTheChangeSafetyChecks(t *testing.T) {
-	pr := readWorkflow(t, "pr.yml")
-	checkChangeSafety(t, "pr.yml", pr)
-	for name, j := range pr.Jobs {
-		if j.ContinueOnError != nil || j.If != nil {
-			t.Errorf("pr.yml: the job %s has a condition or continue-on-error", name)
-		}
-	}
 	pub := readWorkflow(t, "publish.yaml")
-	checkChangeSafety(t, "publish.yaml", pub)
 	p, ok := pub.Jobs["publish"]
 	if !ok {
 		t.Fatal("publish.yaml: no job publish")
@@ -158,67 +172,58 @@ func TestCIRunsTheChangeSafetyChecks(t *testing.T) {
 	if onMain < 0 || build < 0 || onMain > build {
 		t.Errorf("publish.yaml: no unconditional step refuses a commit that is not on main before the build (step %d, build %d)", onMain, build)
 	}
-	for _, name := range []string{"pr.yml", "publish.yaml", "feature-channel.yaml"} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", name))
+	for name, env := range map[string][]string{"pr.yml": nil, "publish.yaml": {"PLATFORMS"}} {
+		for k := range readWorkflow(t, name).Env {
+			if !slices.Contains(env, k) {
+				t.Errorf("%s: the workflow sets %s for every step", name, k)
+			}
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join("..", "..", ".github", "workflows", "*"))
+	for _, name := range files {
+		raw, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if regexp.MustCompile(`(?m)^\s*continue-on-error:`).Match(raw) {
-			t.Errorf("%s: continue-on-error", name)
+		if regexp.MustCompile(`(?m)^\s*(continue-on-error|defaults)\s*:`).Match(raw) {
+			t.Errorf("%s: continue-on-error or defaults", filepath.Base(name))
 		}
 	}
 }
 
-// The script stops at the first failure, and nothing in it or in the tests it runs skips a check because of an
-// environment variable.
+// No test of the gate, the static checks or the mutants skips at all, and no test of the packages the script runs
+// reads the environment (t.Setenv is how a test sets it) or -short: a check cannot be turned off from outside, also
+// not through a helper.
 func TestNothingSkipsTheChecks(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "change-safety.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := string(raw)
-	if !strings.Contains(script, "set -euo pipefail") {
-		t.Error("change-safety.sh does not stop at the first failure")
-	}
-	for _, bad := range []string{"|| true", "|| :", "exit 0", "continue-on-error", "-short", "-skip"} {
-		if strings.Contains(script, bad) {
-			t.Errorf("change-safety.sh holds %q", bad)
-		}
-	}
-	// The script reads no environment variable: only the part, from its argument.
-	for _, v := range regexp.MustCompile(`\$\{?([A-Z_][A-Z0-9_]*)`).FindAllStringSubmatch(script, -1) {
-		t.Errorf("change-safety.sh reads $%s", v[1])
-	}
-	// A test of the packages it runs that skips, and reads the environment in the same function.
-	for _, dir := range []string{"hack/changesafety", "pkg/cephgate", "pkg/cephcmd", "pkg/sshrunner", "pkg/plugin"} {
-		files, _ := filepath.Glob(filepath.Join("..", "..", dir, "*_test.go"))
+	noSkip := map[string]bool{"pkg/cephgate": true, "pkg/cephgate/gatetest": true, "hack/changesafety": true, "hack/mutants": true}
+	for _, dir := range []string{"hack/changesafety", "hack/mutants", "pkg/cephgate", "pkg/cephgate/gatetest", "pkg/cephcmd", "pkg/sshrunner", "pkg/plugin"} {
+		files, _ := filepath.Glob(filepath.Join("..", "..", dir, "*.go"))
 		fset := token.NewFileSet()
 		for _, name := range files {
+			test := strings.HasSuffix(name, "_test.go")
+			if !test && !noSkip[dir] {
+				continue
+			}
 			f, err := parser.ParseFile(fset, name, nil, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, d := range f.Decls {
-				fn, ok := d.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
-					continue
-				}
-				skips, env := false, false
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					if sel, ok := n.(*ast.SelectorExpr); ok {
-						switch sel.Sel.Name {
-						case "Skip", "Skipf", "SkipNow":
-							skips = true
-						case "Getenv", "LookupEnv", "Environ", "Short":
-							env = true
-						}
-					}
+			ast.Inspect(f, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok {
 					return true
-				})
-				if skips && env {
-					t.Errorf("%s: %s skips on the environment or -short", filepath.Base(name), fn.Name.Name)
 				}
-			}
+				x, _ := sel.X.(*ast.Ident)
+				switch {
+				case noSkip[dir] && (sel.Sel.Name == "Skip" || sel.Sel.Name == "Skipf" || sel.Sel.Name == "SkipNow"):
+					t.Errorf("%s/%s: %s skips a check", dir, filepath.Base(name), sel.Sel.Name)
+				case test && x != nil && x.Name == "os" && (sel.Sel.Name == "Getenv" || sel.Sel.Name == "LookupEnv"):
+					t.Errorf("%s/%s: os.%s reads the environment", dir, filepath.Base(name), sel.Sel.Name)
+				case test && x != nil && x.Name == "testing" && sel.Sel.Name == "Short":
+					t.Errorf("%s/%s: testing.Short", dir, filepath.Base(name))
+				}
+				return true
+			})
 		}
 	}
 }

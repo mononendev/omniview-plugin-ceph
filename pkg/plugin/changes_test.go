@@ -891,3 +891,38 @@ func TestTheOutcomeSaysWhatTheWayBackDoesNot(t *testing.T) {
 		t.Errorf("in: %s", m)
 	}
 }
+
+// A command of an in of several OSDs whose answer was lost is not called not sent: the outcome says it was sent and
+// what the read afterwards shows of it, and names the rest that was not sent.
+func TestALostAnswerInTheMiddleSaysWhatTheReadShows(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut, func(w *cephWrites) { setOSD(w, []int{10}, new(false), nil, "") })
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9, 10)})
+	w.before = func(r *cephWrites) { r.cutPost = r.sent == 2 }
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9, 10)}, p.Revision)
+	msg := fmt.Sprint(err)
+	for _, words := range []string{"osd.8 went", "osd.9 was sent, but its answer was lost: the read afterwards shows it in", "osd.10 not, because the answer of osd.9 was lost"} {
+		if !strings.Contains(msg, words) {
+			t.Errorf("%q does not say %q", msg, words)
+		}
+	}
+	if codeOf(err) != "PARTIAL_RESULT" || strings.Contains(msg, "osd.9 not") || w.sent != 2 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// The opt-in is read again before each OSD of a change of several, as the kill switch is: removed after the first,
+// the rest is not sent.
+func TestTheOptInIsReadBeforeEachOSD(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.before = func(r *cephWrites) {
+		if r.sent == 1 {
+			_ = os.WriteFile(h.ceph, []byte(strings.NewReplacer("changes: true, ", "", ", change_user: rw", "").Replace(changesFile)), 0o600)
+		}
+	}
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	if codeOf(err) != "PARTIAL_RESULT" || !strings.Contains(fmt.Sprint(err), "osd.9 not, because the change gate refused it (") ||
+		!strings.Contains(fmt.Sprint(err), "no longer says changes: true") || w.sent != 1 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}

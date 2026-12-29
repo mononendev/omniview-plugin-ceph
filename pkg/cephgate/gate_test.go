@@ -3,6 +3,7 @@ package cephgate_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -385,7 +386,8 @@ func TestAnOutOfSeveralOSDsGoesOneAtATime(t *testing.T) {
 	if err := send(t, m, must(t)(cephgate.Out([]int32{0, 1, 2, 3}))); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Writes) != 4 || m.Reads[cephcmd.CmdStatus] != 4 {
+	// Each OSD: the status before the OSD map and once more right before the write.
+	if len(m.Writes) != 4 || m.Reads[cephcmd.CmdStatus] != 8 {
 		t.Fatalf("%d writes on %d reads of the status: %v", len(m.Writes), m.Reads[cephcmd.CmdStatus], m.Writes)
 	}
 	for name, change := range map[string]func(m *gatetest.Model){
@@ -398,7 +400,8 @@ func TestAnOutOfSeveralOSDsGoesOneAtATime(t *testing.T) {
 		m.OSDs[15].In = false
 		m.Settle()
 		m.OnRead = func(n cephcmd.Name, count int) {
-			if n == cephcmd.CmdStatus && count == 2 {
+			// The first read of the second OSD.
+			if n == cephcmd.CmdStatus && count == 3 {
 				change(m)
 				m.Epoch++
 			}
@@ -531,5 +534,73 @@ func TestTheKillSwitchStopsATicketAlreadyGiven(t *testing.T) {
 	t.Setenv(cephgate.OffVariable, "1")
 	if argv, err := k.ticket.Argv(); !errors.Is(err, cephgate.ErrNoTicket) {
 		t.Fatalf("%q %v", argv, err)
+	}
+}
+
+// An out and an in by somebody else between the status and the OSD map keep the counts equal, but the status is of the
+// moment before them: its time of the last in or out and its counts of moving data are old. The status is read once
+// more after the OSD map, and the write is refused (GuardReader's case: out osd.3, in osd.15 between the reads).
+func TestAnOutAndAnInBetweenTheReadsAreSeen(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 4)
+	m.OSDs[15].In = false
+	m.Settle()
+	m.OnRead = func(n cephcmd.Name, count int) {
+		if n == cephcmd.CmdOSDDump && count == 1 {
+			m.OSDs[3].In, m.OSDs[15].In = false, true
+			m.InSince, m.Misplaced = time.Now(), 5000
+			m.Epoch++
+		}
+	}
+	_, err := cephgate.Send(context.Background(), m, cephcmd.Tentacle, must(t)(cephgate.Out([]int32{8})))
+	refused(t, err, "went in or out while the change was judged")
+	if len(m.Writes) != 0 {
+		t.Fatalf("written: %v", m.Writes)
+	}
+}
+
+// lossy is a runner whose write number lose reaches the cluster, and whose answer is lost.
+type lossy struct {
+	*gatetest.Model
+	n, lose int
+}
+
+func (l *lossy) Write(ctx context.Context, tk *cephgate.Ticket, lim cephcmd.Limits) (cephcmd.Output, error) {
+	l.n++
+	out, err := l.Model.Write(ctx, tk, lim)
+	if err == nil && l.n == l.lose {
+		return cephcmd.Output{}, fmt.Errorf("connection lost: %w", cephcmd.ErrTransport)
+	}
+	return out, err
+}
+
+// A command of a change of several OSDs that was sent and whose answer was lost is neither sent nor not sent: Stopped
+// names it apart, and the rest is not sent.
+func TestALostAnswerInTheMiddleIsNotKnown(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 4)
+	l := &lossy{Model: m, lose: 2}
+	_, err := cephgate.Send(context.Background(), l, cephcmd.Tentacle, must(t)(cephgate.Out([]int32{0, 1, 2})))
+	var stopped *cephgate.Stopped
+	if !errors.As(err, &stopped) || !slices.Equal(stopped.Sent, []int32{0}) || !slices.Equal(stopped.Unknown, []int32{1}) || !slices.Equal(stopped.Rest, []int32{2}) {
+		t.Fatalf("%#v", err)
+	}
+	if len(m.Writes) != 2 || !strings.Contains(err.Error(), "osd.1 was sent, but its answer was lost") {
+		t.Fatalf("%v, %v", err, m.Writes)
+	}
+}
+
+// A bucket of CRUSH weight 0 takes no data, whatever the weights of the OSDs under it.
+func TestAHostOfWeightZeroIsNoPlace(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 1)
+	m.WeightlessHosts = []string{"host02", "host03"}
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "places its min_size needs")
+}
+
+// Weight sets (choose_args) change where CRUSH puts data, and the gate does not read them: an out is refused.
+func TestWeightSetsRefuseAnOut(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 2)
+	m.WeightSets = true
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "weight sets")
+	if err := send(t, m, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub))); err != nil {
+		t.Fatal(err)
 	}
 }

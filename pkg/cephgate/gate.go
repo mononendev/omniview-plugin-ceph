@@ -94,15 +94,21 @@ func refuse(reason string) *Refusal { return &Refusal{Reason: reason} }
 // offered that the gate then refuses. The cluster is read once for all of them, which must be of one kind (the writes
 // of one dry run are), and nothing is sent.
 func Check(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws ...Write) error {
-	_, err := approve(ctx, r, release, ws, nil)
+	_, err := approve(ctx, r, release, ws, nil, nil)
 	return err
 }
 
 // approve reads the cluster and judges each of ws on it: the view it judged, or a *Refusal. seq is the earlier part of
-// an out or an in sent one OSD at a time, nil for the first OSD and for every other write.
-func approve(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws []Write, seq *sequence) (*view, error) {
+// an out or an in sent one OSD at a time, nil for the first OSD and for every other write. still are the checks of the
+// caller that must pass before each command, as the kill switch does.
+func approve(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws []Write, seq *sequence, still []func(context.Context) error) (*view, error) {
 	if Off() {
 		return nil, refuse("Changes are turned off on this computer (" + OffVariable + " is set).")
+	}
+	for _, check := range still {
+		if err := check(ctx); err != nil {
+			return nil, refuse(err.Error())
+		}
 	}
 	if len(ws) == 0 {
 		return nil, refuse("This is not a change the plugin makes.")
@@ -155,9 +161,12 @@ func readKind(w Write) int {
 // An out or an in of several OSDs is sent one OSD at a time, each with a read, a judgement and a ticket of its own.
 // The OSDs this change already sent do not count as data that somebody else moves; any other change of the OSD map
 // since the first OSD stops the rest. When the first OSD went and a later one did not, the error is a *Stopped.
-func Send(ctx context.Context, t Target, release cephcmd.Release, w Write) (cephcmd.Output, error) {
+//
+// still are checks of the caller, run before each command as the kill switch is (the plugin reads its opt-in there):
+// an error refuses that command and the rest, with its text as the reason.
+func Send(ctx context.Context, t Target, release cephcmd.Release, w Write, still ...func(context.Context) error) (cephcmd.Output, error) {
 	if (w.verb != VerbOut && w.verb != VerbIn) || len(w.ids) <= OSDsPerCommand {
-		return sendOne(ctx, t, release, w, w, nil)
+		return sendOne(ctx, t, release, w, w, nil, still)
 	}
 	var said cephcmd.Output
 	seq := &sequence{}
@@ -171,15 +180,17 @@ func Send(ctx context.Context, t Target, release cephcmd.Release, w Write) (ceph
 		if i == 0 {
 			judged = w
 		}
-		out, err := sendOne(ctx, t, release, judged, one, seq)
+		out, err := sendOne(ctx, t, release, judged, one, seq, still)
 		said.Stdout = append(said.Stdout, out.Stdout...)
 		said.Stderr = append(said.Stderr, out.Stderr...)
 		said.ExitCode = out.ExitCode
 		switch {
 		case err != nil && i == 0:
 			return said, err
-		case err != nil:
+		case err != nil && notSent(err):
 			return said, &Stopped{Sent: slices.Clone(w.ids[:i]), Rest: slices.Clone(w.ids[i:]), Err: err}
+		case err != nil:
+			return said, &Stopped{Sent: slices.Clone(w.ids[:i]), Unknown: []int32{id}, Rest: slices.Clone(w.ids[i+1:]), Err: err}
 		}
 		seq.sent = append(seq.sent, id)
 	}
@@ -193,29 +204,56 @@ type sequence struct {
 	sent  []int32
 }
 
-// Stopped is the error of an out or an in of several OSDs that stopped after its first OSD: Sent went to the cluster,
-// Rest did not go by this change. Err is why: a *Refusal of the gate, or a runner that refused the ticket, sent
-// nothing for the first of Rest; any other error is a failure of its write, which may have reached the cluster.
+// Stopped is the error of an out or an in of several OSDs that stopped after its first OSD: Sent went to the cluster
+// and Ceph answered; Unknown was sent and its answer was lost, so it may have been made; Rest was not sent. Err is why:
+// a *Refusal of the gate, a runner that refused the ticket or Ceph's refusal for the first of Rest, or the failure of
+// the command of Unknown.
 type Stopped struct {
-	Sent, Rest []int32
-	Err        error
+	Sent, Unknown, Rest []int32
+	Err                 error
 }
 
 func (s *Stopped) Error() string {
-	return "Sent for " + osdNames(s.Sent) + "; not for " + osdNames(s.Rest) + ": " + s.Err.Error()
+	text := "Sent for " + osdNames(s.Sent)
+	if len(s.Unknown) > 0 {
+		text += "; " + osdNames(s.Unknown) + " was sent, but its answer was lost"
+	}
+	if len(s.Rest) > 0 {
+		text += "; not sent for " + osdNames(s.Rest)
+	}
+	return text + ": " + s.Err.Error()
+}
+
+// notSent says that err proves the command was not made: the gate refused it, the runner refused the ticket before
+// anything left this computer, or Ceph answered with a refusal of its own. Any other failure (a lost connection, a
+// time limit) may have reached the cluster.
+func notSent(err error) bool {
+	var no *Refusal
+	if errors.As(err, &no) || errors.Is(err, cephcmd.ErrNotAllowed) {
+		return true
+	}
+	var ce *cephcmd.Error
+	if !errors.As(err, &ce) {
+		return false
+	}
+	switch ce.Kind {
+	case cephcmd.KindTransport, cephcmd.KindUnavailable, cephcmd.KindCanceled, cephcmd.KindTooLarge:
+		return false
+	}
+	return ce.ExitCode != 0 && !ce.TimeLimit
 }
 
 // Unwrap is the error of the first OSD that was not sent.
 func (s *Stopped) Unwrap() error { return s.Err }
 
 // sendOne makes the single write w when judged is allowed on a read of its own, as part of seq when seq is not nil.
-func sendOne(ctx context.Context, t Target, release cephcmd.Release, judged, w Write, seq *sequence) (cephcmd.Output, error) {
+func sendOne(ctx context.Context, t Target, release cephcmd.Release, judged, w Write, seq *sequence, still []func(context.Context) error) (cephcmd.Output, error) {
 	start := time.Now()
 	var earlier *sequence
 	if seq != nil && seq.first != nil {
 		earlier = seq
 	}
-	v, err := approve(ctx, t, release, []Write{judged}, earlier)
+	v, err := approve(ctx, t, release, []Write{judged}, earlier, still)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}

@@ -64,6 +64,10 @@ type Model struct {
 	Unfound   uint64
 	// CrushVersion is the version of the CRUSH map; 0 is 10.
 	CrushVersion uint64
+	// WeightlessHosts are hosts whose CRUSH item weight in their rack is 0: their OSDs take no data.
+	WeightlessHosts []string
+	// WeightSets: the CRUSH map has choose_args (weight sets, as the crush-compat balancer writes them).
+	WeightSets bool
 	// Stretch: the cluster is in stretch mode.
 	Stretch bool
 	// Inconsistent placement groups: active+clean+inconsistent, with no object degraded or misplaced.
@@ -399,6 +403,9 @@ func (m *Model) crushDump() any {
 			if it >= 0 && slices.ContainsFunc(m.OSDs, func(o OSD) bool { return o.ID == it && o.Weightless }) {
 				w = 0
 			}
+			if it < 0 && slices.ContainsFunc(bs, func(o *bucket) bool { return o.id == it && slices.Contains(m.WeightlessHosts, o.name) }) {
+				w = 0
+			}
 			items = append(items, map[string]any{"id": it, "weight": w, "pos": i})
 		}
 		buckets = append(buckets, map[string]any{"id": b.id, "name": b.name, "type_id": typeID[b.typ], "type_name": b.typ, "weight": 65536 * len(b.items),
@@ -423,8 +430,12 @@ func (m *Model) crushDump() any {
 		rule(RuleEC, "ec", 3, map[string]any{"op": "set_chooseleaf_tries", "num": 5}, take("default"),
 			map[string]any{"op": "choose_indep", "num": 0, "type": "rack"}, map[string]any{"op": "chooseleaf_indep", "num": 2, "type": "host"}, emit),
 	}
+	chooseArgs := map[string]any{}
+	if m.WeightSets {
+		chooseArgs["-1"] = []map[string]any{{"bucket_id": -1, "weight_set": [][]float64{{1}}}}
+	}
 	return map[string]any{"devices": nonNil(devices), "types": []map[string]any{{"type_id": 0, "name": "osd"}, {"type_id": 1, "name": "host"}, {"type_id": 3, "name": "rack"}, {"type_id": 10, "name": "root"}},
-		"buckets": nonNil(buckets), "rules": rules, "tunables": map[string]any{"profile": "jewel"}, "choose_args": map[string]any{}}
+		"buckets": nonNil(buckets), "rules": rules, "tunables": map[string]any{"profile": "jewel"}, "choose_args": chooseArgs}
 }
 
 func (m *Model) configDump() any {
