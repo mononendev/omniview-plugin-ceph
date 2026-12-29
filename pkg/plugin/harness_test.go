@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -258,8 +260,22 @@ func newHarnessOpts(t *testing.T, opts harnessOptions) *harness {
 	if connErr != nil {
 		t.Fatal(connErr)
 	}
-	t.Cleanup(func() { _ = conn.Close(); server.Stop(); _ = listener.Close() })
 	h.client = resourceplugin.NewClient(conn)
+	t.Cleanup(func() {
+		// A connection that a test leaves open runs commands that write into the directories of the test: end it, and
+		// wait for them, before the directories are removed.
+		h.provider.sessions.mu.RLock()
+		open := slices.Collect(maps.Keys(h.provider.sessions.sessions))
+		h.provider.sessions.mu.RUnlock()
+		for _, id := range open {
+			if _, err := h.client.StopConnection(context.Background(), id); err != nil {
+				t.Errorf("stop %s: %v", id, err)
+			}
+		}
+		_ = conn.Close()
+		server.Stop()
+		_ = listener.Close()
+	})
 	h.client.Announce(
 		resource.FeatureLinkKeys, resource.FeatureTypePresentation, resource.FeatureEnvironmentIdentity, resource.FeatureConnectionKeys,
 		resource.FeatureConnectionTarget, resource.FeatureTypePlural, resource.FeatureSearchMetadata, resource.FeaturePointReads,
