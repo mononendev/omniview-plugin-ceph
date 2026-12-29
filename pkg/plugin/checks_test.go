@@ -15,6 +15,8 @@ import (
 
 	"github.com/omniviewdev/plugin-sdk/pkg/check"
 	"github.com/omniviewdev/plugin-sdk/pkg/check/checktest"
+	"github.com/omniviewdev/plugin-sdk/pkg/check/eval"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
@@ -660,4 +662,73 @@ func TestEveryActionIsACheckOrLeftOut(t *testing.T) {
 			t.Errorf("%s: a check judges it, but the list does not say which", code)
 		}
 	}
+}
+
+// flag-left-set offers Clear the flag as an action only for the six flags that the plugin changes; for the others the
+// fix is not bound and only the manual steps remain.
+func TestClearFlagIsBoundOnlyForTheSixFlags(t *testing.T) {
+	lib, issues := eval.Compile(providerID, loadPack(t))
+	if len(issues) != 0 {
+		t.Fatalf("%v", issues)
+	}
+	var c *eval.Check
+	for _, x := range lib.Checks() {
+		if x.Data().ID == "ceph/cluster.flag-left-set" {
+			c = x
+		}
+	}
+	if c == nil {
+		t.Fatal("no flag-left-set")
+	}
+	var typ resource.ResourceType
+	for _, k := range kinds {
+		if k.typ == typeCluster {
+			typ = k.resourceType("6d8c3a1e-0000-4000-8000-000000000000")
+		}
+	}
+	facts, err := eval.NewFacts(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, issues := c.Program(eval.Env{Facts: facts})
+	if program == nil || len(issues) != 0 {
+		t.Fatalf("%v", issues)
+	}
+	params, err := c.BindParams(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := append(slices.Clone(flagNames), "noin", "nodown", "noup", "nosnaptrim", "noautoscale")
+	since := map[string]string{}
+	for _, f := range flags {
+		since[f] = "2026-01-01T00:00:00Z"
+	}
+	read := factMap{"flagsSet": resource.StringsFact(flags), "flagSince": resource.StringMapFact(since), "flagSeen": resource.StringMapFact(map[string]string{})}
+	e := eval.NewEvaluator(nil)
+	for _, f := range flags {
+		e.Reset(eval.Subject{Source: "cluster", Facts: read})
+		offer, err := e.Offer(context.Background(), program, eval.Request{Params: params, Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}, &resource.Part{Kind: c.Data().Each.PartKind(), Name: f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(offer.Calls, func(call eval.FixCall) bool { return call.ID == "clear-flag" })
+		if i < 0 {
+			t.Fatalf("%s: no clear-flag in %+v", f, offer)
+		}
+		bound := offer.Calls[i].Reason == ""
+		if bound != slices.Contains(flagNames, f) {
+			t.Errorf("%s: bound %v (%s %s)", f, bound, offer.Calls[i].Params, offer.Calls[i].Reason)
+		}
+		if bound && string(offer.Calls[i].Params) != `{"flag":"`+f+`"}` {
+			t.Errorf("%s: params %s", f, offer.Calls[i].Params)
+		}
+	}
+}
+
+// factMap is a subject's facts.
+type factMap map[string]resource.FactValue
+
+func (f factMap) Lookup(name string) (resource.FactValue, bool) {
+	v, ok := f[name]
+	return v, ok
 }

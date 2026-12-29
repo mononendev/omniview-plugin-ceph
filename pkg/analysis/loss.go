@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -130,6 +131,9 @@ type LossRecovery struct {
 	PGsMove   int     `json:"pgs_move"`
 	PGsShort  int     `json:"pgs_short"`
 	BytesMove *uint64 `json:"bytes_move,omitempty"`
+	// BytesMoveHigh is the upper estimate of the moved bytes (see upperCopy); only a change asks for it. The fill of
+	// the OSDs is then computed with it.
+	BytesMoveHigh *uint64 `json:"bytes_move_high,omitempty"`
 	// OSDs above a ratio, fullest first, at most MaxFindings; the counts hold every one, each at its highest ratio.
 	OSDs         []OSDFill `json:"osds"`
 	Truncated    bool      `json:"truncated"`
@@ -508,8 +512,11 @@ type recovered struct {
 	used   map[int32]float64 // bytes used after recovery, without the OSDs of gone
 	notes  []string          // why the result is approximate
 	sizes  bool              // the moved bytes are estimated from the mean placement group
-	err    string            // the loss cannot be simulated
-	usage  string            // why the fill is unknown
+	// high is used with the upper estimate of a copy, copyHigh; nil when not asked for. high >= used for every OSD.
+	high     map[int32]float64
+	copyHigh float64 // bytes; 0 when no upper estimate is known
+	err      string  // the loss cannot be simulated
+	usage    string  // why the fill is unknown
 }
 
 type recoveredPool struct {
@@ -522,6 +529,7 @@ type recoveredPool struct {
 	belowMinExamples []string
 	movePGs          int
 	moveBytes        float64
+	moveBytesHigh    float64
 	usageKnown       bool
 }
 
@@ -568,12 +576,19 @@ func recoverFrom(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 			changes = append(changes, placement.MarkDown(o.ID), placement.MarkOut(o.ID))
 		}
 	}
-	return recoverWith(ctx, snap, ps, gone, changes)
+	return recoverWith(ctx, snap, ps, gone, changes, nil)
+}
+
+// poolMaps is a pool with its mapping now and after the changes.
+type poolMaps struct {
+	pool      cluster.Pool
+	now, then *placement.PoolMapping
 }
 
 // recoverWith computes the state after the changes of the OSD map and the recovery that follows them. gone are the OSDs
-// whose copies cannot be read any more: their use is not counted, and a PG keeps only what the others hold.
-func recoverWith(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snapshot, gone map[int32]bool, changes []placement.Change) (*recovered, error) {
+// whose copies cannot be read any more: their use is not counted, and a PG keeps only what the others hold. upper,
+// when not nil, asks for the upper estimate of the sizes, from the use of the OSDs it names (see upperCopy).
+func recoverWith(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snapshot, gone map[int32]bool, changes []placement.Change, upper []int32) (*recovered, error) {
 	a := &recovered{gone: gone, pools: map[int64]*recoveredPool{}}
 	a.total, a.before = osdBytes(snap)
 	if len(a.total) == 0 {
@@ -595,6 +610,7 @@ func recoverWith(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 			a.used[o] = u
 		}
 	}
+	var mapped []poolMaps
 	for _, p := range snap.Pools {
 		now, err := ps.MapPool(ctx, p.ID)
 		var then *placement.PoolMapping
@@ -611,13 +627,97 @@ func recoverWith(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 		if then.AssumedReweightPGs() > 0 {
 			a.note(fmt.Sprintf("pool %s: %s", p.Name, assumedWhy(then)))
 		}
-		rp, err := a.addPool(p, now, then)
+		mapped = append(mapped, poolMaps{p, now, then})
+	}
+	if upper != nil {
+		copyHigh, err := a.upperCopy(mapped, upper)
 		if err != nil {
 			return nil, err
 		}
-		a.pools[p.ID] = rp
+		a.copyHigh, a.high = copyHigh, maps.Clone(a.used)
+	}
+	for _, m := range mapped {
+		rp, err := a.addPool(m.pool, m.now, m.then)
+		if err != nil {
+			return nil, err
+		}
+		a.pools[m.pool.ID] = rp
 	}
 	return a, nil
+}
+
+// oldSet is the set of a PG now: its acting set, or its up set where the engine refuses the acting set.
+func oldSet(m placement.Mapping) []int32 {
+	if m.ActingErr != nil {
+		return m.Up
+	}
+	return m.Acting
+}
+
+// upperCopy is the careful upper estimate of the bytes of one copy or chunk: the real use of the source OSDs (kb_used,
+// so BlueStore metadata, omap and the allocation unit are in it) divided over the copies and chunks they hold now. The
+// sources are the OSDs of from that are up and report their use; when none is, the OSDs that hold a group that moves
+// (the in of an OSD, or the out of OSDs that are down: their copies are read from the others). 0: nothing to measure.
+//
+// For an out of OSDs that are up, every copy they hold leaves them, so the moved bytes with this estimate are at least
+// their whole use: the total is an upper bound of what leaves them. It can still be too low:
+//   - for one receiving OSD, when the groups it takes are larger than the mean of the sources: groups are uneven (on a
+//     real cluster the mean group was 31 % too high to 18 % too low), and a receiver of few groups can take the largest;
+//   - for groups that CRUSH moves between OSDs that stay, larger than both the pool's mean and this estimate;
+//   - for the fallback sources, which hold the groups that move and others.
+//
+// A bound on the safe side would need the largest group of each pool, times the groups a receiver takes. The plugin
+// does not know it: pg dump pgs_brief has no sizes, pg ls reads only groups that are not clean, and the read table is
+// pinned. No margin is added either: a fixed one would refuse outs that run, and still not bound one large group. The
+// margin is the one Ceph keeps itself: the refusal is at backfillfull, and Ceph stops backfill into an OSD at
+// backfillfull, below full. An estimate that is too low ends in backfill_toofull, with the cluster degraded or misplaced
+// half way, never with a full OSD that stops writes.
+func (a *recovered) upperCopy(maps []poolMaps, from []int32) (float64, error) {
+	held := map[int32]int{}
+	holders := map[int32]bool{}
+	for _, m := range maps {
+		erasure := m.pool.Type == "erasure"
+		for i := range m.now.PGCount() {
+			now, err := m.now.PG(i)
+			if err != nil {
+				return 0, err
+			}
+			then, err := m.then.PG(i)
+			if err != nil {
+				return 0, err
+			}
+			old := oldSet(now)
+			moves := false
+			for pos, o := range then.Up {
+				moves = moves || o != placement.NoOSD && !holds(old, pos, o, erasure)
+			}
+			for _, o := range old {
+				if o == placement.NoOSD {
+					continue
+				}
+				held[o]++
+				if moves {
+					holders[o] = true
+				}
+			}
+		}
+	}
+	measure := func(in func(o int32) bool) float64 {
+		bytes, copies := 0.0, 0
+		for o, n := range held {
+			if u, ok := a.before[o]; ok && !a.gone[o] && in(o) {
+				bytes, copies = bytes+u, copies+n
+			}
+		}
+		if copies == 0 {
+			return 0
+		}
+		return bytes / float64(copies)
+	}
+	if c := measure(func(o int32) bool { return slices.Contains(from, o) }); c > 0 {
+		return c, nil
+	}
+	return measure(func(o int32) bool { return holders[o] }), nil
 }
 
 func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*recoveredPool, error) {
@@ -643,9 +743,8 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 		if err != nil {
 			return nil, err
 		}
-		old := m.Acting
+		old := oldSet(m)
 		if m.ActingErr != nil {
-			old = m.Up
 			a.note(fmt.Sprintf("pool %s: the up set stands for an acting set that the engine refuses", p.Name))
 		}
 		left := 0
@@ -718,6 +817,24 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 				a.used[o] += each * float64(n)
 			}
 		}
+		if a.high != nil {
+			// What an OSD receives counts with the larger estimate, what it deletes with the smaller: high >= used.
+			hi, lo := each, each
+			if a.copyHigh > 0 {
+				hi, lo = max(each, a.copyHigh), min(each, a.copyHigh)
+			}
+			rp.moveBytesHigh = hi * float64(moves)
+			for o, n := range gain {
+				if _, ok := a.high[o]; !ok {
+					continue
+				}
+				if n > 0 {
+					a.high[o] += hi * float64(n)
+				} else {
+					a.high[o] += lo * float64(n)
+				}
+			}
+		}
 	}
 	return rp, nil
 }
@@ -774,7 +891,7 @@ func (a *recovered) report(snap *cluster.Snapshot) *LossRecovery {
 		out.Missing = "the loss cannot be simulated: " + a.err
 		return out
 	}
-	bytes, known := 0.0, true
+	bytes, high, known := 0.0, 0.0, true
 	for _, p := range snap.Pools {
 		rp := a.pools[p.ID]
 		if rp == nil {
@@ -784,10 +901,18 @@ func (a *recovered) report(snap *cluster.Snapshot) *LossRecovery {
 		out.PGsMove += rp.movePGs
 		out.PGsShort += rp.short
 		bytes += rp.moveBytes
+		high += rp.moveBytesHigh
 		known = known && rp.usageKnown
 	}
 	if known {
 		out.BytesMove = new(uint64(math.Round(bytes)))
+		if a.high != nil {
+			out.BytesMoveHigh = new(uint64(math.Round(high)))
+		}
+	}
+	fill := a.used
+	if a.high != nil {
+		fill = a.high
 	}
 	switch {
 	case a.usage != "":
@@ -810,7 +935,7 @@ func (a *recovered) report(snap *cluster.Snapshot) *LossRecovery {
 	}
 	for _, o := range snap.OSDs {
 		total := a.total[o.ID]
-		used, ok := a.used[o.ID]
+		used, ok := fill[o.ID]
 		if !ok || total <= 0 {
 			continue
 		}

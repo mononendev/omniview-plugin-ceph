@@ -307,8 +307,8 @@ func main() {
 		before := node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`)
 		pl = h.plan(map[string]any{"action": "out-osds", "osds": []any{2}})
 		detail, _ := pl["detail"].(map[string]any)
-		row("plan out osd.2", len(asList(pl["blockers"])) == 0, "pgs_move=%v bytes_move=%v short=%v below_min=%v blockers=%v warnings=%v | truth on osd.2 now (PGs bytes objects): %s",
-			detail["pgs_move"], detail["bytes_move"], detail["pgs_short"], detail["pgs_below_min_size"], pl["blockers"], pl["warnings"], before)
+		row("plan out osd.2", len(asList(pl["blockers"])) == 0, "pgs_move=%v bytes_move=%v bytes_move_high=%v short=%v below_min=%v blockers=%v warnings=%v | truth on osd.2 now (PGs bytes objects): %s",
+			detail["pgs_move"], detail["bytes_move"], detail["bytes_move_high"], detail["pgs_short"], detail["pgs_below_min_size"], pl["blockers"], pl["warnings"], before)
 		rev, _ := pl["revision"].(string)
 		out, err = h.run("out-osds", map[string]any{"osds": []any{2}}, rev)
 		row("run out osd.2", err == nil, "%v | %s | truth %s", out, errText(err), osdIn())
@@ -319,7 +319,7 @@ func main() {
 		detail, _ = pl["detail"].(map[string]any)
 		rev, _ = pl["revision"].(string)
 		_, err = h.run("in-osds", map[string]any{"osds": []any{2}}, rev)
-		row("undo: in osd.2", err == nil, "plan pgs_move=%v bytes_move=%v | %s | truth %s", detail["pgs_move"], detail["bytes_move"], errText(err), osdIn())
+		row("undo: in osd.2", err == nil, "plan pgs_move=%v bytes_move=%v bytes_move_high=%v | %s | truth %s", detail["pgs_move"], detail["bytes_move"], detail["bytes_move_high"], errText(err), osdIn())
 		time.Sleep(20 * time.Second)
 		fmt.Println("after in:", waitClean(10*time.Minute), "| osd.2 now:", node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`))
 		node("ceph osd pool set sbpool size 3; ceph osd pool set .mgr size 3; ceph osd pool set sbpool min_size 2; ceph osd pool set .mgr min_size 2")

@@ -29,6 +29,10 @@ type OSDChange struct {
 	Reliability Reliability `json:"reliability"`
 	PGsMove     int         `json:"pgs_move"`
 	BytesMove   *uint64     `json:"bytes_move,omitempty"`
+	// BytesMoveHigh is the careful upper estimate of BytesMove, from the real use of the OSDs that go out (or, for an
+	// in, of those that hold the groups that move). It decides the fill of the OSDs afterwards, and so the refusal at
+	// backfillfull and full. Where it can still be too low is said at upperCopy.
+	BytesMoveHigh *uint64 `json:"bytes_move_high,omitempty"`
 	// SizesApproximate: the bytes and the fill are estimated from the mean placement group of each pool.
 	SizesApproximate bool `json:"sizes_approximate"`
 	// PGsShort are the placement groups that CRUSH cannot give all their copies afterwards.
@@ -105,15 +109,22 @@ func PreviewOSDs(ctx context.Context, snap *cluster.Snapshot, check *PlacementCh
 	if c.Data.Stale {
 		c.Blockers = append(c.Blockers, "The data of the cluster are not current ("+staleParts(snap)+"): the effect of the "+verb+" cannot be computed. Wait for a fresh read.")
 	}
+	if out && ps.Stretch() {
+		c.Blockers = append(c.Blockers, "The cluster is in stretch mode or has a stretch pool: whether I/O goes on follows the sites, which the plugin does not judge, so it does not mark OSDs out here.")
+	}
 	if out && c.Reliability != Verified {
 		c.Blockers = append(c.Blockers, "The prediction of the placement engine is not verified against the cluster ("+string(c.Reliability)+"): an out is refused without it.")
 	}
-	a, err := recoverWith(ctx, snap, ps, gone, changes)
+	from := []int32{}
+	if out {
+		from = c.OSDs
+	}
+	a, err := recoverWith(ctx, snap, ps, gone, changes, from)
 	if err != nil {
 		return nil, err
 	}
 	rec := a.report(snap)
-	c.PGsMove, c.BytesMove, c.SizesApproximate = rec.PGsMove, rec.BytesMove, rec.SizesApproximate
+	c.PGsMove, c.BytesMove, c.BytesMoveHigh, c.SizesApproximate = rec.PGsMove, rec.BytesMove, rec.BytesMoveHigh, rec.SizesApproximate
 	c.Notes = append(c.Notes, rec.Notes...)
 	switch {
 	case a.err != "":

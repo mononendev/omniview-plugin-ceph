@@ -476,10 +476,12 @@ type Host struct {
 // OSD is one OSD. Pointers are nil when the part that fills them has no
 // data or Ceph did not report the value.
 type OSD struct {
-	ID        int32  `json:"id"` // key
-	Name      string `json:"name"`
-	Host      string `json:"host,omitempty"` // CRUSH host, "" when not under a host
-	Class     string `json:"class,omitempty"`
+	ID    int32  `json:"id"` // key
+	Name  string `json:"name"`
+	Host  string `json:"host,omitempty"` // CRUSH host, "" when not under a host
+	Class string `json:"class,omitempty"`
+	// UUID is the OSD's uuid in the OSD map: an OSD made again under the same id gets another one.
+	UUID      string `json:"uuid,omitempty"`
 	Exists    bool   `json:"exists"`
 	Up        bool   `json:"up"`
 	In        bool   `json:"in"`

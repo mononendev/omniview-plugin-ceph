@@ -296,7 +296,7 @@ func assembleMaps(s *Snapshot, st *state) {
 	}
 	for _, o := range od.OSDs {
 		x := get(o.ID)
-		x.Exists, x.Up, x.In = true, o.Up, o.In
+		x.Exists, x.Up, x.In, x.UUID = true, o.Up, o.In, o.UUID
 		x.Destroyed = slices.Contains(o.State, "destroyed")
 		x.NoOut = slices.Contains(o.State, "noout")
 		if !o.Up {

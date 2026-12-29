@@ -336,3 +336,9 @@ func cmpInt(a, b int64) int {
 	}
 	return 0
 }
+
+// Stretch says whether the OSD map puts the cluster in stretch mode or has a stretch pool: availability then follows
+// peering rules over sites that the engine does not model, not min_size.
+func (s *Snapshot) Stretch() bool {
+	return s.osd.stretchMode || slices.ContainsFunc(s.pools, func(p *pool) bool { return p.stretch })
+}

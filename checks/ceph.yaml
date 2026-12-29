@@ -117,7 +117,8 @@ checks:
       - id: clear-flag
         title: Clear the flag
         action: {plugin: ceph, id: unset-flag}
-        params: {flag: flag}
+        # Only the six flags that the plugin changes: for the others the index fails, so the fix is not bound.
+        params: {flag: "[flag][flag in ['noout', 'norebalance', 'nobackfill', 'norecover', 'noscrub', 'nodeep-scrub'] ? 0 : 1]"}
         verify: {within: 5m}
         rollback: {action: {plugin: ceph, id: set-flag}, params: {flag: flag}}
         automation: never

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ type cephWrites struct {
 	cutPost bool // the command is applied, and the connection is lost before the answer
 	deaf    bool // after a write, nothing answers any more
 	gone    bool
+	// only, when not nil, are the OSD ids an out or an in applies to: the monitors take part of the command.
+	only []int
 	// before runs right before a write is applied: another person changes the cluster.
 	before func(r *cephWrites)
 }
@@ -97,6 +100,9 @@ func (r *cephWrites) apply(spec cephcmd.Spec, args []string) {
 		case cephcmd.CmdOSDOut, cephcmd.CmdOSDIn:
 			for _, a := range args {
 				id, _ := strconv.Atoi(a)
+				if r.only != nil && !slices.Contains(r.only, id) {
+					continue
+				}
 				for _, o := range dump["osds"].([]any) {
 					if o := o.(map[string]any); int(o["osd"].(float64)) == id {
 						if spec.Name == cephcmd.CmdOSDOut {
@@ -144,11 +150,14 @@ func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limi
 
 const changesFile = "clusters:\n  - {id: full, name: Full, hosts: [ceph2.lan], changes: true, run: {mode: plain, user: ro, change_user: rw}}\n  - {id: lab, name: Lab, hosts: [ceph1.lan], run: {mode: plain}}\n"
 
-// startWrites starts the connection "full" on a cluster that takes changes.
-func startWrites(t *testing.T, file string) (*harness, *cephWrites, *session) {
+// startWrites starts the connection "full" on a cluster that takes changes. prep changes the cluster before the start.
+func startWrites(t *testing.T, file string, prep ...func(w *cephWrites)) (*harness, *cephWrites, *session) {
 	t.Helper()
 	h := newHarnessOpts(t, harnessOptions{Ceph: file})
 	w := newCephWrites(t)
+	for _, f := range prep {
+		f(w)
+	}
 	h.fixtures = w.Runner
 	h.override = map[string]cephcmd.Runner{"full": w}
 	ctx := context.Background()
@@ -408,5 +417,231 @@ func TestTheCatalogAndTheDispatchFollowTheOptIn(t *testing.T) {
 	req.ExpectedRevision = &p.Revision
 	if _, err := h.client.Action(ctx, req); err != nil || len(w.writes) != 1 {
 		t.Fatalf("%v, %d writes", err, len(w.writes))
+	}
+}
+
+// setOSD changes OSDs of the OSD map: in, up and uuid as given (nil keeps them).
+func setOSD(w *cephWrites, ids []int, in, up *bool, uuid string) {
+	w.edit(func(d map[string]any) {
+		for _, o := range d["osds"].([]any) {
+			m := o.(map[string]any)
+			if !slices.Contains(ids, int(m["osd"].(float64))) {
+				continue
+			}
+			if in != nil {
+				m["in"], m["weight"] = map[bool]int{true: 1, false: 0}[*in], map[bool]int{true: 1, false: 0}[*in]
+			}
+			if up != nil {
+				m["up"] = map[bool]int{true: 1, false: 0}[*up]
+			}
+			if uuid != "" {
+				m["uuid"] = uuid
+			}
+		}
+	})
+	// The tree says the same.
+	var tree map[string]any
+	_ = json.Unmarshal(w.File("osd_tree.json"), &tree)
+	for _, n := range tree["nodes"].([]any) {
+		m := n.(map[string]any)
+		if id := int(m["id"].(float64)); id < 0 || !slices.Contains(ids, id) {
+			continue
+		}
+		if in != nil {
+			m["reweight"] = map[bool]int{true: 1, false: 0}[*in]
+		}
+		if up != nil {
+			m["status"] = map[bool]string{true: "up", false: "down"}[*up]
+		}
+	}
+	raw, _ := json.Marshal(tree)
+	w.Set("osd_tree.json", raw)
+}
+
+func osdIDs(ids ...int) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
+}
+
+// osd.9 out as well as osd.8, for an in of both.
+func twoOut(w *cephWrites) { setOSD(w, []int{9}, new(false), nil, "") }
+
+// A revision is of one change: the dry run of one action and its parameters never passes a run of another. The out of
+// an OSD record is the cluster's out of that OSD, and has its revision.
+func TestTheRevisionIsOfTheRequest(t *testing.T) {
+	_, _, s := startWrites(t, changesFile, twoOut)
+	reqs := []changeRequest{
+		{action: actionSetFlag, flag: cephcmd.FlagNoScrub}, {action: actionSetFlag, flag: cephcmd.FlagNoRebalance},
+		{action: actionUnsetFlag, flag: cephcmd.FlagNoScrub}, {action: actionUnsetFlag, flag: cephcmd.FlagNoOut},
+		{action: actionOutOSDs, osds: []int32{1}}, {action: actionOutOSDs, osds: []int32{1, 4}},
+		{action: actionInOSDs, osds: []int32{1}}, {action: actionInOSDs, osds: []int32{8}}, {action: actionInOSDs, osds: []int32{8, 9}},
+		{action: actionRemoveLeftover},
+	}
+	seen := map[string]string{}
+	for _, r := range reqs {
+		pl, _, err := s.planChange(context.Background(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other, dup := seen[pl.revision]; dup {
+			t.Errorf("%s and %s have the revision %s", other, r.requestKey(), pl.revision)
+		}
+		seen[pl.revision] = r.requestKey()
+	}
+	record, err := readChange(resource.ActionRequest{Action: actionOSDOut, Reference: resource.ResourceReference{Address: resource.ResourceAddress{ID: "osd.1"}}, Input: mustValue(t, map[string]any{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _, _ := s.planChange(context.Background(), record)
+	b, _, _ := s.planChange(context.Background(), changeRequest{action: actionOutOSDs, osds: []int32{1}})
+	if a.revision != b.revision {
+		t.Fatalf("the out of the record osd.1 is %s, the cluster's out of osd.1 %s", a.revision, b.revision)
+	}
+}
+
+func TestARevisionDoesNotPassAnotherChange(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)})
+	if p.Revision == "" {
+		t.Fatalf("%+v", p)
+	}
+	for _, other := range []struct {
+		action string
+		input  map[string]any
+	}{{actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}}, {actionInOSDs, map[string]any{"osds": osdIDs(9)}}, {actionSetFlag, map[string]any{"flag": "noscrub"}}, {actionUnsetFlag, map[string]any{"flag": "noout"}}} {
+		_, err := run(t, h, s, other.action, other.input, p.Revision)
+		if !resource.IsWriteRefused(err) || codeOf(err) != "CONFLICT" || !strings.Contains(fmt.Sprint(err), "another change") {
+			t.Errorf("%s %v: %v", other.action, other.input, err)
+		}
+	}
+	if w.sent != 0 {
+		t.Fatalf("%d writes sent", w.sent)
+	}
+	if out, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)}, p.Revision); err != nil || out["outcome"] != "done" {
+		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// The opt-in is read from the file before each offer, dry run and run: removed, or with another change user, or in a
+// file that cannot be read, it stops a connection that runs already.
+func TestTheOptInIsReadBeforeEachChange(t *testing.T) {
+	h, w, s := startWrites(t, changesFile)
+	ctx := context.Background()
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(h.ceph, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, change := range map[string]func(){
+		"removed":     func() { write(strings.Replace(changesFile, "changes: true, ", "", 1)) },
+		"other user":  func() { write(strings.Replace(changesFile, "change_user: rw", "change_user: admin2", 1)) },
+		"no user":     func() { write(strings.Replace(changesFile, ", change_user: rw", "", 1)) },
+		"not parsed":  func() { write("clusters: [") },
+		"gone":        func() { _ = os.Remove(h.ceph) },
+		"not in file": func() { write(strings.Replace(changesFile, "id: full", "id: other", 1)) },
+	} {
+		change()
+		ds, err := h.provider.GetActions(ctx, resource.AccessRoute{Connection: "full"}, typeCluster)
+		if err != nil || len(ds) != 0 {
+			t.Errorf("%s: offers %v (%v)", name, actionIDs(ds), err)
+		}
+		req := changeReq(t, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+		if _, err := h.provider.previewChange(ctx, s, req); codeOf(err) != "FORBIDDEN" {
+			t.Errorf("%s: preview %v", name, err)
+		}
+		if _, err := h.provider.planChangeAction(ctx, s, resource.ActionRequest{Action: actionPlanChange, Input: mustValue(t, map[string]any{"action": actionSetFlag, "flag": "noscrub"})}); codeOf(err) != "FORBIDDEN" {
+			t.Errorf("%s: plan %v", name, err)
+		}
+		if _, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); !resource.IsWriteRefused(err) || codeOf(err) != "FORBIDDEN" || !strings.Contains(fmt.Sprint(err), "Nothing was changed") {
+			t.Errorf("%s: run %v", name, err)
+		}
+	}
+	if w.sent != 0 {
+		t.Fatalf("%d writes sent", w.sent)
+	}
+	write(changesFile)
+	if out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); err != nil || out["outcome"] != "done" {
+		t.Fatalf("back on: %v %v", out, err)
+	}
+}
+
+// An OSD made again under its id between the dry run and the run has another uuid: the run is refused. The OSD
+// record's incarnation is its uuid, so a record of the OSD before is refused too.
+func TestAnOSDMadeAgainIsNotTheOneReviewed(t *testing.T) {
+	const was, now = "7d0f6a0e-1111-4c4c-8d8d-000000000008", "7d0f6a0e-2222-4c4c-8d8d-000000000008"
+	h, w, s := startWrites(t, changesFile, func(w *cephWrites) { setOSD(w, []int{8}, nil, nil, was) })
+	snap, _ := s.current()
+	entries, err := buildOSDs(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(entries, func(e entry) bool { return e.ID == "osd.8" })
+	if i < 0 || entries[i].Incarnation != was || entries[slices.IndexFunc(entries, func(e entry) bool { return e.ID == "osd.0" })].Incarnation != "" {
+		t.Fatalf("incarnations: %+v", entries[i])
+	}
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)})
+	setOSD(w, []int{8}, nil, nil, now)
+	_, err = run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)}, p.Revision)
+	if !resource.IsWriteRefused(err) || codeOf(err) != "CONFLICT" || !strings.Contains(fmt.Sprint(err), "osd.8") || w.sent != 0 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+	waitFor(t, s, func(snap *cluster.Snapshot) bool {
+		return slices.ContainsFunc(snap.OSDs, func(o cluster.OSD) bool { return o.ID == 8 && o.UUID == now })
+	})
+	old := was
+	req := resource.ActionRequest{Route: resource.AccessRoute{Connection: "full"}, Action: actionOSDIn, Input: mustValue(t, map[string]any{}),
+		Reference: resource.ResourceReference{Address: resource.ResourceAddress{Provider: providerID, Authority: "authority", Type: typeOSD, Scope: []resource.ScopeEntry{}, ID: "osd.8"}, Incarnation: &old}}
+	if _, err := h.provider.previewChange(context.Background(), s, req); codeOf(err) != "CONFLICT" {
+		t.Fatalf("record of the OSD before: %v", err)
+	}
+}
+
+// The monitors take part of an out or an in of several OSDs: the outcome is a partial one and names each OSD.
+func TestAPartialChangeNamesEachOSD(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.only = []int{9}
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	if codeOf(err) != "PARTIAL_RESULT" || resource.IsWriteRefused(err) || !strings.Contains(fmt.Sprint(err), "osd.8 is out") || !strings.Contains(fmt.Sprint(err), "osd.9 is in") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// Texts of a person's review: norecover stops backfill too; an in waits while a flag holds data back, and an OSD that is
+// down takes nothing; a device that Ceph predicts to fail is named.
+func TestTheWordsOfFlagsAndIns(t *testing.T) {
+	h, _, s := startWrites(t, changesFile, twoOut, func(w *cephWrites) {
+		var devs []map[string]any
+		_ = json.Unmarshal(w.File("device_ls.json"), &devs)
+		devs[0]["daemons"], devs[0]["life_expectancy_min"], devs[0]["life_expectancy_max"] = []string{"osd.8"}, "2027-01-01", "2027-03-01"
+		raw, _ := json.Marshal(devs)
+		w.Set("device_ls.json", raw)
+		setOSD(w, []int{9}, nil, new(false), "")
+	})
+	if p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norecover"}); !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "Recovery and backfill stop: no data moves") }) {
+		t.Fatalf("%+v", p.Warnings)
+	}
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	for _, want := range []string{"osd.9 is down: nothing moves to it until its daemon starts", "device FIXTURE_MODEL_SN", "of osd.8 to fail"} {
+		if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, want) }) {
+			t.Errorf("no %q in %q", want, p.Warnings)
+		}
+	}
+	if !slices.Equal(p.Changes, []sdkaction.Change{{Path: "/osds/osd.8/in", Op: sdkaction.ChangeReplace, Before: "false", After: "true"}, {Path: "/osds/osd.9/in", Op: sdkaction.ChangeReplace, Before: "false", After: "true"}}) {
+		t.Errorf("changes %+v", p.Changes)
+	}
+	h, _, s = startWrites(t, changesFile, func(w *cephWrites) { w.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "norebalance"} }) })
+	p = previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)})
+	if p.Revision == "" {
+		t.Fatalf("%+v", p)
+	}
+	out, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)}, p.Revision)
+	if err != nil || out["outcome"] != "done" || !strings.Contains(out["message"].(string), "Data waits until the flags are cleared: norebalance holds back data that is only misplaced") {
+		t.Fatalf("%v %v", out, err)
 	}
 }

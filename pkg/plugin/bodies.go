@@ -20,11 +20,15 @@ import (
 // is not fresh and why. Nothing is derived that the cluster did not say, except counts and the key and relationship
 // members the host reads.
 
+// zeroUUID is the uuid of the OSD map for an id that has none.
+const zeroUUID = "00000000-0000-0000-0000-000000000000"
+
 // entry is one record of a kind, as its body holds it.
 type entry struct {
 	ID  string
 	Raw []byte
-	// Incarnation names this object apart from a later one of the same id: the fsid of a cluster. Empty: no claim.
+	// Incarnation names this object apart from a later one of the same id: the fsid of a cluster, the uuid of an OSD.
+	// Empty: no claim.
 	Incarnation string
 	// Name is what a person calls the object where it is not its id: a pool's name, the connection's name of the
 	// cluster. Empty where the id is the name.
@@ -358,6 +362,11 @@ func buildOSDs(s *cluster.Snapshot) ([]entry, error) {
 		e, err := marshalEntry(o.Name, b)
 		if err != nil {
 			return nil, err
+		}
+		// An OSD made again under the same id gets another uuid: the host can hold a fix to this one. The zero uuid,
+		// of an id that was never made, claims nothing.
+		if o.UUID != "" && o.UUID != zeroUUID {
+			e.Incarnation = o.UUID
 		}
 		out = append(out, e)
 	}

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -135,10 +136,10 @@ func planDescriptor() sdkaction.Descriptor {
 
 // resolveRegistration adds the change actions to the Cluster and OSD types of a started connection that opted in.
 // Every other type, and every connection without the opt-in, gets none.
-func (p *provider) resolveRegistration(_ context.Context, route resource.AccessRoute, typ string) (resource.Registration[session], error) {
+func (p *provider) resolveRegistration(ctx context.Context, route resource.AccessRoute, typ string) (resource.Registration[session], error) {
 	r := resource.Registration[session]{Type: typ, Connection: route.Connection}
 	s, ok := p.sessions.get(route.Connection)
-	if !ok || !s.spec.Changes {
+	if !ok || p.optIn(ctx, s) != nil {
 		return r, nil
 	}
 	switch typ {
@@ -162,6 +163,18 @@ type changeRequest struct {
 }
 
 func (c changeRequest) out() bool { return c.action == actionOutOSDs }
+
+// requestKey is the change in one form: the action of the cluster (the out and in of an OSD record are those of the
+// cluster), the flag, the sorted ids. The removal of upmap leftovers names its entries in the facts.
+func (c changeRequest) requestKey() string {
+	switch c.action {
+	case actionSetFlag, actionUnsetFlag:
+		return c.action + " " + string(c.flag)
+	case actionOutOSDs, actionInOSDs:
+		return c.action + " " + idsText(c.osds)
+	}
+	return c.action
+}
 
 // readChange reads the action and its input. An OSD action names its OSD by the record.
 func readChange(req resource.ActionRequest) (changeRequest, error) {
@@ -229,6 +242,47 @@ func osdOfName(name string) (int32, bool) {
 	return int32(id), err == nil && id >= 0 && strconv.FormatInt(id, 10) == n
 }
 
+// optIn reads the entry of the connection from its file as it is now: a change is offered, planned and run only while
+// the entry still says changes: true, with the change user the connection started with. A file that cannot be read,
+// or no longer lists the cluster, refuses too. Nothing is sent before it answers.
+func (p *provider) optIn(ctx context.Context, s *session) error {
+	if !s.spec.Changes {
+		return changesOff(s)
+	}
+	off := func(message string) error {
+		return resource.WriteRefused(&resource.ResourceOperationError{Code: "FORBIDDEN", Title: "Changes are off", Message: message + " Nothing was changed."})
+	}
+	conn, err := p.GetConnection(ctx, s.spec.ID)
+	if err != nil {
+		return off("The connection could not be found again, so its opt-in to changes is not known.")
+	}
+	f, err := p.files()
+	if err != nil {
+		return off("The settings of the plugin could not be read, so the opt-in to changes is not known.")
+	}
+	now, err := connections.Resolve(f, conn)
+	switch {
+	case err != nil:
+		return off("The entry of this connection in " + s.spec.File + " could not be read now (" + err.Error() + "), so the opt-in to changes is not known.")
+	case !now.Changes:
+		return off("The entry of this connection in " + s.spec.File + " no longer says changes: true.")
+	case now.Run.Mode != s.spec.Run.Mode || changeUser(now) != changeUser(s.spec):
+		return off("The entry of this connection in " + s.spec.File + " now runs changes as " + changeUser(now) + ", and the connection started with " + changeUser(s.spec) + ": reconnect it.")
+	}
+	return nil
+}
+
+// changeUser is the cephx user that runs the changes of a connection.
+func changeUser(spec connections.Spec) string {
+	switch {
+	case spec.Run.ChangeUser != "":
+		return spec.Run.ChangeUser
+	case spec.Run.User != "":
+		return spec.Run.User
+	}
+	return "client.admin"
+}
+
 // changesOff is the refusal of a change on a connection without the opt-in. Nothing was sent.
 func changesOff(s *session) error {
 	return resource.WriteRefused(&resource.ResourceOperationError{Code: "FORBIDDEN", Title: "Changes are off",
@@ -237,16 +291,18 @@ func changesOff(s *session) error {
 
 // ---- pinned facts ------------------------------------------------------------
 
-// facts are what a change depends on, in one form whether they come from the snapshot or from a direct `osd dump`.
-// The revision of a dry run is their hash. The OSD map epoch is not among them: every finished backfill makes a new
+// facts are what a change depends on, in one form whether they come from the snapshot or from a direct `osd dump`,
+// and the change itself: the revision of a dry run is their hash, so it passes only a run of the same change. The OSD map epoch is not among them: every finished backfill makes a new
 // one. Nor are upmap entries other than those a removal names, nor pg_temp: the balancer and backfill change them all
 // the time.
 type facts struct {
-	FSID   string   `json:"fsid"`
-	Flags  []string `json:"flags"`
-	Crush  string   `json:"crush,omitempty"`
-	Ratios string   `json:"ratios,omitempty"`
-	// OSDs are "id exists up in destroyed reweight" of every existing OSD.
+	// Request is the change: its action and its parameters in one form (requestKey).
+	Request string   `json:"request"`
+	FSID    string   `json:"fsid"`
+	Flags   []string `json:"flags"`
+	Crush   string   `json:"crush,omitempty"`
+	Ratios  string   `json:"ratios,omitempty"`
+	// OSDs are "id uuid up in destroyed reweight" of every existing OSD: the uuid tells an OSD made again under its id.
 	OSDs []string `json:"osds,omitempty"`
 	// Pools are "id size min_size rule pg_num pgp_num".
 	Pools []string `json:"pools,omitempty"`
@@ -260,8 +316,8 @@ func (f facts) revision() string {
 	return "c1:" + hex.EncodeToString(sum[:16])
 }
 
-func osdFact(id int32, up, in, destroyed bool, reweight float64) string {
-	return fmt.Sprintf("osd.%d up=%t in=%t destroyed=%t reweight=%.5f", id, up, in, destroyed, reweight)
+func osdFact(id int32, uuid string, up, in, destroyed bool, reweight float64) string {
+	return fmt.Sprintf("osd.%d uuid=%s up=%t in=%t destroyed=%t reweight=%.5f", id, uuid, up, in, destroyed, reweight)
 }
 
 func poolFact(id int64, size, minSize int, rule int64, pgNum, pgpNum uint32) string {
@@ -311,7 +367,7 @@ func factsOfSnapshot(snap *cluster.Snapshot, kind pinKind, entries []upmapRef) f
 		if o.Reweight != nil {
 			w = *o.Reweight
 		}
-		f.OSDs = append(f.OSDs, osdFact(o.ID, o.Up, o.In, o.Destroyed, w))
+		f.OSDs = append(f.OSDs, osdFact(o.ID, o.UUID, o.Up, o.In, o.Destroyed, w))
 	}
 	for _, p := range snap.Pools {
 		f.Pools = append(f.Pools, poolFact(p.ID, p.Size, p.MinSize, p.CrushRule, p.PGNum, p.PGPNum))
@@ -388,7 +444,7 @@ func factsOfDump(d *cephcmd.OSDDumpReport, raw []byte, kind pinKind, entries []u
 		if !slices.Contains(o.State, "exists") {
 			continue
 		}
-		f.OSDs = append(f.OSDs, osdFact(o.ID, o.Up, o.In, slices.Contains(o.State, "destroyed"), o.Weight))
+		f.OSDs = append(f.OSDs, osdFact(o.ID, o.UUID, o.Up, o.In, slices.Contains(o.State, "destroyed"), o.Weight))
 	}
 	for _, p := range d.Pools {
 		f.Pools = append(f.Pools, poolFact(p.ID, p.Size, p.MinSize, p.CrushRule, p.PGNum, p.PGPNum))
@@ -560,7 +616,7 @@ var flagStops = map[cephcmd.Flag]string{
 	cephcmd.FlagNoOut:       "Ceph no longer marks down OSDs out, so it does not rebuild their data elsewhere. Good for a planned restart; in a real failure the data keeps fewer copies until the flag is cleared.",
 	cephcmd.FlagNoRebalance: "Ceph no longer moves data that is only misplaced (healthy, not where CRUSH wants it). Missing copies are still rebuilt.",
 	cephcmd.FlagNoBackfill:  "Backfill stops: placement groups that need a whole copy wait, degraded ones too, and keep fewer copies meanwhile.",
-	cephcmd.FlagNoRecover:   "Recovery stops: missing copies of degraded objects are not rebuilt, and data keeps fewer copies until the flag is cleared.",
+	cephcmd.FlagNoRecover:   "Recovery and backfill stop: no data moves, missing copies are not rebuilt (backfill runs in the recovery queue), and data keeps fewer copies until the flag is cleared.",
 	cephcmd.FlagNoScrub:     "Scrubs stop: copies that differ are no longer found.",
 	cephcmd.FlagNoDeepScrub: "Deep scrubs stop: data damaged on a disk (bit rot) is no longer found.",
 }
@@ -694,20 +750,24 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 		state = "false"
 	}
 	for _, id := range req.osds {
-		pl.changes = append(pl.changes, sdkaction.Change{Path: "/osds/osd." + strconv.Itoa(int(id)) + "/in", Op: sdkaction.ChangeReplace, Before: quoted(!out), After: state})
+		pl.changes = append(pl.changes, sdkaction.Change{Path: "/osds/osd." + strconv.Itoa(int(id)) + "/in", Op: sdkaction.ChangeReplace, Before: quoted(out), After: state})
 	}
 	pl.blockers = append(pl.blockers, c.Blockers...)
 	moved := fmt.Sprintf("%d placement groups move", c.PGsMove)
 	if c.BytesMove != nil {
 		moved = fmt.Sprintf("About %s moves in %d placement groups", analysis.HumanBytes(*c.BytesMove), c.PGsMove)
+		if h := c.BytesMoveHigh; h != nil && *h > *c.BytesMove {
+			moved = fmt.Sprintf("About %s, at most %s, moves in %d placement groups", analysis.HumanBytes(*c.BytesMove), analysis.HumanBytes(*h), c.PGsMove)
+		}
 		if c.SizesApproximate {
-			moved += " (estimated from the mean group of each pool)"
+			moved += " (about: the mean group of each pool; at most: the real use of the OSDs the data leaves, which decides the fill)"
 		}
 	}
 	if out {
 		pl.warnings = append(pl.warnings, moved+" to other OSDs.")
 	} else {
 		pl.warnings = append(pl.warnings, moved+" back to "+analysisIDs(req.osds)+".")
+		pl.warnings = append(pl.warnings, inNotes(snap, req.osds)...)
 	}
 	pl.warnings = append(pl.warnings, c.Warnings...)
 	if len(c.Fills) > 0 {
@@ -730,6 +790,33 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 	pl.commands = []cephcmd.AnyCommand{cmd}
 	pl.facts = factsOfSnapshot(snap, pinOSDs, nil)
 	return pl, nil
+}
+
+// inNotes says, for an in, which OSDs take no data yet because they are down, and which sit on a device that Ceph's
+// health module predicts to fail.
+func inNotes(snap *cluster.Snapshot, ids []int32) []string {
+	var out []string
+	var down []int32
+	for _, o := range snap.OSDs {
+		if slices.Contains(ids, o.ID) && o.Exists && !o.Up {
+			down = append(down, o.ID)
+		}
+	}
+	if len(down) > 0 {
+		out = append(out, analysisIDs(down)+" is down: nothing moves to it until its daemon starts.")
+	}
+	for _, d := range snap.Devices {
+		if d.LifeExpectancyMin == "" && d.LifeExpectancyMax == "" {
+			continue
+		}
+		for _, id := range ids {
+			if slices.Contains(d.Daemons, "osd."+strconv.Itoa(int(id))) {
+				out = append(out, fmt.Sprintf("Ceph predicts the device %s of osd.%d to fail (life expectancy %s to %s): the in puts data on it again.",
+					d.ID, id, cmp.Or(d.LifeExpectancyMin, "unknown"), cmp.Or(d.LifeExpectancyMax, "unknown")))
+			}
+		}
+	}
+	return out
 }
 
 // stickNote says whether the out holds: Ceph marks an OSD that was marked out by hand in again only when its daemon
@@ -839,6 +926,7 @@ func (s *session) planChange(ctx context.Context, req changeRequest) (*plan, *cl
 	if snap.Conn.State != cluster.ConnOK {
 		pl.blockers = append([]string{"The connection to the cluster is " + string(snap.Conn.State) + "."}, pl.blockers...)
 	}
+	pl.facts.Request = req.requestKey()
 	pl.revision = pl.facts.revision()
 	return pl, snap, nil
 }
@@ -858,6 +946,14 @@ func clusterTarget(s *session, req resource.ActionRequest) error {
 			return &resource.ResourceOperationError{Code: "CONFLICT", Title: "Another cluster", Message: "The record is of another cluster."}
 		}
 	case typeOSD:
+		// The record's incarnation is the OSD's uuid: an OSD made again under the same id is another one.
+		if inc := req.Reference.Incarnation; inc != nil {
+			id, _ := osdOfName(req.Reference.Address.ID)
+			i := slices.IndexFunc(snap.OSDs, func(o cluster.OSD) bool { return o.ID == id && o.Exists })
+			if i < 0 || snap.OSDs[i].UUID != *inc {
+				return &resource.ResourceOperationError{Code: "CONFLICT", Title: "Another OSD", Message: "The record is of an OSD that no longer exists under this id: it was removed or made again."}
+			}
+		}
 	default:
 		return &resource.ResourceOperationError{Code: "UNSUPPORTED", Title: "Not a change of this type", Message: "Changes run on the cluster and on OSDs."}
 	}
@@ -865,8 +961,8 @@ func clusterTarget(s *session, req resource.ActionRequest) error {
 }
 
 func (p *provider) previewChange(ctx context.Context, s *session, req resource.ActionRequest) (sdkaction.Preview, error) {
-	if !s.spec.Changes {
-		return sdkaction.Preview{}, changesOff(s)
+	if err := p.optIn(ctx, s); err != nil {
+		return sdkaction.Preview{}, err
 	}
 	if err := clusterTarget(s, req); err != nil {
 		return sdkaction.Preview{}, err
@@ -895,9 +991,8 @@ func planOf(pl *plan) planOutput {
 }
 
 func (p *provider) planChangeAction(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, error) {
-	if !s.spec.Changes {
-		return resource.Value{}, &resource.ResourceOperationError{Code: "FORBIDDEN", Title: "Changes are off",
-			Message: "This connection does not offer changes: its entry in the Ceph cluster file does not say changes: true."}
+	if err := p.optIn(ctx, s); err != nil {
+		return resource.Value{}, err
 	}
 	params, err := parameters(req.Input, "action", "flag", "osds")
 	if err != nil {
@@ -960,8 +1055,8 @@ func notKnown(message string) error {
 }
 
 func (p *provider) runChange(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, error) {
-	if !s.spec.Changes {
-		return resource.Value{}, changesOff(s)
+	if err := p.optIn(ctx, s); err != nil {
+		return resource.Value{}, err
 	}
 	if err := clusterTarget(s, req); err != nil {
 		return resource.Value{}, resource.WriteRefused(err)
@@ -1002,10 +1097,13 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	if err != nil {
 		return resource.Value{}, refused("UNAVAILABLE", "Cluster not read", "The OSD map could not be read right before the change, so it was not made.")
 	}
+	now.Request = pl.facts.Request
 	if now.revision() != want {
 		why := differences(pl.facts, now)
 		if pl.revision != want {
-			why = append([]string{"the cluster is no longer as the dry run saw it"}, why...)
+			// The revision is not that of this change on the cluster of the newest read: the dry run was of another
+			// change, or of the cluster as it was before.
+			why = append([]string{"the dry run was of another change, or the cluster is no longer as the dry run saw it"}, why...)
 		}
 		if len(why) == 0 {
 			why = []string{"the cluster is no longer as the dry run saw it"}
@@ -1078,12 +1176,13 @@ func judgeOutcome(pl *plan, before facts, failure error, done int, said []string
 	if err != nil {
 		return resource.Value{}, notKnown("The change was sent, and the OSD map read afterwards could not be understood: whether it was made is not known.")
 	}
+	state.Request = before.Request
 	items, all, none := stateOf(pl, after, raw)
 	window := differences(before, state)
 	window = slices.DeleteFunc(window, func(w string) bool { return mentionsTarget(pl, w) })
 	switch {
 	case all:
-		out := changeOutcome{Outcome: "done", Message: doneMessage(pl), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window)}
+		out := changeOutcome{Outcome: "done", Message: doneMessage(pl, after.Flags), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window)}
 		return answer(out)
 	case none && failure != nil && cephRefused(failure) && done == 0 && state.revision() == before.revision():
 		// Ceph refused it, and the read after proves that nothing changed.
@@ -1156,7 +1255,25 @@ func mentionsTarget(pl *plan, w string) bool {
 	return false
 }
 
-func doneMessage(pl *plan) string {
+// moveFlags are the flags that hold back data an out or an in moves, with what each holds back.
+var moveFlags = []struct{ flag, holds string }{
+	{string(cephcmd.FlagNoRecover), "norecover holds back recovery and backfill"},
+	{string(cephcmd.FlagNoBackfill), "nobackfill holds back backfill"},
+	{string(cephcmd.FlagNoRebalance), "norebalance holds back data that is only misplaced"},
+}
+
+// doneMessage says what a change that was made does now; flags are those of the read after it.
+func doneMessage(pl *plan, flags []string) string {
+	var held []string
+	for _, f := range moveFlags {
+		if slices.Contains(flags, f.flag) {
+			held = append(held, f.holds)
+		}
+	}
+	if len(held) > 0 && (pl.req.action == actionOutOSDs || pl.req.action == actionInOSDs) {
+		verb := map[bool]string{true: " out", false: " in"}[pl.req.out()]
+		return analysisIDs(pl.req.osds) + verb + ". Data waits until the flags are cleared: " + strings.Join(held, "; ") + "."
+	}
 	switch pl.req.action {
 	case actionSetFlag:
 		return string(pl.req.flag) + " is set. Clear it when the maintenance is over (Clear a flag); the check flag-left-set tells after two hours."
