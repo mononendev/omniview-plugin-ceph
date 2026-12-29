@@ -465,6 +465,8 @@ export type Pull = {
   readonly read_ago_s?: number;
   /** Ceph reports changes since the read, but none that takes an OSD down, up, in or out, raises a failure or makes more placement groups bad: the verdict stands as computed. */
   readonly changed_since_read?: true;
+  /** On a verdict of missing copies: the rule cannot place every copy with the OSDs that are left, so waiting does not bring them back; `down` are the OSDs that would give it room. */
+  readonly cannot_place?: { readonly pgs: number; readonly down: readonly number[] };
 };
 
 /** One physical drive, named once in an answer and referred to by `ref`. Serial numbers and WWNs identify hardware: they are present only when the answer is `sensitive`. */

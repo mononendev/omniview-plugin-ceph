@@ -1567,3 +1567,43 @@ func TestADownOSDIsOneAnswer(t *testing.T) {
 		t.Fatalf("simulator: %s %+v", rep.Verdict, rep.Pools)
 	}
 }
+
+// A pool whose rule cannot place every copy with the OSDs that are left does not get them back by waiting: the verdict
+// says so, with the down OSDs to bring back (CephReader; the sandbox: size 3 on 3 OSDs, osd.2 down and out).
+func TestAPullSaysWhenWaitingDoesNotHelp(t *testing.T) {
+	t.Parallel()
+	devs := []dev{{0, "hostA", "hdd"}, {1, "hostA", "hdd"}, {2, "hostA", "hdd"}}
+	pools := []map[string]any{{"pool": 1, "pool_name": "sb", "type": 1, "size": 3, "min_size": 2, "crush_rule": 0, "pg_num": 8}}
+	r := buildCluster(t, devs, pools, designRules()[:1])
+	var dump, brief map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range dump["osds"].([]any) {
+		if m := o.(map[string]any); m["osd"].(float64) == 2 {
+			m["up"], m["in"], m["weight"] = 0, 0, 0
+		}
+	}
+	r.Set("osd_dump.json", mustJSON(dump))
+	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range brief["pg_stats"].([]any) {
+		pg := row.(map[string]any)
+		pg["state"], pg["up"], pg["acting"] = "active+undersized+degraded", []int{0, 1}, []int{0, 1}
+		pg["up_primary"], pg["acting_primary"] = 0, 0
+	}
+	r.Set("pg_dump_pgs_brief.json", mustJSON(brief))
+	p := judge(t, r, []int32{2}, true)
+	if p.Verdict != PullMissing || p.CannotPlace == nil || p.CannotPlace.PGs != 8 || !slices.Equal(p.CannotPlace.Down, []int32{2}) {
+		t.Fatalf("%+v %+v", p, p.CannotPlace)
+	}
+	if strings.Contains(p.Reason, "yet") {
+		t.Errorf("waiting is promised: %s", p.Reason)
+	}
+	// Where the rule places every copy, waiting helps.
+	clean := buildCluster(t, designCase(), designPools(), designRules())
+	if p := judge(t, clean, []int32{0}, true); p.CannotPlace != nil {
+		t.Fatalf("clean: %+v", p.CannotPlace)
+	}
+}

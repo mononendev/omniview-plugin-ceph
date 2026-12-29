@@ -307,7 +307,44 @@ func TestPGAvailabilityBehindTheReadSaysNoneInactive(t *testing.T) {
 	r := buildCluster(t, designCase(), designPools(), designRules())
 	raiseIn(t, r, nil, "PG_AVAILABILITY")
 	m := problemsOf(t, r).Cluster["pgsInactive"].Map
-	if m["state"] != stateFault || m["cause"] != "" || m["noneInactive"] != "true" {
+	if m["state"] != stateFault || m["cause"] != "" || m["noneInactive"] != "current" {
 		t.Fatalf("fact %v", m)
+	}
+}
+
+// A PG list that is settled but older than the status that raised PG_AVAILABILITY does not prove that the health is
+// behind: one of the two reads is (CephReader).
+func TestPGAvailabilityWithABehindPGListSaysOneReadIsBehind(t *testing.T) {
+	t.Parallel()
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	raiseIn(t, r, nil, "PG_AVAILABILITY")
+	var st map[string]any
+	if err := json.Unmarshal(r.File("status.json"), &st); err != nil {
+		t.Fatal(err)
+	}
+	// The times of the last up and in change, which a PG list that is behind is compared by.
+	st["osdmap"].(map[string]any)["osd_up_since"], st["osdmap"].(map[string]any)["osd_in_since"] = 1767000000, 1767000000
+	r.Set("status.json", mustJSON(st))
+	c, err := cluster.Open(context.Background(), r, cluster.Options{ExpectedFSID: designFSID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := c.Snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m := st["osdmap"].(map[string]any)
+	m["epoch"] = m["epoch"].(float64) + 1
+	r.Set("status.json", mustJSON(st))
+	snap, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := snap.Part(cluster.PartPGs); s.State == cluster.StateOK {
+		t.Fatalf("the PG list is current: %+v", s)
+	}
+	fact := ProblemsOf(context.Background(), snap, nil).Cluster["pgsInactive"].Map
+	if fact["state"] != stateFault || fact["noneInactive"] != "behind" {
+		t.Fatalf("fact %v", fact)
 	}
 }

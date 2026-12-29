@@ -260,10 +260,13 @@ func ProblemsOf(ctx context.Context, snap *cluster.Snapshot, design *Design) *Pr
 func (f *facts) cluster(c Facts) {
 	if f.healthy {
 		f.healthCheck(c, "pgsInactive", "PG_AVAILABILITY", f.inactiveCause)
-		// Ceph's health is behind the placement groups for a few seconds at the end of a repair: the latest read of them
-		// finds none inactive, which is said instead of a cause that is not known.
+		// The PG list finds none inactive: with a list that is current, Ceph's health is behind it, as for a few seconds
+		// at the end of a repair; with a settled list that is older than the status, either read can be behind.
 		if m := c["pgsInactive"].Map; m["state"] == stateFault && m["cause"] == "" && f.pgs != nil {
-			m["noneInactive"] = "true"
+			m["noneInactive"] = "behind"
+			if f.fresh(cluster.PartPGs) {
+				m["noneInactive"] = "current"
+			}
 		}
 		f.healthCheck(c, "objectsUnfound", "OBJECT_UNFOUND", nil)
 		damaged := Fact{Map: map[string]string{"state": StateOK}}

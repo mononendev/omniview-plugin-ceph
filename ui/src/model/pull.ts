@@ -52,6 +52,10 @@ function waits({ flags, osds }: PullFacts): string {
     : ` Ceph starts to rebuild the copies when it marks ${held.length > 2 ? 'them' : namesOf(held)} out.`;
 }
 
+/** Copies that the rule cannot place with the OSDs that are left: waiting does not help, an OSD must come back or be added. */
+const unplaced = (down: readonly number[]): string =>
+  ` Ceph cannot place every copy with the OSDs it has: waiting does not help. ${down.length === 0 ? 'Add' : `Bring ${namesOf(down)} back, or add`} an OSD where the rule can use it.`;
+
 /** How the data gets off a disk whose OSDs run. An OSD that is out already is only waited for. `moving`: once all of them are out, data moves off the disk. */
 function moveOff({ osds, flags }: PullFacts, moving = false): string {
   const up = osds.filter((osd) => osd.up);
@@ -128,11 +132,13 @@ export function pullTold(pull: Pull | undefined, facts: PullFacts): PullTold {
         // Waiting is no way out for a pool that needs all its copies: the data must move off.
         text: `Too few copies would be left, so clients that use this data stand still. ${moveOff(facts)}${stopped(facts.flags) === '' && facts.flags.includes('noout') ? ' The flag noout is set: after a pull, recovery does not start by itself.' : ''}${read}`,
       };
-    case 'missing':
+    case 'missing': {
+      const cannot = pull?.cannot_place;
       return {
-        keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: 'Copies are missing: wait for recovery',
-        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${waits(facts).trimStart()}`.trimEnd() + dated,
+        keep: false, alone: true, state: { label: 'Wait', role: 'attention' }, title: cannot === undefined ? 'Copies are missing: wait for recovery' : 'Copies are missing: waiting does not bring them back',
+        text: `${reason === '' ? 'Its data is not fully rebuilt on other disks. ' : reason}${(cannot === undefined ? waits(facts) : unplaced(cannot.down)).trimStart()}`.trimEnd() + dated,
       };
+    }
     // With every OSD out, the backend gives this verdict only while data moves off or waits for its turn, or while norecover, nobackfill or norebalance holds it; else it is `missing`.
     case 'in_use':
       if (facts.aged) break;

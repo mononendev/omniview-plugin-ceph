@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
@@ -66,6 +67,16 @@ type Pull struct {
 	// ChangedSinceRead: Ceph reports changes since the read, but none that takes an OSD down, up, in or out, raises a
 	// failure or makes more placement groups bad (settled data): the verdict stands as computed.
 	ChangedSinceRead bool `json:"changed_since_read,omitempty"`
+	// CannotPlace is set on a verdict of missing copies when the rule cannot place every copy with the OSDs that are
+	// left: waiting does not bring them back.
+	CannotPlace *CannotPlace `json:"cannot_place,omitempty"`
+}
+
+// CannotPlace: PGs placement groups have fewer copies than their pool wants because the rule finds too few OSDs, and
+// Down are the OSDs that are down, which would give it room again.
+type CannotPlace struct {
+	PGs  int     `json:"pgs"`
+	Down []int32 `json:"down"`
 }
 
 // MaxRepairs bounds Pull.Repair.
@@ -256,6 +267,11 @@ type PullJudge struct {
 	now    func() time.Time
 	// lastVerified: the last full placement check of the connection was verified (PlacementMemory).
 	lastVerified bool
+	// snap is what the judge was made from, for the placement groups that the rule cannot place, which are read once and
+	// only for a verdict of missing copies.
+	snap      *cluster.Snapshot
+	cannotOne sync.Once
+	cannot    *CannotPlace
 }
 
 // LastCheck tells the judge whether the last full placement check of the connection was verified
@@ -265,7 +281,7 @@ func (j *PullJudge) LastCheck(verified bool) { j.lastVerified = verified }
 
 // NewPullJudge prepares the judgement of pulls from snap.
 func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
-	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags, now: time.Now}
+	j := &PullJudge{check: check, pools: map[int64]pullPool{}, byOSD: map[int32][]int{}, osds: osdIndex(snap), flags: snap.Flags, now: time.Now, snap: snap}
 	for _, p := range []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartPGDetails} {
 		if at := snap.Part(p).DataAt; !at.IsZero() && (j.dataAt.IsZero() || at.Before(j.dataAt)) {
 			j.dataAt = at
@@ -685,7 +701,7 @@ func (j *PullJudge) othersComplete(pg pullPG, gone map[int32]bool) []int32 {
 }
 
 // Judge says what pulling a drive does when osds are on it. complete: no other OSD is on it.
-func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
+func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull {
 	osds = slices.Compact(slices.Sorted(slices.Values(osds)))
 	p := Pull{OSDs: append([]int32{}, osds...), Partial: !complete}
 	if !j.read {
@@ -833,7 +849,8 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 	missing := count[effMissing] + otherMissing
 	if missing > 0 {
 		why = append(why, pgs(missing)+pick(otherMissing > 0, " of the cluster", " with a copy on it")+" "+pick(missing == 1, "misses copies or moves", "miss copies or move")+" data")
-		if len(need.down) > 0 && maybe == 0 {
+		// Not "yet" where the rule cannot place the copies: waiting does not rebuild them (CannotPlace says so).
+		if len(need.down) > 0 && maybe == 0 && j.cannotPlace(ctx) == nil {
 			why = append(why, and(names(need.down))+" "+pick(len(need.down) == 1, "is", "are")+" down: Ceph has not rebuilt everything without "+pick(len(need.down) == 1, "it", "them")+" yet")
 		}
 	}
@@ -929,6 +946,7 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 		}
 	case missing > 0 || recovering > 0 || len(draining) > 0:
 		p.Verdict, p.PGs, p.Reason = PullMissing, missing+recovering, reason
+		p.CannotPlace = j.cannotPlace(ctx)
 	case len(unknownPools) > 0:
 		slices.Sort(unknownPools)
 		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+strings.Join(slices.Compact(unknownPools), "; ")+"."
@@ -968,6 +986,29 @@ func (j *PullJudge) Judge(_ context.Context, osds []int32, complete bool) Pull {
 			"takes an OSD down or out or stops a placement group."
 	}
 	return p
+}
+
+// cannotPlace says whether the rule cannot place every copy with the OSDs that are left, from the causes of the PG
+// analysis, and which OSDs are down; nil where it can, or where the judge has no snapshot.
+func (j *PullJudge) cannotPlace(ctx context.Context) *CannotPlace {
+	j.cannotOne.Do(func() {
+		if j.snap == nil {
+			return
+		}
+		for _, g := range PGCauses(ctx, j.snap).Causes {
+			if g.Cause != CauseRuleCannot || g.Count == 0 {
+				continue
+			}
+			c := &CannotPlace{PGs: g.Count, Down: []int32{}}
+			for _, o := range j.snap.OSDs {
+				if o.Exists && !o.Up && !o.Destroyed {
+					c.Down = append(c.Down, o.ID)
+				}
+			}
+			j.cannot = c
+		}
+	})
+	return j.cannot
 }
 
 // age is how long ago the oldest data the judge uses were read: at least the age of settled data.

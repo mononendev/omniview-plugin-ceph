@@ -23,7 +23,8 @@ checks:
       message: self.facts.pgsInactive.message
       cause: >-
         'cause' in self.facts.pgsInactive ? 'Placement groups by cause: ' + self.facts.pgsInactive.cause + '.'
-        : ('noneInactive' in self.facts.pgsInactive ? "The latest read of the placement groups finds none inactive: Ceph's health is behind it."
+        : ('noneInactive' in self.facts.pgsInactive ? (self.facts.pgsInactive.noneInactive == 'current' ? "The latest read of the placement groups finds none inactive: Ceph's health is behind it."
+        : 'The latest read of the placement groups finds none inactive, but it is older than the health: one of the two reads is behind; the placement groups are read again.')
         : 'Their causes are not read yet: the placement groups are read again.')
       since: "'since' in self.facts.pgsInactive ? self.facts.pgsInactive.since : self.facts.pgsInactive.seen"
     message: '{evidence.message}: clients wait for these placement groups. {evidence.cause}'
