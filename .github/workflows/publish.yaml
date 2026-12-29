@@ -32,7 +32,26 @@ env:
   PLATFORMS: darwin_arm64 darwin_amd64 linux_amd64 linux_arm64 windows_amd64
 
 jobs:
+  # No release without the checks that bound what a change of the plugin can do (hack/change-safety.sh).
+  change-safety:
+    name: Change safety
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Change safety
+        run: hack/change-safety.sh
+
   publish:
+    needs: change-safety
     runs-on: [homelab]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

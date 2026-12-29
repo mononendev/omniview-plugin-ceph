@@ -19,6 +19,7 @@ import (
 	"github.com/omniviewdev/systems-broker/pkg/sshshell"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
 )
 
@@ -179,18 +180,30 @@ func (r *Runner) command(argv []string) ([]string, error) {
 	return r.remote(argv, false)
 }
 
-// commandFor is command for a command of either table: a change only when the connection opted in, as the change
-// user. change says that argv is a change.
-func (r *Runner) commandFor(argv []string) (remote []string, change bool, err error) {
-	if validVector(argv) {
-		remote, err = r.remote(argv, false)
-		return remote, false, err
+// changeCommand is the vector that runs the write of an approval of the change gate on a node: only when the
+// connection opted in, as the change user, and only a vector that reads as a change here too.
+func (r *Runner) changeCommand(t *cephgate.Ticket) ([]string, error) {
+	argv, err := changeVector(r.changes, t)
+	if err != nil {
+		return nil, err
 	}
-	if !r.changes || !validChangeVector(argv) {
-		return nil, false, fmt.Errorf("sshrunner: the argument vector is not a command this connection may run: %w", cephcmd.ErrNotAllowed)
+	return r.remote(argv, true)
+}
+
+// changeVector takes the vector of an approval: refused without the opt-in, without a valid approval, or when it does
+// not read as a command of the change table.
+func changeVector(changes bool, t *cephgate.Ticket) ([]string, error) {
+	if !changes {
+		return nil, fmt.Errorf("sshrunner: this connection makes no changes: %w", cephcmd.ErrNotAllowed)
 	}
-	remote, err = r.remote(argv, true)
-	return remote, true, err
+	argv, err := t.Argv()
+	if err != nil {
+		return nil, err
+	}
+	if !validChangeVector(argv) {
+		return nil, fmt.Errorf("sshrunner: the argument vector is not a change of the table: %w", cephcmd.ErrNotAllowed)
+	}
+	return argv, nil
 }
 
 func (r *Runner) remote(argv []string, change bool) ([]string, error) {
@@ -228,12 +241,25 @@ func changeUser(run connections.Run, change bool) string {
 	return run.User
 }
 
-// Run runs one command of the table. See cephcmd.Runner.
+// Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
 func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	remote, change, err := r.commandFor(argv)
+	remote, err := r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
+	return r.send(ctx, remote, limits, false)
+}
+
+// Write runs the write that the change gate approved with t, once. See cephgate.Target.
+func (r *Runner) Write(ctx context.Context, t *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	remote, err := r.changeCommand(t)
+	if err != nil {
+		return cephcmd.Output{}, err
+	}
+	return r.send(ctx, remote, limits, true)
+}
+
+func (r *Runner) send(ctx context.Context, remote []string, limits cephcmd.Limits, change bool) (cephcmd.Output, error) {
 	lease, err := r.acquire(ctx)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {

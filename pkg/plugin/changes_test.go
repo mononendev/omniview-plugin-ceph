@@ -16,6 +16,7 @@ import (
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
@@ -117,18 +118,35 @@ func (r *cephWrites) apply(spec cephcmd.Spec, args []string) {
 	})
 }
 
+// Run answers the reads; a change is refused here, as the runners of the plugin refuse it.
 func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	spec, args, change := isChange(argv)
+	if _, _, change := isChange(argv); change {
+		return cephcmd.Output{}, cephcmd.ErrNotAllowed
+	}
 	r.mu.Lock()
-	if r.gone {
-		r.mu.Unlock()
+	gone := r.gone
+	r.mu.Unlock()
+	if gone {
 		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
 	}
-	if !change {
-		r.mu.Unlock()
-		return r.Runner.Run(ctx, argv, limits)
+	return r.Runner.Run(ctx, argv, limits)
+}
+
+// Write takes a change only as an approval of the change gate.
+func (r *cephWrites) Write(ctx context.Context, t *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv, err := t.Argv()
+	if err != nil {
+		return cephcmd.Output{}, err
 	}
+	spec, args, change := isChange(argv)
+	if !change {
+		return cephcmd.Output{}, cephcmd.ErrNotAllowed
+	}
+	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.gone {
+		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
+	}
 	r.sent++
 	r.gone = r.deaf
 	if r.before != nil {
@@ -350,14 +368,14 @@ func TestALostConnectionIsNotKnownUntilTheReadSaysSo(t *testing.T) {
 	waitFlag(t, s, "nodeep-scrub", true)
 	// Lost before it arrived: the read shows nothing, which does not prove that it will not arrive.
 	w.cutPost, w.cutPre = false, true
-	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norecover"})
-	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "norecover"}, p.Revision); resource.IsWriteRefused(err) || codeOf(err) != "UNAVAILABLE" {
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"})
+	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"}, p.Revision); resource.IsWriteRefused(err) || codeOf(err) != "UNAVAILABLE" {
 		t.Fatalf("%v", err)
 	}
 	// Nothing answers after the write: not known.
 	w.cutPre, w.deaf = false, true
-	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "nobackfill"})
-	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "nobackfill"}, p.Revision); resource.IsWriteRefused(err) || !strings.Contains(fmt.Sprint(err), "not known") {
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); resource.IsWriteRefused(err) || !strings.Contains(fmt.Sprint(err), "not known") {
 		t.Fatalf("%v", err)
 	}
 }
@@ -656,7 +674,9 @@ func TestTheWordsOfFlagsAndIns(t *testing.T) {
 func TestClearingNoOutJudgesTheFillAsAnOut(t *testing.T) {
 	h, _, s := startWrites(t, changesFile)
 	p := previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
-	if len(p.Blockers) != 0 || !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "Ceph marks 2 of them out") && strings.Contains(w, ", at most ") }) {
+	if len(p.Blockers) != 0 || !slices.ContainsFunc(p.Warnings, func(w string) bool {
+		return strings.Contains(w, "Ceph marks 2 of them out") && strings.Contains(w, ", at most ")
+	}) {
 		t.Fatalf("%+v", p)
 	}
 	h, _, s = startWrites(t, changesFile, func(w *cephWrites) {

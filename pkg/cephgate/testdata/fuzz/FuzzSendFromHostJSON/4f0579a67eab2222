@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"action\"\t\t\t:\"out\",\"osds\":[0,1,2]}")

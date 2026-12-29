@@ -308,9 +308,20 @@ func Run[T any](ctx context.Context, r Runner, release Release, c Command[T]) (T
 	return v, out.Stdout, nil
 }
 
-// Exec runs a command without decoding. A non-zero exit is an *Error.
+// Exec runs a command of the read table without decoding. A non-zero exit is an *Error. A change is refused here: it
+// goes only through the change gate (pkg/cephgate).
 func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output, error) {
 	s := c.Spec()
+	if s.Change {
+		return Output{}, &Error{Command: s.Name, Kind: KindFailed, Detail: "a change goes only through the change gate", cause: ErrNotAllowed}
+	}
+	return Call(ctx, s, release, func(ctx context.Context, l Limits) (Output, error) { return r.Run(ctx, c.Argv(), l) })
+}
+
+// Call runs one call of the entry s under its release, time and size limits, and maps its failure to an *Error as Exec
+// does. call gets the bounded context and the limits; it never gets an argument vector from here. Exec and the change
+// gate are its only callers (a static test in hack/changesafety holds that).
+func Call(ctx context.Context, s Spec, release Release, call func(context.Context, Limits) (Output, error)) (Output, error) {
 	if release != 0 && release < s.MinRelease {
 		return Output{}, &Error{Command: s.Name, Kind: KindUnsupported,
 			Detail: fmt.Sprintf("needs %s (%d) or later, cluster runs %s", s.MinRelease, int(s.MinRelease), release)}
@@ -320,7 +331,7 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 	}
 	rctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
-	out, err := r.Run(rctx, c.Argv(), Limits{MaxBytes: s.MaxBytes, MaxStderrBytes: maxStderr, Timeout: s.Timeout})
+	out, err := call(rctx, Limits{MaxBytes: s.MaxBytes, MaxStderrBytes: maxStderr, Timeout: s.Timeout})
 	if err != nil {
 		e := &Error{Command: s.Name, cause: err}
 		switch {

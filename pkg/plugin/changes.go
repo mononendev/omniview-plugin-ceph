@@ -19,6 +19,7 @@ import (
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/placement"
@@ -251,6 +252,9 @@ func (p *provider) optIn(ctx context.Context, s *session) error {
 	}
 	off := func(message string) error {
 		return resource.WriteRefused(&resource.ResourceOperationError{Code: "FORBIDDEN", Title: "Changes are off", Message: message + " Nothing was changed."})
+	}
+	if cephgate.Off() {
+		return off("Changes are turned off on this computer: " + cephgate.OffVariable + " is set.")
 	}
 	conn, err := p.GetConnection(ctx, s.spec.ID)
 	if err != nil {
@@ -529,9 +533,9 @@ type plan struct {
 	changes  []sdkaction.Change
 	warnings []string
 	blockers []string
-	// commands are the writes, in order.
-	commands []cephcmd.AnyCommand
-	entries  []upmapRef
+	// writes are the writes, in order; only the change gate sends them.
+	writes  []cephgate.Write
+	entries []upmapRef
 	// detail is the computation behind it, for the review sheet.
 	detail any
 }
@@ -643,10 +647,10 @@ func (s *session) planFlag(ctx context.Context, snap *cluster.Snapshot, req chan
 	if !snap.Part(cluster.PartOSDMap).HasData() || snap.Part(cluster.PartOSDMap).State != cluster.StateOK {
 		pl.blockers = append(pl.blockers, "The OSD map is not current ("+string(snap.Part(cluster.PartOSDMap).State)+"): whether the flag is set is not known.")
 	}
-	var cmd cephcmd.Command[cephcmd.Said]
+	var cmd cephgate.Write
 	var err error
 	if set {
-		cmd, err = cephcmd.OSDSet(req.flag)
+		cmd, err = cephgate.SetFlag(req.flag)
 		if isSet {
 			pl.blockers = append(pl.blockers, f+" is set already ("+flagSince(snap, f)+").")
 		}
@@ -664,7 +668,7 @@ func (s *session) planFlag(ctx context.Context, snap *cluster.Snapshot, req chan
 			}
 		}
 	} else {
-		cmd, err = cephcmd.OSDUnset(req.flag)
+		cmd, err = cephgate.UnsetFlag(req.flag)
 		if !isSet {
 			pl.blockers = append(pl.blockers, f+" is not set.")
 		} else {
@@ -714,7 +718,7 @@ func (s *session) planFlag(ctx context.Context, snap *cluster.Snapshot, req chan
 		}
 	}
 	pl.warnings = append(pl.warnings, deploymentNote(s, snap, pinFlags))
-	pl.commands = []cephcmd.AnyCommand{cmd}
+	pl.writes = []cephgate.Write{cmd}
 	pl.facts = factsOfSnapshot(snap, pinFlags, nil)
 	return pl, nil
 }
@@ -807,16 +811,16 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 		pl.warnings = append(pl.warnings, stickNote(snap, req.osds, c.Down))
 	}
 	pl.warnings = append(pl.warnings, deploymentNote(s, snap, pinOSDs))
-	var cmd cephcmd.Command[cephcmd.Said]
+	var cmd cephgate.Write
 	if out {
-		cmd, err = cephcmd.OSDOut(req.osds)
+		cmd, err = cephgate.Out(req.osds)
 	} else {
-		cmd, err = cephcmd.OSDIn(req.osds)
+		cmd, err = cephgate.In(req.osds)
 	}
 	if err != nil {
 		return nil, err
 	}
-	pl.commands = []cephcmd.AnyCommand{cmd}
+	pl.writes = []cephgate.Write{cmd}
 	pl.facts = factsOfSnapshot(snap, pinOSDs, nil)
 	return pl, nil
 }
@@ -876,7 +880,7 @@ func (s *session) planUpmaps(ctx context.Context, snap *cluster.Snapshot, req ch
 	release := s.release(snap)
 	kept := 0
 	for _, l := range all {
-		var cmd cephcmd.Command[cephcmd.Said]
+		var cmd cephgate.Write
 		var cerr error
 		switch {
 		case l.Effect != placement.EffectNone || l.AssumedReweight:
@@ -887,9 +891,9 @@ func (s *session) planUpmaps(ctx context.Context, snap *cluster.Snapshot, req ch
 			kept++
 			continue
 		case l.Table == "pg_upmap":
-			cmd, cerr = cephcmd.RmPGUpmap(l.PG.Pool, l.PG.PS)
+			cmd, cerr = cephgate.RmUpmap(cephgate.TableUpmap, l.PG.Pool, l.PG.PS)
 		case l.Table == "pg_upmap_items":
-			cmd, cerr = cephcmd.RmPGUpmapItems(l.PG.Pool, l.PG.PS)
+			cmd, cerr = cephgate.RmUpmap(cephgate.TableItems, l.PG.Pool, l.PG.PS)
 		case l.Table == "pg_upmap_primaries":
 			spec, _ := cephcmd.LookupChange(cephcmd.CmdRmPGUpmapPrimary)
 			if release == 0 || release < spec.MinRelease {
@@ -897,7 +901,7 @@ func (s *session) planUpmaps(ctx context.Context, snap *cluster.Snapshot, req ch
 				pl.warnings = append(pl.warnings, fmt.Sprintf("Kept: pg_upmap_primaries of %s; this release of Ceph is not known to remove it.", l.PG))
 				continue
 			}
-			cmd, cerr = cephcmd.RmPGUpmapPrimary(l.PG.Pool, l.PG.PS)
+			cmd, cerr = cephgate.RmUpmap(cephgate.TablePrimaries, l.PG.Pool, l.PG.PS)
 		default:
 			kept++
 			continue
@@ -906,7 +910,7 @@ func (s *session) planUpmaps(ctx context.Context, snap *cluster.Snapshot, req ch
 			return nil, cerr
 		}
 		pl.entries = append(pl.entries, upmapRef{table: l.Table, pg: l.PG})
-		pl.commands = append(pl.commands, cmd)
+		pl.writes = append(pl.writes, cmd)
 		pl.changes = append(pl.changes, sdkaction.Change{Path: "/" + l.Table + "/" + l.PG.String(), Op: sdkaction.ChangeRemove, Before: quoted(l.OSDs)})
 	}
 	if len(pl.entries) == 0 {
@@ -1003,8 +1007,8 @@ func planOf(pl *plan) planOutput {
 	if len(pl.blockers) > 0 {
 		out.Revision = ""
 	}
-	for _, c := range pl.commands {
-		out.Changes = append(out.Changes, "ceph "+strings.Join(c.Argv()[2:len(c.Argv())-2], " "))
+	for _, w := range pl.writes {
+		out.Changes = append(out.Changes, w.Words())
 	}
 	return out
 }
@@ -1129,11 +1133,24 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 		}
 		return resource.Value{}, refused("CONFLICT", "The cluster changed", "Not changed: "+strings.Join(why, "; ")+". Look at the dry run again.")
 	}
+	target, ok := s.runner.(cephgate.Target)
+	if !ok {
+		return resource.Value{}, refused("FORBIDDEN", "Changes are off", "The transport of this connection takes no change. Nothing was changed.")
+	}
 	var said []string
 	var failure error
 	done := 0
-	for _, cmd := range pl.commands {
-		out, err := cephcmd.Exec(ctx, s.runner, release, cmd)
+	for _, w := range pl.writes {
+		out, err := cephgate.Send(ctx, target, release, w)
+		var no *cephgate.Refusal
+		if done == 0 && errors.As(err, &no) {
+			// The gate sent nothing: the cluster is as before.
+			return resource.Value{}, refused("CONFLICT", "Refused by the change limits", no.Error())
+		}
+		if done == 0 && errors.Is(err, cephcmd.ErrNotAllowed) {
+			// The runner refused the approval before anything left this computer.
+			return resource.Value{}, refused("FORBIDDEN", "Not sent", "The runner of this connection refused the change before it left this computer. Nothing was changed.")
+		}
 		if w := strings.TrimSpace(string(out.Stderr)); w != "" {
 			said = append(said, previewText(w))
 		}
@@ -1152,6 +1169,10 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 
 // commandWords is the public form of a failed command.
 func commandWords(err error) string {
+	var no *cephgate.Refusal
+	if errors.As(err, &no) {
+		return "the change gate refused it (" + no.Reason + ")"
+	}
 	var ce *cephcmd.Error
 	if errors.As(err, &ce) {
 		switch ce.Kind {
@@ -1311,17 +1332,31 @@ func undoOf(pl *plan) *undoRef {
 	for i, id := range pl.req.osds {
 		ids[i] = int64(id)
 	}
+	var u undoRef
+	var w cephgate.Write
+	var err error
 	switch pl.req.action {
 	case actionSetFlag:
-		return &undoRef{Action: actionUnsetFlag, Input: map[string]any{"flag": string(pl.req.flag)}, Text: "ceph osd unset " + string(pl.req.flag)}
+		u = undoRef{Action: actionUnsetFlag, Input: map[string]any{"flag": string(pl.req.flag)}}
+		w, err = cephgate.UnsetFlag(pl.req.flag)
 	case actionUnsetFlag:
-		return &undoRef{Action: actionSetFlag, Input: map[string]any{"flag": string(pl.req.flag)}, Text: "ceph osd set " + string(pl.req.flag)}
+		u = undoRef{Action: actionSetFlag, Input: map[string]any{"flag": string(pl.req.flag)}}
+		w, err = cephgate.SetFlag(pl.req.flag)
 	case actionOutOSDs:
-		return &undoRef{Action: actionInOSDs, Input: map[string]any{"osds": ids}, Text: "ceph osd in " + idsText(pl.req.osds)}
+		u = undoRef{Action: actionInOSDs, Input: map[string]any{"osds": ids}}
+		w, err = cephgate.In(pl.req.osds)
 	case actionInOSDs:
-		return &undoRef{Action: actionOutOSDs, Input: map[string]any{"osds": ids}, Text: "ceph osd out " + idsText(pl.req.osds)}
+		u = undoRef{Action: actionOutOSDs, Input: map[string]any{"osds": ids}}
+		w, err = cephgate.Out(pl.req.osds)
+	default:
+		return nil
 	}
-	return nil
+	if err != nil {
+		return nil
+	}
+	// The text is that of the typed write, by the gate's own renderer.
+	u.Text = w.Words()
+	return &u
 }
 
 func idsText(ids []int32) string {

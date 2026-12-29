@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate/gatetest"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner/sshdtest"
 )
 
@@ -666,5 +668,33 @@ func TestToolboxLeavesAPodWhoseExecFails(t *testing.T) {
 	out, err := r.Run(context.Background(), statusArgv, limits)
 	if err != nil || string(out.Stdout) != sshdtest.Status(fsidA) || r.Info().Pod != "rook-ceph-tools-5f7d8c9b6-b" {
 		t.Fatalf("%v %q %+v", err, out.Stdout, r.Info())
+	}
+}
+
+// Every write reaches ceph in the toolbox pod as the change user, in a form that the judge of the gate's tests reads and
+// allows, after the check of the pod's cluster.
+func TestToolboxWritesWhatTheJudgeAllows(t *testing.T) {
+	k := sshdtest.NewKube(t, fsidA)
+	k.AddPod("rook-ceph-tools-5f7d8c9b6-a")
+	r := newToolbox(t, k, sshdtest.KubeconfigOptions{}, "omniview-ro", fsidA)
+	r.changes, r.changeUser = true, "omniview-rw"
+	for _, w := range changeWrites(t) {
+		m := model()
+		judge := m.Copy()
+		if _, err := cephgate.Send(context.Background(), gated{Model: m, write: r.Write}, cephcmd.Tentacle, w); err != nil {
+			t.Fatalf("%s: %v", w.Words(), err)
+		}
+		commands := k.Commands()
+		argv := commands[len(commands)-1]
+		if len(argv) < 9 || !slices.Equal(argv[6:9], []string{"ceph", "--id", "omniview-rw"}) {
+			t.Fatalf("exec vector %q", argv)
+		}
+		cmd, ok := gatetest.Read(argv[9:])
+		if !ok {
+			t.Fatalf("the judge cannot read %q", argv)
+		}
+		if ok, why := judge.Permitted(cmd); !ok {
+			t.Fatalf("%q: %s", argv, why)
+		}
 	}
 }

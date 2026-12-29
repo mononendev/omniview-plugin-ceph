@@ -21,6 +21,7 @@ import (
 	utilexec "k8s.io/client-go/util/exec"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
 )
 
@@ -157,15 +158,13 @@ func (t *Toolbox) command(argv []string) ([]string, error) {
 	return t.remote(argv, false), nil
 }
 
-// commandFor is command for a command of either table: see Runner.commandFor.
-func (t *Toolbox) commandFor(argv []string) ([]string, bool, error) {
-	if validVector(argv) {
-		return t.remote(argv, false), false, nil
+// changeCommand is the vector of ceph in the pod for an approval of the change gate: see Runner.changeCommand.
+func (t *Toolbox) changeCommand(ticket *cephgate.Ticket) ([]string, error) {
+	argv, err := changeVector(t.changes, ticket)
+	if err != nil {
+		return nil, err
 	}
-	if !t.changes || !validChangeVector(argv) {
-		return nil, false, fmt.Errorf("sshrunner: the argument vector is not a command this connection may run: %w", cephcmd.ErrNotAllowed)
-	}
-	return t.remote(argv, true), true, nil
+	return t.remote(argv, true), nil
 }
 
 func (t *Toolbox) remote(argv []string, change bool) []string {
@@ -176,12 +175,25 @@ func (t *Toolbox) remote(argv []string, change bool) []string {
 	return append(out, argv...)
 }
 
-// Run runs one command of the table. See cephcmd.Runner.
+// Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
 func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	remote, change, err := t.commandFor(argv)
+	remote, err := t.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
+	return t.send(ctx, remote, limits, false)
+}
+
+// Write runs the write that the change gate approved with ticket, once. See cephgate.Target.
+func (t *Toolbox) Write(ctx context.Context, ticket *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	remote, err := t.changeCommand(ticket)
+	if err != nil {
+		return cephcmd.Output{}, err
+	}
+	return t.send(ctx, remote, limits, true)
+}
+
+func (t *Toolbox) send(ctx context.Context, remote []string, limits cephcmd.Limits, change bool) (cephcmd.Output, error) {
 	for attempt := 0; ; attempt++ {
 		p, err := t.acquire(ctx)
 		if err != nil {
