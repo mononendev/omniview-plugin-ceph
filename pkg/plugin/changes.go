@@ -682,10 +682,19 @@ func (s *session) planFlag(ctx context.Context, snap *cluster.Snapshot, req chan
 			if len(r.DownIn) > 0 {
 				text := fmt.Sprintf("%s are down and in: Ceph marks %d of them out %s after they went down", analysisIDs(r.DownIn), r.Automatic, r.After)
 				if r.BytesMove != nil {
-					text += fmt.Sprintf(", and about %s moves in %d placement groups", analysis.HumanBytes(*r.BytesMove), r.PGsMove)
+					bytes := "about " + analysis.HumanBytes(*r.BytesMove)
+					if h := r.BytesMoveHigh; h != nil && *h > *r.BytesMove {
+						bytes += ", at most " + analysis.HumanBytes(*h) + ","
+					}
+					text += fmt.Sprintf(", and %s moves in %d placement groups", bytes, r.PGsMove)
 				}
 				pl.warnings = append(pl.warnings, text+".")
 				pl.warnings = append(pl.warnings, r.Reasons...)
+				// What Ceph marks out fills the others as an out does: judged by the upper estimate.
+				if r.Automatic > 0 {
+					pl.blockers = append(pl.blockers, r.FillBlockers...)
+					pl.warnings = append(pl.warnings, r.FillWarnings...)
+				}
 			}
 		case cephcmd.FlagNoRebalance, cephcmd.FlagNoBackfill, cephcmd.FlagNoRecover:
 			if rc := snap.Recovery; rc != nil && (rc.MisplacedObjects != nil || rc.DegradedObjects != nil) {
@@ -766,7 +775,27 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 	if out {
 		pl.warnings = append(pl.warnings, moved+" to other OSDs.")
 	} else {
-		pl.warnings = append(pl.warnings, moved+" back to "+analysisIDs(req.osds)+".")
+		// Nothing moves to an OSD that is down until it starts.
+		var up, down []int32
+		for _, id := range req.osds {
+			if slices.ContainsFunc(snap.OSDs, func(o cluster.OSD) bool { return o.ID == id && o.Exists && !o.Up }) {
+				down = append(down, id)
+			} else {
+				up = append(up, id)
+			}
+		}
+		switch {
+		case len(up) == 0:
+			pl.warnings = append(pl.warnings, "Nothing moves to "+analysisIDs(down)+" now: it is down, and data moves to it once it starts.")
+			if c.PGsMove > 0 {
+				pl.warnings = append(pl.warnings, moved+" among the other OSDs now.")
+			}
+		default:
+			pl.warnings = append(pl.warnings, moved+" back to "+analysisIDs(up)+".")
+			if len(down) > 0 {
+				pl.warnings = append(pl.warnings, analysisIDs(down)+" is down: data moves to it once it starts.")
+			}
+		}
 		pl.warnings = append(pl.warnings, inNotes(snap, req.osds)...)
 	}
 	pl.warnings = append(pl.warnings, c.Warnings...)
@@ -792,19 +821,9 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 	return pl, nil
 }
 
-// inNotes says, for an in, which OSDs take no data yet because they are down, and which sit on a device that Ceph's
-// health module predicts to fail.
+// inNotes says, for an in, which OSDs sit on a device that Ceph's health module predicts to fail.
 func inNotes(snap *cluster.Snapshot, ids []int32) []string {
 	var out []string
-	var down []int32
-	for _, o := range snap.OSDs {
-		if slices.Contains(ids, o.ID) && o.Exists && !o.Up {
-			down = append(down, o.ID)
-		}
-	}
-	if len(down) > 0 {
-		out = append(out, analysisIDs(down)+" is down: nothing moves to it until its daemon starts.")
-	}
 	for _, d := range snap.Devices {
 		if d.LifeExpectancyMin == "" && d.LifeExpectancyMax == "" {
 			continue

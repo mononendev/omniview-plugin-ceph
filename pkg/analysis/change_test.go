@@ -397,3 +397,50 @@ func TestOutInStretchModeIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// Ratios out of order (backfillfull at or above full, nearfull above backfillfull) let backfill fill an OSD: an out and
+// an in are refused.
+func TestRatiosOutOfOrderRefuseOutAndIn(t *testing.T) {
+	for name, r := range map[string][3]float64{"backfillfull at full": {0.85, 0.95, 0.95}, "nearfull above backfillfull": {0.92, 0.9, 0.95}} {
+		_, snap := threeOSDs(t, 2, func(d map[string]any) {
+			d["nearfull_ratio"], d["backfillfull_ratio"], d["full_ratio"] = r[0], r[1], r[2]
+		})
+		for _, out := range []bool{true, false} {
+			if c := previewOSDs(t, snap, []int32{0}, out); !hasText(c.Blockers, "ratios are out of order") {
+				t.Errorf("%s, out %v: %+v", name, out, c.Blockers)
+			}
+		}
+	}
+}
+
+// A receiving OSD that the upper estimate puts above nearfull: groups larger than average can stop backfill there.
+func TestNearfullByTheUpperEstimateWarnsOfLargeGroups(t *testing.T) {
+	_, snap := threeOSDs(t, 2, func(d map[string]any) { d["nearfull_ratio"], d["backfillfull_ratio"], d["full_ratio"] = 0.2, 0.9, 0.95 })
+	c := previewOSDs(t, snap, []int32{0}, true)
+	if !hasText(c.Warnings, "Groups larger than average can stop backfill at backfillfull: the data then stays degraded or misplaced until there is room.") {
+		t.Fatalf("%+v", c.Warnings)
+	}
+	_, snap = threeOSDs(t, 2, nil)
+	if c := previewOSDs(t, snap, []int32{0}, true); hasText(c.Warnings, "Groups larger than average") {
+		t.Fatalf("below nearfull: %+v", c.Warnings)
+	}
+}
+
+// Clearing noout with an OSD down: Ceph marks it out, and the fill is judged by the upper estimate as for an out.
+func TestReleaseNoOutJudgesTheFillByTheUpperEstimate(t *testing.T) {
+	r, _ := threeOSDs(t, 2, nil)
+	markDown(t, r, 1, 2)
+	held := copiesOn(t, r)
+	const each = 8 << 20 // KiB
+	setUse(t, r, 1<<30, func(id int32) int64 { return 2 * each * int64(held[id]) }, 64*each*1024)
+	setRatios(t, r, 0.0001, 0.0002, 0.95)
+	snap := snapshotOf(t, r, designFSID)
+	check, err := CheckPlacement(context.Background(), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := ReleaseNoOut(context.Background(), snap, check)
+	if rel.BytesMove == nil || rel.BytesMoveHigh == nil || *rel.BytesMoveHigh <= *rel.BytesMove || len(rel.Fills) == 0 || !hasText(rel.FillBlockers, "(backfillfull)") {
+		t.Fatalf("%+v", rel)
+	}
+}

@@ -627,13 +627,18 @@ func TestTheWordsOfFlagsAndIns(t *testing.T) {
 		t.Fatalf("%+v", p.Warnings)
 	}
 	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
-	for _, want := range []string{"osd.9 is down: nothing moves to it until its daemon starts", "device FIXTURE_MODEL_SN", "of osd.8 to fail"} {
+	for _, want := range []string{"placement groups (about: the mean group of each pool; at most: the real use of the OSDs the data leaves, which decides the fill) back to osd.8.",
+		"osd.9 is down: data moves to it once it starts.", "device FIXTURE_MODEL_SN", "of osd.8 to fail"} {
 		if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, want) }) {
 			t.Errorf("no %q in %q", want, p.Warnings)
 		}
 	}
 	if !slices.Equal(p.Changes, []sdkaction.Change{{Path: "/osds/osd.8/in", Op: sdkaction.ChangeReplace, Before: "false", After: "true"}, {Path: "/osds/osd.9/in", Op: sdkaction.ChangeReplace, Before: "false", After: "true"}}) {
 		t.Errorf("changes %+v", p.Changes)
+	}
+	if p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(9)}); !slices.Contains(p.Warnings, "Nothing moves to osd.9 now: it is down, and data moves to it once it starts.") ||
+		slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "back to osd.9") }) {
+		t.Errorf("in of a down OSD: %q", p.Warnings)
 	}
 	h, _, s = startWrites(t, changesFile, func(w *cephWrites) { w.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "norebalance"} }) })
 	p = previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)})
@@ -643,5 +648,22 @@ func TestTheWordsOfFlagsAndIns(t *testing.T) {
 	out, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)}, p.Revision)
 	if err != nil || out["outcome"] != "done" || !strings.Contains(out["message"].(string), "Data waits until the flags are cleared: norebalance holds back data that is only misplaced") {
 		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// Clearing noout while OSDs are down lets Ceph mark them out: the dry run says about and at most, and refuses when the
+// upper estimate fills an OSD to backfillfull, as for an out.
+func TestClearingNoOutJudgesTheFillAsAnOut(t *testing.T) {
+	h, _, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
+	if len(p.Blockers) != 0 || !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "Ceph marks 2 of them out") && strings.Contains(w, ", at most ") }) {
+		t.Fatalf("%+v", p)
+	}
+	h, _, s = startWrites(t, changesFile, func(w *cephWrites) {
+		w.edit(func(d map[string]any) { d["nearfull_ratio"], d["backfillfull_ratio"], d["full_ratio"] = 0.5, 0.6, 0.95 })
+	})
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
+	if p.Revision != "" || !slices.ContainsFunc(p.Blockers, func(b string) bool { return strings.Contains(b, "(backfillfull): backfill stops there") }) {
+		t.Fatalf("%+v", p)
 	}
 }

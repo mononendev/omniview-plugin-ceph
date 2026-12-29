@@ -43,10 +43,14 @@ type OSDChange struct {
 	BelowMinExamples []string  `json:"below_min_examples"`
 	Fills            []OSDFill `json:"fills"`
 	// Pull is the verdict of losing the disks of the OSDs that are down, as the disk verdict says it.
-	Pull     *Pull    `json:"pull,omitempty"`
-	Notes    []string `json:"notes"`
-	Blockers []string `json:"blockers"`
-	Warnings []string `json:"warnings"`
+	Pull *Pull `json:"pull,omitempty"`
+	// FillBlockers and FillWarnings are the blockers and warnings of the fill afterwards (also in Blockers and
+	// Warnings): an OSD that would pass backfillfull or full, or nearfull.
+	FillBlockers []string `json:"fill_blockers"`
+	FillWarnings []string `json:"fill_warnings"`
+	Notes        []string `json:"notes"`
+	Blockers     []string `json:"blockers"`
+	Warnings     []string `json:"warnings"`
 }
 
 // ErrNoOSDs: the change names no OSD.
@@ -63,7 +67,7 @@ func PreviewOSDs(ctx context.Context, snap *cluster.Snapshot, check *PlacementCh
 	}
 	c := &OSDChange{Data: snap.Freshness(capacityParts...), FSID: snap.FSID, Seq: snap.Seq, Out: out, OSDs: slices.Sorted(slices.Values(ids)),
 		Down: []int32{}, Reliability: Unverified, ShortExamples: []string{}, BelowMinExamples: []string{}, Fills: []OSDFill{},
-		Notes: []string{}, Blockers: []string{}, Warnings: []string{}}
+		Notes: []string{}, Blockers: []string{}, Warnings: []string{}, FillBlockers: []string{}, FillWarnings: []string{}}
 	if check != nil {
 		c.Reliability = check.Reliability
 	}
@@ -74,6 +78,10 @@ func PreviewOSDs(ctx context.Context, snap *cluster.Snapshot, check *PlacementCh
 	verb := "in"
 	if out {
 		verb = "out"
+	}
+	if r := snap.Ratios; r != nil && (r.BackfillFull >= r.Full || r.NearFull > r.BackfillFull) {
+		c.Blockers = append(c.Blockers, fmt.Sprintf("The full ratios are out of order (nearfull %.2f, backfillfull %.2f, full %.2f): backfill can then fill an OSD. Set nearfull <= backfillfull < full first.",
+			r.NearFull, r.BackfillFull, r.Full))
 	}
 	gone := map[int32]bool{}
 	var changes []placement.Change
@@ -180,11 +188,17 @@ func PreviewOSDs(ctx context.Context, snap *cluster.Snapshot, check *PlacementCh
 		}
 		switch f.Level {
 		case FindingFull, FindingBackfillFull:
-			c.Blockers = append(c.Blockers, fmt.Sprintf("osd.%d would reach %.0f %% (%s): backfill stops there, and the cluster stays degraded or misplaced half way.", f.OSD, f.After, f.Level))
+			c.FillBlockers = append(c.FillBlockers, fmt.Sprintf("osd.%d would reach %.0f %% (%s): backfill stops there, and the cluster stays degraded or misplaced half way.", f.OSD, f.After, f.Level))
 		case FindingNearFull:
-			c.Warnings = append(c.Warnings, fmt.Sprintf("osd.%d would reach %.0f %% (nearfull).", f.OSD, f.After))
+			c.FillWarnings = append(c.FillWarnings, fmt.Sprintf("osd.%d would reach %.0f %% (nearfull).", f.OSD, f.After))
 		}
 	}
+	if len(c.FillWarnings) > 0 && c.BytesMoveHigh != nil {
+		// The upper estimate is not a bound for one OSD (upperCopy): above nearfull, the room left is small.
+		c.FillWarnings = append(c.FillWarnings, "Groups larger than average can stop backfill at backfillfull: the data then stays degraded or misplaced until there is room.")
+	}
+	c.Blockers = append(c.Blockers, c.FillBlockers...)
+	c.Warnings = append(c.Warnings, c.FillWarnings...)
 	if out && len(c.Down) > 0 {
 		// An out of a down OSD starts the rebuild of its copies from the others: it runs only where the disk verdict
 		// says that every group keeps min_size good copies without it, so that the two never disagree.
@@ -293,12 +307,18 @@ type NoOutRelease struct {
 	After     string  `json:"after"`
 	PGsMove   int     `json:"pgs_move"`
 	BytesMove *uint64 `json:"bytes_move,omitempty"`
-	Missing   string  `json:"missing,omitempty"`
+	// BytesMoveHigh, Fills, FillBlockers and FillWarnings are those of the out of DownIn (OSDChange): the fill is judged
+	// by the upper estimate, as for an out.
+	BytesMoveHigh *uint64   `json:"bytes_move_high,omitempty"`
+	Fills         []OSDFill `json:"fills"`
+	FillBlockers  []string  `json:"fill_blockers"`
+	FillWarnings  []string  `json:"fill_warnings"`
+	Missing       string    `json:"missing,omitempty"`
 }
 
 // ReleaseNoOut says what clearing noout does to the OSDs that are down now.
 func ReleaseNoOut(ctx context.Context, snap *cluster.Snapshot, check *PlacementCheck) NoOutRelease {
-	r := NoOutRelease{DownIn: []int32{}, Reasons: []string{}, After: downOutInterval(snap).String()}
+	r := NoOutRelease{DownIn: []int32{}, Reasons: []string{}, After: downOutInterval(snap).String(), Fills: []OSDFill{}, FillBlockers: []string{}, FillWarnings: []string{}}
 	gone := map[int32]bool{}
 	for _, o := range snap.OSDs {
 		if o.Exists && !o.Up && o.In && !o.Destroyed {
@@ -314,7 +334,8 @@ func ReleaseNoOut(ctx context.Context, snap *cluster.Snapshot, check *PlacementC
 	m := markOut(&without, gone)
 	r.Automatic, r.Reasons = m.Automatic, append(r.Reasons, m.Reasons...)
 	if c, err := PreviewOSDs(ctx, snap, check, r.DownIn, true); err == nil {
-		r.PGsMove, r.BytesMove = c.PGsMove, c.BytesMove
+		r.PGsMove, r.BytesMove, r.BytesMoveHigh = c.PGsMove, c.BytesMove, c.BytesMoveHigh
+		r.Fills, r.FillBlockers, r.FillWarnings = c.Fills, c.FillBlockers, c.FillWarnings
 	} else {
 		r.Missing = errReason(err)
 	}
