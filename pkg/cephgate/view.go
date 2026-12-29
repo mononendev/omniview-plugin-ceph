@@ -232,12 +232,13 @@ func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps, skip []int32) string 
 // unchanged reads the status (for an out) and the OSD map once more, right before the write, and refuses when what the judgement used of it
 // changed meanwhile: somebody else made a change while this one was judged.
 func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) error {
+	var status *cephcmd.StatusReport
 	if v.moment != "" {
 		// The status once more, then the OSD map: an out and an in by somebody else between the first status and the
 		// map keep the counts, not the time of the last in or out. A status between two reads of the map that show the
 		// same OSDs is of the moment of that map; one that says the same as the status judged makes that one of it too.
-		status, _, err := cephcmd.Run(ctx, r, release, cephcmd.Status())
-		if err != nil {
+		var err error
+		if status, _, err = cephcmd.Run(ctx, r, release, cephcmd.Status()); err != nil {
 			return refuse(failedRead("the status", err).Error() + ", so it was not made.")
 		}
 		if momentOf(status) != v.moment {
@@ -258,7 +259,29 @@ func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.
 		return refuse(fmt.Sprintf("The OSD map changed while the change was judged (epoch %d, now %d): somebody else changed the cluster at the same moment. Nothing was sent; look at the dry run again.",
 			v.epoch, dump.Epoch))
 	}
+	if status != nil && !countsAgree(status, dump) {
+		// Both reads of the status said the same, but not what the map says: the status is behind the map.
+		return refuse("The status counts other OSDs up or in than the OSD map, so one of them is old. Nothing was sent; try again in a minute.")
+	}
 	return nil
+}
+
+// countsAgree says whether the status counts as many OSDs up and in as the OSD map.
+func countsAgree(st *cephcmd.StatusReport, d *cephcmd.OSDDumpReport) bool {
+	up, in := 0, 0
+	for _, o := range d.OSDs {
+		if !slices.Contains(o.State, "exists") {
+			continue
+		}
+		if o.Up {
+			up++
+		}
+		if o.In {
+			in++
+		}
+	}
+	m := st.OSDMap
+	return m.NumUpOSDs != nil && m.NumInOSDs != nil && *m.NumUpOSDs == up && *m.NumInOSDs == in
 }
 
 // momentOf is what a status says of the last change of the OSDs: when one last went up or down and in or out, and how

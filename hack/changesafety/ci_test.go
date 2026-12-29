@@ -227,3 +227,28 @@ func TestNothingSkipsTheChecks(t *testing.T) {
 		}
 	}
 }
+
+// constraints are the build constraints of the test files of this package: a new constraint, or one on a file that has
+// none, can leave a check out of the platform CI uses. static_test.go is left out of the race run (see its head).
+var constraints = map[string]string{"static_test.go": "!race"}
+
+func TestTheBuildConstraintsOfTheChecks(t *testing.T) {
+	files, _ := filepath.Glob("*_test.go")
+	for _, name := range files {
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, _, _ := strings.Cut(string(raw), "\npackage ")
+		got := ""
+		for _, l := range strings.Split(head, "\n") {
+			if c, ok := strings.CutPrefix(l, "//go:build "); ok {
+				got = strings.TrimSpace(c)
+			}
+		}
+		// A file name that ends in a platform (_linux_test.go) is a build constraint too.
+		if strings.Contains(strings.TrimSuffix(name, "_test.go"), "_") || got != constraints[name] {
+			t.Errorf("%s has the build constraint %q, not %q", name, got, constraints[name])
+		}
+	}
+}

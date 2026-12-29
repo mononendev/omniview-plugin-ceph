@@ -66,6 +66,8 @@ type Model struct {
 	CrushVersion uint64
 	// WeightlessHosts are hosts whose CRUSH item weight in their rack is 0: their OSDs take no data.
 	WeightlessHosts []string
+	// StatusInLag is added to the count of OSDs that are in in the status: a status behind the OSD map.
+	StatusInLag int
 	// WeightSets: the CRUSH map has choose_args (weight sets, as the crush-compat balancer writes them).
 	WeightSets bool
 	// Stretch: the cluster is in stretch mode.
@@ -274,7 +276,7 @@ func (m *Model) status() any {
 		"fsid": FSID, "election_epoch": 7, "quorum": []int{0}, "quorum_names": []string{"a"},
 		"health":          map[string]any{"status": "HEALTH_OK", "checks": map[string]any{}, "mutes": []any{}},
 		"monmap":          map[string]any{"epoch": 1, "num_mons": 1, "min_mon_release_name": "tentacle"},
-		"osdmap":          map[string]any{"epoch": m.Epoch, "num_osds": len(m.OSDs), "num_up_osds": up, "num_in_osds": in, "num_remapped_pgs": 0, "osd_in_since": m.InSince.Unix(), "osd_up_since": m.InSince.Unix()},
+		"osdmap":          map[string]any{"epoch": m.Epoch, "num_osds": len(m.OSDs), "num_up_osds": up, "num_in_osds": in + m.StatusInLag, "num_remapped_pgs": 0, "osd_in_since": m.InSince.Unix(), "osd_up_since": m.InSince.Unix()},
 		"pgmap":           pg,
 		"mgrmap":          map[string]any{"available": !m.NoMgr, "num_standbys": 0, "modules": []string{}, "services": map[string]any{}},
 		"fsmap":           map[string]any{"epoch": 1, "by_rank": []any{}, "up:standby": 0},

@@ -12,7 +12,16 @@ fuzztime=20s
 step() { printf '\n== %s\n' "$1"; }
 if [ "$part" != mutants ]; then
 	step "Static analysis of the source, the reviewed list of commands, the denylist, the warnings of the documents"
-	go test ./hack/changesafety/
+	out="$(go test -v ./hack/changesafety/)" || { printf '%s\n' "$out"; exit 1; }
+	# Each static test ran and passed: none is left out by a build constraint or a rename.
+	for t in TestOnlyTheListedFunctionsStartAProcessOrSession TestOnlyTheListedSitesGiveARunnerItsVector TestNoRawVectorReachesARunner \
+		TestOnlyTheGateSendsAWrite TestNoCommandIsBuiltFromStrings TestNoUnsafeReflectWritesOrLinkname TestTheGateReadsBackBeforeItSends \
+		TestNoPackageOfThePluginImportsATestHelper TestTheCommandsAreTheGoldenOnes TestNoCommandHoldsADeniedWord \
+		TestEveryHarmfulCommandHasAWarningBeforeIt TestCIIsTheGoldenOne TestCIRunsTheChangeSafetyChecks TestNothingSkipsTheChecks \
+		TestTheBuildConstraintsOfTheChecks; do
+		grep -q "^--- PASS: $t " <<<"$out" || { echo "the static test $t did not run" >&2; exit 1; }
+	done
+	echo "ok  static tests: all ran"
 	# Without -race: the job "Go" runs every test with it.
 	step "The gate, the runners and the plugin against the model cluster and its independent judge (exhaustive and random)"
 	go test ./pkg/cephgate/... ./pkg/cephcmd/

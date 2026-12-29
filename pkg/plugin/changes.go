@@ -1314,10 +1314,12 @@ func optInWords(err error) error {
 // stoppedWords says how an out or an in of several OSDs that was sent one OSD at a time stopped: what went, what was
 // sent without an answer (and what the read afterwards shows of it, when after is not nil), and what was not sent.
 func stoppedWords(st *cephgate.Stopped, after *cephcmd.OSDDumpReport, out bool) string {
-	verb := map[bool]string{true: "out", false: "in"}
-	text := "It was sent one OSD at a time: " + analysisIDs(st.Sent) + " went"
+	var parts []string
+	if len(st.Sent) > 0 {
+		parts = append(parts, analysisIDs(st.Sent)+" went")
+	}
 	for _, id := range st.Unknown {
-		text += "; osd." + strconv.Itoa(int(id)) + " was sent, but its answer was lost: "
+		text := "osd." + strconv.Itoa(int(id)) + " was sent, but its answer was lost: "
 		i := -1
 		if after != nil {
 			i = slices.IndexFunc(after.OSDs, func(o cephcmd.OSDState) bool { return o.ID == id })
@@ -1325,8 +1327,13 @@ func stoppedWords(st *cephgate.Stopped, after *cephcmd.OSDDumpReport, out bool) 
 		if i >= 0 {
 			text += "the read afterwards shows it " + map[bool]string{true: "in", false: "out"}[after.OSDs[i].In]
 		} else {
-			text += "it may be " + verb[out]
+			text += "it may be " + map[bool]string{true: "out", false: "in"}[out]
 		}
+		parts = append(parts, text)
+	}
+	text := strings.Join(parts, "; ")
+	if len(st.Sent)+len(st.Unknown)+len(st.Rest) > 1 {
+		text = "It was sent one OSD at a time: " + text
 	}
 	if len(st.Rest) == 0 {
 		return text + "."
@@ -1428,6 +1435,7 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 		return resource.Value{}, notKnown("The change was sent, and the OSD map read afterwards could not be understood: whether it was made is not known.")
 	}
 	state.Request = before.Request
+	var stopped *cephgate.Stopped
 	items, all, none := stateOf(pl, after, raw)
 	window := differences(before, state)
 	window = slices.DeleteFunc(window, func(w string) bool { return mentionsTarget(pl, w) })
@@ -1461,12 +1469,15 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 	case none && cephRefused(failure):
 		return resource.Value{}, notKnown("Ceph refused the change (" + commandWords(failure) + ") and the read afterwards does not show it, but the cluster changed meanwhile, so it is not proven that nothing was made: " +
 			strings.Join(window, "; ") + ".")
+	case none && errors.As(failure, &stopped) && len(stopped.Unknown) > 0:
+		// Only the command whose answer was lost can still arrive; the rest was never sent.
+		return resource.Value{}, notKnown(stoppedWords(stopped, after, pl.req.out()) + " The command of " + analysisIDs(stopped.Unknown) +
+			" can still arrive, so whether it will be made is not known. Look at the cluster before you try again.")
 	case none:
 		return resource.Value{}, notKnown("The change was sent and " + commandWords(failure) + " before Ceph answered. The read afterwards does not show it: " + strings.Join(items, "; ") +
 			". A command that was sent can still arrive, so it is not known whether it will be made. Look at the cluster before you try again.")
 	}
 	what := "Only part of the change shows: " + strings.Join(items, "; ") + "."
-	var stopped *cephgate.Stopped
 	switch {
 	case errors.As(failure, &stopped):
 		what += " " + stoppedWords(stopped, after, pl.req.out())

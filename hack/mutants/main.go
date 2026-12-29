@@ -7,6 +7,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -204,6 +207,11 @@ func TestMutantHelperSkip(t *testing.T) {
 }
 `
 
+const importHelper = `package plugin
+
+import _ "github.com/mononendev/omniview-plugin-ceph/pkg/cephgate/gatetest"
+`
+
 var mutants = []mutant{
 	{name: "the renderer adds any", file: "pkg/cephgate/write.go",
 		old: `out = append(out, strconv.FormatInt(int64(id), 10))`, new: `out = append(out, strconv.FormatInt(int64(id), 10), "any")`,
@@ -288,7 +296,7 @@ var mutants = []mutant{
 		old: `const ticketLife = 20 * time.Second`, new: `const ticketLife = 20 * time.Hour`,
 		pkgs: []string{"./pkg/cephgate/"}, run: "TwentySeconds"},
 	{name: "several OSDs go in one command", file: "pkg/cephgate/gate.go",
-		old: `if (w.verb != VerbOut && w.verb != VerbIn) || len(w.ids) <= OSDsPerCommand {`, new: `if true {`,
+		old: `if len(w.ids) <= OSDsPerCommand {`, new: `if true {`,
 		pkgs: []string{"./pkg/cephgate/"}, run: "OneAtATime|Several"},
 	{name: "a change by somebody else does not stop the rest", file: "pkg/cephgate/gate.go",
 		old: `if mapFacts(v.dump, v.upmaps, seq.sent) != mapFacts(seq.first.dump, seq.first.upmaps, seq.sent) {`, new: `if false {`,
@@ -339,7 +347,7 @@ var mutants = []mutant{
 		old: `git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {`, new: `true || {`,
 		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "CI: the script swallows a failure", file: "hack/change-safety.sh",
-		old: "\tgo test ./hack/changesafety/\n", new: "\tgo test ./hack/changesafety/ || true\n",
+		old: `out="$(go test -v ./hack/changesafety/)" || { printf '%s\n' "$out"; exit 1; }`, new: `out="$(go test -v ./hack/changesafety/)" || true`,
 		pkgs: []string{"./hack/changesafety/"}, run: "CI"},
 	{name: "a test skips on an environment variable", file: "pkg/cephgate/mutant_skip_test.go", add: skipOnEnv,
 		pkgs: []string{"./hack/changesafety/"}, run: "NothingSkips"},
@@ -383,6 +391,23 @@ var mutants = []mutant{
 		pkgs: []string{"./hack/changesafety/"}, run: "CIIsTheGolden"},
 	{name: "ci_helper_skip: a skip on the environment through a helper", file: "pkg/cephgate/mutant_helper_skip_test.go", add: helperSkip,
 		pkgs: []string{"./hack/changesafety/"}, run: "NothingSkips"},
+	{name: "a lost answer on the first OSD counts as not sent", file: "pkg/cephgate/gate.go",
+		old: "case err != nil && i == 0 && notSent(err):", new: "case err != nil && i == 0:",
+		pkgs: []string{"./pkg/cephgate/", "./pkg/plugin/"}, run: "FirstOSD"},
+	{name: "a lost answer of a change of one OSD counts as not sent", file: "pkg/cephgate/gate.go",
+		old: "if err != nil && !notSent(err) {", new: "if false {",
+		pkgs: []string{"./pkg/cephgate/"}, run: "FirstOSD"},
+	{name: "the status is not compared with the map", file: "pkg/cephgate/view.go",
+		old: "if status != nil && !countsAgree(status, dump) {", new: "if false {",
+		pkgs: []string{"./pkg/cephgate/"}, run: "BehindTheMap"},
+	{name: "weight sets come from a map kept since the first OSD", file: "pkg/cephgate/limits.go",
+		old: "if len(v.crush.ChooseArgs) > 0 {", new: "if len(v.crush.ChooseArgs) > 0 && len(v.own) == 0 {",
+		pkgs: []string{"./pkg/cephgate/"}, run: "AppearingBetween"},
+	{name: "the plugin imports a test helper", file: "pkg/plugin/mutant_import.go", add: importHelper,
+		pkgs: []string{"./hack/changesafety/"}, run: "ImportsATestHelper"},
+	{name: "the static checks are built only on a platform CI does not use", file: "hack/changesafety/static_test.go",
+		old: "//go:build !race\n", new: "//go:build !race && plan9\n",
+		pkgs: []string{"./hack/changesafety/"}, run: "BuildConstraints"},
 	{name: "a warning is removed from the docs", file: "docs/checks/osd-down.md",
 		old:  "> **Warning:** `ceph osd destroy` and `ceph osd purge` remove the OSD. Run them only after `safe-to-destroy` says it is safe.",
 		new:  "`ceph osd destroy` and `ceph osd purge` remove the OSD.",
@@ -464,13 +489,48 @@ func run(ctx context.Context, root string, m mutant) (string, error) {
 	if strings.Contains(string(out), "[build failed]") || strings.Contains(string(out), "[setup failed]") {
 		return string(out), fmt.Errorf("the mutant does not build, which proves nothing")
 	}
-	return string(out), nil
+	return string(out), caught(string(out), m.run)
+}
+
+// failed are the top-level tests that failed, as go test prints them.
+var failed = regexp.MustCompile(`(?m)^--- FAIL: ((?:Test|Fuzz)\w*)`)
+
+// caught says whether out shows the expected failure: a test whose name run matches (any test when run is empty)
+// failed, and nothing panicked, which would prove only that the bad change broke the tests some other way.
+func caught(out, run string) error {
+	if strings.Contains(out, "\npanic: ") || strings.HasPrefix(out, "panic: ") {
+		return errors.New("a test panicked, which proves nothing")
+	}
+	want := regexp.MustCompile(run)
+	for _, m := range failed.FindAllStringSubmatch(out, -1) {
+		if want.MatchString(m[1]) {
+			return nil
+		}
+	}
+	return fmt.Errorf("no test that %q names failed", run)
+}
+
+// definitionsFile holds the SHA-256 of every definition of mutants: a mutant that is changed, weakened or taken away is
+// a change of that file too, for a reviewer to see.
+const definitionsFile = "hack/mutants/definitions.sha256"
+
+func definitions() string {
+	h := sha256.New()
+	for _, m := range mutants {
+		fmt.Fprintf(h, "%q %q %q %q %q %q %q\n", m.name, m.file, m.old, m.new, m.add, m.pkgs, m.run)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func main() {
 	root, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	want, err := os.ReadFile(definitionsFile)
+	if got := definitions(); err != nil || strings.TrimSpace(string(want)) != got {
+		fmt.Fprintf(os.Stderr, "the definitions of the mutants differ from %s (%v). If the change is meant, write this into the file by hand, for a reviewer to see:\n%s\n", definitionsFile, err, got)
 		os.Exit(2)
 	}
 	if len(os.Args) > 1 {

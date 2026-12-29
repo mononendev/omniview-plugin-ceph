@@ -65,7 +65,7 @@ type Kube struct {
 	// impostorDirs are the fake ceph of NoKey and OtherCluster.
 	impostorDirs map[string]string
 	tools        string
-	procs        map[string]map[*exec.Cmd]bool
+	procs        map[string]map[int]bool // the process ids of each pod's commands
 	streams      map[string]map[io.Closer]bool
 	commands     [][]string
 	serial       int
@@ -75,7 +75,7 @@ type Kube struct {
 func NewKube(t *testing.T, fsid string) *Kube {
 	t.Helper()
 	k := &Kube{fake: fake{t: t, dir: fakeDir(t, fsid)}, Token: "token-of-the-test", pods: map[string]*corev1.Pod{},
-		procs: map[string]map[*exec.Cmd]bool{}, streams: map[string]map[io.Closer]bool{}, impostors: map[string]Impostor{}, impostorDirs: map[string]string{}}
+		procs: map[string]map[int]bool{}, streams: map[string]map[io.Closer]bool{}, impostors: map[string]Impostor{}, impostorDirs: map[string]string{}}
 	k.srv = httptest.NewTLSServer(http.HandlerFunc(k.serve))
 	t.Cleanup(func() {
 		k.mu.Lock()
@@ -337,8 +337,8 @@ func (k *Kube) Running() int {
 
 // killLocked kills every process of the pod's container, as the end of the container does, and ends its streams.
 func (k *Kube) killLocked(pod string) {
-	for cmd := range k.procs[pod] {
-		killSession(cmd.Process.Pid)
+	for pid := range k.procs[pod] {
+		killSession(pid)
 	}
 	for c := range k.streams[pod] {
 		_ = c.Close()
@@ -617,9 +617,10 @@ func (k *Kube) run(pod string, argv []string, stdin io.Reader, stdout io.Writer)
 	}
 	k.mu.Lock()
 	if k.procs[pod] == nil {
-		k.procs[pod] = map[*exec.Cmd]bool{}
+		k.procs[pod] = map[int]bool{}
 	}
-	k.procs[pod][cmd] = true
+	pid := cmd.Process.Pid
+	k.procs[pod][pid] = true
 	k.mu.Unlock()
 	copied := make(chan struct{})
 	go func() {
@@ -646,7 +647,7 @@ func (k *Kube) run(pod string, argv []string, stdin io.Reader, stdout io.Writer)
 	timer.Stop()
 	_ = ptmx.Close()
 	k.mu.Lock()
-	delete(k.procs[pod], cmd)
+	delete(k.procs[pod], pid)
 	k.mu.Unlock()
 	if exit, ok := err.(*exec.ExitError); ok {
 		if code := exit.ExitCode(); code >= 0 {

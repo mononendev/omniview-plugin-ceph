@@ -143,11 +143,7 @@ var allowedStarters = map[string]string{
 	"pkg/sshrunner/sshdtest/sshdtest.go (*Node).execWithoutTerminal": "test helper: the same without a terminal",
 	"pkg/sshrunner/sshdtest/sshdtest.go startOnTerminal":             "test helper: the same on a terminal",
 	"pkg/sshrunner/sshdtest/jump.go (*Jump).serve":                   "test helper: the jump host of the fake nodes",
-	"pkg/sshrunner/sshdtest/kube.go (package)":                       "test helper: the fake Kubernetes API server keeps the processes of its fake pods",
-	"pkg/sshrunner/sshdtest/kube.go NewKube":                         "test helper: the fake Kubernetes API server",
 	"pkg/sshrunner/sshdtest/kube.go (*Kube).run":                     "test helper: runs the fake ceph program of a fake pod",
-	"pkg/sshrunner/sshdtest/kube.go (*Kube).Running":                 "test helper: counts the processes of the fake pods",
-	"pkg/sshrunner/sshdtest/kube.go (*Kube).killLocked":              "test helper: ends the processes of a fake pod",
 	"cmd/ceph-record/main.go (*cliRunner).Run":                       "developer tool: records the read table with the local ceph program; its Run takes only vectors of the read table",
 	"hack/sandbox/main.go remote":                                    "sandbox driver, not in the plugin: fixed commands on the sandbox node",
 	"hack/sandbox/main.go endOfRemote":                               "sandbox driver: sees a command end on the node",
@@ -299,7 +295,7 @@ func load(t *testing.T) map[string][]*packages.Package {
 		loaded = map[string][]*packages.Package{}
 		for _, pl := range platforms {
 			goos, goarch, _ := strings.Cut(pl, "_")
-			cfg := &packages.Config{Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
+			cfg := &packages.Config{Mode: packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
 				Dir: filepath.Join("..", ".."), Env: append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")}
 			pkgs, err := packages.Load(cfg, "./...")
 			loaded[pl] = pkgs
@@ -824,6 +820,28 @@ func TestTheGateReadsBackBeforeItSends(t *testing.T) {
 	for _, fn := range []string{"(*Runner).Run", "(*Toolbox).Run"} {
 		if !slices.Contains(calls(t, "pkg/sshrunner", fn), "command") || slices.Contains(calls(t, "pkg/sshrunner", fn), "changeCommand") {
 			t.Errorf("%s must take only reads", fn)
+		}
+	}
+}
+
+// testHelpers are the packages that only tests and the tools of cmd/ and hack/ may import: a fake cluster, a fake ceph or a model with a
+// fake runner has no place in the plugin.
+var testHelpers = []string{module + "/pkg/sshrunner/sshdtest", module + "/pkg/cephgate/gatetest", module + "/pkg/cephcmd/cephcmdtest"}
+
+// No package of the plugin (its code without the tests) imports a test helper, on any platform of the
+// release.
+func TestNoPackageOfThePluginImportsATestHelper(t *testing.T) {
+	for pl, pkgs := range load(t) {
+		for _, p := range pkgs {
+			// The plugin is pkg/ (its main is pkg/main.go); cmd/ and hack/ are tools that are not released.
+			if !strings.HasPrefix(p.PkgPath, module+"/pkg") || slices.Contains(testHelpers, p.PkgPath) {
+				continue
+			}
+			for path := range p.Imports {
+				if slices.Contains(testHelpers, path) {
+					t.Errorf("%s: %s imports %s", pl, p.PkgPath, path)
+				}
+			}
 		}
 	}
 }

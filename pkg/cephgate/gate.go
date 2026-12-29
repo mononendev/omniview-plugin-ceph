@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -165,8 +166,15 @@ func readKind(w Write) int {
 // still are checks of the caller, run before each command as the kill switch is (the plugin reads its opt-in there):
 // an error refuses that command and the rest, with its text as the reason.
 func Send(ctx context.Context, t Target, release cephcmd.Release, w Write, still ...func(context.Context) error) (cephcmd.Output, error) {
-	if (w.verb != VerbOut && w.verb != VerbIn) || len(w.ids) <= OSDsPerCommand {
+	if w.verb != VerbOut && w.verb != VerbIn {
 		return sendOne(ctx, t, release, w, w, nil, still)
+	}
+	if len(w.ids) <= OSDsPerCommand {
+		out, err := sendOne(ctx, t, release, w, w, nil, still)
+		if err != nil && !notSent(err) {
+			return out, &Stopped{Unknown: slices.Clone(w.ids), Err: err}
+		}
+		return out, err
 	}
 	var said cephcmd.Output
 	seq := &sequence{}
@@ -185,7 +193,7 @@ func Send(ctx context.Context, t Target, release cephcmd.Release, w Write, still
 		said.Stderr = append(said.Stderr, out.Stderr...)
 		said.ExitCode = out.ExitCode
 		switch {
-		case err != nil && i == 0:
+		case err != nil && i == 0 && notSent(err):
 			return said, err
 		case err != nil && notSent(err):
 			return said, &Stopped{Sent: slices.Clone(w.ids[:i]), Rest: slices.Clone(w.ids[i:]), Err: err}
@@ -214,14 +222,17 @@ type Stopped struct {
 }
 
 func (s *Stopped) Error() string {
-	text := "Sent for " + osdNames(s.Sent)
+	var parts []string
+	if len(s.Sent) > 0 {
+		parts = append(parts, "sent for "+osdNames(s.Sent))
+	}
 	if len(s.Unknown) > 0 {
-		text += "; " + osdNames(s.Unknown) + " was sent, but its answer was lost"
+		parts = append(parts, osdNames(s.Unknown)+" was sent, but its answer was lost")
 	}
 	if len(s.Rest) > 0 {
-		text += "; not sent for " + osdNames(s.Rest)
+		parts = append(parts, "not sent for "+osdNames(s.Rest))
 	}
-	return text + ": " + s.Err.Error()
+	return strings.Join(parts, "; ") + ": " + s.Err.Error()
 }
 
 // notSent says that err proves the command was not made: the gate refused it, the runner refused the ticket before

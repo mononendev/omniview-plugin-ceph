@@ -926,3 +926,21 @@ func TestTheOptInIsReadBeforeEachOSD(t *testing.T) {
 		t.Fatalf("%v, %d sent", err, w.sent)
 	}
 }
+
+// The answer of the first OSD is lost and the command did not arrive: the outcome is not known for that OSD only, and
+// says that the rest was not sent, not that it can still arrive.
+func TestALostAnswerOnTheFirstOSDSaysWhatCanStillArrive(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.cutPre = true
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	msg := fmt.Sprint(err)
+	for _, words := range []string{"osd.8 was sent, but its answer was lost: the read afterwards shows it out", "osd.9 not, because the answer of osd.8 was lost", "The command of osd.8 can still arrive"} {
+		if !strings.Contains(msg, words) {
+			t.Errorf("%q does not say %q", msg, words)
+		}
+	}
+	if codeOf(err) != "UNAVAILABLE" || strings.Contains(msg, "osd.9 can") || strings.Contains(msg, "A command that was sent can still arrive") || w.sent != 1 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}

@@ -604,3 +604,45 @@ func TestWeightSetsRefuseAnOut(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A command whose answer was lost on the first OSD is not known either: Stopped names it, the rest was not sent. Also
+// for a change of one OSD.
+func TestALostAnswerOnTheFirstOSDIsNotKnown(t *testing.T) {
+	for _, ids := range [][]int32{{0, 1, 2}, {0}} {
+		m := gatetest.Hosts(1, 4, 4)
+		_, err := cephgate.Send(context.Background(), &lossy{Model: m, lose: 1}, cephcmd.Tentacle, must(t)(cephgate.Out(ids)))
+		var stopped *cephgate.Stopped
+		if !errors.As(err, &stopped) || len(stopped.Sent) != 0 || !slices.Equal(stopped.Unknown, []int32{0}) || !slices.Equal(stopped.Rest, ids[1:]) || len(m.Writes) != 1 {
+			t.Fatalf("%v: %#v, %v", ids, err, m.Writes)
+		}
+	}
+}
+
+// A status behind the OSD map in both of its reads says the same twice, but counts other OSDs in than the map: refused.
+func TestAStatusBehindTheMapInBothReadsIsRefused(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 4)
+	m.OSDs[3].In = false
+	m.StatusInLag = 1
+	_, err := cephgate.Send(context.Background(), m, cephcmd.Tentacle, must(t)(cephgate.Out([]int32{8})))
+	refused(t, err, "The status counts other OSDs up or in than the OSD map")
+	if len(m.Writes) != 0 {
+		t.Fatalf("written: %v", m.Writes)
+	}
+}
+
+// Weight sets are judged from the CRUSH map read for each OSD's own approval: weight sets that appear after the first
+// OSD stop the rest.
+func TestWeightSetsAppearingBetweenTwoOSDsStopTheRest(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 4)
+	m.OnRead = func(n cephcmd.Name, count int) {
+		if n == cephcmd.CmdOSDCrushDump && count == 2 {
+			m.WeightSets = true
+		}
+	}
+	_, err := cephgate.Send(context.Background(), m, cephcmd.Tentacle, must(t)(cephgate.Out([]int32{0, 1, 2})))
+	var stopped *cephgate.Stopped
+	if !errors.As(err, &stopped) || !slices.Equal(stopped.Sent, []int32{0}) || !slices.Equal(stopped.Rest, []int32{1, 2}) || len(m.Writes) != 1 {
+		t.Fatalf("%v, %v", err, m.Writes)
+	}
+	refused(t, stopped.Err, "weight sets")
+}
