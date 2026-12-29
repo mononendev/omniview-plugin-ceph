@@ -193,3 +193,23 @@ func TestFailedReadsAreBounded(t *testing.T) {
 		t.Fatal("a read that works again keeps its reason")
 	}
 }
+
+// A read that is cancelled has no reason to tell, and the reason of the run before is not its reason.
+func TestACancelledReadForgetsTheReasonBefore(t *testing.T) {
+	p := newHarness(t).provider
+	s := &session{}
+	key := readKeyOf(actionShelves, nil)
+	s.failedReads.keep(failedRead{key: key, message: "an earlier reason"})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	input := mustValue(t, map[string]any{})
+	run := p.runKeptWith(nil, func(ctx context.Context, _ *session, _ resource.ActionRequest) (resource.Value, error) {
+		return resource.Value{}, ctx.Err()
+	})
+	if _, err := run(ctx, s, resource.ActionRequest{Action: actionShelves, Input: input}); err == nil {
+		t.Fatal("no error")
+	}
+	if _, ok := s.failedReads.of(key); ok {
+		t.Fatal("the reason of an earlier run is told for a cancelled one")
+	}
+}

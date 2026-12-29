@@ -6,15 +6,14 @@ import styles from './parts.module.css';
 
 type AcceptedRisksProps = {
   readonly accepted: readonly AcceptedRisk[];
-  /** Why the file of the accepted risks accepts nothing, and where it is. */
+  /** Why the file of the accepted risks accepts nothing, with its name. */
   readonly problem: string | undefined;
-  readonly file: string | undefined;
   /** Runs a command on an acceptance; answers why it failed, or nothing. */
   readonly run: (command: 'stop' | 'confirm', key: string) => Promise<string | undefined>;
 };
 
 /** One quiet line for the risks that a person accepted, and what each is when it is opened. New pools under a wide acceptance are told on the line until they are confirmed. */
-export function AcceptedRisks({ accepted, problem, file, run }: AcceptedRisksProps) {
+export function AcceptedRisks({ accepted, problem, run }: AcceptedRisksProps) {
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
@@ -32,7 +31,7 @@ export function AcceptedRisks({ accepted, problem, file, run }: AcceptedRisksPro
     <>
       {problem === undefined ? null : (
         <Notice tone="warning" title="The accepted risks could not be read">
-          {`${problem} Nothing is accepted until it is fixed.${file === undefined ? '' : ` File: ${file}`}`}
+          {problem}
         </Notice>
       )}
       {accepted.length === 0 ? null : (

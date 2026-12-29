@@ -34,8 +34,10 @@ test('a page that failed says why in the words of the plugin, not the sentence o
 });
 
 test('without a reason the sentence of the window stays', () => {
-  expect(reasonOf({ known: false, message: '' })).toBeUndefined();
-  expect(reasonOf(undefined)).toBeUndefined();
+  expect(reasonOf({ known: false, code: '', message: '' }, 'INTERNAL')).toBeUndefined();
+  expect(reasonOf(undefined, 'INTERNAL')).toBeUndefined();
+  // An earlier failure of the same read, of another kind.
+  expect(reasonOf({ known: true, code: 'UNAVAILABLE', message: 'No quorum.' }, 'TIMEOUT')).toBeUndefined();
   expect(answerWords({ code: 'INTERNAL', message: 'This data could not be read.', reason: undefined }, 'none')).toBe('This data could not be read.');
   expect(answerWords({ code: 'NOT_FOUND', message: 'x', reason: 'No such pool.' }, 'This cluster does not have it.')).toBe('This cluster does not have it.');
 });

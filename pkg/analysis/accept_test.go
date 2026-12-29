@@ -502,3 +502,28 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+// A rule over hosts that depends on one host does so because OSDs are down or hosts are too few: a fault of now, which
+// neither a person nor an entry that was written into the file by hand can accept, for any scope.
+func TestARuleOverHostsIsNeverAccepted(t *testing.T) {
+	t.Parallel()
+	snap, rep := analysed(t, designRunner(t, nil, nil, nil))
+	const id = "HOST_SINGLE_POINT:ssd_osd:hostA"
+	i := slices.IndexFunc(rep.Risks, func(r Risk) bool { return r.ID == id })
+	risks := slices.Clone(rep.Risks)
+	risks[i].Domain = "host"
+	if _, err := NewAcceptance(snap, rep.Survival, risks, id, ScopeRisk, "", acceptDay); err == nil {
+		t.Error("the risk was accepted")
+	}
+	one := accept(t, snap, rep, id, ScopeRisk)
+	one.Domain = "host"
+	rule := accept(t, snap, rep, id, ScopeRule)
+	rule.Domain = "host"
+	all := accept(t, snap, rep, id, ScopeAll)
+	all.Domain = "host"
+	for _, a := range []Acceptance{one, rule, all} {
+		if _, hidden := JudgeAccepted(snap, risks, []Acceptance{a}).Covered[id]; hidden {
+			t.Errorf("an entry of scope %s hides it", a.Scope)
+		}
+	}
+}

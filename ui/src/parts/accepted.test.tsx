@@ -46,7 +46,7 @@ test('the dialog says what is accepted for each scope, starts on Cancel, and sta
 
 test('accepted risks are one quiet line, with new pools told on it, and each can be taken back', async () => {
   const run = vi.fn().mockResolvedValue(undefined);
-  render(<AcceptedRisks accepted={[accepted({ new_pools: ['b'], note: 'homelab' })]} problem={undefined} file="f" run={run} />);
+  render(<AcceptedRisks accepted={[accepted({ new_pools: ['b'], note: 'homelab' })]} problem={undefined} run={run} />);
   expect(screen.getByText('1 accepted risk')).toBeInTheDocument();
   expect(screen.getByText(/New since you accepted: 1 pool \(b\)/)).toBeInTheDocument();
   expect(screen.queryByText(/The loss of a whole host/)).toBeNull();
@@ -60,6 +60,6 @@ test('accepted risks are one quiet line, with new pools told on it, and each can
 });
 
 test('a file that cannot be read says that it accepts nothing', () => {
-  render(<AcceptedRisks accepted={[]} problem="Line 3 is not valid." file="~/x.yaml" run={vi.fn()} />);
-  expect(screen.getByText(/Line 3 is not valid\. Nothing is accepted until it is fixed\. File: ~\/x\.yaml/)).toBeInTheDocument();
+  render(<AcceptedRisks accepted={[]} problem="The file ~/x.yaml cannot be read: nothing is accepted." run={vi.fn()} />);
+  expect(screen.getByText('The file ~/x.yaml cannot be read: nothing is accepted.')).toBeInTheDocument();
 });

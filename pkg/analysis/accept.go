@@ -368,6 +368,9 @@ func offersDomain(snap *cluster.Snapshot, r Risk) bool {
 	return r.Kind == RiskHostLoss && r.Domain != "" && domainRank(snap, r.Domain) >= 0 && domainRank(snap, r.Domain) < domainRank(snap, "host")
 }
 
+// acceptable says that the risk is a choice of the design at all, whatever a file holds.
+func acceptable(snap *cluster.Snapshot, r Risk) bool { return r.Kind != RiskHostLoss || offersDomain(snap, r) }
+
 // ErrNoRisk: the risk is not in the newest analysis of the cluster.
 var ErrNoRisk = errors.New("this risk is not in the newest analysis of the cluster")
 
@@ -379,6 +382,9 @@ func NewAcceptance(snap *cluster.Snapshot, surv *SurvivalReport, risks []Risk, i
 		return Acceptance{}, ErrNoRisk
 	}
 	r := risks[i]
+	if !acceptable(snap, r) {
+		return Acceptance{}, errors.New("this rule spreads copies over hosts: that a pool depends on one host now is a fault, not a choice of the design")
+	}
 	note = strings.TrimSpace(note)
 	if len(note) > MaxNoteBytes {
 		return Acceptance{}, fmt.Errorf("the note is longer than %d bytes", MaxNoteBytes)
@@ -593,7 +599,7 @@ func JudgeAccepted(snap *cluster.Snapshot, risks []Risk, accepted []Acceptance) 
 			about, why, newPools := judgeOne(snap, a, r)
 			switch {
 			case !about:
-			case why == "" && covering == nil:
+			case why == "" && covering == nil && acceptable(snap, r):
 				covering, added = &a, newPools
 			case why != "" && (back == nil || a.At.After(back.At)):
 				back = &Returned{Key: a.Key(), At: a.At, Reason: why}

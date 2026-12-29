@@ -37,6 +37,9 @@ const DefaultAcceptedDir = "~/.config/omniview-ceph/accepted"
 // acceptedSettle is how long a changed file waits before it is read.
 const acceptedSettle = 2 * time.Second
 
+// maxAcceptedBytes bounds a file: the plugin writes a few kilobytes.
+const maxAcceptedBytes = 1 << 20
+
 // reFSID is the form of an fsid: a UUID, and so a safe file name.
 var reFSID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
@@ -171,7 +174,7 @@ func (s *acceptedStore) stateLocked(fsid string, now bool) acceptedState {
 		return f.acceptedState
 	}
 	// A file being written: what was read before holds until it has been left alone.
-	if f != nil && statErr == nil && !now && stamp.exists && s.now().Sub(stamp.mod) < acceptedSettle {
+	if f != nil && statErr == nil && !now && stamp.exists && s.now().Sub(stamp.mod).Abs() < acceptedSettle {
 		return f.acceptedState
 	}
 	next := acceptedState{path: path}
@@ -179,7 +182,11 @@ func (s *acceptedStore) stateLocked(fsid string, now bool) acceptedState {
 	case statErr != nil:
 		next.problem = "The file of accepted risks " + path + " cannot be read (" + statErr.Error() + "): nothing is accepted."
 	case stamp.exists:
-		raw, err := os.ReadFile(path)
+		var raw []byte
+		err := errors.New("it is larger than 1 MiB")
+		if stamp.size <= maxAcceptedBytes {
+			raw, err = os.ReadFile(path)
+		}
 		if err == nil {
 			next.list, err = parseAccepted(raw, fsid)
 		}
@@ -226,6 +233,10 @@ func (s *acceptedStore) update(fsid string, change func([]analysis.Acceptance) (
 
 // writeWhole replaces the file by a new one with data, readable by its owner alone.
 func writeWhole(path string, data []byte) error {
+	// A link stays a link: what it names is replaced.
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

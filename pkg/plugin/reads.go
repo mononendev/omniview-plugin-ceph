@@ -120,12 +120,18 @@ func (s *session) readFailure(input resource.Value) (resource.Value, error) {
 
 // runKept runs a connection action and keeps why it failed. An answer that its own schema refuses is a failure too: the
 // SDK would refuse it after the action, with words that say nothing.
-func (p *provider) runKept(outputs map[string]*sdkaction.Validator) func(context.Context, *session, resource.ActionRequest) (resource.Value, error) {
+func (p *provider) runKept(outputs map[string]*sdkaction.Validator) runAction {
+	return p.runKeptWith(outputs, p.runConnectionAction)
+}
+
+type runAction func(context.Context, *session, resource.ActionRequest) (resource.Value, error)
+
+func (p *provider) runKeptWith(outputs map[string]*sdkaction.Validator, run runAction) runAction {
 	return func(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, error) {
 		if req.Action == actionReadFailure {
 			return s.readFailure(req.Input)
 		}
-		value, err := p.runConnectionAction(ctx, s, req)
+		value, err := run(ctx, s, req)
 		if err == nil {
 			err = checkedOutput(outputs[req.Action], value)
 		}
@@ -138,6 +144,8 @@ func (p *provider) runKept(outputs map[string]*sdkaction.Validator) func(context
 			s.failedReads.forget(key)
 			return value, nil
 		case errors.Is(err, context.Canceled):
+			// Nobody knows why this run failed; the reason of an earlier run is not its reason.
+			s.failedReads.forget(key)
 			return resource.Value{}, err
 		}
 		kept := failedRead{key: key, code: "PROVIDER_ERROR", title: "Could not be read", message: err.Error()}

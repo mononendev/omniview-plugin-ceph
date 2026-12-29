@@ -302,7 +302,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
           <Answered answer={next} cluster={cluster} aged={false} what="Next actions">
             {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{isSettled(age) ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} onAccept={setAsked} /></>)}
           </Answered>
-          {next.data === undefined ? null : <AcceptedRisks accepted={next.data.accepted} problem={next.data.accepted_problem} file={next.data.accepted_file} run={(command, key) => change(command === 'stop' ? ACCEPT_ACTIONS.stop : ACCEPT_ACTIONS.confirm, { key })} />}
+          {next.data === undefined ? null : <AcceptedRisks accepted={next.data.accepted} problem={next.data.accepted_problem} run={(command, key) => change(command === 'stop' ? ACCEPT_ACTIONS.stop : ACCEPT_ACTIONS.confirm, { key })} />}
         </SectionCard>
         <SectionGrid
           sections={[
