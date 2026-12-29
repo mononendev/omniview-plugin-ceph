@@ -13,6 +13,7 @@ import { carefulWords, holdsLast, isAged } from '../model/pull';
 import { brokerWords, byReason, canRetry, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
+import { BehindDrives } from '../parts/BehindDrives';
 import { CommandList } from '../parts/CommandList';
 import { LookList } from '../parts/LookList';
 import { NotOpen } from '../parts/NotOpen';
@@ -38,7 +39,12 @@ function Slots({ connection, cluster, item, noDB, since, selected, asked, onSele
   const answer = useShelves(connection, { shelf: item.id, ...(since === 0 ? {} : { since }) });
   return (
     <Answered answer={answer} cluster={cluster} aged={false} what="The slots" notFound="The hosts do not report this shelf any more.">
-      {(data) => <ShelfSlots name={item.name} slots={data.shelves.find((shelf) => shelf.id === item.id)?.slots ?? []} drives={drivesOf(data)} sensitive={data.sensitive} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} noDB={noDB} selected={selected} asked={asked} onSelect={onSelect} />}
+      {(data) => {
+        const own = data.shelves.find((shelf) => shelf.id === item.id);
+        // A shelf whose drives are concluded from the RAID controller lists drives, not slots.
+        if (own?.controller !== undefined) return <BehindDrives controller={own.controller} drives={drivesOf(data)} sensitive={data.sensitive} />;
+        return <ShelfSlots name={item.name} slots={own?.slots ?? []} drives={drivesOf(data)} sensitive={data.sensitive} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} noDB={noDB} selected={selected} asked={asked} onSelect={onSelect} />;
+      }}
     </Answered>
   );
 }
@@ -60,13 +66,14 @@ function ShelfCard({ item, unread, openPage, collapse, children }: { readonly it
             Simulate its loss
           </Button>
         </div>
+        {item.controller === undefined ? null : <Notice tone="info">{item.controller.note}</Notice>}
         {item.notes.map((note) => (
           <Notice key={note} tone="info">{note}</Notice>
         ))}
         {lost.length === 0 ? null : (
           <Notice tone="warning">{`Not every device of ${namesOf(lost)} has a known slot: it may be in this shelf, and a slot can then be used by an OSD that is not shown.`}</Notice>
         )}
-        {item.slot_count === 0 ? null : children}
+        {item.slot_count === 0 && item.controller === undefined ? null : children}
       </div>
     </SectionCard>
   );

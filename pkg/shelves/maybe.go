@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	v1 "github.com/omniviewdev/systems-broker/api/v1"
+
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 )
 
@@ -40,7 +42,38 @@ func (b *builder) complete(shelf string) bool {
 	return *acc.complete
 }
 
-// driveMayBeIn: a drive whose bay is not proven may be in the shelf.
+// linked: the shelf lists slots, none of which is empty or unknown: each holds a drive that the slot rule proves, and
+// every enclosure processor was read completely, so that the slots listed are the slots there are. A drive of strong
+// identity (a WWN or a serial number, the same on every host) that is in none of them is not in the shelf.
+func (b *builder) linked(shelf string) bool {
+	acc := b.shelves[shelf]
+	if acc.linked == nil {
+		linked := len(acc.slots) > 0 && !acc.badRead
+		for _, id := range acc.slots {
+			if s := b.slots[id]; s.slot.State != SlotOccupied || s.drive == "" || !b.strong(s.drive) {
+				linked = false
+				break
+			}
+		}
+		acc.linked = &linked
+	}
+	return *acc.linked
+}
+
+// strong: the drive is named by a WWN or a serial number, so that two hosts' keys of one drive are equal.
+func (b *builder) strong(key string) bool {
+	d := b.drives[key]
+	if d == nil || len(d.conflicts) > 0 {
+		return false
+	}
+	switch d.ref.GetStrength() {
+	case v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_WWN, v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_SERIAL:
+		return true
+	}
+	return false
+}
+
+// driveMayBeIn: a drive whose bay is not proven may be in the shelf, unless every slot of the shelf holds another drive.
 func (b *builder) driveMayBeIn(key, shelf string) bool {
 	d := b.drives[key]
 	if d.placed() {
@@ -51,7 +84,7 @@ func (b *builder) driveMayBeIn(key, shelf string) bool {
 			return true
 		}
 	}
-	return !b.complete(shelf)
+	return !b.complete(shelf) && !(b.strong(key) && b.linked(shelf))
 }
 
 // mayBeIn: the OSD may have a device in the shelf, beyond the devices the slot rule places in it.

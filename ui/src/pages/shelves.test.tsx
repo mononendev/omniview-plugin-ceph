@@ -3,8 +3,9 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, test } from 'vitest';
 
-import type { Shelf, ShelfHost, ShelfLook, ShelfSlot, Shelves, SlotOSD } from '../ceph';
-import { drivesOf, helpedWords, lookTold, physicalGroups, slotTold, withoutDB } from '../model/shelves';
+import type { Shelf, ShelfController, ShelfHost, ShelfLook, ShelfSlot, Shelves, SlotOSD } from '../ceph';
+import { drivesOf, helpedWords, lookTold, physicalGroups, slotsLine, slotTold, withoutDB } from '../model/shelves';
+import { BehindDrives } from '../parts/BehindDrives';
 import { ShelfSlots } from '../parts/ShelfSlots';
 import { ShelvesBody } from './shelves';
 
@@ -192,4 +193,50 @@ test('with one OSD on a DB drive both of its disks stay suspects', () => {
   expect(slotTold(slot(6, { state: 'occupied', use: 'osd', osds: own.osds }), withoutDB([db])).look).toBe('down');
   expect(slotTold(slot(1, { state: 'occupied', use: 'osd', osds: db.osds }))).toMatchObject({ look: 'down', word: 'DB down', text: 'osd.1' });
   expect(helpedWords(db.osds)).toMatch(/is down: this disk or its own disk may have failed/);
+});
+
+const controller: ShelfController = {
+  host: 'ceph2', driver: 'megaraid_sas', drive_count: 2,
+  note: 'The hosts list no slot of this enclosure. Its drives are concluded from the RAID controller (megaraid_sas) of ceph2: it is the only enclosure on that controller, and the drives listed here sit behind it. The RAID driver gives no slot, so no slot is known for them: a target number of the controller is a device id, not a slot.',
+  drives: [
+    { drive: 'd7', device: 'sdx', use: 'osd', osds: [osd(30)], pull: { verdict: 'last_copy', osds: [30], pgs: 2 } },
+    { drive: 'd8', device: 'sdy', use: 'none', osds: [] },
+  ],
+};
+const backplane: Shelf = { id: 'enclosure/raid', name: 'TESTCO RAIDBP13 in ceph2', hosts: ['ceph2'], scale: 'unknown', osds: [30], unplaced: [], notes: [], slot_count: 0, states: {}, controller };
+
+test('a shelf whose drives are concluded from the RAID controller says so, names no slot and can be simulated', () => {
+  const opened: PageLinkTarget[] = [];
+  show(answer({ shelves: [backplane], hosts: [host('ceph2', { shelves: [backplane.id] })] }), undefined, false, (target) => opened.push(target));
+  expect(screen.getByText(/concluded from the RAID controller \(megaraid_sas\) of ceph2/)).toBeInTheDocument();
+  expect(screen.getByText(/The RAID driver gives no slot/)).toBeInTheDocument();
+  expect(screen.getByText(/The hosts list no slot of it; 2 drives behind the same RAID controller, slot not known/)).toBeInTheDocument();
+  // The drives are read with the card, as the slots of other shelves are.
+  expect(screen.getByText('slots of enclosure/raid')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Simulate its loss' }));
+  expect(opened).toEqual([{ page: 'simulate', params: { shelves: 'enclosure/raid', mode: 'permanent' } }]);
+});
+
+test('the drives behind a controller are listed with their OSDs and a slot that is not known', () => {
+  inPage(<BehindDrives controller={controller} drives={drivesOf({ drives: [{ ref: 'd7', model: 'TEST SSD', serial: 'SER7', paths: [] }, { ref: 'd8', model: 'TEST SSD', serial: 'SER8', paths: [] }] })} sensitive />);
+  expect(screen.getAllByText('Not known')).toHaveLength(2);
+  expect(screen.getByText('sdx')).toBeInTheDocument();
+  expect(screen.getByText('osd.30')).toBeInTheDocument();
+  expect(screen.getByText('Do not pull')).toBeInTheDocument();
+  expect(screen.getByText('Not used by Ceph')).toBeInTheDocument();
+  expect(screen.queryByText(/^Slot \d/)).not.toBeInTheDocument();
+});
+
+test('the loss of such a shelf says that its drives are counted from the controller', () => {
+  const data = answer({ shelves: [backplane, shelf] });
+  const { groups, concluded } = physicalGroups(data, { shelves: new Set([backplane.id]), behind: new Set<string>() });
+  expect(groups).toEqual([{ name: `shelf ${backplane.name}`, osds: [30] }]);
+  expect(concluded).toHaveLength(1);
+  expect(concluded[0]).toMatch(/2 drives behind the RAID controller \(megaraid_sas\) of ceph2 are counted as part of TESTCO RAIDBP13 in ceph2.*only enclosure on it.*gives no slot/);
+  expect(physicalGroups(data, { shelves: new Set([shelf.id]), behind: new Set<string>() }).concluded).toEqual([]);
+});
+
+test('a shelf with no slot and no controller is still told as one the hosts list no slot of', () => {
+  expect(slotsLine({ slot_count: 0, states: {} })).toBe('The hosts list no slot of it');
+  expect(slotsLine({ slot_count: 0, states: {}, controller: { ...controller, drive_count: 1 } })).toBe('The hosts list no slot of it; 1 drive behind the same RAID controller, slot not known');
 });

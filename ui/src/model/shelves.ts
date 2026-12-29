@@ -1,6 +1,6 @@
 import type { StatusRole } from '@omniviewdev/kit';
 
-import { counted, formatCount, type DeviceRole, type LossGroup, type OSDDevice, type Shelf, type ShelfDrive, type ShelfHost, type ShelfLook, type ShelfSlot, type Shelves, type SlotOSD, type SlotState } from '../ceph';
+import { counted, formatCount, type DeviceRole, type LossGroup, type OSDDevice, type Shelf, type ShelfController, type ShelfDrive, type ShelfHost, type ShelfLook, type ShelfSlot, type Shelves, type SlotOSD, type SlotState } from '../ceph';
 
 export type Told = { readonly label: string; readonly role: StatusRole };
 
@@ -83,8 +83,9 @@ export const slotName = (slot: Pick<ShelfSlot, 'number' | 'key' | 'label'>): str
 const STATE_WORDS: ReadonlyArray<readonly [state: SlotState, words: string]> = [['occupied', 'with a drive'], ['empty', 'empty'], ['no_os_device', 'with a drive that no host sees'], ['hidden', 'behind RAID'], ['unknown', 'not known']];
 
 /** "60 slots: 41 with a drive, 16 empty, 2 not known". */
-export const slotsLine = (shelf: Pick<Shelf, 'slot_count' | 'states'>): string => {
+export const slotsLine = (shelf: Pick<Shelf, 'slot_count' | 'states'> & Partial<Pick<Shelf, 'controller'>>): string => {
   const parts = STATE_WORDS.flatMap(([state, words]) => ((shelf.states[state] ?? 0) === 0 ? [] : [`${shelf.states[state]} ${words}`]));
+  if (shelf.slot_count === 0 && shelf.controller !== undefined) return `The hosts list no slot of it; ${counted(shelf.controller.drive_count, 'drive')} behind the same RAID controller, slot not known`;
   return shelf.slot_count === 0 ? 'The hosts list no slot of it' : `${counted(shelf.slot_count, 'slot')}${parts.length === 0 ? '' : `: ${parts.join(', ')}`}`;
 };
 
@@ -197,8 +198,9 @@ export const namesOf = (ids: readonly number[], most = 12): string => `${ids.sli
 export type Physical = { readonly shelves: ReadonlySet<string>; readonly behind: ReadonlySet<string> };
 
 /** The groups of OSDs that fail together for what is chosen, with the names the result shows, the hosts whose disks were not read, and the OSDs that may also be in them. */
-export function physicalGroups(answer: Shelves, chosen: Physical): { readonly groups: readonly LossGroup[]; readonly unknown: readonly string[]; readonly unread: readonly ShelfHost[]; readonly maybe: readonly number[] } {
+export function physicalGroups(answer: Shelves, chosen: Physical): { readonly groups: readonly LossGroup[]; readonly unknown: readonly string[]; readonly unread: readonly ShelfHost[]; readonly maybe: readonly number[]; readonly concluded: readonly string[] } {
   const groups: LossGroup[] = [];
+  const concluded: string[] = [];
   const unknown: string[] = [];
   const unread: ShelfHost[] = [];
   const maybe = new Set<number>();
@@ -209,6 +211,7 @@ export function physicalGroups(answer: Shelves, chosen: Physical): { readonly gr
       continue;
     }
     groups.push({ name: `shelf ${shelf.name}`, osds: shelf.osds });
+    if (shelf.controller !== undefined) concluded.push(controllerWords(shelf, shelf.controller));
     shelf.unplaced.forEach((osd) => maybe.add(osd));
   }
   for (const name of chosen.behind) {
@@ -226,8 +229,12 @@ export function physicalGroups(answer: Shelves, chosen: Physical): { readonly gr
   }
   if (groups.length > 0) answer.anywhere.forEach((osd) => maybe.add(osd));
   const lost = new Set(groups.flatMap((group) => group.osds));
-  return { groups, unknown, unread, maybe: [...maybe].filter((osd) => !lost.has(osd)).sort((a, b) => a - b) };
+  return { groups, unknown, unread, maybe: [...maybe].filter((osd) => !lost.has(osd)).sort((a, b) => a - b), concluded };
 }
+
+/** Why the drives behind a controller are counted in a shelf, for the result of a loss: the membership is concluded, no slot says it. */
+export const controllerWords = (shelf: Pick<Shelf, 'name'>, controller: ShelfController): string =>
+  `${counted(controller.drive_count, 'drive')} behind the RAID controller (${controller.driver}) of ${controller.host} ${controller.drive_count === 1 ? 'is' : 'are'} counted as part of ${shelf.name}. This is concluded from the controller: it is the only enclosure on it, and the RAID driver gives no slot, so no slot of these drives is known.`;
 
 /** What the shelf views need before they can show anything, in words, for a cluster whose broker does not run. */
 export function brokerWords(answer: Pick<Shelves, 'broker' | 'reason' | 'fix'>): { readonly title: string; readonly hint: string } | undefined {

@@ -29,10 +29,13 @@ func (b *builder) readHosts() {
 			continue
 		}
 		h := &hostIndex{name: name, disks: map[string]*v1.DiskDetails{}, parent: map[string]string{},
-			drives: map[string]*v1.PhysicalDrive{}, qual: map[string]bool{}, partial: t.Partial(), shelves: map[string]bool{}}
+			drives: map[string]*v1.PhysicalDrive{}, qual: map[string]bool{}, partial: t.Partial(), shelves: map[string]bool{}, volumes: map[string]bool{}}
 		b.hosts[name] = h
 		for _, d := range t.Disks {
 			h.disks[d.GetName()] = d
+			if driver := d.GetRaidController(); driver != "" {
+				h.volumes[driver] = true
+			}
 			for _, p := range d.GetPartitions() {
 				h.parent[p.GetName()] = d.GetName()
 			}
@@ -96,6 +99,17 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 		}
 		acc.hosts[h.name] = true
 		acc.listsAll = acc.listsAll && len(e.GetProcessors()) > 0 && !h.partial
+		he := hostEnclosure{shelf: shelf, pcis: map[string]bool{}, drivers: map[string]bool{}, raid: len(e.GetProcessors()) > 0}
+		for _, p := range e.GetProcessors() {
+			he.pcis[p.GetControllerPci()] = true
+			he.drivers[p.GetHostDriver()] = true
+			he.raid = he.raid && p.GetBehindRaidController()
+			he.blind = he.blind || p.GetBehindRaidController() && p.GetControllerPci() == ""
+			if read := p.GetRead(); read != v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED && read != v1.EnclosureRead_ENCLOSURE_READ_COMPLETE {
+				acc.badRead = true
+			}
+		}
+		h.encs = append(h.encs, he)
 		if scale != acc.shelf.Scale {
 			acc.shelf.Notes = appendOnce(acc.shelf.Notes, "The hosts number the slots of this shelf differently ("+acc.shelf.Scale+" and "+scale+
 				"); slots of each numbering are listed, and a drive is in a slot only when the two numberings pair up the same way for every drive.")
