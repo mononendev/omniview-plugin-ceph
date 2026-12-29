@@ -67,6 +67,10 @@ func (t *Ticket) Argv() ([]string, error) {
 	if t == nil || len(t.argv) == 0 || !t.used.CompareAndSwap(false, true) {
 		return nil, errors.Join(ErrNoTicket, cephcmd.ErrNotAllowed)
 	}
+	if Off() {
+		// The kill switch was set after the gate judged: the ticket is spent, and nothing is sent.
+		return nil, errors.Join(ErrNoTicket, cephcmd.ErrNotAllowed)
+	}
 	if time.Now().After(t.until) {
 		return nil, errors.Join(ErrTicketOld, ErrNoTicket, cephcmd.ErrNotAllowed)
 	}

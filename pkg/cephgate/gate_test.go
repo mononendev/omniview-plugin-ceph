@@ -521,3 +521,15 @@ func (k *keeper) Write(_ context.Context, tk *cephgate.Ticket, _ cephcmd.Limits)
 	k.ticket = tk
 	return cephcmd.Output{}, nil
 }
+
+// The kill switch set after the gate judged stops the write: a runner that takes the ticket then gets no vector.
+func TestTheKillSwitchStopsATicketAlreadyGiven(t *testing.T) {
+	k := &keeper{Model: gatetest.Hosts(1, 4, 1)}
+	if _, err := cephgate.Send(context.Background(), k, cephcmd.Tentacle, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub))); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(cephgate.OffVariable, "1")
+	if argv, err := k.ticket.Argv(); !errors.Is(err, cephgate.ErrNoTicket) {
+		t.Fatalf("%q %v", argv, err)
+	}
+}
