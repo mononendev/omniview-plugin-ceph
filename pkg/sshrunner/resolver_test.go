@@ -1,112 +1,200 @@
+//go:build !windows
+
 package sshrunner
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"net/netip"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+	"github.com/omniviewdev/systems-broker/pkg/sshsection"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner/sshdtest"
 )
 
-// fakeNames makes the lookup and the interfaces of the computer a table.
-func fakeNames(t *testing.T, names map[string][]string, own ...string) {
+// sectionSpec is a cluster with the hosts and the ssh.nodes entries given, with the key and files of c, and extra
+// added to the section as written.
+func sectionSpec(t *testing.T, c *sshdtest.Cluster, hosts []string, nodes map[string]string, extra string) connections.Spec {
 	t.Helper()
-	oldLookup, oldOwn := lookupNetIP, interfaceAddrs
-	t.Cleanup(func() { lookupNetIP, interfaceAddrs = oldLookup, oldOwn })
-	lookupNetIP = func(_ context.Context, host string) ([]netip.Addr, error) {
-		list, ok := names[host]
-		if !ok {
-			return nil, errors.New("no such host")
-		}
-		var out []netip.Addr
-		for _, s := range list {
-			out = append(out, netip.MustParseAddr(s))
-		}
-		return out, nil
+	var b strings.Builder
+	fmt.Fprintf(&b, "user: tester\nagent: false\nidentity_files: [%s]\nssh_config: %s\nknown_hosts_files: [%s]\n%snodes:\n",
+		filepath.Join(c.Dir, "id_ed25519"), filepath.Join(c.Dir, "config"), filepath.Join(c.Dir, "known_hosts"), extra)
+	for _, name := range slices.Sorted(maps.Keys(nodes)) {
+		fmt.Fprintf(&b, "  %s: %s\n", name, nodes[name])
 	}
-	interfaceAddrs = func() ([]netip.Addr, error) {
-		var out []netip.Addr
-		for _, s := range own {
-			out = append(out, netip.MustParseAddr(s))
-		}
-		return out, nil
+	section, err := sshsection.Parse([]byte(b.String()))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, b.String())
 	}
+	return connections.Spec{ID: "lab", File: "clusters.yaml", Hosts: hosts, SSH: section, Run: connections.Run{Mode: connections.RunPlain}}
 }
 
-func directoryOf(t *testing.T, hosts ...string) (dirHosts map[string]string, unlisted string) {
+func runnerOf(t *testing.T, spec connections.Spec) *Runner {
 	t.Helper()
-	var nodes []connections.Node
-	for i, h := range hosts {
-		nodes = append(nodes, connections.Node{Name: "n" + string(rune('1'+i)), Host: h})
-	}
-	dir, err := resolver{spec: connections.Spec{File: "clusters.yaml"}, nodes: nodes}.Directory(context.Background())
+	acc, err := NewAccess(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := map[string]string{}
-	for name, a := range dir.Nodes {
-		out[name] = a.Host
+	r, err := New(Options{Access: acc, Run: spec.Run, FSID: fsidA, Backoff: Backoff{Min: 150 * time.Millisecond, Max: 600 * time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return out, dir.Unlisted
+	t.Cleanup(func() { _ = r.Close(); acc.Close() })
+	return r
 }
 
-// A node of the hosts list is refused when its name leads to this computer, whatever the name looks like; the name
-// stays what the connection dials and trusts.
-func TestHostsThatAreThisComputerAreNotDialled(t *testing.T) {
-	fakeNames(t, map[string][]string{
-		"127.1":              {"127.0.0.1"},
-		"2130706433":         {"127.0.0.1"},
-		"0x7f000001":         {"127.0.0.1"},
-		"localhost":          {"::1", "127.0.0.1"},
-		"myhost":             {"127.0.1.1"},
-		"mapped":             {"::ffff:127.0.0.1"},
-		"lan-alias":          {"10.9.8.7"},
-		"half":               {"127.0.0.1", "192.0.2.7"},
-		"pve1.example.org":   {"192.0.2.10"},
-		"dual.example.org":   {"2001:db8::10", "192.0.2.11"},
-		"unspecified-name":   {"0.0.0.0"},
-		"unspecified-name-6": {"::"},
-	}, "10.9.8.7", "192.0.2.99", "2001:db8::99")
-	for _, tc := range []struct {
-		host string
-		want string // "" for refused
-	}{
-		{"127.1", ""}, {"2130706433", ""}, {"0x7f000001", ""}, {"localhost", ""}, {"myhost", ""}, {"mapped", ""},
-		{"127.0.0.1", ""}, {"0.0.0.0", ""}, {"::", ""}, {"::1", ""}, {"::ffff:127.0.0.1", ""}, {"unspecified-name", ""}, {"unspecified-name-6", ""},
-		{"lan-alias", ""},    // an address of an own interface, by name
-		{"10.9.8.7", ""},     // and by address
-		{"2001:db8::99", ""}, // an own IPv6 address
-		{"half", "half"},     // one allowed address is enough: the name is dialled
-		{"pve1.example.org", "pve1.example.org"},
-		{"dual.example.org", "dual.example.org"},
-		{"192.0.2.55", "192.0.2.55"},
-		{"nxdomain.example.org", ""},
-	} {
-		got, unlisted := directoryOf(t, tc.host)
-		if got["n1"] != tc.want {
-			t.Errorf("%s: dialled %q, want %q", tc.host, got["n1"], tc.want)
+func hostKeyOf(t *testing.T, n *sshdtest.Node) ssh.PublicKey {
+	t.Helper()
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(n.PubLine()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// A host of the list that is this computer is never dialled, whatever its name looks like: the next node serves, and
+// each node that was passed over says its own reason. An address under ssh.nodes is the person's and is dialled.
+func TestHostThatIsThisComputerIsPassedOverWithItsOwnReason(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	first := c.Add("n1", fsidA)
+	second := c.Add("localhost", fsidA)
+	third := c.Add("n3", fsidA)
+	pins := "host_keys:\n"
+	for name, n := range map[string]*sshdtest.Node{"n1": first, "localhost": second, "n3": third} {
+		pins += fmt.Sprintf("  %s: [%q]\n", name, n.PubLine())
+	}
+	spec := sectionSpec(t, c, []string{"127.0.0.1", "localhost", "n3.test"}, map[string]string{
+		"n1":        fmt.Sprintf("{port: %d}", first.Port),
+		"localhost": fmt.Sprintf("{port: %d}", second.Port),
+		"n3":        fmt.Sprintf("{address: 127.0.0.1, port: %d}", third.Port),
+	}, pins)
+	r := runnerOf(t, spec)
+	out, err := r.Run(context.Background(), statusArgv, limits)
+	if err != nil || !bytes.Contains(out.Stdout, []byte(fsidA)) {
+		t.Fatalf("%v", err)
+	}
+	if first.Conns.Load() != 0 || second.Conns.Load() != 0 {
+		t.Fatalf("this computer was dialled as a node: %d, %d connections", first.Conns.Load(), second.Conns.Load())
+	}
+	info := r.Info()
+	if info.Node != "n3" || info.State != "connected" || len(info.Passed) != 2 {
+		t.Fatalf("%+v", info)
+	}
+	own := map[string][]string{
+		"n1": {
+			"n1 (tester@127.0.0.1:" + strconv.Itoa(first.Port) + ")",
+			"The plugin did not connect to n1",
+			"127.0.0.1:" + strconv.Itoa(first.Port) + " is a loopback address of this computer",
+		},
+		"localhost": {
+			"localhost (tester@localhost:" + strconv.Itoa(second.Port) + ")",
+			":" + strconv.Itoa(second.Port) + " is a loopback address of this computer",
+		},
+	}
+	for i, p := range info.Passed {
+		want := own[p.Node]
+		if p.Node != []string{"n1", "localhost"}[i] || p.Title != "Address refused" {
+			t.Fatalf("passed %d: %+v", i, p)
 		}
-		if tc.want == "" && !strings.Contains(unlisted, tc.host) {
-			t.Errorf("%s: the reason does not name the host: %q", tc.host, unlisted)
+		for _, w := range want {
+			if !strings.Contains(p.Message, w) {
+				t.Errorf("%s: the reason lacks %q: %s", p.Node, w, p.Message)
+			}
+		}
+		for other := range own {
+			if other != p.Node && strings.Contains(p.Message, other+" (") {
+				t.Errorf("%s: the reason names %s: %s", p.Node, other, p.Message)
+			}
 		}
 	}
 }
 
-// The reason says what the address is and what to do, once for each node that is refused.
-func TestReasonOfARefusedHostIsInWords(t *testing.T) {
-	fakeNames(t, map[string][]string{"myhost": {"127.0.1.1"}, "lan-alias": {"10.9.8.7"}, "good.example.org": {"192.0.2.10"}}, "10.9.8.7")
-	got, unlisted := directoryOf(t, "myhost", "lan-alias", "good.example.org")
-	if got["n3"] != "good.example.org" || got["n1"] != "" || got["n2"] != "" {
-		t.Fatalf("%v", got)
-	}
-	for _, want := range []string{"myhost", "127.0.1.1", "loopback", "lan-alias", "10.9.8.7", "interface", "ssh.nodes", "clusters.yaml"} {
-		if !strings.Contains(unlisted, want) {
-			t.Errorf("the reason lacks %q: %s", want, unlisted)
+// A node behind a jump host is resolved by the jump host: its name needs no address here. Its host key is trusted by
+// that name in known_hosts, and a changed key of that name is refused, not passed over.
+func TestNodeBehindAJumpHostWhoseNameOnlyTheJumpResolves(t *testing.T) {
+	const name = "n1.behind-the-jump.invalid"
+	c := sshdtest.NewCluster(t)
+	node := c.Add("n1", fsidA)
+	jump := c.StartJump(map[string]string{name: "127.0.0.1"})
+	spec := sectionSpec(t, c, []string{name}, map[string]string{
+		"n1": fmt.Sprintf("{port: %d, jump: [%q]}", node.Port, jump.Address("tester")),
+	}, "")
+	byName := knownhosts.Normalize(name + ":" + strconv.Itoa(node.Port))
+	knownHosts := filepath.Join(c.Dir, "known_hosts")
+	write := func(key ssh.PublicKey) {
+		t.Helper()
+		lines := jump.KnownHostsLine() + "\n" + knownhosts.Line([]string{byName}, key) + "\n"
+		if err := os.WriteFile(knownHosts, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if strings.Contains(unlisted, "good.example.org") {
-		t.Errorf("a node that is fine is named as refused: %s", unlisted)
+
+	write(hostKeyOf(t, node))
+	r := runnerOf(t, spec)
+	if out, err := r.Run(context.Background(), statusArgv, limits); err != nil || !bytes.Contains(out.Stdout, []byte(fsidA)) {
+		t.Fatalf("%v", err)
+	}
+	if info := r.Info(); info.Node != "n1" || info.State != "connected" || node.Conns.Load() != 1 {
+		t.Fatalf("%+v, %d connections", info, node.Conns.Load())
+	}
+
+	other := sshdtest.NewCluster(t).Add("n9", fsidA)
+	write(hostKeyOf(t, other))
+	r = runnerOf(t, spec)
+	_, err := r.Run(context.Background(), statusArgv, limits)
+	var failure *sshaccess.Error
+	if !errors.As(err, &failure) || failure.Class != sshaccess.ClassHostKeyChanged {
+		t.Fatalf("a changed key of the name: %v", err)
+	}
+	if info := r.Info(); info.Failure == nil || info.Failure.Class != sshaccess.ClassHostKeyChanged || len(info.Passed) != 0 {
+		t.Fatalf("%+v", info)
+	}
+}
+
+// A node that only ssh.nodes names, without an address, is dialled by its name, and its name is checked: a name of
+// this computer is not dialled.
+func TestNodeNamedWithoutAnAddressIsChecked(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	node := c.Add("localhost", fsidA)
+	spec := sectionSpec(t, c, nil, map[string]string{"localhost": fmt.Sprintf("{port: %d}", node.Port)},
+		fmt.Sprintf("host_keys:\n  localhost: [%q]\n", node.PubLine()))
+	acc, err := NewAccess(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(acc.Close)
+	_, err = acc.Acquire(context.Background(), "localhost")
+	var failure *sshaccess.Error
+	if !errors.As(err, &failure) || failure.Class != sshaccess.ClassAddressRefused {
+		t.Fatalf("Acquire = %v", err)
+	}
+	if node.Conns.Load() != 0 {
+		t.Fatalf("this computer was dialled as a node: %d connections", node.Conns.Load())
+	}
+}
+
+// The note of a node that only ssh.nodes names, without an address, says how it is reached: by its name, resolved here.
+func TestNoteOfANodeWithoutAnAddressIsTrue(t *testing.T) {
+	dir, err := resolver{spec: connections.Spec{File: "clusters.yaml"}, nodes: []connections.Node{{Name: "pve1"}}}.Directory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note := dir.Nodes["pve1"].Note; !strings.Contains(note, "its name is resolved by this computer") ||
+		strings.Contains(note, "address comes from") {
+		t.Fatalf("note %q", note)
 	}
 }
