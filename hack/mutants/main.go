@@ -517,7 +517,7 @@ const definitionsFile = "hack/mutants/definitions.sha256"
 func definitions() string {
 	h := sha256.New()
 	for _, m := range mutants {
-		fmt.Fprintf(h, "%q %q %q %q %q %q %q\n", m.name, m.file, m.old, m.new, m.add, m.pkgs, m.run)
+		_, _ = fmt.Fprintf(h, "%q %q %q %q %q %q %q\n", m.name, m.file, m.old, m.new, m.add, m.pkgs, m.run)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
