@@ -1,0 +1,66 @@
+{
+ "bucket": "epoch",
+ "tenant": "",
+ "versioning": "off",
+ "zonegroup": "4f2a9c1e-7d11-4b6c-9a52-0c1d3e5f7a90",
+ "placement_rule": "default-placement",
+ "explicit_placement": {
+  "data_pool": "",
+  "data_extra_pool": "",
+  "index_pool": ""
+ },
+ "id": "d2c1b0a9-8877-4655-a433-2211ffeedd00.4127.37",
+ "marker": "d2c1b0a9-8877-4655-a433-2211ffeedd00.4127.1",
+ "index_type": "Normal",
+ "index_generation": 0,
+ "object_lock_enabled": false,
+ "mfa_enabled": false,
+ "suspended": false,
+ "owner": "alice",
+ "num_shards": 11,
+ "ver": "0#1,1#1",
+ "master_ver": "0#0,1#0",
+ "max_marker": "0#,1#",
+ "usage": {
+  "rgw.main": {
+   "size": 0,
+   "size_actual": 0,
+   "size_utilized": 0,
+   "size_kb": 0,
+   "size_kb_actual": 0,
+   "size_kb_utilized": 0,
+   "num_objects": 0
+  }
+ },
+ "mtime": "2026-12-21T09:00:00.000000Z",
+ "creation_time": "1970-01-01T00:00:00.000000Z",
+ "bucket_quota": {
+  "enabled": false,
+  "check_on_raw": false,
+  "max_size": -1,
+  "max_size_kb": 0,
+  "max_objects": -1
+ },
+ "TagSet": [
+  {
+   "Key": "backup-key",
+   "Value": "@ACCESS@"
+  },
+  {
+   "Key": "secret",
+   "Value": "@SECRET@"
+  }
+ ],
+ "read_tracker": 3,
+ "keys": [
+  {
+   "user": "alice",
+   "access_key": "@ACCESS@",
+   "secret_key": "@SECRET@"
+  }
+ ],
+ "system_key": {
+  "access_key": "@ACCESS@",
+  "secret_key": "@SECRET@"
+ }
+}

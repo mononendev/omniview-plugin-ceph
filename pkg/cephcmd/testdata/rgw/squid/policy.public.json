@@ -1,0 +1,54 @@
+{
+ "acl": {
+  "acl_user_map": [
+   {
+    "user": "alice",
+    "acl": 15
+   }
+  ],
+  "acl_group_map": [
+   {
+    "group": 1,
+    "acl": 1
+   }
+  ],
+  "grant_map": [
+   {
+    "id": "alice",
+    "grant": {
+     "type": {
+      "type": 0
+     },
+     "id": "alice",
+     "email": "",
+     "permission": {
+      "flags": 15
+     },
+     "name": "",
+     "group": 0,
+     "url_spec": ""
+    }
+   },
+   {
+    "id": "",
+    "grant": {
+     "type": {
+      "type": 2
+     },
+     "id": "",
+     "email": "",
+     "permission": {
+      "flags": 1
+     },
+     "name": "",
+     "group": 1,
+     "url_spec": ""
+    }
+   }
+  ]
+ },
+ "owner": {
+  "id": "alice",
+  "display_name": "Alice @ACCESS@"
+ }
+}

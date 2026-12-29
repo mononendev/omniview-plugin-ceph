@@ -1,0 +1,11 @@
+[
+ {
+  "time": "2026-12-29T10:00:00.000000Z",
+  "tenant": "",
+  "bucket_name": "quota",
+  "bucket_id": "d2c1b0a9.1",
+  "old_num_shards": 11,
+  "tentative_new_num_shards": 23,
+  "initiator": "dynamic"
+ }
+]

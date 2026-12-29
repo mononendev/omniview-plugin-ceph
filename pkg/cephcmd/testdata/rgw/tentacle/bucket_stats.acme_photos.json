@@ -1,0 +1,68 @@
+{
+ "bucket": "photos",
+ "tenant": "acme",
+ "versioning": "off",
+ "zonegroup": "4f2a9c1e-7d11-4b6c-9a52-0c1d3e5f7a90",
+ "placement_rule": "default-placement",
+ "explicit_placement": {
+  "data_pool": "",
+  "data_extra_pool": "",
+  "index_pool": ""
+ },
+ "id": "d2c1b0a9-8877-4655-a433-2211ffeedd00.4127.55",
+ "marker": "d2c1b0a9-8877-4655-a433-2211ffeedd00.4127.1",
+ "index_type": "Normal",
+ "index_generation": 0,
+ "reshard_status": "None",
+ "judge_reshard_lock_time": "0.000000",
+ "object_lock_enabled": false,
+ "mfa_enabled": false,
+ "suspended": false,
+ "owner": "acme$bob",
+ "num_shards": 101,
+ "ver": "0#1,1#1",
+ "master_ver": "0#0,1#0",
+ "max_marker": "0#,1#",
+ "usage": {
+  "rgw.main": {
+   "size": 2199023255552,
+   "size_actual": 2199023255552,
+   "size_utilized": 2199023255552,
+   "size_kb": 2147483648,
+   "size_kb_actual": 2147483648,
+   "size_kb_utilized": 2147483648,
+   "num_objects": 7000000
+  }
+ },
+ "mtime": "2026-12-21T09:00:00.000000Z",
+ "creation_time": "2026-12-20T10:11:12.123456Z",
+ "bucket_quota": {
+  "enabled": false,
+  "check_on_raw": false,
+  "max_size": -1,
+  "max_size_kb": 0,
+  "max_objects": -1
+ },
+ "TagSet": [
+  {
+   "Key": "backup-key",
+   "Value": "@ACCESS@"
+  },
+  {
+   "Key": "secret",
+   "Value": "@SECRET@"
+  }
+ ],
+ "read_tracker": 3,
+ "keys": [
+  {
+   "user": "acme$bob",
+   "access_key": "@ACCESS@",
+   "secret_key": "@SECRET@"
+  }
+ ],
+ "system_key": {
+  "access_key": "@ACCESS@",
+  "secret_key": "@SECRET@"
+ }
+}
