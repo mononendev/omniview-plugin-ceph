@@ -132,23 +132,11 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	if !out {
 		return v, nil
 	}
-	up, in := 0, 0
-	for _, o := range v.osds {
-		if o.up {
-			up++
-		}
-		if o.in {
-			in++
-		}
-	}
 	switch {
 	case status.FSID != "" && dump.FSID != "" && status.FSID != dump.FSID:
 		return nil, &unread{what: "the OSD map", why: "it is of another cluster than the status"}
 	case dump.Epoch < status.OSDMap.Epoch:
 		return nil, &unread{what: "the OSD map", why: fmt.Sprintf("its epoch %d is older than the %d of the status", dump.Epoch, status.OSDMap.Epoch)}
-	case status.OSDMap.NumUpOSDs == nil || status.OSDMap.NumInOSDs == nil || *status.OSDMap.NumUpOSDs != up || *status.OSDMap.NumInOSDs != in:
-		// An OSD went up, down, in or out between the two reads: the counts of the status may be from before it.
-		return nil, &unread{what: "the OSD map", why: "the status counts other OSDs up or in, so one of the two is old"}
 	case status.MgrMap == nil || !status.MgrMap.Available:
 		return nil, &unread{what: "the placement-group counts", why: "no manager is active, so they are old"}
 	}
