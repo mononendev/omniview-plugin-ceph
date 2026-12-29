@@ -58,8 +58,12 @@ function unplaced({ pgs, down, stays_in: staysIn, room }: CannotPlace, all: bool
   const of = all ? '' : ` of ${counted(pgs, 'placement group')}`;
   if (staysIn !== undefined) {
     const names = namesOf(down);
-    const way = room === true ? `mark ${down.length === 1 ? 'it' : 'them'} out (ceph osd out ${down.map((id) => `osd.${String(id)}`).join(' ')}) so that Ceph rebuilds the copies elsewhere` : 'add an OSD where the rule can use it';
-    return ` Ceph does not mark ${names} out by itself: ${staysIn.replace(/[.\s]+$/, '')}. So it rebuilds nothing${of}: waiting does not help${them}. Bring ${names} back, or ${way}.`;
+    // Marked out by hand, their data goes to the OSDs that are left, which can fill them: the reason why Ceph keeps them in. So no command here.
+    const way =
+      room === true
+        ? `Bring ${names} back. If that is not possible, look in the failure simulator first: what the lost disks do to the OSDs that are left, before somebody marks an OSD out by hand.`
+        : `Bring ${names} back, or add an OSD where the rule can use it.`;
+    return ` Ceph does not mark ${names} out by itself: ${staysIn.replace(/[.\s]+$/, '')}. So it rebuilds nothing${of}: waiting does not help${them}. ${way}`;
   }
   return ` Ceph cannot place every copy${of} with the OSDs it has: waiting does not help${them}. ${down.length === 0 ? 'Add' : `Bring ${namesOf(down)} back, or add`} an OSD where the rule can use it.`;
 }
