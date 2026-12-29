@@ -112,7 +112,11 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 			he.drivers[p.GetHostDriver()] = true
 			he.raid = he.raid && p.GetBehindRaidController()
 			he.blind = he.blind || p.GetBehindRaidController() && p.GetControllerPci() == ""
-			if read := p.GetRead(); read != v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED && read != v1.EnclosureRead_ENCLOSURE_READ_COMPLETE {
+			switch p.GetRead() {
+			case v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED,
+				// Never asked, which is how this plugin runs the broker: nothing failed, and the kernel's list stands.
+				v1.EnclosureRead_ENCLOSURE_READ_NOT_GRANTED, v1.EnclosureRead_ENCLOSURE_READ_REFUSED_KNOWN_RISK:
+			default:
 				acc.badRead = true
 			}
 		}
