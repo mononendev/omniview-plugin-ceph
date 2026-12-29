@@ -6,6 +6,7 @@ import { crushLink } from './links';
 import { clustersPage } from './pages/clusters';
 import { crushPage } from './pages/crush';
 import { overviewPage } from './pages/overview';
+import { STORAGE_PAGES } from './pages/storage';
 import { shelvesPage } from './pages/shelves';
 import { simulatePage } from './pages/simulate';
 import { sshPage } from './pages/ssh';
@@ -32,6 +33,7 @@ export const contributionV1 = {
     [SIMULATE_PAGE]: simulatePage,
     [SHELVES_PAGE]: shelvesPage,
     [SSH_PAGE]: sshPage,
+    ...STORAGE_PAGES,
     ...Object.assign({}, ...KIND_ENTRIES.map((kind) => kind.pages)),
   },
   home: OVERVIEW_PAGE,
