@@ -64,7 +64,7 @@ function ShelfCard({ item, unread, openPage, collapse, children }: { readonly it
           <Notice key={note} tone="info">{note}</Notice>
         ))}
         {lost.length === 0 ? null : (
-          <Notice tone="warning">{`The devices of ${namesOf(lost)} are not all known: they may be in it, and a slot can then be used by an OSD that is not shown.`}</Notice>
+          <Notice tone="warning">{`Not every device of ${namesOf(lost)} has a known slot: it may be in this shelf, and a slot can then be used by an OSD that is not shown.`}</Notice>
         )}
         {item.slot_count === 0 ? null : children}
       </div>

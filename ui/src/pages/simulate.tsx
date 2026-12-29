@@ -478,7 +478,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
             ))}
             {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
             {physical === undefined || physical.maybe.length === 0 ? null : (
-              <Notice tone="warning">{`The devices of ${namesOf(physical.maybe)} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
+              <Notice tone="warning">{`Not every device of ${namesOf(physical.maybe)} has a known slot: these OSDs may also be lost, and the result leaves them out.`}</Notice>
             )}
             {partial.length === 0 ? null : <Notice tone="warning">{`Other OSDs may be on these disks (${namesOf(partial)}); this result leaves them out.`}</Notice>}
             {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}
