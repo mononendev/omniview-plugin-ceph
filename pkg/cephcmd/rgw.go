@@ -116,9 +116,18 @@ type RGWBucketStats struct {
 	Quota         RGWQuota            `json:"bucket_quota"`
 }
 
-// RGWBucketStatsOf builds `radosgw-admin bucket stats --bucket <b> [--tenant <t>]`.
+// bucketKey is the bucket as `--bucket` names it: "<tenant>/<bucket>" for a bucket of a tenant (radosgw-admin refuses
+// --tenant without --uid).
+func (b BucketRef) bucketKey() string {
+	if b.Tenant == "" {
+		return b.Bucket
+	}
+	return b.Tenant + "/" + b.Bucket
+}
+
+// RGWBucketStatsOf builds `radosgw-admin bucket stats --bucket [<tenant>/]<bucket>`.
 func RGWBucketStatsOf(b BucketRef) (Command[*RGWBucketStats], error) {
-	args, err := optionArgs(CmdRGWBucketStats, b.Bucket, b.Tenant)
+	args, err := optionArgs(CmdRGWBucketStats, b.bucketKey())
 	if err != nil {
 		return Command[*RGWBucketStats]{}, err
 	}
@@ -285,9 +294,9 @@ func aclWords(bits int) string {
 	return "acl"
 }
 
-// RGWBucketPolicyOf builds `radosgw-admin policy --bucket <b> [--tenant <t>]`.
+// RGWBucketPolicyOf builds `radosgw-admin policy --bucket [<tenant>/]<bucket>`.
 func RGWBucketPolicyOf(b BucketRef) (Command[*RGWPolicy], error) {
-	args, err := optionArgs(CmdRGWBucketPolicy, b.Bucket, b.Tenant)
+	args, err := optionArgs(CmdRGWBucketPolicy, b.bucketKey())
 	if err != nil {
 		return Command[*RGWPolicy]{}, err
 	}

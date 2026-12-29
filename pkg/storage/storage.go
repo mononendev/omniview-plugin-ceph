@@ -221,7 +221,8 @@ type Bucket struct {
 	// Versioning is off, enabled or suspended; ObjectLock is on; "" when not read.
 	Versioning string `json:"versioning"`
 	ObjectLock bool   `json:"object_lock"`
-	// Public says how the bucket is public: "acl" (a grant to all users), "policy" (a policy with the principal *),
+	// Public says how the bucket is public: "acl" (an ACL grant to all users: the world), "policy" (a policy with the
+	// principal *), "authenticated" (a grant to authenticated users only: any user of the gateway, not the world),
 	// "no", or "unknown" when it was not read.
 	Public string `json:"public"`
 }

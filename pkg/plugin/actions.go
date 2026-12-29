@@ -281,7 +281,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					Required:             []string{"mode"},
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.LossReport]()),
-		}, append(shelvesDescriptors(), planDescriptor())...),
+		}, append(append(shelvesDescriptors(), planDescriptor()), storageActionDescriptors()...)...),
 		Action: p.runConnectionAction,
 	}
 }
@@ -637,6 +637,9 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 			return resource.Value{}, placementError(err)
 		}
 		return answer(report)
+	}
+	if out, handled, err := p.runStorageAction(ctx, s, req); handled {
+		return out, err
 	}
 	return resource.Value{}, resource.NewError("UNSUPPORTED", "This connection has no action "+req.Action+".")
 }

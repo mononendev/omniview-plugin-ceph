@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -116,6 +117,37 @@ func TestStorageStoreKeepsWhatWasRead(t *testing.T) {
 	}
 	if other, _, _, _ := st.list(typeS3Bucket); len(other) != 0 {
 		t.Error("the kinds share a list")
+	}
+}
+
+type countCloser struct{ closed int }
+
+func (c *countCloser) Close() error { c.closed++; return nil }
+
+// Each backend has one reader per session, made on first use and closed with the session; none after that.
+func TestStorageReadersLiveWithTheSession(t *testing.T) {
+	var st storageStore
+	rbd, rgw := &countCloser{}, &countCloser{}
+	made := 0
+	for range 3 {
+		r, err := st.readerOf(cephcmd.ProgramRBD, func() io.Closer { made++; return rbd })
+		if err != nil || r != rbd {
+			t.Fatalf("%v %v", r, err)
+		}
+	}
+	if r, _ := st.readerOf(cephcmd.ProgramRGW, func() io.Closer { made++; return rgw }); r != rgw || made != 2 {
+		t.Fatalf("readers made %d times", made)
+	}
+	st.closeReaders()
+	if rbd.closed != 1 || rgw.closed != 1 {
+		t.Errorf("closed %d and %d times", rbd.closed, rgw.closed)
+	}
+	if _, err := st.readerOf(cephcmd.ProgramRBD, func() io.Closer { made++; return rbd }); err == nil || made != 2 {
+		t.Error("a reader was made after the session closed")
+	}
+	st.closeReaders()
+	if rbd.closed != 1 {
+		t.Error("a reader was closed twice")
 	}
 }
 

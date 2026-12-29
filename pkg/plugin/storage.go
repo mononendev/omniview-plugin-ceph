@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"io"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
+	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
@@ -91,6 +93,57 @@ type storageStore struct {
 	parts   map[string]storage.Part
 	version uint64
 	changed chan struct{}
+
+	// rbd and rgw are the readers of the two backends (storage_rbd.go, storage_rgw.go), made on first use by
+	// readerOf and closed with the session; closed refuses new ones after that.
+	readers sync.Mutex
+	rbd     io.Closer
+	rgw     io.Closer
+	closed  bool
+}
+
+// readerOf returns the reader of a program, made with build on first use. After the session closed it returns
+// errSessionClosed and makes none. A backend asserts the type of its own reader.
+func (st *storageStore) readerOf(p cephcmd.Program, build func() io.Closer) (io.Closer, error) {
+	st.readers.Lock()
+	defer st.readers.Unlock()
+	if st.closed {
+		return nil, errSessionClosed
+	}
+	slot := &st.rbd
+	if p == cephcmd.ProgramRGW {
+		slot = &st.rgw
+	}
+	if *slot == nil {
+		*slot = build()
+	}
+	return *slot, nil
+}
+
+// closeReaders closes the readers of both backends; the session calls it once it ends.
+func (st *storageStore) closeReaders() {
+	st.readers.Lock()
+	rbd, rgw := st.rbd, st.rgw
+	st.rbd, st.rgw, st.closed = nil, nil, true
+	st.readers.Unlock()
+	for _, r := range []io.Closer{rbd, rgw} {
+		if r != nil {
+			_ = r.Close()
+		}
+	}
+}
+
+// storageActionDescriptors are the read actions of both backends of the explorer.
+func storageActionDescriptors() []sdkaction.Descriptor {
+	return append(rbdActionDescriptors(), rgwActionDescriptors()...)
+}
+
+// runStorageAction runs a read action of the explorer: each backend says whether the action is its own.
+func (p *provider) runStorageAction(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, bool, error) {
+	if out, handled, err := p.runRBDAction(ctx, s, req); handled {
+		return out, true, err
+	}
+	return p.runRGWAction(ctx, s, req)
 }
 
 func (st *storageStore) init() {

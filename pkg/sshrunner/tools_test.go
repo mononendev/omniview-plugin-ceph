@@ -72,7 +72,7 @@ func TestEveryToolCommandIsAValidVector(t *testing.T) {
 		argv = append(argv, head...)
 		for _, o := range s.Options {
 			v := map[cephcmd.ParamKind]string{cephcmd.ParamPool: "rbd", cephcmd.ParamNamespace: "ns", cephcmd.ParamImage: "img",
-				cephcmd.ParamBucket: "b", cephcmd.ParamTenant: "t", cephcmd.ParamUID: "u", cephcmd.ParamInstance: "bucket.instance:b:id.1"}[o.Kind]
+				cephcmd.ParamBucketKey: "t/b", cephcmd.ParamTenant: "t", cephcmd.ParamUID: "u", cephcmd.ParamInstance: "bucket.instance:b:id.1"}[o.Kind]
 			if !o.Positional {
 				argv = append(argv, o.Flag)
 			}
