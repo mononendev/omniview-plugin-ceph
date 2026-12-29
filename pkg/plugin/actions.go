@@ -192,6 +192,12 @@ type nextActionsOutput struct {
 	FSID    string            `json:"fsid"`
 	Seq     uint64            `json:"seq"`
 	Actions []analysis.Action `json:"actions"`
+	// Accepted are the risks of the design that a person accepted for this cluster, with what each hides now. Their
+	// actions are not in Actions.
+	Accepted []analysis.AcceptedView `json:"accepted"`
+	// AcceptedFile is the file that holds them; AcceptedProblem says why it accepts nothing, when it cannot be read.
+	AcceptedFile    string `json:"accepted_file,omitempty"`
+	AcceptedProblem string `json:"accepted_problem,omitempty"`
 }
 
 func descriptor(id, label, icon, description string, params *sdkaction.Schema, output reflect.Type) sdkaction.Descriptor {
@@ -216,7 +222,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[survivalOutput]()),
 			descriptor(actionNextActions, "Next actions", "list-checks",
-				"Lists what an administrator should do next, most urgent first. It comes from the health checks and the analyses. The commands in it are text to read; this plugin never runs them.",
+				"Lists what an administrator should do next, most urgent first. It comes from the health checks and the analyses. The commands in it are text to read; this plugin never runs them. Risks of the design that a person accepted are listed under accepted instead, with what each hides; a fault of now is never hidden.",
 				closed, reflect.TypeFor[nextActionsOutput]()),
 			descriptor(actionExplainOSD, "Explain OSD", "hard-drive",
 				"Explains one OSD. It gives its state, its place in the CRUSH hierarchy, what it holds for each pool, whether it is full or unbalanced and why, the problem placement groups that involve it, and the next actions that name it.",
@@ -526,11 +532,19 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		if _, err := parameters(req.Input); err != nil {
 			return resource.Value{}, err
 		}
-		_, rep, err := s.report(ctx)
+		snap, rep, err := s.report(ctx)
 		if err != nil {
 			return resource.Value{}, err
 		}
-		return answer(nextActionsOutput{Data: rep.Data, FSID: rep.FSID, Seq: rep.Seq, Actions: nonNil(rep.Actions)})
+		st := s.acceptedOf(rep.FSID)
+		judged := analysis.JudgeAccepted(snap, rep.Risks, st.list)
+		titles := make(map[string]string, len(rep.Actions))
+		for _, a := range rep.Actions {
+			titles[a.ID] = a.Title
+		}
+		return answer(nextActionsOutput{Data: rep.Data, FSID: rep.FSID, Seq: rep.Seq,
+			Actions:  nonNil(analysis.WithAcceptances(rep.Actions, judged, analysis.Offers(snap, rep.Survival, rep.Risks))),
+			Accepted: analysis.AcceptedViews(st.list, judged, titles), AcceptedFile: st.path, AcceptedProblem: st.problem})
 	case actionExplainOSD:
 		params, err := parameters(req.Input, "osd")
 		if err != nil {

@@ -31,7 +31,7 @@ checks:
     fixes:
       - {id: find-cause, title: 'Find why the placement groups are inactive', steps: docs/checks/data-unavailable.md}
     docs: docs/checks/data-unavailable.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.objects-unfound
     version: 1.0.0
@@ -49,7 +49,7 @@ checks:
     fixes:
       - {id: find-copies, title: 'Find the OSDs that may hold the objects', steps: docs/checks/objects-unfound.md}
     docs: docs/checks/objects-unfound.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.data-damaged
     version: 1.0.0
@@ -67,7 +67,7 @@ checks:
     fixes:
       - {id: inspect-repair, title: 'Inspect the damaged objects before a repair', steps: docs/checks/data-damaged.md}
     docs: docs/checks/data-damaged.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.client-io-paused
     version: 1.0.0
@@ -92,7 +92,7 @@ checks:
     fixes:
       - {id: unset-pause, title: 'Clear the pause flags', steps: docs/checks/client-io-paused.md}
     docs: docs/checks/client-io-paused.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.flag-left-set
     version: 1.0.0
@@ -116,7 +116,7 @@ checks:
     fixes:
       - {id: unset-flag, title: 'Clear the flag when the maintenance is over', steps: docs/checks/flag-left-set.md}
     docs: docs/checks/flag-left-set.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.recovery-blocked
     version: 1.0.0
@@ -140,7 +140,7 @@ checks:
     fixes:
       - {id: make-room, title: 'Make room on the full OSDs', steps: docs/checks/recovery-blocked.md}
     docs: docs/checks/recovery-blocked.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.cannot-place
     version: 1.0.0
@@ -193,7 +193,7 @@ checks:
     fixes:
       - {id: find-stuck, title: 'Find why recovery does not go on', steps: docs/checks/redundancy-reduced.md}
     docs: docs/checks/redundancy-reduced.md
-    tests: {fires: [fixtures/ceph.redundancy.yaml, fixtures/ceph.redundancy-out.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.fires.yaml, fixtures/ceph.redundancy-rebuilds.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.redundancy.yaml, fixtures/ceph.redundancy-out.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.fires.yaml, fixtures/ceph.redundancy-rebuilds.yaml, fixtures/ceph.accepted-faults.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.health-error
     version: 1.0.0
@@ -216,7 +216,7 @@ checks:
     fixes:
       - {id: health-detail, title: 'Read what Ceph says of the check', steps: docs/checks/health.md}
     docs: docs/checks/health.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.health-warning
     version: 1.0.0
@@ -239,7 +239,7 @@ checks:
     fixes:
       - {id: health-detail, title: 'Read what Ceph says of the check', steps: docs/checks/health.md}
     docs: docs/checks/health.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.one-host
     version: 1.0.0
@@ -257,7 +257,7 @@ checks:
     fixes:
       - {id: add-host, title: 'Add a host, or accept the limit', steps: docs/checks/one-host.md}
     docs: docs/checks/one-host.md
-    tests: {fires: [fixtures/ceph.one-host.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.one-host.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.accepted.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/cluster.upmap-leftover
     version: 1.0.0
@@ -275,7 +275,7 @@ checks:
     fixes:
       - {id: remove-leftovers, title: 'Remove the exceptions that have no effect', steps: docs/checks/upmap-leftover.md}
     docs: docs/checks/upmap-leftover.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.accepted-faults.yaml, fixtures/ceph.accepted.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/host.down
     version: 1.0.0
@@ -303,7 +303,7 @@ checks:
     fixes:
       - {id: bring-back, title: 'Bring the host back or let Ceph rebuild', steps: docs/checks/host-down.md}
     docs: docs/checks/host-down.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/host.single-point
     version: 1.0.0
@@ -321,7 +321,7 @@ checks:
     fixes:
       - {id: spread, title: 'Spread the copies over hosts', steps: docs/checks/single-point.md}
     docs: docs/checks/single-point.md
-    tests: {fires: [fixtures/ceph.single-point.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.one-host.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.single-point.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.one-host.yaml, fixtures/ceph.accepted.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/osd.down
     version: 1.0.0
@@ -355,7 +355,7 @@ checks:
     fixes:
       - {id: restart-or-replace, title: 'Find why the OSD is down, restart it or replace its disk', steps: docs/checks/osd-down.md}
     docs: docs/checks/osd-down.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/osd.full
     version: 1.0.0
@@ -374,7 +374,7 @@ checks:
     fixes:
       - {id: make-room, title: 'Make room on the OSD', steps: docs/checks/osd-full.md}
     docs: docs/checks/osd-full.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/osd.nearfull
     version: 1.0.0
@@ -394,7 +394,7 @@ checks:
     fixes:
       - {id: make-room, title: 'Balance or add capacity', steps: docs/checks/osd-full.md}
     docs: docs/checks/osd-full.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/pool.one-copy
     version: 1.0.0
@@ -412,7 +412,7 @@ checks:
     fixes:
       - {id: more-copies, title: 'Keep more copies', steps: docs/checks/pool-redundancy.md}
     docs: docs/checks/pool-redundancy.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.accepted-faults.yaml, fixtures/ceph.accepted.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/pool.min-size-one
     version: 1.0.0
@@ -431,7 +431,7 @@ checks:
     fixes:
       - {id: min-size, title: 'Raise min_size', steps: docs/checks/pool-redundancy.md}
     docs: docs/checks/pool-redundancy.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml, fixtures/ceph.accepted-faults.yaml, fixtures/ceph.accepted.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/pool.full
     version: 1.0.0
@@ -450,7 +450,7 @@ checks:
     fixes:
       - {id: make-room, title: 'Raise the quota or make room', steps: docs/checks/pool-full.md}
     docs: docs/checks/pool-full.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
 
   - id: ceph/pool.nearfull
     version: 1.0.0
@@ -469,4 +469,4 @@ checks:
     fixes:
       - {id: make-room, title: 'Make room before writes stop', steps: docs/checks/pool-full.md}
     docs: docs/checks/pool-full.md
-    tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
+    tests: {fires: [fixtures/ceph.fires.yaml, fixtures/ceph.accepted-faults.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}
