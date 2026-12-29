@@ -83,3 +83,32 @@ func TestLogDatesChecksAndFlags(t *testing.T) {
 		t.Error("a line without a time was read")
 	}
 }
+
+// The log says when each OSD last went down after its last boot, by the lines of the monitors that mark it down: a
+// clean stop, a failure that its peers report, and a missing beacon. A boot after it forgets the down (CephChecksProof:
+// the down_stamp of the OSD map keeps the time of an older down when an OSD stops cleanly).
+func TestLogDatesDownOSDs(t *testing.T) {
+	body := "[" + line("2026-12-01T10:00:00.000000+0000", "osd.2 marked itself down and dead") + "," +
+		line("2026-12-01T10:05:00.000000+0000", "osd.2 [v2:10.0.0.2:6800/1234,v1:10.0.0.2:6801/1234] boot") + "," +
+		line("2026-12-01T10:06:00.000000+0000", "osd.0 failed (root=default,host=a) (2 reporters from different host after 21.0 >= grace 20.0)") + "," +
+		line("2026-12-01T10:07:00.000000+0000", "osd.1 marked down after no beacon for 900.5 seconds") + "," +
+		line("2026-12-01T10:08:00.000000+0000", "osd.4 marked itself down") + "," +
+		line("2026-12-01T10:09:00.000000+0000", "osd.5 failed (root=default,host=b) (connection refused reported by osd.4)") + "," +
+		line("2026-12-01T10:10:00.000000+0000", "osd.12 marked itself dead as of e44") + "]"
+	v, err := cephcmd.LogLast(cephcmd.LogShort).Decode([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int32]string{0: "10:06", 1: "10:07", 4: "10:08", 5: "10:09"}
+	if len(v.Down) != len(want) {
+		t.Errorf("down: %v", v.Down)
+	}
+	for id, hm := range want {
+		if got := v.Down[id].Format("15:04"); got != hm {
+			t.Errorf("osd.%d down at %s, want %s", id, got, hm)
+		}
+	}
+	if len(v.Boot) != 1 || v.Boot[2].Format("15:04") != "10:05" {
+		t.Errorf("boot: %v", v.Boot)
+	}
+}

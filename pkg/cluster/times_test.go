@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
 )
 
 // The cluster's time of a fault is never later than when this connection first saw it, nor later than now: the
@@ -114,4 +116,117 @@ func TestARefusedCommandKeepsTheConnection(t *testing.T) {
 		}
 		clk.add(time.Minute)
 	}
+}
+
+// downTo takes osd.0 of the Squid fixture down in the map of epoch: marked down at downAt, with the down_stamp that the
+// monitors left (an older one: a clean stop copies the old osd_xinfo over the new stamp, in Reef, Squid and Tentacle).
+func downTo(t *testing.T, r *cephcmdtest.Runner, epoch, downAt float64, modified, stamp string) {
+	t.Helper()
+	editJSON(t, r, "status.json", func(m map[string]any) {
+		o := m["osdmap"].(map[string]any)
+		o["epoch"], o["num_up_osds"] = epoch, 32.0
+	})
+	editJSON(t, r, "osd_dump.json", func(m map[string]any) {
+		m["epoch"], m["modified"] = epoch, modified
+		for _, o := range m["osds"].([]any) {
+			if o := o.(map[string]any); o["osd"] == json.Number("0") {
+				o["up"], o["down_at"] = 0.0, downAt
+			}
+		}
+		for _, x := range m["osd_xinfo"].([]any) {
+			if x := x.(map[string]any); x["osd"] == json.Number("0") {
+				x["down_stamp"] = stamp
+			}
+		}
+	})
+}
+
+func downSince(t *testing.T, s *Snapshot) *time.Time {
+	t.Helper()
+	for _, o := range s.OSDs {
+		if o.ID == 0 {
+			if o.Up {
+				t.Fatal("osd.0 is up")
+			}
+			return o.DownSince
+		}
+	}
+	t.Fatal("no osd.0")
+	return nil
+}
+
+// When an OSD went down is never earlier than what is proven: the down_stamp of the OSD map can hold the time of an
+// older down (CephChecksProof, Tentacle: a clean stop kept the stamp of the day before). The time is the map's own
+// when this connection read the map of the epoch the OSD went down in, else the line of the log that marked it down,
+// else the stamp when it is later than a map in which this connection saw the OSD up, else nothing (first seen).
+func TestWhenAnOSDWentDown(t *testing.T) {
+	const stale = "2026-12-26T16:43:59.149615+0000"
+	ctx := context.Background()
+	at := func(s string) time.Time {
+		v, err := time.Parse("2006-01-02T15:04:05.999999-0700", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.UTC()
+	}
+	t.Run("the map of its epoch", func(t *testing.T) {
+		r := fixtureRunner(t, "squid")
+		c, clk := open(t, r, Options{})
+		mustSnapshot(t, c, ctx)
+		downTo(t, r, 42, 42, "2026-12-27T09:00:00.250000+0000", stale)
+		clk.add(changeFloor + 3*time.Second)
+		if got := downSince(t, mustSnapshot(t, c, ctx)); got == nil || !got.Equal(at("2026-12-27T09:00:00.250000+0000")) {
+			t.Fatalf("down since %v", got)
+		}
+	})
+	t.Run("a later map, a stale stamp", func(t *testing.T) {
+		r := fixtureRunner(t, "squid")
+		c, clk := open(t, r, Options{})
+		mustSnapshot(t, c, ctx)
+		downTo(t, r, 43, 42, "2026-12-27T09:00:05.000000+0000", stale)
+		clk.add(changeFloor + 3*time.Second)
+		if got := downSince(t, mustSnapshot(t, c, ctx)); got != nil {
+			t.Fatalf("down since %v: earlier than the map in which it was up", got)
+		}
+	})
+	t.Run("a later map, a stamp after it was seen up", func(t *testing.T) {
+		r := fixtureRunner(t, "squid")
+		c, clk := open(t, r, Options{})
+		mustSnapshot(t, c, ctx)
+		downTo(t, r, 43, 42, "2026-12-27T09:00:05.000000+0000", "2026-12-27T09:00:00.250000+0000")
+		clk.add(changeFloor + 3*time.Second)
+		if got := downSince(t, mustSnapshot(t, c, ctx)); got == nil || !got.Equal(at("2026-12-27T09:00:00.250000+0000")) {
+			t.Fatalf("down since %v", got)
+		}
+	})
+	t.Run("the log", func(t *testing.T) {
+		r := fixtureRunner(t, "squid")
+		c, clk := open(t, r, Options{})
+		mustSnapshot(t, c, ctx)
+		downTo(t, r, 43, 42, "2026-12-27T09:00:05.000000+0000", stale)
+		var log []any
+		if err := json.Unmarshal(r.File("log_last.json"), &log); err != nil {
+			t.Fatal(err)
+		}
+		log = append(log, map[string]any{"name": "mon.a", "stamp": "2026-12-27T08:59:59.968000+0000", "seq": 0, "channel": "cluster", "priority": "[INF]", "message": "osd.0 marked itself down and dead"})
+		raw, err := json.Marshal(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Set("log_last.json", raw)
+		clk.add(changeFloor + 3*time.Second)
+		mustSnapshot(t, c, ctx) // the map; the log is read again when the down OSDs change, past its gap
+		clk.add(time.Minute)
+		if got := downSince(t, mustSnapshot(t, c, ctx)); got == nil || !got.Equal(at("2026-12-27T08:59:59.968000+0000")) {
+			t.Fatalf("down since %v", got)
+		}
+	})
+	t.Run("a new connection, a stamp it cannot prove", func(t *testing.T) {
+		r := fixtureRunner(t, "squid")
+		downTo(t, r, 43, 42, "2026-12-27T09:00:05.000000+0000", stale)
+		c, _ := open(t, r, Options{})
+		if got := downSince(t, mustSnapshot(t, c, ctx)); got != nil {
+			t.Fatalf("down since %v", got)
+		}
+	})
 }

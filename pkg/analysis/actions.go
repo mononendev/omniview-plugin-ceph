@@ -156,11 +156,17 @@ func flagActions(snap *cluster.Snapshot) []Action {
 		out = append(out, Action{ID: "CLIENT_IO_PAUSED", Severity: "error", Title: title, Reason: stopped,
 			Evidence: []string{}, Commands: []string{"ceph osd unset pause"}, Subjects: []string{}})
 	}
-	warned := snap.Health != nil && slices.ContainsFunc(snap.Health.Checks, func(c cluster.HealthCheck) bool {
-		return c.Code == "POOL_NO_REDUNDANCY" && !c.Muted
-	})
+	// Ceph's own warning says it, unless it is off; a mute of it mutes this action, as it clears the check.
+	warned, muted := false, false
+	if snap.Health != nil {
+		for _, c := range snap.Health.Checks {
+			if c.Code == "POOL_NO_REDUNDANCY" {
+				warned, muted = !c.Muted, c.Muted
+			}
+		}
+	}
 	if !warned {
-		a := Action{ID: "POOL_SIZE_ONE", Severity: "warning", Title: "Pools keep one copy of their data",
+		a := Action{ID: "POOL_SIZE_ONE", Severity: "warning", Title: "Pools keep one copy of their data", Muted: muted,
 			Reason:   "a pool with one copy (size 1, or erasure coding with m = 0) loses data when any one of its OSDs fails",
 			Evidence: []string{}, Commands: []string{}, Subjects: []string{}}
 		b := actionBuilder{&a}

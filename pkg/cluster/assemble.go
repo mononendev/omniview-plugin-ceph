@@ -299,8 +299,8 @@ func assembleMaps(s *Snapshot, st *state) {
 		x.Exists, x.Up, x.In = true, o.Up, o.In
 		x.Destroyed = slices.Contains(o.State, "destroyed")
 		x.NoOut = slices.Contains(o.State, "noout")
-		if !o.Up && o.DownStamp != nil {
-			x.DownSince = o.DownStamp
+		if !o.Up {
+			x.DownSince = st.downSince(o)
 		}
 		w, pa := o.Weight, o.PrimaryAffinity
 		x.Reweight, x.PrimaryAffinity = &w, &pa

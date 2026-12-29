@@ -12,8 +12,8 @@ A health check that somebody muted in Ceph (`ceph health mute`) is no problem fo
 
 A check that waits counts from when **the fault began**, as the cluster says it:
 
-1. the time the monitors marked an OSD down (`osd_xinfo` `down_stamp` of `ceph osd dump`);
-2. the line of the cluster log that raised a health check, or that first listed a flag (`ceph log last 500 info cluster`, and `10000` lines when 500 do not date everything that is raised and set). The log is read at the start and when the raised checks or the flags change.
+1. the time the monitors marked an OSD down, never earlier than this connection can prove: the time of the OSD map of the epoch it went down in (`down_at`), when the connection read that map; else the log line that marked it down after its last boot (`osd.N marked itself down`, `osd.N failed (…)`, `osd.N marked down after no beacon`); else `down_stamp` of `osd_xinfo`, only when it is later than a map in which the connection saw the OSD up or its last boot line. `down_stamp` alone proves nothing: when an OSD stops cleanly, fails with a refused connection or is marked down with `--definitely-dead`, the monitors copy the old `osd_xinfo` over the new stamp, and it keeps the time of an older down (Reef, Squid and Tentacle);
+2. the line of the cluster log that raised a health check, or that first listed a flag (`ceph log last 500 info cluster`, and `10000` lines when 500 do not date everything that is raised, set and down). The log is read at the start and when the raised checks, the flags or the down OSDs change.
 
 Where neither says it, the check counts from when the connection first saw the fault, and its message says "first seen by this connection at". It is never unknown for that alone: a real failure must not be silent because the log cannot be read. That time starts again with the connection.
 
@@ -68,6 +68,16 @@ Left out, with why:
 During a rebalance every finished backfill makes a new OSD map epoch, so the OSD map is behind most of the time. The facts of OSDs, hosts and pools still come from it when it is behind only because Ceph reports a newer version, and nothing changed since that matters: the rule of a pull (the same OSDs, up and in, with the same last change times, no new failure check, no more placement groups in a bad state, at most a minute old). An OSD that goes down makes the map unsettled until it is read again, which happens at once on such a change.
 
 `since` is never later than when this connection first saw a fault, nor later than now: the monitors' clock can differ from the host's. A code that the long read of the log did not date is not looked up again until it clears.
+
+When the connection is lost, or a part has no fresh data, its facts are absent: a check cannot tell, and an open finding stays open with the mark that it is not confirmed. Omniview 0.37.0 lists such a finding under "Couldn't evaluate", after the problems, and not in their count; it comes back as a problem with its first time when the data is fresh again. The plugin does not keep old facts to hold it among the problems: a check whose wait ends during the outage would then report what nobody saw. The connection's own row ("Not responding") follows when Omniview next asks for the state of the connection.
+
+`OSDMAP_FLAGS` is judged by the flags that its message names, not by the OSD map that the connection read: the health check follows the map, and is behind or ahead of the read for a while.
+
+## How Omniview shows the findings
+
+- A pool and the cluster carry a name for a person (the pool's name, the connection's name); Omniview 0.37.0 shows it where it may.
+- `osd.down` names the host as the owner of the OSD (`ownerKind`, `ownerName`) while every OSD of the host is down, and its message says so then: Omniview takes the owner when the sentence changes, and lists the OSD under the host's finding. While the host is up the two values are empty, and Omniview shows them as they are: an evidence value is always there.
+- The fix pages name the plugin's pages (Failure simulator, Shelves, the OSD page) in bold: Omniview 0.37.0 has no link into a plugin's page from a fix page.
 
 ## Fixtures
 

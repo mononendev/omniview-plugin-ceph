@@ -13,8 +13,10 @@ import (
 // OSDDumpReport is the decoded output of `ceph osd dump`, the fields the
 // plugin shows. The placement engine decodes the same bytes itself.
 type OSDDumpReport struct {
-	FSID              string
-	Epoch             uint32
+	FSID  string
+	Epoch uint32
+	// Modified is when the monitors made this epoch of the map, by their clock; zero when the map does not say.
+	Modified          time.Time
 	CrushVersion      *uint64
 	Flags             []string // flags_set, sorted
 	FullRatio         float64
@@ -53,7 +55,10 @@ type OSDState struct {
 	DownAt          *uint64
 	LostAt          *uint64
 	State           []string // "exists", "up", "destroyed", ...
-	// DownStamp is when the monitors last marked the OSD down (osd_xinfo down_stamp); nil when the map gives no time.
+	// DownStamp is osd_xinfo down_stamp; nil when the map gives no time. It is not always when the OSD last went down:
+	// OSDMap::apply_incremental sets it to the time of the epoch that marks the OSD down, and then copies the
+	// incremental's new_xinfo over it, which a clean stop (prepare_mark_me_down, "down and dead"), a refused connection
+	// (force_failure) and `osd down --definitely-dead` take from the old map. Then it keeps the time of an older down.
 	DownStamp *time.Time
 }
 
@@ -93,6 +98,7 @@ type Pool struct {
 type osdDumpJSON struct {
 	FSID              *string                      `json:"fsid"`
 	Epoch             *uint32                      `json:"epoch"`
+	Modified          *string                      `json:"modified"`
 	CrushVersion      *flexUint                    `json:"crush_version"`
 	FlagsSet          []string                     `json:"flags_set"`
 	FullRatio         *float64                     `json:"full_ratio"`
@@ -168,6 +174,12 @@ func decodeOSDDump(b []byte) (*OSDDumpReport, error) {
 		PGUpmapPrimaryCount: len(d.PGUpmapPrimaries), PGTempCount: len(d.PGTemp)}
 	if out.Epoch, err = need(d.Epoch, "epoch"); err != nil {
 		return nil, err
+	}
+	// The time is an addition, like down_stamp: a map whose time cannot be read is read all the same.
+	if d.Modified != nil {
+		if at, err := time.Parse(logStamp, *d.Modified); err == nil && at.Unix() > 0 {
+			out.Modified = at.UTC()
+		}
 	}
 	if out.MaxOSD, err = need(d.MaxOSD, "max_osd"); err != nil {
 		return nil, err

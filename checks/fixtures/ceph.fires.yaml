@@ -46,7 +46,7 @@ expect:
   - subject: osd.0
     check: ceph/osd.down
     outcome: fire
-    message: 'osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs.'
+    message: 'osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs. Every OSD of host host00 is down.'
   - subject: osd.14
     check: ceph/osd.down
     outcome: fire

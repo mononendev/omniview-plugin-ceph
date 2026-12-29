@@ -44,6 +44,9 @@ func (c *entryCache) get(k *kind, snap *cluster.Snapshot, s *session) ([]entry, 
 	var err error
 	if k.typ == typeCluster {
 		entries, err = buildCluster(snap, tr)
+		for i := range entries {
+			entries[i].Name = s.spec.Name
+		}
 	} else {
 		entries, err = k.build(snap)
 	}
@@ -202,6 +205,7 @@ func (k *kind) enumerate(_ context.Context, s *session, req resource.EnumerateRe
 
 type seenRecord struct {
 	raw, facts []byte
+	name       string
 	ref        resource.ResourceReference
 }
 
@@ -240,7 +244,7 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 		next := make(map[string]seenRecord, len(current))
 		for _, e := range current {
 			prev, known := seen[e.ID]
-			if known && bytes.Equal(prev.raw, e.Raw) && bytes.Equal(prev.facts, e.FactsRaw) {
+			if known && bytes.Equal(prev.raw, e.Raw) && bytes.Equal(prev.facts, e.FactsRaw) && prev.name == e.Name {
 				next[e.ID] = prev
 				continue
 			}
@@ -248,9 +252,13 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 			if err != nil {
 				return err
 			}
-			next[e.ID] = seenRecord{raw: e.Raw, facts: e.FactsRaw, ref: rec.Reference}
+			next[e.ID] = seenRecord{raw: e.Raw, facts: e.FactsRaw, name: e.Name, ref: rec.Reference}
 			// The facts go with the record: the host's checks read those of the stream (CephChecksProof).
 			observation := resource.SourceObservation{Record: resource.CompactSourceRecord(rec), Derived: rec.Derived}
+			if e.Name != "" {
+				name := e.Name
+				observation.DisplayName = &name
+			}
 			observations = append(observations, observation)
 			changes = append(changes, resource.SourceChange{Kind: resource.SourceChangeUpsert, Observation: &observation})
 		}

@@ -152,12 +152,18 @@ type state struct {
 	devices   []cephcmd.Device
 	crashes   []cephcmd.Crash
 	log       *cephcmd.LogReport
-	// logFlags are the flags of the OSD map when the log was read: the log is read again when they change.
-	logFlags string
+	// logFlags are the flags of the OSD map when the log was read, and logDown its down OSDs: the log is read again when
+	// they change.
+	logFlags, logDown string
+	// osdUp maps each OSD to the time, by the monitors' clock, of the newest OSD map that this connection read with it up:
+	// it went down after that. osdDown maps each down OSD whose down epoch is a map that this connection read to that
+	// map's time: when it went down.
+	osdUp   map[int32]time.Time
+	osdDown map[int32]downMark
 	// firstSeen are the keys of Times.Seen: when this connection first saw each check, flag and down OSD.
 	firstSeen map[string]time.Time
-	// undated are the raised checks and set flags ("check:CODE", "flag:NAME") that the long read of the log did not
-	// date: it is not read again for them until they clear.
+	// undated are the raised checks, set flags and down OSDs ("check:CODE", "flag:NAME", DownKey) that the long read of
+	// the log did not date: it is not read again for them until they clear.
 	undated map[string]bool
 	// degraded is the count of degraded objects of the last status while PG_DEGRADED is raised, and degradedFell when
 	// it last fell: whether a recovery makes progress.
@@ -757,7 +763,7 @@ func (s *state) changed(p Part) bool {
 		return before(in.checkCodes)
 	case PartLog:
 		// A check that is raised or cleared, and a flag that is set or cleared, is a line of the log.
-		return before(in.checkCodes) || (s.osd != nil && s.logFlags != strings.Join(s.osd.Flags, ","))
+		return before(in.checkCodes) || (s.osd != nil && (s.logFlags != strings.Join(s.osd.Flags, ",") || s.logDown != downIDs(s.osd)))
 	}
 	return false
 }
@@ -1018,6 +1024,7 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		st := c.st
 		st.osd, st.crush, st.crushMap, st.crushErr, st.tree = dump, crush, crushMap, crushErr, tree
 		st.place, st.placeErr = place, placeErr
+		st.noteOSDs(dump)
 		now := c.now()
 		c.ok(p, now, time.Since(start), bytes)
 		st.parts[p].readStart, st.parts[p].readAfter, st.parts[p].mark = began, after, mark

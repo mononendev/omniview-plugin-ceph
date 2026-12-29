@@ -16,12 +16,20 @@ var LoggedFlags = []string{"pause", "pauserd", "pausewr", "noup", "nodown", "noo
 	"norecover", "noscrub", "nodeep-scrub", "notieragent", "nosnaptrim", "noautoscale", "full"}
 
 // readLog reads the health lines of the cluster log: the last LogShort lines, and the last LogLong when those do not
-// date every check that is raised and every logged flag that is set. A check that neither dates keeps no time from the
-// log, and Times.Seen dates it.
+// date every check that is raised, every logged flag that is set and every down OSD whose down epoch this connection
+// did not read. A check that neither dates keeps no time from the log, and Times.Seen dates it.
 func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 	c.mu.Lock()
 	began, after, mark := c.now(), c.st.statusReads, c.st.statusMark()
 	codes, flags := c.st.raised()
+	var downs []int32
+	if c.st.osd != nil {
+		for _, o := range c.st.osd.OSDs {
+			if _, exact := c.st.downMap(o); !o.Up && !exact {
+				downs = append(downs, o.ID)
+			}
+		}
+	}
 	// What the long read did not date is not looked up again until it clears (CephReader, checks round 1).
 	undated := map[string]bool{}
 	for k := range c.st.undated {
@@ -30,11 +38,12 @@ func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 	c.mu.Unlock()
 	codes = slices.DeleteFunc(codes, func(c string) bool { return undated["check:"+c] })
 	flags = slices.DeleteFunc(flags, func(f string) bool { return undated["flag:"+f] })
+	downs = slices.DeleteFunc(downs, func(id int32) bool { return undated[DownKey(id)] })
 	start := time.Now()
 	v, raw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.LogLast(cephcmd.LogShort))
 	size := len(raw)
 	long := false
-	if err == nil && !dates(v, codes, flags) {
+	if err == nil && !dates(v, codes, flags, downs) {
 		v, raw, err = cephcmd.Run(ctx, c.r, rel, cephcmd.LogLast(cephcmd.LogLong))
 		size += len(raw)
 		long = true
@@ -46,13 +55,13 @@ func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 	if err != nil {
 		return c.failed(PartLog, now, err)
 	}
-	read := strings.Join(flags, ",")
+	read, down := strings.Join(flags, ","), ""
 	if c.st.osd != nil {
-		read = strings.Join(c.st.osd.Flags, ",")
+		read, down = strings.Join(c.st.osd.Flags, ","), downIDs(c.st.osd)
 	}
 	c.staged = append(c.staged, stagedRead{
 		keep: func() {
-			c.st.log, c.st.logFlags = v, read
+			c.st.log, c.st.logFlags, c.st.logDown = v, read, down
 			if long {
 				if c.st.undated == nil {
 					c.st.undated = map[string]bool{}
@@ -65,6 +74,11 @@ func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 				for _, f := range flags {
 					if _, ok := v.Flags[f]; !ok {
 						c.st.undated["flag:"+f] = true
+					}
+				}
+				for _, id := range downs {
+					if _, ok := v.Down[id]; !ok {
+						c.st.undated[DownKey(id)] = true
 					}
 				}
 			}
@@ -93,8 +107,13 @@ func (s *state) raised() (codes, flags []string) {
 	return codes, flags
 }
 
-// dates says that the log dates every check and every flag.
-func dates(v *cephcmd.LogReport, codes, flags []string) bool {
+// dates says that the log dates every check, every flag and every down OSD.
+func dates(v *cephcmd.LogReport, codes, flags []string, downs []int32) bool {
+	for _, id := range downs {
+		if _, ok := v.Down[id]; !ok {
+			return false
+		}
+	}
 	for _, c := range codes {
 		if _, ok := v.Raised[c]; !ok {
 			return false
@@ -167,4 +186,84 @@ func (st *state) knows(key string) bool {
 	default:
 		return st.osd != nil
 	}
+}
+
+// downMark is the epoch in which an OSD went down and the time of that map.
+type downMark struct {
+	epoch uint64
+	at    time.Time
+}
+
+// noteOSDs notes from a map that this connection read which OSDs it saw up, and the time of the map in which an OSD went
+// down. A map without a time proves nothing. c.mu must be held.
+func (st *state) noteOSDs(dump *cephcmd.OSDDumpReport) {
+	if dump.Modified.IsZero() {
+		return
+	}
+	if st.osdUp == nil {
+		st.osdUp, st.osdDown = map[int32]time.Time{}, map[int32]downMark{}
+	}
+	// An OSD that left the map is forgotten.
+	for id := range st.osdUp {
+		if _, ok := slices.BinarySearchFunc(dump.OSDs, id, func(o cephcmd.OSDState, id int32) int { return int(o.ID) - int(id) }); !ok {
+			delete(st.osdUp, id)
+			delete(st.osdDown, id)
+		}
+	}
+	for _, o := range dump.OSDs {
+		switch {
+		case o.Up:
+			st.osdUp[o.ID] = dump.Modified
+			delete(st.osdDown, o.ID)
+		case o.DownAt != nil && *o.DownAt == uint64(dump.Epoch):
+			st.osdDown[o.ID] = downMark{epoch: *o.DownAt, at: dump.Modified}
+		}
+	}
+}
+
+// downSince is when the OSD o, down, went down, by the monitors' clock: never earlier than what this connection can
+// prove (CephChecksProof). The time of the map of the epoch it went down in, when this connection read that map; else
+// the line of the log that marked it down after its last boot; else down_stamp of the map, but only when it is later
+// than the newest map in which this connection saw it up or its last boot line: a clean stop leaves the stamp of an
+// older down. Else nil: Times.Seen dates it from when this connection first saw it down. c.mu must be held.
+func (st *state) downSince(o cephcmd.OSDState) *time.Time {
+	if at, ok := st.downMap(o); ok {
+		return &at
+	}
+	up, proven := st.osdUp[o.ID]
+	if st.log != nil {
+		if at, ok := st.log.Boot[o.ID]; ok && at.After(up) {
+			up, proven = at, true
+		}
+		if at, ok := st.log.Down[o.ID]; ok && at.After(up) {
+			return &at
+		}
+	}
+	if proven && o.DownStamp != nil && o.DownStamp.After(up) {
+		return o.DownStamp
+	}
+	return nil
+}
+
+// downMap is the time of the map of the epoch in which o went down, when this connection read it.
+func (st *state) downMap(o cephcmd.OSDState) (time.Time, bool) {
+	m, ok := st.osdDown[o.ID]
+	if !ok || o.DownAt == nil || m.epoch != *o.DownAt {
+		return time.Time{}, false
+	}
+	return m.at, true
+}
+
+// downIDs are the down OSDs of the map, "1,5,9".
+func downIDs(dump *cephcmd.OSDDumpReport) string {
+	var b strings.Builder
+	for _, o := range dump.OSDs {
+		if !o.Up {
+			if b.Len() > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(int(o.ID)))
+		}
+	}
+	return b.String()
 }

@@ -83,10 +83,10 @@ func (s *session) problemsOf(snap *cluster.Snapshot) *analysis.Problems {
 	if key := analysis.KeyOf(snap); c.design == nil || c.designKey != key {
 		ctx, cancel := context.WithTimeout(life, designTimeout)
 		c.design, c.designKey = analysis.DesignOf(ctx, snap), key
-		cancel()
 		if ctx.Err() != nil {
 			c.design = nil // cut short: computed again with the next snapshot
 		}
+		cancel()
 	}
 	c.problems, c.seq = analysis.ProblemsOf(life, snap, c.design), snap.Seq
 	return c.problems

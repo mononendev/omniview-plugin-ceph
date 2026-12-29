@@ -71,6 +71,22 @@ func TestTheStreamCarriesTheFacts(t *testing.T) {
 		}
 		withFacts := 0
 		for _, o := range observations {
+			// A pool and the cluster are named for a person: a pool by its name, the cluster by the connection's
+			// (CephChecksProof: the findings named them "50" and by the fsid).
+			name := ""
+			if o.DisplayName != nil {
+				name = *o.DisplayName
+			}
+			switch body := bodyOfObservation(t, o); typ {
+			case typePool:
+				if name != body["name"] || name == "" {
+					t.Errorf("pool %s is named %q, its name is %v", o.Record.Reference.Address.ID, name, body["name"])
+				}
+			case typeCluster:
+				if name != "Lab" {
+					t.Errorf("the cluster is named %q", name)
+				}
+			}
 			got := factsOf(o.Derived)
 			if got != want[o.Record.Reference.Address.ID] {
 				t.Errorf("%s %s: the stream's facts %q, Enumerate's %q", typ, o.Record.Reference.Address.ID, got, want[o.Record.Reference.Address.ID])
@@ -82,5 +98,20 @@ func TestTheStreamCarriesTheFacts(t *testing.T) {
 		if withFacts == 0 {
 			t.Errorf("%s: no observation carries facts", typ)
 		}
+	}
+}
+
+// The facts of the design (upmap-leftover, single-point) come from the placement engine, kept for as long as the OSD
+// map and the PGs are the same (CephChecksProof: upmap-leftover was unknown for ever on a healthy cluster).
+func TestTheDesignFactsOfASession(t *testing.T) {
+	s := &session{}
+	snap := squidSettled(t)
+	if _, ok := s.problemsOf(snap).Cluster["upmapLeftover"]; !ok {
+		t.Fatal("no upmapLeftover")
+	}
+	next := *snap
+	next.Seq++
+	if _, ok := s.problemsOf(&next).Cluster["upmapLeftover"]; !ok {
+		t.Fatal("no upmapLeftover in the next snapshot")
 	}
 }

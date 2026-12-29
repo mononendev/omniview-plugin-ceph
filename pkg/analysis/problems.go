@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
@@ -84,16 +85,22 @@ type Design struct {
 	Leftovers int
 }
 
-// DesignKey names the inputs of a Design: the OSD map epoch and the PG list it was computed from.
+// DesignKey names the inputs of a Design: the OSD map epoch and the PG list it was computed from, by the list's own
+// memory (a snapshot shares the list of the one before until the PGs are read again). It is comparable.
 type DesignKey struct {
 	Epoch uint32
-	PGs   any
+	PGs   *cephcmd.PGBrief
+	N     int
 }
 
 // KeyOf returns the key of the inputs of a Design of snap.
 func KeyOf(snap *cluster.Snapshot) DesignKey {
 	pgs, _ := snap.PGBriefs()
-	return DesignKey{Epoch: snap.Epoch, PGs: pgs}
+	key := DesignKey{Epoch: snap.Epoch, N: len(pgs)}
+	if len(pgs) > 0 {
+		key.PGs = &pgs[0]
+	}
+	return key
 }
 
 // DesignOf computes the Design of snap.
@@ -460,7 +467,12 @@ func (f *facts) explained(out *Problems, code string) bool {
 			return true
 		}
 		flag := func(fl string) bool { return slices.Contains(PausedFlags, fl) || slices.Contains(LeftFlags, fl) }
-		return slices.ContainsFunc(f.snap.Flags, flag) && !slices.ContainsFunc(f.snap.Flags, func(fl string) bool {
+		// The flags that the check names: its message follows the OSD map, and can be behind or ahead of the one read.
+		flags := f.snap.Flags
+		if list, ok := strings.CutSuffix(f.checks[code].Message, " flag(s) set"); ok && list != "" {
+			flags = strings.Split(list, ",")
+		}
+		return slices.ContainsFunc(flags, flag) && !slices.ContainsFunc(flags, func(fl string) bool {
 			return slices.Contains(cluster.LoggedFlags, fl) && !flag(fl)
 		})
 	case code == "PG_BACKFILL_FULL", code == "PG_RECOVERY_FULL":

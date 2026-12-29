@@ -345,7 +345,8 @@ checks:
         : (self.facts.osdDown['in'] == 'true' ? ' Ceph marks it out and rebuilds its data elsewhere after mon_osd_down_out_interval.' : ' It is out: Ceph rebuilds or has rebuilt its data on other OSDs.')
       ownerKind: "self.facts.osdDown.hostDown == 'true' ? 'Host' : ''"
       ownerName: "self.facts.osdDown.hostDown == 'true' ? self.facts.osdDown.host : ''"
-    message: '{self.facts.name} on host {evidence.host} is down ({evidence.dated} {evidence.since}).{evidence.note}'
+      whole: "self.facts.osdDown.hostDown == 'true' ? ' Every OSD of host ' + self.facts.osdDown.host + ' is down.' : ''"
+    message: '{self.facts.name} on host {evidence.host} is down ({evidence.dated} {evidence.since}).{evidence.note}{evidence.whole}'
     fixes:
       - {id: restart-or-replace, title: 'Find why the OSD is down, restart it or replace its disk', steps: docs/checks/osd-down.md}
     docs: docs/checks/osd-down.md

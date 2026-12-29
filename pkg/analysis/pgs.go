@@ -174,6 +174,10 @@ func PGCauses(ctx context.Context, snap *cluster.Snapshot) *PGReport {
 			cause = CauseUnknown
 		case has("stale"):
 			cause = CauseStale
+			// The primary that stopped reporting, when the OSD map says it is down: its host may be the cause.
+			if o := osds[pg.ActingPrimary]; o != nil && !o.Up {
+				named = []int32{pg.ActingPrimary}
+			}
 		case !has("active") && p != nil && live(pg.Acting) < p.MinSize:
 			cause = CauseBelowMinSize
 			named = downMembers(pg, raws, osds)

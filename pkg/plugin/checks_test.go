@@ -291,7 +291,8 @@ func squidSettled(t *testing.T) *cluster.Snapshot {
 // placement groups that wait for recovery.
 func squidStuck(t *testing.T) *cluster.Snapshot { return stuckWithOut(t, "") }
 
-// squidOut is squidStuck with osd.3 down and out since down: down for a while, or waiting for a new disk.
+// squidOut is squidStuck with osd.3 down and out since down, stopped cleanly: the log says when, the map keeps the
+// down_stamp of the day before.
 func squidOut(down string) func(t *testing.T) *cluster.Snapshot {
 	return func(t *testing.T) *cluster.Snapshot { return stuckWithOut(t, down) }
 }
@@ -319,10 +320,20 @@ func stuckWithOut(t *testing.T, down string) *cluster.Snapshot {
 		edit(t, r, "osd_dump.json", func(d doc) {
 			for _, x := range list(d, "osd_xinfo") {
 				if x.(doc)["osd"] == 3.0 {
-					x.(doc)["down_stamp"] = down
+					x.(doc)["down_stamp"] = "2026-12-26T16:43:59.149615+0000"
 				}
 			}
 		})
+		var log []any
+		if err := json.Unmarshal(r.File("log_last.json"), &log); err != nil {
+			t.Fatal(err)
+		}
+		log = append(log, doc{"name": "mon.a", "stamp": down, "seq": 0, "channel": "cluster", "priority": "[INF]", "message": "osd.3 marked itself down and dead"})
+		raw, err := json.Marshal(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Set("log_last.json", raw)
 	}
 	ps := snapshotOf(t, r, fixturesFSID).Placement()
 	n := 0
@@ -388,7 +399,7 @@ func scenarios() []scenario {
 				"ceph/pool.one-copy": {"pool-1"}, "ceph/pool.min-size-one": {"pool-6"}, "ceph/pool.full": {"pool-3"}, "ceph/pool.nearfull": {"pool-4"},
 			},
 			messages: map[string]string{
-				"ceph/osd.down osd.0":                            "osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs.",
+				"ceph/osd.down osd.0":                            "osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs. Every OSD of host host00 is down.",
 				"ceph/host.down host00":                          "All 6 OSDs of host host00 are down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild their data on other OSDs.",
 				"ceph/cluster.flag-left-set cluster/noout":       "The noout flag is set (since 2026-12-27T08:39:00Z).",
 				"ceph/cluster.health-error cluster/FUTURE_CHECK": "A check of a later release (FUTURE_CHECK).",

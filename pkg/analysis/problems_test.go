@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,5 +213,59 @@ func TestAMuteOfTheFlagsDoesNotHidePausedIO(t *testing.T) {
 	p := problemsOf(t, r)
 	if p.Cluster["ioPaused"].Map["state"] != stateFault || len(p.Cluster["flagsSet"].List) != 0 {
 		t.Fatalf("paused %v, left set %v", p.Cluster["ioPaused"].Map, p.Cluster["flagsSet"].List)
+	}
+}
+
+// Ceph's OSDMAP_FLAGS can name flags that the OSD map that this connection read no longer or not yet has: the health
+// check follows the map. A message that names only flags that a check judges is that check's (CephChecksProof: "nobackfill
+// flag(s) set" was a health warning for a minute during a repair).
+func TestFlagsOfTheMessageOfOSDMAPFLAGS(t *testing.T) {
+	t.Parallel()
+	for message, listed := range map[string]bool{"nobackfill flag(s) set": false, "noout,nobackfill flag(s) set": false, "notieragent flag(s) set": true, "noout,full flag(s) set": true} {
+		r := buildCluster(t, designCase(), designPools(), designRules())
+		raiseIn(t, r, []string{}, "OSDMAP_FLAGS")
+		var st map[string]any
+		if err := json.Unmarshal(r.File("status.json"), &st); err != nil {
+			t.Fatal(err)
+		}
+		st["health"].(map[string]any)["checks"].(map[string]any)["OSDMAP_FLAGS"].(map[string]any)["summary"] = map[string]any{"message": message, "count": 1}
+		r.Set("status.json", mustJSON(st))
+		if got := slices.Contains(problemsOf(t, r).Cluster["healthOther"].List, "OSDMAP_FLAGS"); got != listed {
+			t.Errorf("%q with no flag in the map: listed %v", message, got)
+		}
+	}
+}
+
+// Placement groups whose primary stopped reporting because its host is down name the host (CephChecksProof: "33:
+// primary OSD stopped reporting" while every OSD of the one host was down).
+func TestStalePlacementGroupsNameTheDownHost(t *testing.T) {
+	t.Parallel()
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	raiseIn(t, r, nil, "PG_AVAILABILITY")
+	var dump, brief map[string]any
+	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range dump["osds"].([]any) {
+		if id := o.(map[string]any)["osd"].(float64); id >= 6 {
+			o.(map[string]any)["up"] = 0
+		}
+	}
+	r.Set("osd_dump.json", mustJSON(dump))
+	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, row := range brief["pg_stats"].([]any) {
+		if pg := row.(map[string]any); pg["acting_primary"].(float64) >= 6 {
+			pg["state"], n = "stale+active+clean", n+1
+		}
+	}
+	r.Set("pg_dump_pgs_brief.json", mustJSON(brief))
+	if n == 0 {
+		t.Fatal("no placement group has its primary on hostB")
+	}
+	if got := problemsOf(t, r).Cluster["pgsInactive"].Map["cause"]; !strings.Contains(got, "(host hostB is down)") {
+		t.Fatalf("cause %q", got)
 	}
 }
