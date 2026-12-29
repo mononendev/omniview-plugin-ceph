@@ -222,10 +222,22 @@ func sandboxOut(t *testing.T) (*cephcmdtest.Runner, int32, int64) {
 		}
 		return int64(each*float64(held[id])/1024) + 4096
 	}, int64(each*50))
-	return r, out, outUse * 1024
+	// 4 MiB of each OSD's use is BlueFS metadata (block.db): it does not move with the groups.
+	var df map[string]any
+	if err := json.Unmarshal(r.File("osd_df_tree.json"), &df); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range df["nodes"].([]any) {
+		node := n.(map[string]any)
+		node["kb_used_meta"] = 4096
+		node["kb_used_data"] = node["kb_used"].(float64) - 4096
+	}
+	r.Set("osd_df_tree.json", mustJSON(df))
+	return r, out, (outUse - 4096) * 1024
 }
 
-// The bytes of an out are "about" the mean group of the pool and "at most" the real use of the OSD that goes out:
+// The bytes of an out are "about" the mean group of the pool and "at most" the real use of the OSD that goes out,
+// without its BlueFS metadata:
 // on the sandbox the mean said 40.7 MiB and 64.4 MiB moved.
 func TestOutBytesAreAboutTheMeanAndAtMostTheUseOfTheOSD(t *testing.T) {
 	r, out, outUse := sandboxOut(t)
@@ -237,7 +249,7 @@ func TestOutBytesAreAboutTheMeanAndAtMostTheUseOfTheOSD(t *testing.T) {
 		t.Fatalf("about %s, want 40.7 MiB", got)
 	}
 	if *c.BytesMoveHigh < 67568160 || *c.BytesMoveHigh != uint64(outUse) {
-		t.Fatalf("at most %d, want the use of osd.%d (%d), not below the 67568160 bytes that moved", *c.BytesMoveHigh, out, outUse)
+		t.Fatalf("at most %d, want the data use of osd.%d (%d), not below the 67568160 bytes that moved", *c.BytesMoveHigh, out, outUse)
 	}
 }
 
@@ -442,5 +454,29 @@ func TestReleaseNoOutJudgesTheFillByTheUpperEstimate(t *testing.T) {
 	rel := ReleaseNoOut(context.Background(), snap, check)
 	if rel.BytesMove == nil || rel.BytesMoveHigh == nil || *rel.BytesMoveHigh <= *rel.BytesMove || len(rel.Fills) == 0 || !hasText(rel.FillBlockers, "(backfillfull)") {
 		t.Fatalf("%+v", rel)
+	}
+}
+
+// An in of an OSD that is down maps groups to it, but Ceph keeps them on the OSDs that hold them now until it starts:
+// I/O does not stop, so the in is not refused for min_size.
+func TestInOfADownOSDIsNotRefusedForMinSize(t *testing.T) {
+	r, _ := threeOSDs(t, 2, func(d map[string]any) {
+		d["pools"].([]any)[0].(map[string]any)["min_size"] = 2
+		o := d["osds"].([]any)[2].(map[string]any)
+		o["in"], o["weight"], o["up"], o["state"] = 0, 0, 0, []string{"exists"}
+	})
+	var tree map[string]any
+	if err := json.Unmarshal(r.File("osd_tree.json"), &tree); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range tree["nodes"].([]any) {
+		if node := n.(map[string]any); node["id"] == float64(2) {
+			node["reweight"], node["status"] = 0, "down"
+		}
+	}
+	r.Set("osd_tree.json", mustJSON(tree))
+	c := previewOSDs(t, snapshotOf(t, r, designFSID), []int32{2}, false)
+	if hasText(c.Blockers, "min_size") || !hasText(c.Warnings, "keeps them on the OSDs that hold them now") {
+		t.Fatalf("%+v %+v", c.Blockers, c.Warnings)
 	}
 }

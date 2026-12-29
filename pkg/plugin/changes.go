@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
@@ -534,6 +535,9 @@ type plan struct {
 	entries  []upmapRef
 	// detail is the computation behind it, for the review sheet.
 	detail any
+	// snap and check are those the dry run used: the read after a run judges a change by somebody else with them.
+	snap  *cluster.Snapshot
+	check *analysis.PlacementCheck
 }
 
 // planOutput is the answer of the plan read and of a finished change: what a page shows.
@@ -668,7 +672,7 @@ func (s *session) planFlag(ctx context.Context, snap *cluster.Snapshot, req chan
 		if !isSet {
 			pl.blockers = append(pl.blockers, f+" is not set.")
 		} else {
-			pl.warnings = append(pl.warnings, f+" is set "+flagSince(snap, f)+". Somebody may have set it for a reason, such as a maintenance that is not over.")
+			pl.warnings = append(pl.warnings, f+" is set, "+flagSince(snap, f)+". Somebody may have set it for a reason, such as a maintenance that is not over.")
 		}
 		pl.changes = append(pl.changes, sdkaction.Change{Path: "/flags/" + f, Op: sdkaction.ChangeRemove, Before: "true"})
 		switch req.flag {
@@ -744,6 +748,7 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 	if err != nil {
 		check = nil
 	}
+	pl.snap, pl.check = snap, check
 	c, err := analysis.PreviewOSDs(ctx, snap, check, req.osds, out)
 	switch {
 	case errors.Is(err, analysis.ErrNoMaps):
@@ -797,6 +802,14 @@ func (s *session) planOSDs(ctx context.Context, snap *cluster.Snapshot, req chan
 			}
 		}
 		pl.warnings = append(pl.warnings, inNotes(snap, req.osds)...)
+	}
+	for _, f := range moveFlags {
+		if slices.Contains(snap.Flags, f.flag) {
+			pl.warnings = append(pl.warnings, f.flag+" is set: "+f.holds+" until it is cleared.")
+		}
+	}
+	if rc := snap.Recovery; rc != nil && (deref(rc.MisplacedObjects) > 0 || deref(rc.DegradedObjects) > 0) {
+		pl.warnings = append(pl.warnings, fmt.Sprintf("Data moves already: %d misplaced and %d degraded objects now; this adds to it.", deref(rc.MisplacedObjects), deref(rc.DegradedObjects)))
 	}
 	pl.warnings = append(pl.warnings, c.Warnings...)
 	if len(c.Fills) > 0 {
@@ -922,9 +935,71 @@ func (s *session) planUpmaps(ctx context.Context, snap *cluster.Snapshot, req ch
 	return pl, nil
 }
 
+// maxReviewed bounds the dry runs a connection remembers.
+const maxReviewed = 64
+
+// reviewedFacts are the facts of the last dry runs of a connection by their revision.
+type reviewedFacts struct {
+	mu    sync.Mutex
+	byRev map[string]facts
+	order []string
+}
+
+func (r *reviewedFacts) put(revision string, f facts) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.byRev == nil {
+		r.byRev = map[string]facts{}
+	}
+	if _, ok := r.byRev[revision]; ok {
+		return
+	}
+	r.byRev[revision] = f
+	r.order = append(r.order, revision)
+	if len(r.order) > maxReviewed {
+		delete(r.byRev, r.order[0])
+		r.order = r.order[1:]
+	}
+}
+
+func (r *reviewedFacts) get(revision string) (facts, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, ok := r.byRev[revision]
+	return f, ok
+}
+
+// freshWait bounds the wait of a dry run for the snapshot that shows this connection's own last write.
+const freshWait = 30 * time.Second
+
+// fresh is the newest snapshot, once it shows this connection's last write: right after a change the refresh lags,
+// and a dry run of the snapshot before would be refused as a conflict. After freshWait it is the newest there is.
+func (s *session) fresh(ctx context.Context) (*cluster.Snapshot, error) {
+	snap, err := s.newest()
+	if err != nil {
+		return nil, err
+	}
+	want := s.wrote.Load()
+	if snap.Epoch >= want {
+		return snap, nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, freshWait)
+	defer cancel()
+	_, v := s.current()
+	for snap.Epoch < want {
+		if _, v, err = s.next(wctx, v); err != nil {
+			break
+		}
+		if snap, err = s.newest(); err != nil {
+			return nil, err
+		}
+	}
+	return snap, ctx.Err()
+}
+
 // planChange computes the dry run of a change on the newest snapshot.
 func (s *session) planChange(ctx context.Context, req changeRequest) (*plan, *cluster.Snapshot, error) {
-	snap, err := s.newest()
+	snap, err := s.fresh(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -947,6 +1022,7 @@ func (s *session) planChange(ctx context.Context, req changeRequest) (*plan, *cl
 	}
 	pl.facts.Request = req.requestKey()
 	pl.revision = pl.facts.revision()
+	s.reviewed.put(pl.revision, pl.facts)
 	return pl, snap, nil
 }
 
@@ -1055,6 +1131,9 @@ type changeOutcome struct {
 	// Window is what changed in the cluster between the read before the write and the read after it, besides the
 	// change itself.
 	Window []string `json:"window"`
+	// Meanwhile are the blockers of this change together with what somebody else changed in the window: what the dry
+	// run would have refused. Another computer's plugin is not serialised with this one.
+	Meanwhile []string `json:"meanwhile"`
 }
 
 type undoRef struct {
@@ -1119,7 +1198,13 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	now.Request = pl.facts.Request
 	if now.revision() != want {
 		why := differences(pl.facts, now)
-		if pl.revision != want {
+		if was, ok := s.reviewed.get(want); ok && pl.revision != want {
+			// The dry run the person saw, against the cluster read now.
+			why = differences(was, now)
+			if was.Request != now.Request {
+				why = append([]string{"the dry run was of another change (" + was.Request + ")"}, why...)
+			}
+		} else if pl.revision != want {
 			// The revision is not that of this change on the cluster of the newest read: the dry run was of another
 			// change, or of the cluster as it was before.
 			why = append([]string{"the dry run was of another change, or the cluster is no longer as the dry run saw it"}, why...)
@@ -1147,11 +1232,39 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), afterTimeout)
 	defer acancel()
 	after, rawAfter, aerr := cephcmd.Run(actx, s.runner, release, cephcmd.OSDDump())
-	return judgeOutcome(pl, now, failure, done, said, after, rawAfter, aerr)
+	if aerr == nil {
+		s.wrote.Store(after.Epoch)
+	}
+	return judgeOutcome(actx, pl, now, failure, done, said, after, rawAfter, aerr)
+}
+
+// togetherWith are the blockers of an out together with the OSDs that somebody else marked out between the read
+// before the write and the read after it, judged on the snapshot of the dry run. None for other changes.
+func togetherWith(ctx context.Context, pl *plan, after *cephcmd.OSDDumpReport) []string {
+	if pl.req.action != actionOutOSDs || pl.snap == nil {
+		return nil
+	}
+	ids := slices.Clone(pl.req.osds)
+	for _, o := range after.OSDs {
+		if !o.In && !slices.Contains(ids, o.ID) && slices.ContainsFunc(pl.snap.OSDs, func(x cluster.OSD) bool { return x.ID == o.ID && x.In }) {
+			ids = append(ids, o.ID)
+		}
+	}
+	if len(ids) == len(pl.req.osds) {
+		return nil
+	}
+	c, err := analysis.PreviewOSDs(ctx, pl.snap, pl.check, ids, true)
+	if err != nil {
+		return []string{"Whether the cluster keeps its data with " + analysisIDs(ids) + " out is not known: " + err.Error() + "."}
+	}
+	return c.Blockers
 }
 
 // commandWords is the public form of a failed command.
 func commandWords(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "no answer came within the time limit"
+	}
 	var ce *cephcmd.Error
 	if errors.As(err, &ce) {
 		switch ce.Kind {
@@ -1183,11 +1296,14 @@ func cephRefused(err error) bool {
 }
 
 // judgeOutcome reads the outcome of a change from the read after it.
-func judgeOutcome(pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
+func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
 	if aerr != nil {
 		what := "The change was sent"
 		if failure != nil {
 			what = "The change failed (" + commandWords(failure) + ")"
+		}
+		if len(said) > 0 {
+			what += ". Ceph said: " + strings.Join(said, "; ")
 		}
 		return resource.Value{}, notKnown(what + ", and the OSD map could not be read afterwards (" + commandWords(aerr) + "): whether it was made is not known. Look at the cluster before you try again.")
 	}
@@ -1201,7 +1317,20 @@ func judgeOutcome(pl *plan, before facts, failure error, done int, said []string
 	window = slices.DeleteFunc(window, func(w string) bool { return mentionsTarget(pl, w) })
 	switch {
 	case all:
-		out := changeOutcome{Outcome: "done", Message: doneMessage(pl, after.Flags), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window)}
+		out := changeOutcome{Outcome: "done", Message: doneMessage(pl, after.Flags), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window), Meanwhile: []string{}}
+		if len(window) > 0 {
+			// Two computers are not serialised: what somebody else did meanwhile is judged with this change.
+			out.Meanwhile = append(out.Meanwhile, togetherWith(ctx, pl, after)...)
+			out.Message += " The cluster changed meanwhile, besides this change: " + strings.Join(window, "; ") + "."
+			if len(out.Meanwhile) > 0 {
+				out.Message += " Together the dry run would have refused it: " + strings.Join(out.Meanwhile, " ")
+			} else {
+				out.Message += " The plugin did not judge that change."
+			}
+			if out.Undo != nil {
+				out.Message += " The way back: " + out.Undo.Text + "."
+			}
+		}
 		return answer(out)
 	case none && failure != nil && cephRefused(failure) && done == 0 && state.revision() == before.revision():
 		// Ceph refused it, and the read after proves that nothing changed.

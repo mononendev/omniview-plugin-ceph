@@ -322,6 +322,23 @@ func main() {
 		row("undo: in osd.2", err == nil, "plan pgs_move=%v bytes_move=%v bytes_move_high=%v | %s | truth %s", detail["pgs_move"], detail["bytes_move"], detail["bytes_move_high"], errText(err), osdIn())
 		time.Sleep(20 * time.Second)
 		fmt.Println("after in:", waitClean(10*time.Minute), "| osd.2 now:", node(`ceph pg ls-by-osd 2 -f json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["pg_stats"] if isinstance(d,dict) else d; print(len(s), sum(p["stat_sum"]["num_bytes"] for p in s), sum(p["stat_sum"]["num_objects"] for p in s))'`))
+		if want("race") {
+			// 6b. another computer: as soon as the plugin reads the OSD map right before its write, somebody marks
+			// osd.1 out. Either the read before sees it (refused), or the answer says it and judges both together.
+			time.Sleep(45 * time.Second)
+			pl = h.plan(map[string]any{"action": "out-osds", "osds": []any{2}})
+			rev, _ = pl["revision"].(string)
+			watch := exec.CommandContext(ctx, "bash", "-c", nodeSH+" "+shellQuote(`for i in $(seq 1500); do if pgrep -f "omniview-r[o].*osd dump" >/dev/null; then ceph osd out 1 >/dev/null 2>&1; echo "osd.1 out by the other"; exit 0; fi; sleep 0.01; done; echo missed`))
+			var watched []byte
+			wd := make(chan struct{})
+			go func() { watched, _ = watch.CombinedOutput(); close(wd) }()
+			time.Sleep(1 * time.Second)
+			out, err = h.run("out-osds", map[string]any{"osds": []any{2}}, rev)
+			<-wd
+			row("two computers", true, "watcher=%s | %v | %s | truth %s", strings.TrimSpace(string(watched)), out, errText(err), osdIn())
+			node("ceph osd in 1 2")
+			fmt.Println("after race:", waitClean(10*time.Minute))
+		}
 		node("ceph osd pool set sbpool size 3; ceph osd pool set .mgr size 3; ceph osd pool set sbpool min_size 2; ceph osd pool set .mgr min_size 2")
 		fmt.Println("pools at size 3:", waitClean(5*time.Minute))
 

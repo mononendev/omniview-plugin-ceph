@@ -99,8 +99,9 @@ func changeSpec(n Name) *Spec {
 	panic("cephcmd: no change entry " + string(n))
 }
 
-// ChangeCapabilities returns the mon capabilities of a user that may run exactly the change table: `osd set` and
-// `osd unset` only with one of the six flags, out, in and the removal of upmap entries. Every entry is a monitor
+// ChangeCapabilities returns the mon capabilities of the change user: `osd set` and `osd unset` only with one of the
+// six flags, and out, in and the removal of upmap entries with any arguments (`osd out any` included: a capability
+// cannot limit them, see sshrunner.ChangeUserWarning). Every entry is a monitor
 // command. It holds no read; the plugin reads with the read-only user.
 func ChangeCapabilities() string {
 	var m []string

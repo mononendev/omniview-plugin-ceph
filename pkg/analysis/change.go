@@ -171,7 +171,14 @@ func PreviewOSDs(ctx context.Context, snap *cluster.Snapshot, check *PlacementCh
 	shortBefore, belowBefore := shortNow(ctx, snap, ps)
 	named := ids2(c.OSDs)
 	if n := c.PGsBelowMinSize - belowBefore; n > 0 {
-		c.Blockers = append(c.Blockers, fmt.Sprintf("%d placement groups would keep fewer OSDs than their min_size (e.g. %s): their I/O would stop.", n, strings.Join(c.BelowMinExamples[:min(3, len(c.BelowMinExamples))], ", ")))
+		examples := strings.Join(c.BelowMinExamples[:min(3, len(c.BelowMinExamples))], ", ")
+		if out {
+			c.Blockers = append(c.Blockers, fmt.Sprintf("%d more placement groups than now would keep fewer OSDs than their min_size (of all that would: %s): their I/O would stop.", n, examples))
+		} else {
+			// The new up set has a member that is down, or too few: Ceph keeps the acting set it has (pg_temp) until
+			// the new members are backfilled, so I/O goes on.
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%d placement groups map to fewer up OSDs than their min_size (of all that do: %s): Ceph keeps them on the OSDs that hold them now until the OSDs named start and are filled.", n, examples))
+		}
 	}
 	if n := c.PGsShort - shortBefore; n > 0 {
 		if out {

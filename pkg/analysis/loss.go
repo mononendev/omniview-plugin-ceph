@@ -514,9 +514,10 @@ type recovered struct {
 	sizes  bool              // the moved bytes are estimated from the mean placement group
 	// high is used with the upper estimate of a copy, copyHigh; nil when not asked for. high >= used for every OSD.
 	high     map[int32]float64
-	copyHigh float64 // bytes; 0 when no upper estimate is known
-	err      string  // the loss cannot be simulated
-	usage    string  // why the fill is unknown
+	data     map[int32]float64 // bytes used now without BlueFS metadata, for the upper estimate
+	copyHigh float64           // bytes; 0 when no upper estimate is known
+	err      string            // the loss cannot be simulated
+	usage    string            // why the fill is unknown
 }
 
 type recoveredPool struct {
@@ -591,6 +592,15 @@ type poolMaps struct {
 func recoverWith(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snapshot, gone map[int32]bool, changes []placement.Change, upper []int32) (*recovered, error) {
 	a := &recovered{gone: gone, pools: map[int64]*recoveredPool{}}
 	a.total, a.before = osdBytes(snap)
+	a.data = map[int32]float64{}
+	for _, o := range snap.OSDs {
+		if u, ok := a.before[o.ID]; ok {
+			if o.KBUsedMeta != nil && float64(*o.KBUsedMeta)*1024 < u {
+				u -= float64(*o.KBUsedMeta) * 1024
+			}
+			a.data[o.ID] = u
+		}
+	}
 	if len(a.total) == 0 {
 		a.usage = "no OSD usage (" + string(snap.Part(cluster.PartUsage).State) + ")"
 	} else if n := a.unmeasured(snap); n > 0 {
@@ -654,8 +664,9 @@ func oldSet(m placement.Mapping) []int32 {
 	return m.Acting
 }
 
-// upperCopy is the careful upper estimate of the bytes of one copy or chunk: the real use of the source OSDs (kb_used,
-// so BlueStore metadata, omap and the allocation unit are in it) divided over the copies and chunks they hold now. The
+// upperCopy is the careful upper estimate of the bytes of one copy or chunk: the real use of the source OSDs without
+// their BlueFS metadata (kb_used less kb_used_meta, the RocksDB of block.db that does not move with the groups; data,
+// omap and the allocation unit stay in it) divided over the copies and chunks they hold now. The
 // sources are the OSDs of from that are up and report their use; when none is, the OSDs that hold a group that moves
 // (the in of an OSD, or the out of OSDs that are down: their copies are read from the others). 0: nothing to measure.
 //
@@ -705,7 +716,7 @@ func (a *recovered) upperCopy(maps []poolMaps, from []int32) (float64, error) {
 	measure := func(in func(o int32) bool) float64 {
 		bytes, copies := 0.0, 0
 		for o, n := range held {
-			if u, ok := a.before[o]; ok && !a.gone[o] && in(o) {
+			if u, ok := a.data[o]; ok && !a.gone[o] && in(o) {
 				bytes, copies = bytes+u, copies+n
 			}
 		}

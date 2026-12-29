@@ -14,6 +14,7 @@ import (
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -586,8 +587,10 @@ func TestAnOSDMadeAgainIsNotTheOneReviewed(t *testing.T) {
 	}
 	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)})
 	setOSD(w, []int{8}, nil, nil, now)
+	// A dry run of the cluster as it is now: the refusal of the old revision still says what differs from its dry run.
+	previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)})
 	_, err = run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8)}, p.Revision)
-	if !resource.IsWriteRefused(err) || codeOf(err) != "CONFLICT" || !strings.Contains(fmt.Sprint(err), "osd.8") || w.sent != 0 {
+	if !resource.IsWriteRefused(err) || codeOf(err) != "CONFLICT" || !strings.Contains(fmt.Sprint(err), "uuid="+was) || w.sent != 0 {
 		t.Fatalf("%v, %d sent", err, w.sent)
 	}
 	waitFor(t, s, func(snap *cluster.Snapshot) bool {
@@ -656,7 +659,9 @@ func TestTheWordsOfFlagsAndIns(t *testing.T) {
 func TestClearingNoOutJudgesTheFillAsAnOut(t *testing.T) {
 	h, _, s := startWrites(t, changesFile)
 	p := previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
-	if len(p.Blockers) != 0 || !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "Ceph marks 2 of them out") && strings.Contains(w, ", at most ") }) {
+	if len(p.Blockers) != 0 || !slices.ContainsFunc(p.Warnings, func(w string) bool {
+		return strings.Contains(w, "Ceph marks 2 of them out") && strings.Contains(w, ", at most ")
+	}) {
 		t.Fatalf("%+v", p)
 	}
 	h, _, s = startWrites(t, changesFile, func(w *cephWrites) {
@@ -665,5 +670,95 @@ func TestClearingNoOutJudgesTheFillAsAnOut(t *testing.T) {
 	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
 	if p.Revision != "" || !slices.ContainsFunc(p.Blockers, func(b string) bool { return strings.Contains(b, "(backfillfull): backfill stops there") }) {
 		t.Fatalf("%+v", p)
+	}
+}
+
+// maxFill is the fullest OSD that receives data in the out of ids by the dry run, in percent.
+func maxFill(t *testing.T, s *session, ids ...int32) float64 {
+	t.Helper()
+	pl, _, err := s.planChange(context.Background(), changeRequest{action: actionOutOSDs, osds: ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	most := 0.0
+	for _, f := range pl.detail.(*analysis.OSDChange).Fills {
+		if f.After > f.Before {
+			most = max(most, f.After)
+		}
+	}
+	return most
+}
+
+// Two computers are not serialised: somebody marks osd.30 out between the read before and the write of an out of
+// osd.11. The change is done, and the answer judges the two together on the cluster as it was, says that the cluster
+// changed meanwhile, and gives the way back.
+func TestAChangeBySomebodyElseMeanwhileIsJudgedWithIt(t *testing.T) {
+	low := func(w *cephWrites) {
+		w.edit(func(d map[string]any) {
+			d["nearfull_ratio"], d["backfillfull_ratio"], d["full_ratio"] = 0.01, 0.98, 0.99
+		})
+	}
+	_, _, s := startWrites(t, changesFile, low)
+	alone, both := maxFill(t, s, 11), maxFill(t, s, 11, 30)
+	if both <= alone {
+		t.Fatalf("the pair fills no more: %.2f %.2f", alone, both)
+	}
+	between := (alone + both) / 200
+	h, w, s := startWrites(t, changesFile, func(w *cephWrites) {
+		w.edit(func(d map[string]any) {
+			d["nearfull_ratio"], d["backfillfull_ratio"], d["full_ratio"] = 0.01, between, 0.99
+		})
+	})
+	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
+	if len(p.Blockers) != 0 {
+		t.Fatalf("%+v", p)
+	}
+	w.before = func(r *cephWrites) { r.before = nil; setOSD(r, []int{30}, new(false), nil, "") }
+	out, err := run(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)}, p.Revision)
+	if err != nil || out["outcome"] != "done" {
+		t.Fatalf("%v %v", out, err)
+	}
+	msg := out["message"].(string)
+	meanwhile, _ := out["meanwhile"].([]any)
+	if len(meanwhile) == 0 || !strings.Contains(msg, "The cluster changed meanwhile") || !strings.Contains(msg, "osd.30") ||
+		!strings.Contains(msg, "(backfillfull)") || !strings.Contains(msg, "ceph osd in 11") {
+		t.Fatalf("%q %v", msg, meanwhile)
+	}
+}
+
+// A write whose read afterwards timed out says so, not "cancelled", and says what Ceph answered.
+func TestATimeoutAfterTheWriteSaysWhatCephSaid(t *testing.T) {
+	pl := &plan{req: changeRequest{action: actionUnsetFlag, flag: cephcmd.FlagNoOut}, kind: pinFlags}
+	aerr := fmt.Errorf("osd dump: %w", context.DeadlineExceeded)
+	_, err := judgeOutcome(context.Background(), pl, facts{}, nil, 1, []string{"noout is unset"}, nil, nil, aerr)
+	msg := fmt.Sprint(err)
+	if codeOf(err) != "UNAVAILABLE" || strings.Contains(msg, "cancelled") || !strings.Contains(msg, "no answer came within the time limit") || !strings.Contains(msg, "Ceph said: noout is unset") {
+		t.Fatalf("%s", msg)
+	}
+}
+
+// Right after a change of its own the connection waits for the read that shows it: the next dry run and run of the
+// undo are of the cluster as it is, not refused as a conflict.
+func TestTheUndoRightAfterAChangeRuns(t *testing.T) {
+	h, w, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	if out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); err != nil || out["outcome"] != "done" {
+		t.Fatalf("%v %v", out, err)
+	}
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noscrub"})
+	if len(p.Blockers) != 0 || !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.HasPrefix(w, "noscrub is set, ") }) {
+		t.Fatalf("%+v", p)
+	}
+	if out, err := run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noscrub"}, p.Revision); err != nil || out["outcome"] != "done" || len(w.writes) != 2 {
+		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// An out says which flag holds its data back, before it runs.
+func TestAnOutSaysTheFlagsThatHoldItsDataBack(t *testing.T) {
+	h, _, s := startWrites(t, changesFile, func(w *cephWrites) { w.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "norebalance"} }) })
+	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
+	if !slices.Contains(p.Warnings, "norebalance is set: norebalance holds back data that is only misplaced until it is cleared.") {
+		t.Fatalf("%q", p.Warnings)
 	}
 }

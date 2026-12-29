@@ -57,10 +57,11 @@ export function resultOf(outcome: ActionOutcome): ChangeResult {
     case 'ok': {
       const answer = valueToJSON(outcome.value) as Record<string, unknown> | null;
       const undo = answer?.undo as { action?: string; input?: ChangeInput; text?: string } | undefined;
-      const window = words(answer?.window);
-      const text = [typeof answer?.message === 'string' ? answer.message : 'Done.', ...window.map((line) => `Meanwhile: ${line}.`)].join(' ');
+      // The message says what changed meanwhile, what the dry run would have refused with it, and the way back.
+      const changed = words(answer?.window).length > 0;
+      const text = typeof answer?.message === 'string' ? answer.message : 'Done.';
       return {
-        tone: 'success', title: 'Done', text,
+        tone: changed ? 'warning' : 'success', title: changed ? 'Done, and the cluster changed meanwhile' : 'Done', text,
         ...(undo?.action === undefined ? {} : { undo: { action: undo.action as ChangeAction, input: undo.input ?? {} } }),
       };
     }

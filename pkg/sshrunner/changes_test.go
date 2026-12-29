@@ -146,3 +146,16 @@ func TestAChangeIsSentOnce(t *testing.T) {
 		t.Fatalf("osd out was sent %d times: %v", sent, n.Calls())
 	}
 }
+
+// The keyrings are written under umask 077 in a subshell: under root's usual umask 022 they would be 0644, and any
+// local account could use the key. The scope of the change user is said where its command is.
+func TestTheKeyringsAreWrittenForRootOnly(t *testing.T) {
+	for _, cmd := range []string{CreateUserCommand("omniview"), CreateChangeUserCommand("omniview-rw")} {
+		if !strings.HasPrefix(cmd, "(umask 077; ceph auth get-or-create client.") || !strings.HasSuffix(cmd, ".keyring)") {
+			t.Errorf("%s", cmd)
+		}
+	}
+	if !strings.Contains(ChangeUserWarning, "can stop all I/O") || !strings.Contains(ChangeUserWarning, "osd out any") {
+		t.Errorf("%s", ChangeUserWarning)
+	}
+}

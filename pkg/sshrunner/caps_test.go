@@ -34,7 +34,7 @@ func TestCapabilitiesAreTheTable(t *testing.T) {
 			t.Errorf("the capabilities hold %q", forbidden)
 		}
 	}
-	if !strings.HasPrefix(CreateUserCommand("omniview"), "ceph auth get-or-create client.omniview mon '") {
+	if !strings.HasPrefix(CreateUserCommand("omniview"), "(umask 077; ceph auth get-or-create client.omniview mon '") {
 		t.Error(CreateUserCommand("omniview"))
 	}
 }

@@ -63,6 +63,10 @@ test('a dry run with a blocker cannot be run', () => {
 });
 
 test('outcomes and ids', () => {
+  const meanwhile = resultOf({ status: 'ok', value: runtime.jsonToValue({ outcome: 'done', message: 'osd.1 out. The cluster changed meanwhile, besides this change: osd.2 is out.', window: ['osd.2 is out'], meanwhile: [] }) });
+  expect(meanwhile.tone).toBe('warning');
+  expect(meanwhile.title).toBe('Done, and the cluster changed meanwhile');
+  expect(meanwhile.text).toContain('besides this change: osd.2 is out');
   expect(resultOf({ status: 'error', code: 'CONFLICT', message: 'Not changed: x' }).title).toBe('Not changed');
   expect(resultOf({ status: 'error', code: 'UNAVAILABLE', message: 'not known' }).title).toBe('Outcome not known');
   expect(resultOf({ status: 'error', code: 'PARTIAL_RESULT', message: 'part' }).title).toBe('Outcome not known');
