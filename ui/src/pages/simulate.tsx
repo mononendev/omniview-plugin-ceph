@@ -476,6 +476,9 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
             {physical === undefined ? null : physical.unread.map((host) => (
               <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is ${host.state === 'reading' ? 'still being read. The result updates by itself.' : `not read. ${host.reason ?? ''}`}`.trim()}</Notice>
             ))}
+            {physical === undefined ? null : physical.concluded.map((words) => (
+              <Notice key={words} tone="info">{words}</Notice>
+            ))}
             {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
             {physical === undefined || physical.maybe.length === 0 ? null : (
               <Notice tone="warning">{`Not every device of ${namesOf(physical.maybe)} has a known slot: these OSDs may also be lost, and the result leaves them out.`}</Notice>

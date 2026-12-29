@@ -29,10 +29,13 @@ func (b *builder) readHosts() {
 			continue
 		}
 		h := &hostIndex{name: name, disks: map[string]*v1.DiskDetails{}, parent: map[string]string{},
-			drives: map[string]*v1.PhysicalDrive{}, qual: map[string]bool{}, partial: t.Partial(), shelves: map[string]bool{}}
+			drives: map[string]*v1.PhysicalDrive{}, qual: map[string]bool{}, partial: t.Partial(), shelves: map[string]bool{}, volumes: map[string]bool{}}
 		b.hosts[name] = h
 		for _, d := range t.Disks {
 			h.disks[d.GetName()] = d
+			if driver := d.GetRaidController(); driver != "" {
+				h.volumes[driver] = true
+			}
 			for _, p := range d.GetPartitions() {
 				h.parent[p.GetName()] = d.GetName()
 			}
@@ -67,7 +70,13 @@ func (b *builder) readHosts() {
 // id the broker had to make unique on this host, is the host's own: another host's enclosure of the same id is
 // another one.
 func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
-	local := map[string]string{} // record id to shelf id
+	local := map[string]string{}  // record id to shelf id
+	listed := map[string]uint32{} // record id of an enclosure to the slot records that came with it
+	for _, r := range batch.GetRecords() {
+		if s := r.GetDriveSlot(); s != nil {
+			listed[s.GetEnclosureId()]++
+		}
+	}
 	for _, r := range batch.GetRecords() {
 		e := r.GetEnclosure()
 		if e == nil {
@@ -83,7 +92,7 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 		acc := b.shelves[shelf]
 		scale := scaleWord(e.GetSlotNumberSource())
 		if acc == nil {
-			acc = &shelfAcc{hosts: map[string]bool{}, osds: map[int32]bool{}, listsAll: true, shelf: Shelf{
+			acc = &shelfAcc{hosts: map[string]bool{}, osds: map[int32]bool{}, listsAll: true, sesList: true, shelf: Shelf{
 				ID: shelf, Vendor: e.GetVendor(), Product: e.GetProduct(), Scale: scale,
 			}}
 			if !own {
@@ -96,6 +105,22 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 		}
 		acc.hosts[h.name] = true
 		acc.listsAll = acc.listsAll && len(e.GetProcessors()) > 0 && !h.partial
+		acc.sesList = acc.sesList && listsItsSlots(e, listed[r.GetId()])
+		he := hostEnclosure{shelf: shelf, pcis: map[string]bool{}, drivers: map[string]bool{}, raid: len(e.GetProcessors()) > 0}
+		for _, p := range e.GetProcessors() {
+			he.pcis[p.GetControllerPci()] = true
+			he.drivers[p.GetHostDriver()] = true
+			he.raid = he.raid && p.GetBehindRaidController()
+			he.blind = he.blind || p.GetBehindRaidController() && p.GetControllerPci() == ""
+			switch p.GetRead() {
+			case v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED,
+				// Never asked, which is how this plugin runs the broker: nothing failed, and the kernel's list stands.
+				v1.EnclosureRead_ENCLOSURE_READ_NOT_GRANTED, v1.EnclosureRead_ENCLOSURE_READ_REFUSED_KNOWN_RISK:
+			default:
+				acc.badRead = true
+			}
+		}
+		h.encs = append(h.encs, he)
 		if scale != acc.shelf.Scale {
 			acc.shelf.Notes = appendOnce(acc.shelf.Notes, "The hosts number the slots of this shelf differently ("+acc.shelf.Scale+" and "+scale+
 				"); slots of each numbering are listed, and a drive is in a slot only when the two numberings pair up the same way for every drive.")
@@ -131,6 +156,29 @@ func (b *builder) readEnclosures(h *hostIndex, batch *v1.Batch) {
 		}
 		acc.seen = append(acc.seen, o)
 	}
+}
+
+// listsItsSlots: the host's list of the enclosure's slots is all of them, not only the bays that hold a drive it sees.
+// The slots are numbered by the enclosure (SES) or by the kernel, not by the host bus adapter's firmware; SES numbers
+// count only when every processor was read completely, and the slot records that came are as many as the enclosure
+// counts (the broker may cut them off and mark the host partial).
+func listsItsSlots(e *v1.Enclosure, got uint32) bool {
+	if len(e.GetProcessors()) == 0 || got != e.GetSlotCount() {
+		return false
+	}
+	switch e.GetSlotNumberSource() {
+	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL_AND_FIRMWARE:
+		// Where the kernel and the adapter agree, the broker still lists every slot that the kernel knows.
+		return true
+	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES:
+		for _, p := range e.GetProcessors() {
+			if p.GetRead() != v1.EnclosureRead_ENCLOSURE_READ_COMPLETE {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func scaleWord(s v1.SlotNumberSource) string {

@@ -20,6 +20,8 @@ import (
 type host struct {
 	name string
 	recs []*v1.Record
+	// partial: the broker says the host could not see every device.
+	partial bool
 }
 
 func newHost(name string) *host { return &host{name: name} }
@@ -112,7 +114,7 @@ func itoa(n int) string {
 }
 
 func (h *host) topology() Topology {
-	t := &client.DriveTopology{Batch: &v1.Batch{Metadata: &v1.Metadata{EnumerationComplete: new(true)}, Records: h.recs}}
+	t := &client.DriveTopology{Batch: &v1.Batch{Metadata: &v1.Metadata{EnumerationComplete: new(!h.partial)}, Records: h.recs}}
 	for _, r := range h.recs {
 		switch v := r.GetValue().(type) {
 		case *v1.Record_DiskDetails:
