@@ -1,0 +1,1 @@
+[{"pool":"rbd","pool_namespace":"","image":"vm-101-disk-0","id":"c0ffee11","trash":false},{"pool":"rbd","pool_namespace":"tenant-a","image":"clone-1","id":"c0ffee12","trash":false},{"pool":"","pool_namespace":"","image":"","id":"deadbeef01","trash":true}]
