@@ -1644,3 +1644,158 @@ func TestAPullSaysWhenWaitingDoesNotHelp(t *testing.T) {
 		t.Fatalf("pool B: %+v %+v", p, p.CannotPlace)
 	}
 }
+
+// liveWithDown is the one-host sandbox (tentacle-live: size 3 on osd.0-2, rule sb-osd over OSDs, osd.2 alone in shelf2)
+// with osd.2 down and still in, its groups undersized on the two OSDs left, and the config entries added. Sensitive, so
+// that the mark-out model reads the stored configuration.
+func liveWithDown(t *testing.T, config ...map[string]any) *cluster.Snapshot {
+	t.Helper()
+	r, err := cephcmdtest.NewRunner(filepath.Join("..", "cephcmd", "testdata", "fixtures", "tentacle-live"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := func(file string, change func(map[string]any)) {
+		var doc map[string]any
+		if err := json.Unmarshal(r.File(file), &doc); err != nil {
+			t.Fatal(err)
+		}
+		change(doc)
+		r.Set(file, mustJSON(doc))
+	}
+	edit("osd_dump.json", func(d map[string]any) {
+		for _, o := range d["osds"].([]any) {
+			if m := o.(map[string]any); m["osd"].(float64) == 2 {
+				m["up"] = 0
+			}
+		}
+	})
+	edit("osd_tree.json", func(d map[string]any) {
+		for _, n := range d["nodes"].([]any) {
+			if m := n.(map[string]any); m["id"].(float64) == 2 {
+				m["status"] = "down"
+			}
+		}
+	})
+	edit("status.json", func(d map[string]any) { d["osdmap"].(map[string]any)["num_up_osds"] = 2 })
+	var rows []any
+	edit("pg_dump_pgs_brief.json", func(d map[string]any) {
+		for _, row := range d["pg_stats"].([]any) {
+			pg := row.(map[string]any)
+			var left []float64
+			var shards []string
+			for _, o := range pg["acting"].([]any) {
+				if id := o.(float64); id != 2 {
+					left, shards = append(left, id), append(shards, strconv.Itoa(int(id)))
+				}
+			}
+			pg["state"], pg["up"], pg["acting"], pg["up_primary"], pg["acting_primary"] = "active+undersized+degraded", left, left, left[0], left[0]
+			rows = append(rows, map[string]any{"pgid": pg["pgid"], "state": pg["state"], "up": left, "up_primary": left[0], "acting": left, "acting_primary": left[0],
+				"stats_invalid": false, "stat_sum": map[string]any{"num_objects": 4, "num_objects_unfound": 0}, "avail_no_missing": shards,
+				"object_location_counts": []any{map[string]any{"shards": strings.Join(shards, ","), "objects": 4}}})
+		}
+	})
+	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": rows}))
+	var stored []any
+	if err := json.Unmarshal(r.File("config_dump.json"), &stored); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range config {
+		stored = append(stored, c)
+	}
+	r.Set("config_dump.json", mustJSON(stored))
+	c, err := cluster.Open(context.Background(), r, cluster.Options{ExpectedFSID: fixtureFSID, Sensitive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	snap, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func judgeSnap(t *testing.T, snap *cluster.Snapshot, osds []int32) Pull {
+	t.Helper()
+	check, err := CheckPlacement(context.Background(), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewPullJudge(snap, check).Judge(context.Background(), osds, true)
+}
+
+// A down OSD that is still in stays in the CRUSH result, so its groups look as if waiting helps. It does not when Ceph
+// never marks it out (here: shelf2, all of it down, at mon_osd_down_out_subtree_limit shelf), nor when Ceph marks it out
+// and the rule still has no room (size 3 on 3 OSDs: the sandbox as it is). CephReader on a28c38d.
+func TestADownOSDThatIsInIsNotWaitedForInVain(t *testing.T) {
+	t.Parallel()
+	limit := map[string]any{"name": "mon_osd_down_out_subtree_limit", "section": "mon", "value": "shelf", "mask": "", "level": "advanced", "can_update_at_runtime": true}
+	for name, tc := range map[string]struct {
+		snap    *cluster.Snapshot
+		staysIn string
+	}{
+		"marked out, no room": {liveWithDown(t), ""},
+		"never marked out":    {liveWithDown(t, limit), "mon_osd_down_out_subtree_limit"},
+	} {
+		p := judgeSnap(t, tc.snap, []int32{2})
+		c := p.CannotPlace
+		if p.Verdict != PullMissing || c == nil || c.PGs == 0 || !slices.Equal(c.Down, []int32{2}) || c.Room {
+			t.Fatalf("%s: %+v %+v", name, p, c)
+		}
+		if (tc.staysIn == "") != (c.StaysIn == "") || !strings.Contains(c.StaysIn, tc.staysIn) {
+			t.Errorf("%s: stays in %q", name, c.StaysIn)
+		}
+	}
+}
+
+// Where Ceph marks the down OSD out and the rule has room without it, waiting helps: no cannot_place.
+func TestADownOSDThatIsInIsWaitedForWhereAMarkOutHelps(t *testing.T) {
+	t.Parallel()
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	edit := func(file string, change func(map[string]any)) {
+		var doc map[string]any
+		if err := json.Unmarshal(r.File(file), &doc); err != nil {
+			t.Fatal(err)
+		}
+		change(doc)
+		r.Set(file, mustJSON(doc))
+	}
+	edit("osd_dump.json", func(d map[string]any) {
+		for _, o := range d["osds"].([]any) {
+			if m := o.(map[string]any); m["osd"].(float64) == 9 {
+				m["up"] = 0
+			}
+		}
+	})
+	edit("osd_tree.json", func(d map[string]any) {
+		for _, n := range d["nodes"].([]any) {
+			if m := n.(map[string]any); m["id"].(float64) == 9 {
+				m["status"] = "down"
+			}
+		}
+	})
+	var rows []any
+	edit("pg_dump_pgs_brief.json", func(d map[string]any) {
+		for _, row := range d["pg_stats"].([]any) {
+			pg := row.(map[string]any)
+			var left []float64
+			var shards []string
+			for _, o := range pg["acting"].([]any) {
+				if id := o.(float64); id != 9 {
+					left, shards = append(left, id), append(shards, strconv.Itoa(int(id)))
+				}
+			}
+			if len(left) == len(pg["acting"].([]any)) {
+				continue
+			}
+			pg["state"], pg["up"], pg["acting"], pg["up_primary"], pg["acting_primary"] = "active+undersized+degraded", left, left, left[0], left[0]
+			rows = append(rows, map[string]any{"pgid": pg["pgid"], "state": pg["state"], "up": left, "up_primary": left[0], "acting": left, "acting_primary": left[0],
+				"stats_invalid": false, "stat_sum": map[string]any{"num_objects": 4, "num_objects_unfound": 0}, "avail_no_missing": shards,
+				"object_location_counts": []any{map[string]any{"shards": strings.Join(shards, ","), "objects": 4}}})
+		}
+	})
+	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": rows}))
+	if p := judge(t, r, []int32{9}, true); p.Verdict != PullMissing || p.CannotPlace != nil {
+		t.Fatalf("%+v %+v", p, p.CannotPlace)
+	}
+}

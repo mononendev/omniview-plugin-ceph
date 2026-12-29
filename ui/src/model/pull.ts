@@ -1,4 +1,4 @@
-import { counted, isUpdating, type AnswerData, type ClusterBody, type Pull } from '../ceph';
+import { counted, isUpdating, type AnswerData, type CannotPlace, type ClusterBody, type Pull } from '../ceph';
 import { ageOf, isSettled, isWaiting, partOf } from './freshness';
 import { namesOf, type Told } from './shelves';
 
@@ -52,9 +52,17 @@ function waits({ flags, osds }: PullFacts): string {
     : ` Ceph starts to rebuild the copies when it marks ${held.length > 2 ? 'them' : namesOf(held)} out.`;
 }
 
-/** Copies that the rule cannot place with the OSDs that are left: waiting does not help them, an OSD must come back or be added. `all`: every group of the verdict is one. */
-const unplaced = ({ pgs, down }: { readonly pgs: number; readonly down: readonly number[] }, all: boolean): string =>
-  ` Ceph cannot place every copy${all ? '' : ` of ${counted(pgs, 'placement group')}`} with the OSDs it has: waiting does not help${all ? '' : ' them'}. ${down.length === 0 ? 'Add' : `Bring ${namesOf(down)} back, or add`} an OSD where the rule can use it.`;
+/** Copies that waiting does not give back: Ceph keeps a down OSD in, or the rule has no room without it. `all`: every group of the verdict is one. */
+function unplaced({ pgs, down, stays_in: staysIn, room }: CannotPlace, all: boolean): string {
+  const them = all ? '' : ' them';
+  const of = all ? '' : ` of ${counted(pgs, 'placement group')}`;
+  if (staysIn !== undefined) {
+    const names = namesOf(down);
+    const way = room === true ? `mark ${down.length === 1 ? 'it' : 'them'} out (ceph osd out ${down.map((id) => `osd.${String(id)}`).join(' ')}) so that Ceph rebuilds the copies elsewhere` : 'add an OSD where the rule can use it';
+    return ` Ceph does not mark ${names} out by itself: ${staysIn.replace(/[.\s]+$/, '')}. So it rebuilds nothing${of}: waiting does not help${them}. Bring ${names} back, or ${way}.`;
+  }
+  return ` Ceph cannot place every copy${of} with the OSDs it has: waiting does not help${them}. ${down.length === 0 ? 'Add' : `Bring ${namesOf(down)} back, or add`} an OSD where the rule can use it.`;
+}
 
 /** Whether waiting brings the copies back: not for the groups that the rule cannot place, and not while a flag stops recovery, both said where both hold. */
 function waitWords(facts: PullFacts, pgs: number, cannot: Pull['cannot_place']): string {
