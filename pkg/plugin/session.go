@@ -42,6 +42,8 @@ type session struct {
 	placements analysis.PlacementMemory
 	// simulations holds one token while a simulated failure is computed.
 	simulations chan struct{}
+	// changing is held while a change runs: one change at a time on a connection.
+	changing sync.Mutex
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
 	brokers *nodebroker.Brokers
 	drives  drives

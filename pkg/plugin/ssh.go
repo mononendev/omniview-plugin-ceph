@@ -152,7 +152,7 @@ func (p *provider) sshDial(_ context.Context, spec connections.Spec) (cephcmd.Ru
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := sshrunner.New(sshrunner.Options{Access: acc, Run: spec.Run, FSID: spec.FSID})
+	r, err := sshrunner.New(sshrunner.Options{Access: acc, Run: spec.Run, FSID: spec.FSID, Changes: spec.Changes})
 	if err != nil {
 		return nil, nil, err
 	}

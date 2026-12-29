@@ -57,9 +57,11 @@ type ToolboxInfo struct {
 // built from data. The exec has a terminal: ^C on it ends the command in the pod when the run is cancelled, times out
 // or exceeds its output limit, and the watcher of the script ends it when the API server went away meanwhile.
 type Toolbox struct {
-	rook    connections.Rook
-	user    string
-	backoff Backoff
+	rook       connections.Rook
+	user       string
+	changeUser string
+	changes    bool
+	backoff    Backoff
 
 	life   context.Context
 	cancel context.CancelFunc
@@ -107,7 +109,7 @@ func NewToolbox(o ToolboxOptions) (*Toolbox, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Toolbox{
-		rook: *o.Spec.Run.Rook, user: o.Spec.Run.User, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel,
+		rook: *o.Spec.Run.Rook, user: o.Spec.Run.User, changeUser: o.Spec.Run.ChangeUser, changes: o.Spec.Changes, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel,
 		sessions: make(chan struct{}, MaxSessions), nowFn: time.Now,
 	}, nil
 }
@@ -152,16 +154,31 @@ func (t *Toolbox) command(argv []string) ([]string, error) {
 		// The plugin built it: its fault, never a reason to doubt the connection.
 		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
 	}
-	out := []string{"ceph"}
-	if t.user != "" {
-		out = append(out, "--id", t.user)
+	return t.remote(argv, false), nil
+}
+
+// commandFor is command for a command of either table: see Runner.commandFor.
+func (t *Toolbox) commandFor(argv []string) ([]string, bool, error) {
+	if validVector(argv) {
+		return t.remote(argv, false), false, nil
 	}
-	return append(out, argv...), nil
+	if !t.changes || !validChangeVector(argv) {
+		return nil, false, fmt.Errorf("sshrunner: the argument vector is not a command this connection may run: %w", cephcmd.ErrNotAllowed)
+	}
+	return t.remote(argv, true), true, nil
+}
+
+func (t *Toolbox) remote(argv []string, change bool) []string {
+	out := []string{"ceph"}
+	if user := changeUser(connections.Run{User: t.user, ChangeUser: t.changeUser}, change); user != "" {
+		out = append(out, "--id", user)
+	}
+	return append(out, argv...)
 }
 
 // Run runs one command of the table. See cephcmd.Runner.
 func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	remote, err := t.command(argv)
+	remote, change, err := t.commandFor(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
@@ -174,10 +191,16 @@ func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits)
 			}
 			return cephcmd.Output{}, err
 		}
+		if change && !p.verified.Load() {
+			// A change goes only to a pod that answered with the fsid of the connection.
+			if err := t.confirm(ctx, p); err != nil {
+				return cephcmd.Output{}, err
+			}
+		}
 		out, err := t.exec(ctx, p, remote, limits)
-		// The commands only read: an answer that did not come back, or a pod that went away under the command, is
-		// asked for once more, from the pod that is there now.
-		if attempt == 0 && ctx.Err() == nil && (errors.Is(err, errNoResult) || isPodLost(err) || isNotToolbox(err)) {
+		// A read that did not come back, or a pod that went away under it, is asked for once more, from the pod that is
+		// there now. A change is never sent twice: its result is read from the cluster instead.
+		if !change && attempt == 0 && ctx.Err() == nil && (errors.Is(err, errNoResult) || isPodLost(err) || isNotToolbox(err)) {
 			continue
 		}
 		if err == nil && out.ExitCode == 0 && !p.verified.Load() {

@@ -1,6 +1,6 @@
 # Ceph plugin
 
-Read-only Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Rook or manual. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It never changes a cluster.
+Omniview plugin for any Ceph cluster: Proxmox VE managed, cephadm, Rook or manual. It shows an overview with the next actions to take, the CRUSH hierarchy, pools with what survives a failure, OSDs, capacity and balance, recovery progress and the stored configuration. It changes a cluster only where its entry in the plugin's own cluster file says `changes: true`, and then only in three guarded ways (see [Changes](#changes)); every other connection is read-only.
 
 It needs Omniview 0.37.0 or later. It is built on plugin-sdk v0.86.0 and the UI packages (`@omniviewdev/kit`, `@omniviewdev/runtime`, `@omniviewdev/vite-plugin`) 0.37.0.
 
@@ -101,6 +101,7 @@ clusters:
     name: Lab                     # optional
     fsid: 6d8c3a1e-0b6f-4a8e-9a53-1f2f4c0d7b11   # optional: refuse a cluster that answers with another one
     sensitive: false              # optional: show the values of the stored configuration (secret options stay hidden)
+    changes: false                # optional: offer the guarded changes, see "Changes"
     hosts: [ceph1.lan, ceph2.lan] # required unless run.mode is rook: the nodes to run ceph on, in the order they are tried
     ssh:                          # the shared section, see above
       user: ceph-ro
@@ -109,6 +110,7 @@ clusters:
     run:
       mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook
       user: omniview              # cephx user, as `--id`; client.admin when absent
+      change_user: omniview-rw    # changes: true only: the cephx user of the changes; user when absent
       cluster: ceph               # plain only: `--cluster`
       rook:                       # rook only, see "How `ceph` is run in a Rook cluster"
         kubeconfig: ~/.kube/config  # required: no default, not even $KUBECONFIG
@@ -278,6 +280,28 @@ A key is written only when the SDK's kind accepts the value: a host bucket named
 ## Metrics
 
 Finite metrics of the newest snapshot, with the time the cluster was read, in the `current` shape only: the plugin keeps no history. Cluster: raw capacity, used and available, stored by clients, client read and write throughput and IOPS, recovery throughput and objects, the degraded and misplaced fractions. Pool: stored, used, available, objects, used fraction, read and write throughput and IOPS. OSD: size, used, available, utilization, placement groups. A value that Ceph did not report is `missing`; a refused part is `denied`. OSD latency is not offered: no command of the table reads it.
+
+## Changes
+
+A connection whose entry in the plugin's own cluster file says `changes: true` offers three changes, to people only (no agent is offered them, and no check runs them on its own):
+
+| Change | Action | Undo |
+| --- | --- | --- |
+| Set or clear a cluster flag: `noout`, `norebalance`, `nobackfill`, `norecover`, `noscrub`, `nodeep-scrub` (never `pause`, `nodown`, `noup`, `noin`) | `set-flag`, `unset-flag` on the cluster | the other one |
+| Mark one or several OSDs out or in | `out-osds`, `in-osds` on the cluster (`osds`), `out`, `in` on an OSD | the other one |
+| Remove the upmap entries that name OSDs that do not exist and are proven to have no effect | `remove-upmap-leftovers` on the cluster | none: Ceph does not take such an entry back |
+
+Without `changes: true` no change is offered, the plugin refuses one that is asked for anyway, and its runners refuse every command of the change table before anything leaves the computer. The Proxmox VE plugin's file never gives the opt-in.
+
+**Dry run.** Each change says first what it does, in words and numbers: for an out, how much data moves in how many placement groups (estimated from the mean group of each pool), which OSDs pass nearfull, backfillfull or full, which groups CRUSH cannot place, and whether Ceph keeps the OSD out; for an in, what moves back; for a flag, what stops and what no longer protects, the other flags that are set and since when (the cluster log), and for clearing `noout` while OSDs are down, which of them Ceph then marks out and what moves. The plugin refuses, and says why: an out or in that would leave an OSD at backfillfull or full (recovery would stop half way), stop the I/O of a placement group, or leave groups that CRUSH cannot place elsewhere; an out of an OSD that is down unless the disk verdict says that its groups keep min_size good copies elsewhere; an out whose prediction is not verified against the cluster or whose data are not current; a flag that is set already or not set.
+
+**Conflict.** The dry run has a revision: a hash of the facts it used, which are the flags, the CRUSH version, the full ratios, the state of every OSD (exists, up, in, destroyed, reweight) and the size, min_size, rule, pg_num and pgp_num of every pool, plus the entries that a removal names. The OSD map epoch is not among them: it moves with every backfill. A run reads the OSD map again with a direct `osd dump` right before the write and writes nothing when one of those facts changed, and says which. Ceph takes no condition with these commands, so what changes between that read and the monitor's processing of the command (one round trip, about a second) is not caught. The balancer's own upmap entries and `pg_temp` are not pinned.
+
+**Outcome.** After the write the plugin reads the OSD map again, also when the caller went away. It says `done` only when that read shows the change, `refused` (nothing was changed) only when nothing was sent or Ceph refused it and the read shows the cluster as before, and otherwise that the outcome is not known, with what the read shows. A command whose answer was lost is never sent again. An out or in of several OSDs names each one when only some show the change. One change runs at a time on a connection; a second press while one runs, or one with the revision of a change that was made since, changes nothing. A finished change names its undo and offers it.
+
+**Who else can undo it.** Rook's operator manages its cluster and can revert a change: it sets and clears flags itself during updates. cephadm marks OSDs out and in while it removes them and sets flags during upgrades. Proxmox VE's Ceph panel has the same flags and In and Out buttons. The balancer in upmap mode writes upmap entries of its own. A flag that stays set for two hours is told by the check `flag-left-set`, whose fix clears it.
+
+**The cephx user of the changes.** A separate user is recommended: `go run ./hack/caps omniview omniview-rw` prints the commands that create the read-only user and a change user that may run exactly the change table (`osd set` and `osd unset` only with the six flags, `osd out`, `osd in`, `osd rm-pg-upmap`, `osd rm-pg-upmap-items`, `osd rm-pg-upmap-primary`); put its keyring where `ceph` finds it on the node (Proxmox VE: `/etc/pve/priv/ceph.client.omniview-rw.keyring`) and name it as `run.change_user`. Whether the user may run a change cannot be known before it runs: a refusal by Ceph is told as not made only after the read shows the cluster as before.
 
 ## Read actions
 

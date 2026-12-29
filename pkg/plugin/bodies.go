@@ -24,6 +24,8 @@ import (
 type entry struct {
 	ID  string
 	Raw []byte
+	// Incarnation names this object apart from a later one of the same id: the fsid of a cluster. Empty: no claim.
+	Incarnation string
 	// Name is what a person calls the object where it is not its id: a pool's name, the connection's name of the
 	// cluster. Empty where the id is the name.
 	Name string
@@ -159,7 +161,9 @@ type clusterBody struct {
 	Parts          []partBody           `json:"parts"`
 	PlacementError string               `json:"placement_error,omitempty"`
 	Sensitive      bool                 `json:"sensitive"`
-	Keys           clusterKeys          `json:"keys"`
+	// Changes: the connection offers the guarded changes (`changes: true` in its entry of the plugin's cluster file).
+	Changes bool        `json:"changes"`
+	Keys    clusterKeys `json:"keys"`
 	// Transport says which node or toolbox pod runs ceph and why it cannot.
 	Transport *transportBody `json:"transport,omitempty"`
 }
@@ -177,7 +181,7 @@ func buildCluster(s *cluster.Snapshot, tr *transportBody) ([]entry, error) {
 	body := clusterBody{
 		FSID: s.FSID, DataAsOf: s.Time.UTC().Truncate(time.Minute), Release: s.Release, Connection: s.Conn, Manager: s.Manager, Flags: nonNil(s.Flags), Ratios: s.Ratios, Health: s.Health,
 		Capacity: s.Capacity, IO: s.IO, Recovery: s.Recovery, PGStates: nonNil(s.PGStates), Balancer: s.Balancer,
-		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Keys: clusterKeys{FSID: s.FSID}, Transport: tr,
+		PlacementError: s.PlacementError, Sensitive: s.Sensitive, Changes: s.Changes, Keys: clusterKeys{FSID: s.FSID}, Transport: tr,
 	}
 	if hasData(s, cluster.PartOSDMap) {
 		c := osdCounts{}
@@ -252,6 +256,8 @@ func buildCluster(s *cluster.Snapshot, tr *transportBody) ([]entry, error) {
 		body.Recovery = &recovery
 	}
 	e, err := marshalEntry(s.FSID, body)
+	// A cluster is never made again with the same fsid: the host can hold a fix to it.
+	e.Incarnation = s.FSID
 	return []entry{e}, err
 }
 

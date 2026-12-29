@@ -11,3 +11,10 @@ func CreateUserCommand(id string) string {
 	file := "/etc/ceph/ceph.client." + id + ".keyring"
 	return "ceph auth get-or-create client." + id + " mon '" + mon + "' mgr '" + mgr + "' -o " + file
 }
+
+// CreateChangeUserCommand is the command, run on a node as an administrator, that creates the cephx user of the
+// changes with exactly the change table's capabilities and writes its keyring where ceph finds it.
+func CreateChangeUserCommand(id string) string {
+	file := "/etc/ceph/ceph.client." + id + ".keyring"
+	return "ceph auth get-or-create client." + id + " mon '" + cephcmd.ChangeCapabilities() + "' -o " + file
+}

@@ -38,6 +38,9 @@ type Options struct {
 	// SetFSID gives it later.
 	FSID    string
 	Backoff Backoff
+	// Changes is the opt-in of the connection (`changes: true`): only then does the runner run a command of the change
+	// table, as Run.ChangeUser. Without it every change is refused before a connection is used.
+	Changes bool
 }
 
 // ClusterMismatchError says that a node reached another cluster than the one the connection is for. It is not a
@@ -78,6 +81,7 @@ type Runner struct {
 	acc     *Access
 	run     connections.Run
 	backoff Backoff
+	changes bool
 
 	life   context.Context
 	cancel context.CancelFunc
@@ -117,7 +121,7 @@ func New(o Options) (*Runner, error) {
 		o.Backoff = DefaultBackoff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions)}, nil
+	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions)}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -172,6 +176,24 @@ func (r *Runner) command(argv []string) ([]string, error) {
 		// The plugin built it: its fault, never a reason to doubt the connection.
 		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
 	}
+	return r.remote(argv, false)
+}
+
+// commandFor is command for a command of either table: a change only when the connection opted in, as the change
+// user. change says that argv is a change.
+func (r *Runner) commandFor(argv []string) (remote []string, change bool, err error) {
+	if validVector(argv) {
+		remote, err = r.remote(argv, false)
+		return remote, false, err
+	}
+	if !r.changes || !validChangeVector(argv) {
+		return nil, false, fmt.Errorf("sshrunner: the argument vector is not a command this connection may run: %w", cephcmd.ErrNotAllowed)
+	}
+	remote, err = r.remote(argv, true)
+	return remote, true, err
+}
+
+func (r *Runner) remote(argv []string, change bool) ([]string, error) {
 	r.mu.Lock()
 	fsid := r.fsid
 	r.mu.Unlock()
@@ -191,15 +213,24 @@ func (r *Runner) command(argv []string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("sshrunner: this mode cannot run on a node: %w", os.ErrInvalid)
 	}
-	if r.run.User != "" {
-		out = append(out, "--id", r.run.User)
+	if user := changeUser(r.run, change); user != "" {
+		out = append(out, "--id", user)
 	}
 	return append(out, argv...), nil
 }
 
+// changeUser is the cephx user of a command: the change user for a change when the file names one, else the user of
+// the reads.
+func changeUser(run connections.Run, change bool) string {
+	if change && run.ChangeUser != "" {
+		return run.ChangeUser
+	}
+	return run.User
+}
+
 // Run runs one command of the table. See cephcmd.Runner.
 func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	remote, err := r.command(argv)
+	remote, change, err := r.commandFor(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
@@ -212,7 +243,8 @@ func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) 
 		return cephcmd.Output{}, err
 	}
 	out, err := r.exec(ctx, lease, remote, limits)
-	if errors.Is(err, errNoResult) && ctx.Err() == nil {
+	// A change is never sent twice: its result is read from the cluster instead.
+	if errors.Is(err, errNoResult) && ctx.Err() == nil && !change {
 		// sshd now and then ends a session with the last of its output not delivered (seen when the command is over and
 		// the shell leaves at once). The marker tells that the answer is incomplete, and the commands only read: once
 		// more, on the same connection.

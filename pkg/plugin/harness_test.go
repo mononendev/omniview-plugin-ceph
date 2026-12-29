@@ -158,6 +158,8 @@ type harness struct {
 	ceph     string
 	pve      string
 	provider *provider
+	// override replaces the runner of a connection, by its id.
+	override map[string]cephcmd.Runner
 }
 
 // harnessOptions let a test replace the cluster file and reach the cluster over SSH instead of the fake runners.
@@ -220,6 +222,9 @@ func newHarnessOpts(t *testing.T, opts harnessOptions) *harness {
 
 	plugin := sdk.NewPlugin(sdk.PluginOpts{ID: "ceph", Settings: Settings()})
 	dial := func(_ context.Context, spec connections.Spec) (cephcmd.Runner, error) {
+		if r, ok := h.override[spec.ID]; ok {
+			return r, nil
+		}
 		switch spec.ID {
 		case "full":
 			return h.fixtures, nil

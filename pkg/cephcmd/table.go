@@ -75,6 +75,8 @@ type Spec struct {
 	// Sensitive: the output holds configuration values or similar data that
 	// stays off until the connection opts in.
 	Sensitive bool
+	// Change: the entry is of the change table (changes.go), never of the read table.
+	Change bool
 }
 
 // Capabilities returns the cephx capability strings of a user that may run
@@ -235,7 +237,11 @@ func newCmd[T any](n Name, decode func([]byte) (T, error), args ...string) Comma
 func (c Command[T]) Name() Name { return c.spec.Name }
 
 // Spec returns the table entry.
-func (c Command[T]) Spec() Spec { s, _ := Lookup(c.spec.Name); return s }
+func (c Command[T]) Spec() Spec {
+	s := *c.spec
+	s.Prefix, s.Args, s.Params = slices.Clone(s.Prefix), slices.Clone(s.Args), slices.Clone(s.Params)
+	return s
+}
 
 // Argv returns --connect-timeout, prefix, typed parameters and "--format json".
 func (c Command[T]) Argv() []string {

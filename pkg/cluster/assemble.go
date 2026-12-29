@@ -94,7 +94,7 @@ func judge(p Part, v Status, e evidence) Status {
 func (c *Cluster) assemble(now time.Time) *Snapshot {
 	st := c.st
 	s := &Snapshot{
-		FSID: c.opts.ExpectedFSID, Time: now, Seq: st.seq, Conn: st.conn, Sensitive: c.opts.Sensitive,
+		FSID: c.opts.ExpectedFSID, Time: now, Seq: st.seq, Conn: st.conn, Sensitive: c.opts.Sensitive, Changes: c.opts.Changes,
 		Parts: make(map[Part]Status, len(st.parts)),
 	}
 	s.marks = map[Part]*StatusMark{PartStatus: st.statusMark()}

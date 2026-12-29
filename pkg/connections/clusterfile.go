@@ -24,6 +24,7 @@ const maxFileBytes = 1 << 20
 //	    name: Lab                     # optional: what the window shows; the id by default
 //	    fsid: 6d8c3a1e-...            # optional: the fsid the cluster must answer with
 //	    sensitive: false              # optional: show the values of the stored configuration (secret options stay hidden)
+//	    changes: false                # optional: offer the guarded changes (flags, OSD out and in, upmap leftovers)
 //	    hosts: [ceph1.lan, ceph2.lan] # required unless run.mode is rook: hosts to reach, in the order to try them
 //	    ssh:                          # how the hosts are reached; without it the cluster is listed and nothing is contacted
 //	      user: root                  # required. The same section as in the Proxmox VE plugin's file (strict; see the README)
@@ -31,6 +32,7 @@ const maxFileBytes = 1 << 20
 //	    run:                          # optional: how the ceph command runs on a host
 //	      mode: plain                 # plain (default), cephadm (`cephadm shell`) or rook (the toolbox deployment)
 //	      user: omniview-ro           # the cephx user (`--id`); client.admin when absent
+//	      change_user: omniview-rw    # changes: true only: the cephx user of the changes; user when absent
 //	      cluster: ceph               # plain only: the name of the cluster, for a host with more than one
 //	      rook:                       # rook only
 //	        kubeconfig: ~/.kube/config  # required: no default, not even the KUBECONFIG of the environment
@@ -52,8 +54,10 @@ type ClusterEntry struct {
 	Name string `yaml:"name"`
 	FSID string `yaml:"fsid"`
 	// Sensitive is the opt-in to configuration values.
-	Sensitive bool     `yaml:"sensitive"`
-	Hosts     []string `yaml:"hosts"`
+	Sensitive bool `yaml:"sensitive"`
+	// Changes is the opt-in to the guarded changes.
+	Changes bool     `yaml:"changes"`
+	Hosts   []string `yaml:"hosts"`
 	// SSH is kept as a node: the shared package decodes it, strictly, with its own errors.
 	SSH yaml.Node `yaml:"ssh"`
 	Run *RunEntry `yaml:"run"`
@@ -61,10 +65,11 @@ type ClusterEntry struct {
 
 // RunEntry is the run section of a cluster.
 type RunEntry struct {
-	Mode    string     `yaml:"mode"`
-	User    string     `yaml:"user"`
-	Cluster string     `yaml:"cluster"`
-	Rook    *RookEntry `yaml:"rook"`
+	Mode       string     `yaml:"mode"`
+	User       string     `yaml:"user"`
+	ChangeUser string     `yaml:"change_user"`
+	Cluster    string     `yaml:"cluster"`
+	Rook       *RookEntry `yaml:"rook"`
 }
 
 // RookEntry is the rook section of a run section.
@@ -188,7 +193,7 @@ func (e ClusterEntry) spec(path string, index int) (Spec, error) {
 	if err := validateName(e.Name); err != nil {
 		return Spec{}, fmt.Errorf("cluster %q: %w", e.ID, err)
 	}
-	spec := Spec{ID: e.ID, Name: e.Name, Hosts: e.Hosts, Sensitive: e.Sensitive, Run: Run{Mode: RunPlain}}
+	spec := Spec{ID: e.ID, Name: e.Name, Hosts: e.Hosts, Sensitive: e.Sensitive, Changes: e.Changes, Run: Run{Mode: RunPlain}}
 	if spec.Name == "" {
 		spec.Name = spec.ID
 	}
@@ -208,6 +213,9 @@ func (e ClusterEntry) spec(path string, index int) (Spec, error) {
 		}
 		spec.Run = run
 	}
+	if spec.Run.ChangeUser != "" && !spec.Changes {
+		return Spec{}, fmt.Errorf("cluster %q: run.change_user needs changes: true", e.ID)
+	}
 	switch spec.Run.Mode {
 	case RunRook:
 		if len(e.Hosts) != 0 || e.SSH.Kind != 0 {
@@ -222,7 +230,7 @@ func (e ClusterEntry) spec(path string, index int) (Spec, error) {
 }
 
 func (r RunEntry) run() (Run, error) {
-	run := Run{Mode: RunMode(r.Mode), User: r.User, Cluster: r.Cluster}
+	run := Run{Mode: RunMode(r.Mode), User: r.User, ChangeUser: r.ChangeUser, Cluster: r.Cluster}
 	switch run.Mode {
 	case "":
 		run.Mode = RunPlain
@@ -232,6 +240,9 @@ func (r RunEntry) run() (Run, error) {
 	}
 	if run.User != "" && !validToken(run.User) {
 		return Run{}, errors.New("run.user is not a cephx user name")
+	}
+	if run.ChangeUser != "" && !validToken(run.ChangeUser) {
+		return Run{}, errors.New("run.change_user is not a cephx user name")
 	}
 	if run.Cluster != "" {
 		if run.Mode != RunPlain {

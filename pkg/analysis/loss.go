@@ -517,9 +517,12 @@ type recoveredPool struct {
 	receives      map[int32]bool    // OSDs that get a copy or chunk they do not hold
 	short         int
 	shortExamples []string
-	movePGs       int
-	moveBytes     float64
-	usageKnown    bool
+	// belowMin are the PGs whose new up set has fewer OSDs than min_size: their I/O stops.
+	belowMin         int
+	belowMinExamples []string
+	movePGs          int
+	moveBytes        float64
+	usageKnown       bool
 }
 
 // note records once why the result is approximate.
@@ -556,13 +559,6 @@ func (a *recovered) unmeasured(snap *cluster.Snapshot) int {
 // cluster is not asked for the size of each. A PG that keeps too few copies or chunks is not rebuilt: it moves
 // nothing, and what is left of it stays where it is.
 func recoverFrom(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snapshot, gone map[int32]bool) (*recovered, error) {
-	a := &recovered{gone: gone, pools: map[int64]*recoveredPool{}}
-	a.total, a.before = osdBytes(snap)
-	if len(a.total) == 0 {
-		a.usage = "no OSD usage (" + string(snap.Part(cluster.PartUsage).State) + ")"
-	} else if n := a.unmeasured(snap); n > 0 {
-		a.note(fmt.Sprintf("OSDs that can receive data but do not report their use: %d. They may be full", n))
-	}
 	var changes []placement.Change
 	for _, o := range snap.OSDs {
 		if !gone[o.ID] {
@@ -571,6 +567,19 @@ func recoverFrom(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snap
 		if info, err := ps.OSD(o.ID); err == nil && info.Exists {
 			changes = append(changes, placement.MarkDown(o.ID), placement.MarkOut(o.ID))
 		}
+	}
+	return recoverWith(ctx, snap, ps, gone, changes)
+}
+
+// recoverWith computes the state after the changes of the OSD map and the recovery that follows them. gone are the OSDs
+// whose copies cannot be read any more: their use is not counted, and a PG keeps only what the others hold.
+func recoverWith(ctx context.Context, snap *cluster.Snapshot, ps *placement.Snapshot, gone map[int32]bool, changes []placement.Change) (*recovered, error) {
+	a := &recovered{gone: gone, pools: map[int64]*recoveredPool{}}
+	a.total, a.before = osdBytes(snap)
+	if len(a.total) == 0 {
+		a.usage = "no OSD usage (" + string(snap.Part(cluster.PartUsage).State) + ")"
+	} else if n := a.unmeasured(snap); n > 0 {
+		a.note(fmt.Sprintf("OSDs that can receive data but do not report their use: %d. They may be full", n))
 	}
 	d, err := ps.Derive(ctx, changes...)
 	if err != nil {
@@ -653,6 +662,12 @@ func (a *recovered) addPool(p cluster.Pool, now, then *placement.PoolMapping) (*
 			rp.short++
 			if len(rp.shortExamples) < MaxExamples {
 				rp.shortExamples = append(rp.shortExamples, m.PG.String())
+			}
+		}
+		if live(n.Up) < p.MinSize {
+			rp.belowMin++
+			if len(rp.belowMinExamples) < MaxExamples {
+				rp.belowMinExamples = append(rp.belowMinExamples, m.PG.String())
 			}
 		}
 		for _, o := range n.Up {

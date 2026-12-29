@@ -45,6 +45,8 @@ type Options struct {
 	// Sensitive opts in to configuration values (secret options stay
 	// hidden). Object names are only ever given by the caller.
 	Sensitive bool
+	// Changes is the connection's opt-in to the guarded changes; the snapshot says it so that a page offers them.
+	Changes bool
 	// Interval is the status cadence of Watch; 0 means 10 s, minimum 2 s.
 	Interval time.Duration
 	// UsageInterval bounds the age of OSD and pool usage; 0 means 30 s.

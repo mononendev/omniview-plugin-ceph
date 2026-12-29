@@ -9,6 +9,7 @@ import { ACTIONS, OVERVIEW_PAGE } from '../ids';
 import { ageOf, isSettled, partOf, pendingParts, type Trouble } from '../model/freshness';
 import { stoppedOf } from '../model/stopped';
 import { ActionList } from '../parts/ActionList';
+import { ChangesCard } from '../parts/ChangesCard';
 import { sshLink } from '../links';
 import { Aged, Banner, Paused } from '../parts/Banner';
 import { OSDS } from '../kinds/osds';
@@ -277,6 +278,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
         {cluster.transport !== undefined && cluster.transport.state !== 'connected' ? <SSHCard transport={cluster.transport} onOpen={ssh} /> : null}
         <StatStrip label="Cluster" items={countItems(cluster)} />
         <ProblemLinks cluster={cluster} />
+        {id === undefined ? null : <ChangesCard connection={connection} cluster={cluster} reference={read.reference} />}
         <SectionCard
           title="Next actions"
           count={next.data === undefined ? undefined : urgent.length}

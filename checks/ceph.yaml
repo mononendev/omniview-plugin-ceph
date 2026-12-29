@@ -114,6 +114,13 @@ checks:
       dated: "flag in self.facts.flagSince ? 'since' : 'first seen by this connection at'"
     message: 'The {flag} flag is set ({evidence.dated} {evidence.since}).'
     fixes:
+      - id: clear-flag
+        title: Clear the flag
+        action: {plugin: ceph, id: unset-flag}
+        params: {flag: flag}
+        verify: {within: 5m}
+        rollback: {action: {plugin: ceph, id: set-flag}, params: {flag: flag}}
+        automation: never
       - {id: unset-flag, title: 'Clear the flag when the maintenance is over', steps: docs/checks/flag-left-set.md}
     docs: docs/checks/flag-left-set.md
     tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.waits.yaml], unknown: [fixtures/ceph.unknown.yaml]}
@@ -273,6 +280,12 @@ checks:
       count: self.facts.upmapLeftover.count
     message: '{evidence.count} exceptions of the OSD map name OSDs that do not exist.'
     fixes:
+      - id: remove-now
+        title: Remove the exceptions that have no effect
+        action: {plugin: ceph, id: remove-upmap-leftovers}
+        verify: {within: 5m}
+        rollback: {none: true, reason: Ceph does not take back an exception for an OSD that does not exist.}
+        automation: never
       - {id: remove-leftovers, title: 'Remove the exceptions that have no effect', steps: docs/checks/upmap-leftover.md}
     docs: docs/checks/upmap-leftover.md
     tests: {fires: [fixtures/ceph.fires.yaml], clears: [fixtures/ceph.clears.yaml], unknown: [fixtures/ceph.unknown.yaml]}

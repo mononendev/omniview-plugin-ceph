@@ -62,6 +62,8 @@ type Run struct {
 	Mode RunMode
 	// User is the cephx user (`--id`). Empty runs as the default, client.admin.
 	User string
+	// ChangeUser is the cephx user of the changes of a connection with Spec.Changes; empty runs them as User.
+	ChangeUser string
 	// Cluster is the name of the cluster (`--cluster`) of a plain run. Empty is "ceph".
 	Cluster string
 	// Rook is set when, and only when, Mode is RunRook. The cephx user (User) is then the one ceph uses in the pod.
@@ -77,6 +79,9 @@ type Spec struct {
 	// Sensitive is the opt-in to what can be sensitive: the values of the stored configuration. Only the plugin's own
 	// file can give it.
 	Sensitive bool
+	// Changes is the opt-in to changes (`changes: true`): set and clear six flags, mark OSDs out and in, remove upmap
+	// entries for OSDs that do not exist. Only the plugin's own file can give it; without it no change is offered or run.
+	Changes bool
 	// Hosts are the hosts to reach, in the order to try them. A Rook cluster has none.
 	Hosts []string
 	// HostsFrom says in words where Hosts came from, for the person who checks the address of a node.

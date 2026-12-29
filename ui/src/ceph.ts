@@ -115,6 +115,8 @@ export type ClusterBody = {
   };
   /** Absent when the commands do not go over SSH. */
   readonly transport?: ClusterTransport;
+  /** The connection offers the guarded changes (`changes: true` in its entry of the cluster file). */
+  readonly changes?: boolean;
   readonly parts: readonly PartBody[];
   /** Set by the page and never by the backend: the cluster has kept changing for some minutes, so there is always newer data on its way. */
   readonly restless?: true;

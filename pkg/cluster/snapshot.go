@@ -231,6 +231,7 @@ type Snapshot struct {
 	Manager   Manager         `json:"manager"`
 	Parts     map[Part]Status `json:"parts"`
 	Sensitive bool            `json:"sensitive"` // values of the opt-in data are present
+	Changes   bool            `json:"changes"`   // the connection offers the guarded changes
 
 	// OSD map identity (PartOSDMap). Zero when the part has no data.
 	Epoch        uint32  `json:"epoch"`
