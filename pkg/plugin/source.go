@@ -37,6 +37,10 @@ func (c *entryCache) get(k *kind, snap *cluster.Snapshot, s *session) ([]entry, 
 		tr = s.transportBody()
 		key = tr.key()
 	}
+	// The facts also change with the accepted risks, which change without a new snapshot.
+	if _, ok := factFields[k.typ]; ok {
+		key += "\x00" + strconv.FormatUint(s.acceptedOf(snap.FSID).gen, 10)
+	}
 	if seq, ok := c.seqs[k.typ]; ok && seq == snap.Seq && c.keys[k.typ] == key {
 		return c.byID[k.typ], nil
 	}

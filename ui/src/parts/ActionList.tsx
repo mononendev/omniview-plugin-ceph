@@ -1,6 +1,6 @@
-import { Disclosure, Link, Status, type StatusRole } from '@omniviewdev/kit';
+import { Button, Disclosure, Link, Status, type StatusRole } from '@omniviewdev/kit';
 
-import { counted, type NextAction } from '../ceph';
+import { counted, timeWords, type NextAction } from '../ceph';
 import { subjectLink } from '../links';
 import { CommandList } from './CommandList';
 import { sentence } from './ReasonList';
@@ -18,7 +18,7 @@ const readable = (text: string): string => text.replaceAll('2147483647', 'none')
 /** The first evidence that is shown without opening anything. */
 const SHOWN = 2;
 
-function Action({ action, open }: { readonly action: NextAction; readonly open: boolean }) {
+function Action({ action, open, onAccept }: { readonly action: NextAction; readonly open: boolean; readonly onAccept: ((action: NextAction) => void) | undefined }) {
   const severity = action.muted ? ({ label: 'Muted', role: 'stopped' } as const) : SEVERITY[action.severity];
   const evidence = action.evidence.map(readable);
   const more = [evidence.length > SHOWN ? `${counted(evidence.length - SHOWN, 'more fact')}` : undefined, counted(action.commands.length, 'command')].filter((part) => part !== undefined).join(', ');
@@ -29,8 +29,14 @@ function Action({ action, open }: { readonly action: NextAction; readonly open: 
           <Status role={severity.role}>{severity.label}</Status>
         </span>
         <h3 className={styles.actionTitle}>{action.title}</h3>
+        {action.accept === undefined || onAccept === undefined ? null : (
+          <Button size="row" variant="ghost" onClick={() => onAccept(action)}>
+            Accept…
+          </Button>
+        )}
       </div>
       <div className={styles.actionBody}>
+        {action.back === undefined ? null : <p className={styles.prose}>{`You accepted this${timeWords(action.back.at) === undefined ? '' : ` at ${timeWords(action.back.at)}`}. It is shown again: ${sentence(action.back.reason)}`}</p>}
         <p className={styles.prose}>{sentence(action.reason)}</p>
         {evidence.length === 0 ? null : (
           <ul className={styles.evidence} aria-label="Evidence">
@@ -66,11 +72,11 @@ function Action({ action, open }: { readonly action: NextAction; readonly open: 
 }
 
 /** What to do next, most urgent first, each with why, what shows it and the commands to look further. */
-export function ActionList({ actions, label, open = false }: { readonly actions: readonly NextAction[]; readonly label: string; readonly open?: boolean }) {
+export function ActionList({ actions, label, open = false, onAccept }: { readonly actions: readonly NextAction[]; readonly label: string; readonly open?: boolean; /** Offers to accept a risk of the design; a list without it offers nothing. */ readonly onAccept?: ((action: NextAction) => void) | undefined }) {
   return (
     <ol className={styles.actions} aria-label={label}>
       {actions.map((action) => (
-        <Action key={action.id} action={action} open={open} />
+        <Action key={action.id} action={action} open={open} onAccept={onAccept} />
       ))}
     </ol>
   );

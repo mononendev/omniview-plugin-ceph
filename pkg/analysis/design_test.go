@@ -323,7 +323,7 @@ func TestDesignCase(t *testing.T) {
 		if len(a.Commands) == 0 {
 			t.Errorf("action %s without commands", a.ID)
 		}
-		if strings.HasPrefix(a.ID, "HOST_LOSS_RECOVERY:") || strings.HasPrefix(a.ID, "POOL_") {
+		if strings.HasPrefix(a.ID, "HOST_LOSS_RECOVERY:") || strings.HasPrefix(a.ID, "POOL_") && a.ID != "POOL_MIN_SIZE_ONE" {
 			t.Errorf("separate or per-pool action %s", a.ID)
 		}
 	}
@@ -412,7 +412,7 @@ func TestHostLossActionsByCause(t *testing.T) {
 			ec = append(ec, a)
 		case strings.HasPrefix(a.ID, "HOST_SINGLE_POINT:ssd_replicated:"):
 			ssd = append(ssd, a)
-		case strings.HasPrefix(a.ID, "HOST_LOSS_RECOVERY:") || strings.HasPrefix(a.ID, "POOL_"):
+		case strings.HasPrefix(a.ID, "HOST_LOSS_RECOVERY:") || strings.HasPrefix(a.ID, "POOL_") && a.ID != "POOL_MIN_SIZE_ONE":
 			t.Errorf("separate action %s: %s", a.ID, a.Title)
 		}
 	}

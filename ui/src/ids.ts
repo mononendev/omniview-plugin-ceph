@@ -30,6 +30,9 @@ export const POOL_PAGE = 'detail-pool';
 export const OSD_PAGE = 'detail-osd';
 export const PG_PAGE = 'detail-pg';
 
+/** The actions of the accepted risks, on the record of the cluster (`pkg/plugin/accepted.go`). They write the plugin's own file and nothing in the cluster. */
+export const ACCEPT_ACTIONS = { accept: 'accept-risk', stop: 'stop-accepting', confirm: 'confirm-accepted' } as const;
+
 /** The read actions of the backend (`pkg/plugin/actions.go`). */
 export const ACTIONS = {
   survival: 'survival',
@@ -41,4 +44,5 @@ export const ACTIONS = {
   simulateLoss: 'simulate_loss',
   shelves: 'shelves',
   shelvesRetry: 'shelves-retry',
+  readFailure: 'read-failure',
 } as const;

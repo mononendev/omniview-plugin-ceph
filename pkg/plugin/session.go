@@ -35,8 +35,9 @@ type session struct {
 	life context.Context
 
 	entries entryCache
-	// problems are the facts that the checks read (facts.go).
+	// problems are the facts that the checks read (facts.go), with the risks that people accepted marked so.
 	problems problemCache
+	accepted *acceptedStore
 	reports  reportCache
 	// placements remembers the last full placement check of this connection, for a pull of settled data.
 	placements analysis.PlacementMemory
@@ -45,6 +46,8 @@ type session struct {
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
 	brokers *nodebroker.Brokers
 	drives  drives
+	// failedReads keeps why a read action failed, for the page that shows the failure.
+	failedReads failedReads
 
 	mu      sync.Mutex
 	latest  *cluster.Snapshot
@@ -90,6 +93,26 @@ func (s *session) publish(snapshot *cluster.Snapshot) {
 		s.changed = make(chan struct{})
 	}
 	s.mu.Unlock()
+}
+
+// touch wakes what follows the snapshots, with the same snapshot: the records are built again, as after a change of the
+// accepted risks.
+func (s *session) touch() {
+	s.mu.Lock()
+	if s.latest != nil {
+		s.version++
+		close(s.changed)
+		s.changed = make(chan struct{})
+	}
+	s.mu.Unlock()
+}
+
+// acceptedOf is what the file of accepted risks of the cluster says now; empty for a session that a test builds.
+func (s *session) acceptedOf(fsid string) acceptedState {
+	if s.accepted == nil {
+		return acceptedState{}
+	}
+	return s.accepted.state(fsid)
 }
 
 // current returns the newest snapshot, or nil before the first one.
