@@ -33,7 +33,11 @@ func judge(v *view, w Write) error {
 	case VerbSet:
 		return judgeSet(v, w.flag)
 	case VerbUnset:
-		// Clearing a flag gives a protection back.
+		// Clearing a flag gives a protection back; clearing noout lets Ceph mark out every OSD that is down and in, which
+		// is an out the gate must judge.
+		if w.flag == cephcmd.FlagNoOut {
+			return judgeNoOutRelease(v)
+		}
 		return nil
 	case VerbIn:
 		return judgeExist(v, w.ids)
@@ -43,6 +47,22 @@ func judge(v *view, w Write) error {
 		return judgeUpmap(v, w)
 	}
 	return refuse("This is not a change the plugin makes.")
+}
+
+// judgeNoOutRelease refuses to clear noout when Ceph would then mark out more OSDs than one out may take.
+func judgeNoOutRelease(v *view) error {
+	var downIn []int32
+	for id, o := range v.osds {
+		if !o.up && o.in && !o.destroyed {
+			downIn = append(downIn, id)
+		}
+	}
+	slices.Sort(downIn)
+	if len(downIn) > cephcmd.MaxChangeOSDs {
+		return refuse(fmt.Sprintf("%d OSDs are down and in (%s): with noout cleared Ceph marks them all out, more than the %d one out may take. Bring OSDs up, or mark them out in steps, first.",
+			len(downIn), firstNames(downIn), cephcmd.MaxChangeOSDs))
+	}
+	return nil
 }
 
 func judgeSet(v *view, f cephcmd.Flag) error {
@@ -127,9 +147,15 @@ func judgeOut(v *view, ids []int32) error {
 	}
 	slices.Sort(out)
 	slices.Sort(down)
-	if unfinished && len(out) > 0 {
-		return refuse(fmt.Sprintf("%s %s out, and the cluster has not finished moving data (%d degraded and %d misplaced objects, %d placement groups not active+clean: %s). A new out waits until every placement group is active+clean.",
-			firstNames(out), isAre(out), v.degraded, v.misplaced, v.notClean, strings.Join(firstStates(v.notCleanStates), ", ")))
+	// An out of OSDs that are all down starts the rebuild of what they held; it takes no copy that serves.
+	allDown := !slices.ContainsFunc(take, func(id int32) bool { return v.osds[id].up })
+	if unfinished && (len(out) > 0 || !allDown) {
+		who := "No OSD is out, and"
+		if len(out) > 0 {
+			who = firstNames(out) + " " + isAre(out) + " out, and"
+		}
+		return refuse(fmt.Sprintf("%s the cluster has not finished moving or repairing data (%d degraded and %d misplaced objects, %d placement groups not active+clean: %s). A new out waits until every placement group is active+clean.",
+			who, v.degraded, v.misplaced, v.notClean, strings.Join(firstStates(v.notCleanStates), ", ")))
 	}
 	exists, in := 0, 0
 	for _, o := range v.osds {
@@ -274,10 +300,12 @@ type tree struct {
 	buckets map[int32]cephcmd.CrushBucket
 	parent  map[int32]int32
 	class   map[int32]string
+	// weight is the CRUSH item weight of each item in its parent: an item of weight 0 takes no data.
+	weight map[int32]uint32
 }
 
 func newTree(v *view) *tree {
-	t := &tree{v: v, buckets: map[int32]cephcmd.CrushBucket{}, parent: map[int32]int32{}, class: map[int32]string{}}
+	t := &tree{v: v, buckets: map[int32]cephcmd.CrushBucket{}, parent: map[int32]int32{}, class: map[int32]string{}, weight: map[int32]uint32{}}
 	for _, b := range v.crush.Buckets {
 		t.buckets[b.ID] = b
 		if b.Shadow {
@@ -285,6 +313,7 @@ func newTree(v *view) *tree {
 		}
 		for _, it := range b.Items {
 			t.parent[it.ID] = b.ID
+			t.weight[it.ID] = it.Weight
 		}
 	}
 	for _, d := range v.crush.Devices {
@@ -436,9 +465,25 @@ func (t *tree) shapeOf(id int64) (shape, error) {
 	return s, nil
 }
 
-// member says whether an OSD is one that the rule s can choose.
+// member says whether an OSD is one that the rule s can choose: under its root, of its class, and with a CRUSH weight
+// above 0 on the whole way up (an item of weight 0, or under a bucket of weight 0, takes no data).
 func (t *tree) member(s shape, id int32) bool {
-	return t.under(id, s.root) && (s.class == "" || t.class[id] == s.class)
+	return t.under(id, s.root) && (s.class == "" || t.class[id] == s.class) && t.weighted(id)
+}
+
+// weighted says whether id and every bucket above it have a CRUSH item weight above 0.
+func (t *tree) weighted(id int32) bool {
+	for seen := 0; seen < 64; seen++ {
+		p, ok := t.parent[id]
+		if !ok {
+			return true
+		}
+		if t.weight[id] == 0 {
+			return false
+		}
+		id = p
+	}
+	return false
 }
 
 func count(num int32, size int) int {

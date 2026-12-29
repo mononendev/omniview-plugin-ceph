@@ -142,18 +142,34 @@ func (p *provider) resolveRegistration(ctx context.Context, route resource.Acces
 	r := resource.Registration[session]{Type: typ, Connection: route.Connection}
 	s, ok := p.sessions.get(route.Connection)
 	if !ok || p.optIn(ctx, s) != nil {
+		if typ == typeCluster {
+			r.Actions, r.Action = acceptDescriptors(), p.runClusterAction
+		}
 		return r, nil
 	}
 	switch typ {
 	case typeCluster:
-		r.Actions = clusterChanges()
+		// The cluster keeps its accepted risks beside the changes: one registration holds both.
+		r.Actions = append(acceptDescriptors(), clusterChanges()...)
+		r.Action = func(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, error) {
+			if isAcceptAction(req.Action) {
+				return p.runClusterAction(ctx, s, req)
+			}
+			return p.runChange(ctx, s, req)
+		}
 	case typeOSD:
 		r.Actions = osdChanges()
+		r.Action = p.runChange
 	default:
 		return r, nil
 	}
-	r.Action, r.PreviewAction, r.PinsRevision = p.runChange, p.previewChange, true
+	r.PreviewAction, r.PinsRevision = p.previewChange, true
 	return r, nil
+}
+
+// isAcceptAction says whether id is an action of the accepted risks.
+func isAcceptAction(id string) bool {
+	return slices.ContainsFunc(acceptDescriptors(), func(d sdkaction.Descriptor) bool { return d.ID == id })
 }
 
 // changeRequest is a change as a request names it.

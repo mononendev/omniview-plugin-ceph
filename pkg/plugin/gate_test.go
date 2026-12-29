@@ -129,7 +129,7 @@ func TestThePreviewSaysWhatTheGateRefuses(t *testing.T) {
 	h, w, s := startWrites(t, changesFile)
 	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
 	if !slices.ContainsFunc(p.Blockers, func(b string) bool {
-		return strings.HasPrefix(b, "osd.8 is out, and the cluster has not finished moving data")
+		return strings.HasPrefix(b, "osd.8 is out, and the cluster has not finished moving or repairing data")
 	}) || p.Revision != "" {
 		t.Fatalf("%+v", p.Blockers)
 	}

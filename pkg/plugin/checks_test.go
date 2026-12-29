@@ -379,6 +379,8 @@ type scenario struct {
 	fire     map[string][]string
 	messages map[string]string // "check subject[/part]" → message
 	unknown  bool
+	// acceptAll: every risk of the design is accepted, in every scope that it can be.
+	acceptAll bool
 }
 
 var at = func(s string) time.Time { v, _ := time.Parse(time.RFC3339, s); return v }
@@ -455,6 +457,29 @@ func scenarios() []scenario {
 			subjects: []subject{{"cluster", typeCluster, fixturesFSID}},
 		},
 		{
+			// The settled cluster with every risk of the design accepted: the checks of the design clear.
+			file: "ceph.accepted.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T08:30:00Z"), snap: squidSettled, acceptAll: true,
+			subjects: []subject{{"cluster", typeCluster, fixturesFSID}, {"host00", typeHost, "host00"}, {"host21", typeHost, "host21"}, {"pool-6", typePool, "6"}},
+		},
+		{
+			// Every fault of ceph.fires.yaml with every risk of the design accepted: each fault fires as it does there, and
+			// only the risks of the design (a pool of one copy, min_size 1, leftover exceptions) clear.
+			file: "ceph.accepted-faults.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T08:30:00Z"), snap: squidFaults, subjects: squidSubjects, acceptAll: true,
+			fire: map[string][]string{
+				"ceph/cluster.data-unavailable": {"cluster"}, "ceph/cluster.objects-unfound": {"cluster"}, "ceph/cluster.data-damaged": {"cluster"},
+				"ceph/cluster.client-io-paused": {"cluster"}, "ceph/cluster.flag-left-set": {"cluster/noout"}, "ceph/cluster.recovery-blocked": {"cluster"},
+				"ceph/cluster.health-error": {"cluster/FUTURE_CHECK"}, "ceph/cluster.health-warning": {"cluster/MON_DOWN"},
+				"ceph/host.down": {"host00"}, "ceph/osd.down": {"osd.0", "osd.14"}, "ceph/osd.full": {"osd.12"}, "ceph/osd.nearfull": {"osd.13"},
+				"ceph/pool.full": {"pool-3"}, "ceph/pool.nearfull": {"pool-4"},
+			},
+			messages: map[string]string{
+				"ceph/osd.down osd.0":                   "osd.0 on host host00 is down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild its data on other OSDs. Every OSD of host host00 is down.",
+				"ceph/host.down host00":                 "All 6 OSDs of host host00 are down (first seen by this connection at 2026-12-27T08:30:00Z). noout is set: Ceph does not rebuild their data on other OSDs.",
+				"ceph/cluster.client-io-paused cluster": "No client reads and writes are served: the pauserd and pausewr flags are set.",
+				"ceph/pool.full pool-3":                 "Pool rep_rack_npow2 takes no writes: it has reached its quota.",
+			},
+		},
+		{
 			file: "ceph.unknown.yaml", now: at("2026-12-27T12:00:00Z"), seen: at("2026-12-27T08:30:00Z"),
 			snap: func(t *testing.T) *cluster.Snapshot { return lost(squidFaults(t)) }, subjects: squidSubjects, unknown: true,
 		},
@@ -465,7 +490,12 @@ func scenarios() []scenario {
 func fixtureOf(t *testing.T, pack check.Pack, sc scenario) []byte {
 	t.Helper()
 	snap := sc.snap(t)
-	problems := analysis.ProblemsOf(context.Background(), snap, analysis.DesignOf(context.Background(), snap))
+	design := analysis.DesignOf(context.Background(), snap)
+	problems := analysis.ProblemsOf(context.Background(), snap, design)
+	if sc.acceptAll {
+		risks := design.Risks(snap)
+		problems = analysis.AcceptedProblems(problems, risks, analysis.JudgeAccepted(snap, risks, acceptEverything(t, snap, design.Survival, risks)))
+	}
 	type subjectOut struct {
 		ID       string         `yaml:"id"`
 		Type     string         `yaml:"type"`
@@ -609,6 +639,23 @@ func normalizeSeen(facts map[string]any, seen time.Time) {
 			}
 		}
 	}
+}
+
+// acceptEverything accepts every risk of the design in every scope that it can be.
+func acceptEverything(t *testing.T, snap *cluster.Snapshot, surv *analysis.SurvivalReport, risks []analysis.Risk) []analysis.Acceptance {
+	t.Helper()
+	var out []analysis.Acceptance
+	for _, r := range risks {
+		for _, scope := range []string{analysis.ScopeRisk, analysis.ScopeRule, analysis.ScopeAll} {
+			if a, err := analysis.NewAcceptance(snap, surv, risks, r.ID, scope, "", at("2026-12-27T09:00:00Z")); err == nil {
+				out = append(out, a)
+			}
+		}
+	}
+	if len(out) == 0 {
+		t.Fatal("no risk to accept")
+	}
+	return out
 }
 
 func TestChecks(t *testing.T) {

@@ -19,7 +19,7 @@ import { sentence } from '../parts/ReasonList';
 import { stoppedOf, type Stopped } from '../model/stopped';
 import { Banner, Paused } from '../parts/Banner';
 import { NotOpen } from '../parts/NotOpen';
-import { Answered, Trust } from '../parts/Shared';
+import { Answered, answerWords, Trust } from '../parts/Shared';
 import { PLUGIN_NAME, TILE } from '../plugin';
 
 const TITLE = 'Failure simulator';
@@ -72,7 +72,7 @@ const behindColumns = (anywhere: number): ReadonlyArray<DataTableColumn<ShelfHos
 function PhysicalTable({ at, answer, chosen, write }: { readonly at: string; readonly answer: Answer<Shelves>; readonly chosen: Chosen; readonly write: (next: Chosen) => void }) {
   const data = answer.data;
   if (data === undefined) {
-    return answer.state === 'failed' ? <EmptyState compact icon="octagon-x" title="The shelves could not be read" hint={answer.message} action={{ label: 'Retry', onSelect: answer.retry }} /> : <EmptyState compact icon="loader" title="Reading the shelves" />;
+    return answer.state === 'failed' ? <EmptyState compact icon="octagon-x" title="The shelves could not be read" hint={answerWords(answer, 'This cluster does not have it.')} action={{ label: 'Retry', onSelect: answer.retry }} /> : <EmptyState compact icon="loader" title="Reading the shelves" />;
   }
   const off = brokerWords(data);
   if (off !== undefined) return <EmptyState compact icon="server" title={off.title} hint={off.hint} />;
@@ -478,7 +478,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
             ))}
             {known === undefined || known.empty.length === 0 ? null : <Notice tone="info">{`No known OSD has a device on ${known.empty.join(', ')}.`}</Notice>}
             {physical === undefined || physical.maybe.length === 0 ? null : (
-              <Notice tone="warning">{`The devices of ${namesOf(physical.maybe)} are not all known: they may also be lost, and the result leaves them out.`}</Notice>
+              <Notice tone="warning">{`Not every device of ${namesOf(physical.maybe)} has a known slot: these OSDs may also be lost, and the result leaves them out.`}</Notice>
             )}
             {partial.length === 0 ? null : <Notice tone="warning">{`Other OSDs may be on these disks (${namesOf(partial)}); this result leaves them out.`}</Notice>}
             {many ? <Notice tone="warning">{`At most ${formatCount(MAX_OSDS)} OSDs can be chosen one by one. Choose their hosts or racks.`}</Notice> : null}

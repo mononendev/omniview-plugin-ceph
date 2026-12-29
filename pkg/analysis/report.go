@@ -37,6 +37,8 @@ type Report struct {
 	Balance  *BalanceReport    `json:"balance"`
 	PGs      *PGReport         `json:"pgs"`
 	Actions  []Action          `json:"actions"`
+	// Risks are the risks of the design among the actions, that a person can accept (accept.go).
+	Risks []Risk `json:"-"`
 
 	leftovers []placement.LeftoverUpmap // exceptions of the OSD map for OSDs that do not exist
 }
@@ -64,6 +66,7 @@ func Analyze(ctx context.Context, snap *cluster.Snapshot, opts Options) (*Report
 		}
 	}
 	rep.Actions = NextActions(snap, rep)
+	rep.Risks = DesignRisks(snap, rep.Survival, rep.leftovers, rep.Capacity)
 	return rep, nil
 }
 

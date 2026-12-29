@@ -107,7 +107,7 @@ func TestAtMostOneFailureDomain(t *testing.T) {
 	d := gatetest.Hosts(1, 8, 2)
 	d.OSDs[15].Up = false
 	d.Settle()
-	refused(t, send(t, d, must(t)(cephgate.Out([]int32{0}))), "at once")
+	refused(t, send(t, d, must(t)(cephgate.Out([]int32{0}))), "has not finished")
 	if err := send(t, d, must(t)(cephgate.Out([]int32{15}))); err != nil {
 		t.Fatal(err)
 	}
@@ -305,4 +305,57 @@ func TestCheckSaysWhatSendWouldRefuse(t *testing.T) {
 	if len(m.Writes) != 0 {
 		t.Fatalf("a check wrote: %v", m.Writes)
 	}
+}
+
+// An OSD whose CRUSH weight is 0 takes no data: it is no place for a copy. With two of four hosts at weight 0, a pool of
+// size 3 and min_size 2 has two places, and an out of one more leaves one: refused (GuardReader's probe).
+func TestAnOSDOfWeightZeroIsNoPlace(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 1)
+	m.OSDs[2].Weightless, m.OSDs[3].Weightless = true, true
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "places its min_size needs")
+}
+
+// Data that is not whole refuses an out also when no OSD is out: undersized, degraded or inconsistent groups.
+func TestAnOutWaitsForUncleanDataWithNoOSDOut(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 2)
+	m.Degraded = 5000
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "No OSD is out, and the cluster has not finished")
+	m = gatetest.Hosts(1, 4, 2)
+	m.Inconsistent = 1
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "inconsistent")
+}
+
+// Clearing noout lets Ceph mark out every OSD that is down and in: more than one out may take is refused.
+func TestClearingNooutIsAnOutOfTheDownOSDs(t *testing.T) {
+	m := gatetest.Hosts(1, 5, 1)
+	m.Flags = []string{"noout"}
+	for i := range 5 {
+		m.OSDs[i].Up = false
+	}
+	refused(t, send(t, m, must(t)(cephgate.UnsetFlag(cephcmd.FlagNoOut))), "5 OSDs are down and in")
+	m.OSDs[4].Up = true
+	if err := send(t, m, must(t)(cephgate.UnsetFlag(cephcmd.FlagNoOut))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The floor of 75 % holds when mon_osd_min_in_ratio is lower.
+func TestTheFloorHoldsUnderALowMinInRatio(t *testing.T) {
+	m := gatetest.Hosts(1, 8, 1)
+	m.Pools[0].Rule = gatetest.RuleOSD
+	m.MinIn = "0.3"
+	for _, id := range []int32{0, 1} {
+		if err := send(t, m, must(t)(cephgate.Out([]int32{id}))); err != nil {
+			t.Fatal(err)
+		}
+		m.Settle()
+	}
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{2}))), "below 75 %")
+}
+
+// A cluster in stretch mode refuses every out.
+func TestStretchModeRefusesAnOut(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 2)
+	m.Stretch = true
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "stretch mode")
 }
