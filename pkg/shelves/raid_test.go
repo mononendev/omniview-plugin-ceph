@@ -123,7 +123,7 @@ func newLayout() *layout {
 		}
 	}
 	for _, h := range []*host{l.a, l.b} {
-		h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, 24, bays...)
+		h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL_AND_FIRMWARE, v1.EnclosureRead_ENCLOSURE_READ_NOT_GRANTED, 24, bays...)
 	}
 	own := make([]int, 8)
 	for i := range own {

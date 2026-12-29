@@ -163,7 +163,8 @@ func listsItsSlots(e *v1.Enclosure, got uint32) bool {
 		return false
 	}
 	switch e.GetSlotNumberSource() {
-	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL:
+	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL_AND_FIRMWARE:
+		// Where the kernel and the adapter agree, the broker still lists every slot that the kernel knows.
 		return true
 	case v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES:
 		for _, p := range e.GetProcessors() {
