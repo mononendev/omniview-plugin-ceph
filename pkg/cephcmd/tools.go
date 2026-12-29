@@ -31,6 +31,9 @@ const (
 	ParamNamespace ParamKind = "namespace"
 	ParamImage     ParamKind = "image"
 	ParamBucket    ParamKind = "bucket"
+	// ParamBucketKey is a bucket as `--bucket` of bucket stats and policy takes it: "<bucket>" or "<tenant>/<bucket>".
+	// Those commands refuse --tenant without --uid.
+	ParamBucketKey ParamKind = "bucket key"
 	ParamTenant    ParamKind = "tenant"
 	ParamUID       ParamKind = "uid"
 	// ParamInstance is a metadata key of the form bucket.instance:[<tenant>/]<bucket>:<instance id>, and nothing else.
@@ -51,6 +54,7 @@ var (
 	rePool      = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,254}$`)
 	reImage     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.+=:-]{0,254}$`)
 	reBucket    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
+	reBucketKey = regexp.MustCompile(`^(?:[A-Za-z0-9_]{1,64}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
 	reTenant    = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 	reUID       = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@+=-]{0,127}$`)
 	reInstance  = regexp.MustCompile(`^bucket\.instance:(?:([A-Za-z0-9_]{1,64})/)?([A-Za-z0-9][A-Za-z0-9._-]{0,254}):([A-Za-z0-9][A-Za-z0-9_.-]{0,127})$`)
@@ -69,6 +73,8 @@ func ValidParam(k ParamKind, v string) bool {
 		return reImage.MatchString(v)
 	case ParamBucket:
 		return reBucket.MatchString(v)
+	case ParamBucketKey:
+		return reBucketKey.MatchString(v)
 	case ParamTenant:
 		return reTenant.MatchString(v)
 	case ParamUID:
@@ -108,7 +114,7 @@ var (
 	optPool      = Option{Flag: "--pool", Kind: ParamPool}
 	optNamespace = Option{Flag: "--namespace", Kind: ParamNamespace, Optional: true}
 	optImage     = Option{Flag: "--image", Kind: ParamImage}
-	optBucket    = Option{Flag: "--bucket", Kind: ParamBucket}
+	optBucketKey = Option{Flag: "--bucket", Kind: ParamBucketKey}
 	optTenant    = Option{Flag: "--tenant", Kind: ParamTenant, Optional: true}
 	optUID       = Option{Flag: "--uid", Kind: ParamUID}
 	optInstance  = Option{Kind: ParamInstance, Positional: true}
@@ -138,14 +144,15 @@ var toolTable = []Spec{
 	{Name: CmdRGWZonegroupList, Program: ProgramRGW, Prefix: []string{"zonegroup", "list"}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWZoneList, Program: ProgramRGW, Prefix: []string{"zone", "list"}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWBucketList, Program: ProgramRGW, Prefix: []string{"bucket", "list"}, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
-	{Name: CmdRGWBucketStats, Program: ProgramRGW, Prefix: []string{"bucket", "stats"}, Options: []Option{optBucket, optTenant}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
+	{Name: CmdRGWBucketStats, Program: ProgramRGW, Prefix: []string{"bucket", "stats"}, Options: []Option{optBucketKey}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
+	// Without --uid it lists the users (the users.uid namespace): it needs the users right, and serves the users page.
 	{Name: CmdRGWBucketLimitCheck, Program: ProgramRGW, Prefix: []string{"bucket", "limit", "check"}, MaxBytes: 16 * mib, Timeout: 120 * time.Second},
 	{Name: CmdRGWReshardList, Program: ProgramRGW, Prefix: []string{"reshard", "list"}, MaxBytes: 4 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWUserList, Program: ProgramRGW, Prefix: []string{"user", "list"}, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWUserStats, Program: ProgramRGW, Prefix: []string{"user", "stats"}, Options: []Option{optUID, optTenant}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
 	// Only the key of a bucket instance: `metadata get user:…` prints the S3 keys, and the runners refuse it.
 	{Name: CmdRGWBucketInstance, Program: ProgramRGW, Prefix: []string{"metadata", "get"}, Options: []Option{optInstance}, MaxBytes: 4 * mib, Timeout: 60 * time.Second},
-	{Name: CmdRGWBucketPolicy, Program: ProgramRGW, Prefix: []string{"policy"}, Options: []Option{optBucket, optTenant}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
+	{Name: CmdRGWBucketPolicy, Program: ProgramRGW, Prefix: []string{"policy"}, Options: []Option{optBucketKey}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
 }
 
 func init() {
@@ -276,7 +283,8 @@ func optionArgs(n Name, values ...string) ([]string, error) {
 // ToolCapabilities returns the cephx capabilities of the user of a program: the mon section and the osd section for
 // the pools given (for radosgw-admin: the zone prefix, such as "default"). Neither holds a write, `config-key`, `auth`
 // or a manager command. For radosgw-admin, users adds the namespace of the meta pool that holds the user records: the
-// holder of that key can read every S3 key with `rados`. Without users the buckets are read and the users are not.
+// holder of that key can read every S3 key with `rados`. Without users the buckets are read and the users are not:
+// `user list`, `user stats` and `bucket limit check` (which lists the users) need it.
 func ToolCapabilities(p Program, pools []string, users bool) (mon, osd string) {
 	switch p {
 	case ProgramRBD:

@@ -55,6 +55,10 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 	out.Part = storage.Part{State: storage.StateOK, ReadAt: stamp(at)}
 	var notes []string
 	names := listed.names
+	r.prune("user/", func(k string) bool {
+		_, ok := slices.BinarySearch(listed.names, strings.TrimPrefix(k, "user/"))
+		return ok
+	})
 	if len(names) > MaxUsers {
 		notes = append(notes, fmt.Sprintf("The gateway has %d users; the first %d by name are listed.", len(names), MaxUsers))
 		names = names[:MaxUsers]
@@ -77,7 +81,7 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 		if n, ok := counts[raw]; ok {
 			u.Buckets = n
 		}
-		if s, serr, ok := r.knownUserStats(raw); ok && serr == nil {
+		if s, serr, k := r.knownUserStats(raw); k != unknown && serr == nil && s != nil {
 			u.StatsRead, u.Bytes, u.Objects, u.LastSync = true, s.Stats.Size, s.Stats.NumObjects, s.LastSync
 		}
 		out.Users = append(out.Users, u)
@@ -114,43 +118,32 @@ func (r *Reader) bucketCounts(ctx context.Context) (map[string]int, error) {
 	return v, err
 }
 
-func (r *Reader) knownUserStats(raw string) (*cephcmd.RGWUserStats, error, bool) {
-	r.mu.Lock()
-	f := r.cache[userKey(raw)]
-	r.mu.Unlock()
-	if f == nil {
-		return nil, nil, false
-	}
-	select {
-	case <-f.done:
-	default:
-		return nil, nil, false
-	}
-	ttl := CacheTTL
-	if f.err != nil {
-		ttl = FailureTTL
-	}
-	if r.now().Sub(f.at) >= ttl {
-		return nil, nil, false
-	}
-	s, _ := f.val.(*cephcmd.RGWUserStats)
-	return s, f.err, true
+func (r *Reader) knownUserStats(raw string) (*cephcmd.RGWUserStats, error, known) {
+	v, err, k := r.knownEntry(userKey(raw))
+	s, _ := v.(*cephcmd.RGWUserStats)
+	return s, err, k
 }
 
 // UserStats reads the stored use of the users in ids (as `user list` names them) that the cache does not hold, at most
 // max of them. It never syncs the stats: they are what the gateway recorded at LastSync.
 func (r *Reader) UserStats(ctx context.Context, ids []string, max int) (read int) {
+	var fresh, old []string
 	for _, raw := range ids {
+		if _, ok := splitUser(raw); !ok {
+			continue
+		}
+		switch _, _, k := r.knownUserStats(raw); k {
+		case unknown:
+			fresh = append(fresh, raw)
+		case stale:
+			old = append(old, raw)
+		}
+	}
+	for _, raw := range append(fresh, old...) {
 		if read >= max || ctx.Err() != nil {
 			return read
 		}
-		ref, ok := splitUser(raw)
-		if !ok {
-			continue
-		}
-		if _, _, known := r.knownUserStats(raw); known {
-			continue
-		}
+		ref, _ := splitUser(raw)
 		cached(ctx, r, userKey(raw), func(ctx context.Context) (*cephcmd.RGWUserStats, error) {
 			c, err := cephcmd.RGWUserStatsOf(ref)
 			if err != nil {

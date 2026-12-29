@@ -46,13 +46,13 @@ radosgw-admin realm list
 radosgw-admin zonegroup list
 radosgw-admin zone list
 radosgw-admin bucket list
-radosgw-admin bucket stats --bucket <bucket> [--tenant <tenant>]
+radosgw-admin bucket stats --bucket <bucket key>
 radosgw-admin bucket limit check
 radosgw-admin reshard list
 radosgw-admin user list
 radosgw-admin user stats --uid <uid> [--tenant <tenant>]
 radosgw-admin metadata get <bucket instance key>
-radosgw-admin policy --bucket <bucket> [--tenant <tenant>]
+radosgw-admin policy --bucket <bucket key>
 caps rbd mon: allow service mon r, allow service osd r, allow service pg r
 caps rbd osd: profile rbd-read-only pool=<pool>
 caps radosgw-admin mon: allow service mon r, allow service osd r

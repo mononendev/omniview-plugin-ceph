@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +33,7 @@ const (
 	MaxBuckets = 2000
 	MaxUsers   = 2000
 	// Round is how many bucket or user details one call reads at most.
-	Round = 10
+	Round = 4
 )
 
 // Failure is a command that did not give an answer. Its text holds the command, the kind and the exit code, never
@@ -216,11 +217,20 @@ func cached[T any](ctx context.Context, r *Reader, key string, fn func(context.C
 	}
 }
 
-// forget drops a key, for entries that a bounded cache pushes out.
-func (r *Reader) forget(key string) {
+// prune drops the finished entries of a kind whose key is no longer listed: a bucket or user that is gone.
+func (r *Reader) prune(prefix string, listed func(key string) bool) {
 	r.mu.Lock()
-	delete(r.cache, key)
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	for k, f := range r.cache {
+		if !strings.HasPrefix(k, prefix) || listed(k) {
+			continue
+		}
+		select {
+		case <-f.done:
+			delete(r.cache, k)
+		default:
+		}
+	}
 }
 
 func stamp(t time.Time) string {
@@ -268,3 +278,6 @@ func PartOf(err error, what string, users bool) storage.Part {
 	}
 	return storage.Part{State: storage.StateFailed, Reason: reason + "."}
 }
+
+// Close ends the reader. It holds no connection (the runner is the session's), so there is nothing to release.
+func (r *Reader) Close() error { return nil }

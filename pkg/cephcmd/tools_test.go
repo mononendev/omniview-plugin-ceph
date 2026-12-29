@@ -141,6 +141,16 @@ func TestToolArgvShape(t *testing.T) {
 	if got := strings.Join(ls.Argv(), " "); strings.Contains(got, "--namespace") || strings.Contains(got, " -l") {
 		t.Errorf("rbd ls argv %s", got)
 	}
+	for _, b := range []BucketRef{{Tenant: "acme", Bucket: "photos"}, {Bucket: "photos"}} {
+		want := map[string]string{"acme": "--bucket acme/photos --format json", "": "--bucket photos --format json"}[b.Tenant]
+		st, _ := RGWBucketStatsOf(b)
+		pol, _ := RGWBucketPolicyOf(b)
+		for _, c := range []AnyCommand{st, pol} {
+			if got := strings.Join(c.Argv(), " "); !strings.HasSuffix(got, want) || strings.Contains(got, "--tenant") {
+				t.Errorf("%s argv %s: radosgw-admin refuses --tenant without --uid", c.Name(), got)
+			}
+		}
+	}
 	inst, _ := RGWBucketInstanceOf(BucketRef{Tenant: "acme", Bucket: "photos"}, "abc.1")
 	if a := inst.Argv(); a[len(a)-3] != "bucket.instance:acme/photos:abc.1" || a[len(a)-4] != "get" {
 		t.Errorf("metadata get argv %v", a)

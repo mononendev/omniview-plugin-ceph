@@ -25,14 +25,6 @@ func NewBucketRef(tenant, bucket string) (BucketRef, error) {
 	return BucketRef{Tenant: tenant, Bucket: bucket}, nil
 }
 
-// key is the value of `--bucket`: radosgw-admin refuses --tenant without --uid, and takes tenant/bucket.
-func (b BucketRef) key() string {
-	if b.Tenant == "" {
-		return b.Bucket
-	}
-	return b.Tenant + "/" + b.Bucket
-}
-
 // UserRef names an S3 user and its tenant ("" for none). Only NewUserRef makes a valid one.
 type UserRef struct {
 	Tenant string
@@ -172,9 +164,18 @@ func (s *RGWBucketStats) IndexEntries() uint64 {
 	return n
 }
 
-// RGWBucketStatsOf builds `radosgw-admin bucket stats --bucket <b> [--tenant <t>]`.
+// bucketKey is the bucket as `--bucket` names it: "<tenant>/<bucket>" for a bucket of a tenant (radosgw-admin refuses
+// --tenant without --uid).
+func (b BucketRef) bucketKey() string {
+	if b.Tenant == "" {
+		return b.Bucket
+	}
+	return b.Tenant + "/" + b.Bucket
+}
+
+// RGWBucketStatsOf builds `radosgw-admin bucket stats --bucket [<tenant>/]<bucket>`.
 func RGWBucketStatsOf(b BucketRef) (Command[*RGWBucketStats], error) {
-	args, err := optionArgs(CmdRGWBucketStats, b.key())
+	args, err := optionArgs(CmdRGWBucketStats, b.bucketKey())
 	if err != nil {
 		return Command[*RGWBucketStats]{}, err
 	}
@@ -528,9 +529,9 @@ func aclWords(bits int) string {
 	return "acl"
 }
 
-// RGWBucketPolicyOf builds `radosgw-admin policy --bucket <b> [--tenant <t>]`.
+// RGWBucketPolicyOf builds `radosgw-admin policy --bucket [<tenant>/]<bucket>`.
 func RGWBucketPolicyOf(b BucketRef) (Command[*RGWPolicy], error) {
-	args, err := optionArgs(CmdRGWBucketPolicy, b.key())
+	args, err := optionArgs(CmdRGWBucketPolicy, b.bucketKey())
 	if err != nil {
 		return Command[*RGWPolicy]{}, err
 	}

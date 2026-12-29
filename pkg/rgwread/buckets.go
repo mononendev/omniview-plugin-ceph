@@ -77,6 +77,10 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 	out.Part = storage.Part{State: storage.StateOK, ReadAt: stamp(at)}
 	var notes []string
 	names := listed.names
+	r.prune("bucket/", func(id string) bool {
+		_, ok := slices.BinarySearch(listed.names, strings.TrimPrefix(id, "bucket/"))
+		return ok
+	})
 	if len(names) > MaxBuckets {
 		notes = append(notes, fmt.Sprintf("The gateway has %d buckets; the first %d by name are listed.", len(names), MaxBuckets))
 		names = names[:MaxBuckets]
@@ -94,7 +98,7 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 			continue
 		}
 		b := storage.Bucket{ID: bucketID(ref.Tenant, ref.Bucket), Name: ref.Bucket, Tenant: ref.Tenant, Readable: true, Public: "unknown", Quota: storage.Quota{Fill: -1}}
-		if d, derr, ok := r.knownDetail(ref); ok {
+		if d, derr, k := r.knownDetail(ref); k != unknown {
 			if derr != nil {
 				failed++
 			} else {
@@ -145,37 +149,52 @@ func detailKey(ref cephcmd.BucketRef) string {
 	return "bucket/" + string(bucketID(ref.Tenant, ref.Bucket))
 }
 
-// knownDetail returns what the cache holds for a bucket without reading: a detail, or a recent failure.
-func (r *Reader) knownDetail(ref cephcmd.BucketRef) (Detail, error, bool) {
+// How well the cache knows an entry: not at all, from an answer older than CacheTTL (shown, and read again when there
+// is room), or from a recent answer or recent failure. A page of 200 buckets takes longer to read than CacheTTL at 30
+// commands a minute, so an old answer is shown until a new one replaces it.
+type known int
+
+const (
+	unknown known = iota
+	stale
+	fresh
+)
+
+// knownEntry returns what the cache holds for a key without reading.
+func (r *Reader) knownEntry(key string) (val any, err error, k known) {
 	r.mu.Lock()
-	f := r.cache[detailKey(ref)]
+	f := r.cache[key]
 	r.mu.Unlock()
 	if f == nil {
-		return Detail{}, nil, false
+		return nil, nil, unknown
 	}
 	select {
 	case <-f.done:
 	default:
-		return Detail{}, nil, false
+		return nil, nil, unknown
 	}
-	ttl := CacheTTL
-	if f.err != nil {
-		ttl = FailureTTL
+	old := r.now().Sub(f.at) >= CacheTTL
+	switch {
+	case f.err != nil && r.now().Sub(f.at) >= FailureTTL:
+		return nil, nil, unknown
+	case f.err == nil && old:
+		return f.val, nil, stale
 	}
-	if r.now().Sub(f.at) >= ttl {
-		return Detail{}, nil, false
-	}
-	d, _ := f.val.(Detail)
-	return d, f.err, true
+	return f.val, f.err, fresh
 }
 
-// Details reads the details of the buckets in ids that the cache does not hold, at most max of them, in the order
-// given. It returns how many commands' worth it read; a bucket that fails is remembered for FailureTTL.
+func (r *Reader) knownDetail(ref cephcmd.BucketRef) (Detail, error, known) {
+	v, err, k := r.knownEntry(detailKey(ref))
+	d, _ := v.(Detail)
+	return d, err, k
+}
+
+// Details reads the details of the buckets in ids that the cache does not hold, then those it holds from an old answer,
+// at most max of them, in the order given. It returns how many commands' worth it read; a bucket that fails is remembered for FailureTTL.
 func (r *Reader) Details(ctx context.Context, ids []storage.BucketID, max int) (read int) {
+	var old []cephcmd.BucketRef
+	var fresh []cephcmd.BucketRef
 	for _, id := range ids {
-		if read >= max || ctx.Err() != nil {
-			return read
-		}
 		tenant, name := "", string(id)
 		if t, n, ok := strings.Cut(string(id), "/"); ok {
 			tenant, name = t, n
@@ -184,8 +203,16 @@ func (r *Reader) Details(ctx context.Context, ids []storage.BucketID, max int) (
 		if err != nil {
 			continue
 		}
-		if _, _, ok := r.knownDetail(ref); ok {
-			continue
+		switch _, _, k := r.knownDetail(ref); k {
+		case unknown:
+			fresh = append(fresh, ref)
+		case stale:
+			old = append(old, ref)
+		}
+	}
+	for _, ref := range append(fresh, old...) {
+		if read >= max || ctx.Err() != nil {
+			return read
 		}
 		r.Bucket(ctx, ref)
 		read++

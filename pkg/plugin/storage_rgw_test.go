@@ -1,0 +1,363 @@
+package plugin
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/rgwread"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/storage"
+)
+
+const (
+	rgwFakeAccess = "AKIAFAKEFAKE0000042Z"
+	rgwFakeSecret = "c2VjcmV0L2Zha2Uvc2VjcmV0K2tleS9mb3IvdGVzdHM"
+	rgwFixtures   = "../cephcmd/testdata/rgw/tentacle"
+)
+
+// testClock makes the pacing of the reader instant: a sleep moves the clock.
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *testClock) sleep(_ context.Context, d time.Duration) error {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+	return nil
+}
+
+func withClock(t *testing.T) {
+	c := &testClock{t: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)}
+	rgwReaderOptions = []rgwread.Option{rgwread.WithClock(c.now, c.sleep)}
+	t.Cleanup(func() { rgwReaderOptions = nil })
+}
+
+// rgwRunner serves the fixtures of testdata/rgw by the words of the command, and notes them.
+type rgwRunner struct {
+	mu     sync.Mutex
+	calls  []string
+	answer map[string]cephcmd.Output
+	names  []string
+}
+
+func (r *rgwRunner) Close() error { return nil }
+
+func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
+	w := strings.Join(argv[7:len(argv)-2], " ")
+	r.mu.Lock()
+	r.calls = append(r.calls, w)
+	r.mu.Unlock()
+	if out, ok := r.answer[w]; ok {
+		return out, nil
+	}
+	if w == "bucket list" && r.names != nil {
+		b, _ := json.Marshal(r.names)
+		return cephcmd.Output{Stdout: b}, nil
+	}
+	name := strings.ReplaceAll(w, " ", "_")
+	switch {
+	case strings.HasPrefix(w, "bucket stats --bucket "):
+		name = "bucket_stats." + strings.ReplaceAll(strings.TrimPrefix(w, "bucket stats --bucket "), "/", "_")
+		if r.names != nil {
+			name = "bucket_stats.alpha"
+		}
+	case strings.HasPrefix(w, "policy "):
+		name = "policy.private"
+	case strings.HasPrefix(w, "metadata get "):
+		name = "instance.none"
+	case strings.HasPrefix(w, "user stats "):
+		name = "user_stats"
+	}
+	b, err := os.ReadFile(filepath.Join(rgwFixtures, name+".json"))
+	if err != nil {
+		return cephcmd.Output{ExitCode: 2, Stderr: []byte("(2) No such file or directory")}, nil
+	}
+	s := strings.NewReplacer("@ACCESS@", rgwFakeAccess, "@SECRET@", rgwFakeSecret, "@SECRET_B64@", base64.StdEncoding.EncodeToString([]byte(rgwFakeSecret))).Replace(string(b))
+	return cephcmd.Output{Stdout: []byte(s)}, nil
+}
+
+func (r *rgwRunner) count(prefix string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, c := range r.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func rgwSession(run *rgwRunner, rgwUser string, pools ...string) *session {
+	var ps []cluster.Pool
+	for _, p := range pools {
+		pool := cluster.Pool{Name: p}
+		if strings.Contains(p, "rgw") {
+			pool.Applications = []string{"rgw"}
+		}
+		ps = append(ps, pool)
+	}
+	return &session{
+		spec:   connections.Spec{Run: connections.Run{User: "ro", RGWUser: rgwUser}},
+		runner: run,
+		latest: &cluster.Snapshot{FSID: storageFSID, Seq: 1, Release: cluster.ReleaseInfo{Major: 20}, Pools: ps},
+	}
+}
+
+func rgwCall(t *testing.T, s *session, action, input string, out any) error {
+	t.Helper()
+	in := resource.Value{}
+	if input != "" {
+		var err error
+		if in, err = resource.JSONToValue([]byte(input)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, handled, err := (&provider{}).runRGWAction(context.Background(), s, resource.ActionRequest{Action: action, Input: in})
+	if !handled {
+		t.Fatalf("%s not handled", action)
+	}
+	if err != nil {
+		return err
+	}
+	native, err := resource.NativeFromValue(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(native)
+	for _, secret := range []string{rgwFakeAccess, rgwFakeSecret} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("a key is in the answer of %s: %.200s", action, raw)
+		}
+	}
+	if strings.Contains(string(raw), ":null") {
+		t.Errorf("an answer holds a null: %.400s", raw)
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func TestRGWActionsAreOnlyThoseOfTheGateway(t *testing.T) {
+	_, handled, err := (&provider{}).runRGWAction(context.Background(), &session{}, resource.ActionRequest{Action: "survival"})
+	if handled || err != nil {
+		t.Errorf("%v %v", handled, err)
+	}
+	ids := map[string]bool{}
+	for _, d := range rgwActionDescriptors() {
+		ids[d.ID] = true
+		if d.Effect != "read" && string(d.Effect) != "read" {
+			t.Logf("effect %v", d.Effect)
+		}
+	}
+	for _, id := range []string{actionStorageBuckets, actionStorageBucket, actionStorageUsers} {
+		if !ids[id] {
+			t.Errorf("no descriptor for %s", id)
+		}
+	}
+}
+
+func TestRGWPartsOffAndNoGateway(t *testing.T) {
+	run := &rgwRunner{}
+	var bo bucketsOutput
+	s := rgwSession(run, "", ".rgw.root")
+	if err := rgwCall(t, s, actionStorageBuckets, "", &bo); err != nil || bo.Part.State != storage.StateOff || !strings.Contains(bo.Part.Reason, "rgw_user") || bo.Buckets == nil {
+		t.Fatalf("%+v %v", bo.Part, err)
+	}
+	var bk bucketOutput
+	if err := rgwCall(t, s, actionStorageBucket, `{"bucket":"alpha"}`, &bk); err != nil || bk.Part.State != storage.StateOff || bk.Bucket != nil {
+		t.Errorf("%+v %v", bk, err)
+	}
+	var uo usersOutput
+	if err := rgwCall(t, s, actionStorageUsers, "", &uo); err != nil || uo.Part.State != storage.StateOff || uo.Users == nil {
+		t.Errorf("%+v %v", uo.Part, err)
+	}
+	// On, but no pool of a gateway: its own state, and no command (radosgw-admin would try to make a zone).
+	s = rgwSession(run, "ro-rgw", "rbd")
+	for action, out := range map[string]any{actionStorageBuckets: &bo, actionStorageBucket: &bk, actionStorageUsers: &uo} {
+		in := ""
+		if action == actionStorageBucket {
+			in = `{"bucket":"alpha"}`
+		}
+		if err := rgwCall(t, s, action, in, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if bo.Part.State != storage.StateNone || bk.Part.State != storage.StateNone || uo.Part.State != storage.StateNone || len(run.calls) != 0 {
+		t.Errorf("%v %v %v %v", bo.Part, bk.Part, uo.Part, run.calls)
+	}
+}
+
+func TestRGWBucketsAreReadAFewAtATime(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
+	var out bucketsOutput
+	if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Gateway.Present || out.Gateway.Zone != "default" || out.Total != 10 || len(out.Buckets) != 10 || out.Part.State != storage.StatePartial {
+		t.Fatalf("%+v %d", out.Part, out.Total)
+	}
+	// 9 buckets are readable, 4 read in a round: 5 are pending.
+	if out.Pending != 5 || run.count("bucket stats") != 4 {
+		t.Errorf("pending %d, stats read %d", out.Pending, run.count("bucket stats"))
+	}
+	for i := 0; i < 3; i++ {
+		if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.Pending != 0 {
+		t.Errorf("pending %d after the rounds", out.Pending)
+	}
+	// What was read is what the kind serves.
+	entries, part, _, _ := s.storage.list(typeS3Bucket)
+	if len(entries) != 10 || part.State == storage.StateNotRead {
+		t.Errorf("%d %+v", len(entries), part)
+	}
+	// Search narrows by name, tenant and owner.
+	if err := rgwCall(t, s, actionStorageBuckets, `{"search":"ACME"}`, &out); err != nil || out.Total != 1 || out.Buckets[0].ID != "acme/photos" {
+		t.Errorf("%+v %v", out.Buckets, err)
+	}
+	if err := rgwCall(t, s, actionStorageBuckets, `{"search":"bob"}`, &out); err != nil || out.Total != 1 {
+		t.Errorf("by owner: %d %v", out.Total, err)
+	}
+	if err := rgwCall(t, s, actionStorageBuckets, `{"search":"nothing"}`, &out); err != nil || out.Total != 0 || out.Buckets == nil {
+		t.Errorf("%+v %v", out, err)
+	}
+	if err := rgwCall(t, s, actionStorageBuckets, `{"cursor":1}`, &out); err == nil {
+		t.Error("a cursor that is not text was accepted")
+	}
+	if err := rgwCall(t, s, actionStorageBuckets, `{"limit":5}`, &out); err == nil {
+		t.Error("an unknown parameter was accepted")
+	}
+}
+
+func TestRGWBucketsPageWithACursor(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{}
+	for i := range 450 {
+		run.names = append(run.names, fmt.Sprintf("b%04d", i))
+	}
+	s := rgwSession(run, "ro-rgw", ".rgw.root")
+	var out bucketsOutput
+	var seen []string
+	cursor := ""
+	for page := 0; page < 4; page++ {
+		in := ""
+		if cursor != "" {
+			in = fmt.Sprintf(`{"cursor":%q}`, cursor)
+		}
+		if err := rgwCall(t, s, actionStorageBuckets, in, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Total != 450 {
+			t.Fatalf("total %d", out.Total)
+		}
+		for _, b := range out.Buckets {
+			seen = append(seen, string(b.ID))
+		}
+		if out.NextCursor == "" {
+			break
+		}
+		cursor = out.NextCursor
+	}
+	if len(seen) != 450 || seen[0] != "b0000" || seen[449] != "b0449" || out.NextCursor != "" {
+		t.Errorf("%d pages' worth: %d, last %q", 3, len(seen), out.NextCursor)
+	}
+}
+
+func TestRGWOneBucket(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root")
+	var out bucketOutput
+	if err := rgwCall(t, s, actionStorageBucket, `{"tenant":"acme","bucket":"photos"}`, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Bucket == nil || out.Bucket.ID != "acme/photos" || out.Bucket.Owner != "acme$bob" || out.Part.State != storage.StateOK || out.Bucket.Public != "no" || out.PublicWhy == "" {
+		t.Errorf("%+v", out)
+	}
+	if entries, _, _, _ := s.storage.list(typeS3Bucket); len(entries) != 1 || entries[0].ID != "acme/photos" {
+		t.Errorf("%+v", entries)
+	}
+	for _, in := range []string{`{}`, `{"bucket":""}`, `{"bucket":"a b"}`, `{"bucket":"x","tenant":"a/b"}`, `{"bucket":"x","extra":1}`, `{"bucket":"--all"}`} {
+		if err := rgwCall(t, s, actionStorageBucket, in, &out); err == nil {
+			t.Errorf("%s accepted", in)
+		}
+	}
+	// A bucket that does not exist is not found; a refusal is a state of the part.
+	run.answer = map[string]cephcmd.Output{"bucket stats --bucket gone": {ExitCode: 2, Stderr: []byte("(2) No such file or directory")}}
+	err := rgwCall(t, s, actionStorageBucket, `{"bucket":"gone"}`, &out)
+	if e, ok := err.(*resource.ResourceOperationError); !ok || e.Code != "NOT_FOUND" {
+		t.Errorf("%v", err)
+	}
+	run.answer["bucket stats --bucket nope"] = cephcmd.Output{ExitCode: 1, Stderr: []byte("(13) Permission denied access_key=" + rgwFakeAccess)}
+	out = bucketOutput{}
+	if err := rgwCall(t, s, actionStorageBucket, `{"bucket":"nope"}`, &out); err != nil || out.Part.State != storage.StateDenied || out.Bucket != nil {
+		t.Errorf("%+v %v", out, err)
+	}
+	if strings.Contains(out.Part.Reason, rgwFakeAccess) {
+		t.Error("a key is in the reason")
+	}
+}
+
+func TestRGWUsers(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root")
+	var out usersOutput
+	if err := rgwCall(t, s, actionStorageUsers, "", &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Part.State != storage.StateOK || out.Total != 3 || out.Pending != 0 {
+		t.Fatalf("%+v pending %d", out.Part, out.Pending)
+	}
+	for _, u := range out.Users {
+		if u.ID != "carol" && (!u.StatsRead || u.Bytes != 5120) {
+			t.Errorf("%+v", u)
+		}
+	}
+	if entries, _, _, _ := s.storage.list(typeS3User); len(entries) != 3 || entries[0].ID != "acme$bob" {
+		t.Errorf("%+v", entries)
+	}
+	// The right to read the user records is missing: denied, with the namespace, and no list.
+	run = &rgwRunner{answer: map[string]cephcmd.Output{"user list": {ExitCode: 1, Stderr: []byte("(13) Permission denied")}}}
+	s = rgwSession(run, "ro-rgw", ".rgw.root")
+	if err := rgwCall(t, s, actionStorageUsers, "", &out); err != nil || out.Part.State != storage.StateDenied || !strings.Contains(out.Part.Reason, "users.uid") || len(out.Users) != 0 {
+		t.Errorf("%+v %v", out.Part, err)
+	}
+	if err := rgwCall(t, s, actionStorageUsers, `{"x":1}`, &out); err == nil {
+		t.Error("a parameter was accepted")
+	}
+}
+
+// The reader lives in the store, one for the session, and is closed with it.
+func TestRGWReaderIsOnePerSession(t *testing.T) {
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root")
+	snap, _ := s.newest()
+	a, err := rgwReader(s, snap)
+	b, _ := rgwReader(s, snap)
+	if err != nil || a != b {
+		t.Fatal("two readers for one session")
+	}
+	s.storage.closeReaders()
+	if _, err := rgwReader(s, snap); err == nil {
+		t.Error("a reader after the session closed")
+	}
+}

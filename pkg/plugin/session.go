@@ -133,6 +133,7 @@ func (s *session) close() error {
 	if s.brokers != nil {
 		s.brokers.Close()
 	}
+	s.storage.closeReaders()
 	return errors.Join(s.cluster.Close(), s.runner.Close())
 }
 

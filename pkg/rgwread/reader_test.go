@@ -701,3 +701,37 @@ func TestNoKeyReachesAnything(t *testing.T) {
 		collect(cat, rel)
 	})
 }
+
+// At 30 commands a minute a page of buckets takes longer to read than the cache keeps an answer. An old answer is
+// still shown, and is read again only after the buckets that were never read.
+func TestOldDetailsAreShownAndRefreshedLast(t *testing.T) {
+	f := newFake(t, "tentacle")
+	c := newClock()
+	r := newReader(f, c)
+	ctx := context.Background()
+	r.Details(ctx, []storage.BucketID{"alpha"}, 1)
+	c.advance(10 * time.Minute)
+	l := r.Buckets(ctx)
+	if !byID(l, "alpha").StatsRead || byID(l, "alpha").Owner != "alice" {
+		t.Fatalf("an old answer is not shown: %+v", byID(l, "alpha"))
+	}
+	f.mu.Lock()
+	f.calls = nil
+	f.mu.Unlock()
+	if n := r.Details(ctx, []storage.BucketID{"alpha", "quota"}, 1); n != 1 || f.count("bucket stats --bucket quota") != 1 || f.count("bucket stats --bucket alpha") != 0 {
+		t.Errorf("the unread bucket comes first: %d %v", n, f.calls)
+	}
+	if n := r.Details(ctx, []storage.BucketID{"alpha", "quota"}, 1); n != 1 || f.count("bucket stats --bucket alpha") != 1 {
+		t.Errorf("then the old one: %d %v", n, f.calls)
+	}
+	// A bucket that is gone from the list is forgotten.
+	f.answer["bucket list"] = func() (cephcmd.Output, error) { return cephcmd.Output{Stdout: []byte(`["quota"]`)}, nil }
+	c.advance(2 * time.Minute)
+	l = r.Buckets(ctx)
+	if len(l.Buckets) != 1 {
+		t.Fatalf("%+v", l.Buckets)
+	}
+	if _, _, k := r.knownDetail(cephcmd.BucketRef{Bucket: "alpha"}); k != unknown {
+		t.Error("a deleted bucket stays in the cache")
+	}
+}
