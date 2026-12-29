@@ -234,7 +234,7 @@ export function physicalGroups(answer: Shelves, chosen: Physical): { readonly gr
 
 /** Why the drives behind a controller are counted in a shelf, for the result of a loss: the membership is concluded, no slot says it. */
 export const controllerWords = (shelf: Pick<Shelf, 'name'>, controller: ShelfController): string =>
-  `${counted(controller.drive_count, 'drive')} behind the RAID controller (${controller.driver}) of ${controller.host} ${controller.drive_count === 1 ? 'is' : 'are'} counted as part of ${shelf.name}. This is concluded from the controller: it is the only enclosure on it, and the RAID driver gives no slot, so no slot of these drives is known.`;
+  `${counted(controller.drive_count, 'drive')} behind the RAID controller (${controller.driver}) of ${controller.host} ${controller.drive_count === 1 ? 'is' : 'are'} counted as part of ${shelf.name}. This is concluded from the controller: it is the only enclosure that the host reports on it, drives in bays without an enclosure processor (rear or internal) are counted too, and the RAID driver gives no slot, so no slot of these drives is known.`;
 
 /** What the shelf views need before they can show anything, in words, for a cluster whose broker does not run. */
 export function brokerWords(answer: Pick<Shelves, 'broker' | 'reason' | 'fix'>): { readonly title: string; readonly hint: string } | undefined {

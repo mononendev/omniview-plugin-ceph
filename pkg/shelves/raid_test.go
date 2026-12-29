@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	v1 "github.com/omniviewdev/systems-broker/api/v1"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
 // The layout of two hosts (hosta and hostb, in lower case as Ceph names them), with invented values. hostb has a RAID controller (megaraid_sas) that presents 15 SSDs one
@@ -13,7 +15,7 @@ import (
 // hosta has 8 more drives in an enclosure of its own that names no model. Both hosts could not see every device.
 
 const (
-	raidPCI    = "0000:3b:00.0"
+	raidPCI    = "0000:77:00.0"
 	raidDriver = "megaraid_sas"
 	sharedID   = 0x5000000a
 	ownID      = 0x6000000b
@@ -38,9 +40,25 @@ func (h *host) alsoVia(n int, device, pci string) *host {
 // raidEnclosure is an enclosure that lists no slot, behind the RAID controller of pci.
 func (h *host) raidEnclosure(record string, pci string) *host {
 	return h.add("enclosure/"+record, &v1.Record{Value: &v1.Record_Enclosure{Enclosure: &v1.Enclosure{
-		Vendor: new("TESTCO"), Product: new("RAIDBP13"), SlotNumberSource: v1.SlotNumberSource_SLOT_NUMBER_SOURCE_UNSPECIFIED,
+		Vendor: new("TESTCO"), Product: new("QUUXBP"), SlotNumberSource: v1.SlotNumberSource_SLOT_NUMBER_SOURCE_UNSPECIFIED,
 		Processors: []*v1.EnclosureProcessor{{ScsiAddress: "0:0:32:0", HostDriver: new(raidDriver), ControllerPci: new(pci), BehindRaidController: true}},
 	}}})
+}
+
+// sesEnclosure is a shelf with one processor that was read as read says, whose slots are numbered by source, and that
+// reports slotCount slots: bays hold drive numbers, but only the first len(bays) slot records arrive.
+func (h *host) sesEnclosure(id uint64, source v1.SlotNumberSource, read v1.EnclosureRead, slotCount uint32, bays ...int) *host {
+	suffix := hexOf(id)
+	h.add("enclosure/"+suffix, &v1.Record{Value: &v1.Record_Enclosure{Enclosure: &v1.Enclosure{
+		LogicalIdentifier: new(id), Vendor: new("TESTCO"), Product: new("SHELF24"), SlotNumberSource: source, SlotCount: slotCount,
+		Processors: []*v1.EnclosureProcessor{{ScsiAddress: "5:0:40:0", Read: read}},
+	}}})
+	for bay, n := range bays {
+		s := &v1.DriveSlot{EnclosureId: "enclosure/" + suffix, SlotNumber: new(uint32(bay)), SlotNumberSource: source,
+			Occupancy: v1.SlotOccupancy_SLOT_OCCUPANCY_OCCUPIED, DriveKey: new(ref(n).GetKey()), Join: v1.SlotJoin_SLOT_JOIN_KERNEL_LINK}
+		h.add("slot/"+suffix+"/b"+itoa(bay), &v1.Record{Value: &v1.Record_DriveSlot{DriveSlot: s}})
+	}
+	return h
 }
 
 // bareEnclosure is an enclosure of a host bus adapter: no model, no processor, a slot for each bay.
@@ -104,8 +122,9 @@ func newLayout() *layout {
 			h.disk(device(sharedFirst+i), sharedFirst+i).drive(sharedFirst+i, device(sharedFirst+i))
 		}
 	}
-	l.a.enclosure(sharedID, bays...)
-	l.b.enclosure(sharedID, bays...)
+	for _, h := range []*host{l.a, l.b} {
+		h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, 24, bays...)
+	}
 	own := make([]int, 8)
 	for i := range own {
 		own[i] = ownFirst + i
@@ -178,7 +197,7 @@ func TestDrivesBehindARAIDControllerAreListedUnderItsOnlyEnclosureWithoutASlot(t
 	if len(r.Shelves) != 3 {
 		t.Fatalf("shelves %+v", r.Shelves)
 	}
-	raid := shelfNamed(t, r, "RAIDBP13")
+	raid := shelfNamed(t, r, "QUUXBP")
 	c := raid.Controller
 	if c == nil || c.Host != "hostb" || c.Driver != raidDriver || c.DriveCount != 15 || len(c.Drives) != 15 || raid.SlotCount != 0 {
 		t.Fatalf("controller %+v of %+v", c, raid)
@@ -232,7 +251,7 @@ func TestDrivesBehindARAIDControllerAreListedUnderItsOnlyEnclosureWithoutASlot(t
 func TestTheViewsOfAShelfBehindAControllerListItsDrives(t *testing.T) {
 	t.Parallel()
 	r := newLayout().build(t)
-	id := shelfNamed(t, r, "RAIDBP13").ID
+	id := shelfNamed(t, r, "QUUXBP").ID
 	over := r.Overview()
 	if c := over.Shelves[slices.IndexFunc(over.Shelves, func(s Shelf) bool { return s.ID == id })].Controller; c == nil || c.DriveCount != 15 || c.Drives != nil {
 		t.Fatalf("overview controller %+v", c)
@@ -351,7 +370,7 @@ func TestMembershipIsRefusedWithoutProofOfTheController(t *testing.T) {
 func TestADriveVisibleThroughTwoControllersIsNotAMember(t *testing.T) {
 	t.Parallel()
 	for name, change := range map[string]func(*layout){
-		"two controllers on one host": func(l *layout) { l.b.alsoVia(205, "sdq", "0000:5e:00.0") },
+		"two controllers on one host": func(l *layout) { l.b.alsoVia(205, "sdq", "0000:88:00.0") },
 		"a path without a controller": func(l *layout) {
 			for _, rec := range l.b.recs {
 				if d := rec.GetPhysicalDrive(); d != nil && d.GetDrive().GetKey() == ref(205).GetKey() {
@@ -366,7 +385,7 @@ func TestADriveVisibleThroughTwoControllersIsNotAMember(t *testing.T) {
 			l := newLayout()
 			change(l)
 			r := l.build(t)
-			raid := shelfNamed(t, r, "RAIDBP13")
+			raid := shelfNamed(t, r, "QUUXBP")
 			if raid.Controller == nil || raid.Controller.DriveCount != 14 || slices.Contains(raid.OSDs, 104) {
 				t.Fatalf("controller %+v, OSDs %v", raid.Controller, raid.OSDs)
 			}
@@ -431,4 +450,139 @@ func TestASharedShelfWithOneSlotNotKnownKeepsTheWarning(t *testing.T) {
 	if len(shared.Hosts) != 2 || !mayBeInShelf(r, shared, 300) {
 		t.Fatalf("one slot not known, and the warning is gone: %+v", shared)
 	}
+}
+
+// partialHostWith builds hosta, partial, with an enclosure as given: bays 1 and 2 hold drives 1 and 2, and osd.0 is on
+// drive 3, which no slot names.
+func partialHostWith(enclosure func(h *host)) (*host, []osdSpec) {
+	h := newHost("hosta").disk("sda", 1).drive(1, "sda").disk("sdb", 2).drive(2, "sdb").disk("sdc", 3).drive(3, "sdc")
+	enclosure(h)
+	h.partial = true
+	return h, []osdSpec{{id: 0, host: "hosta", data: []string{"sdc"}, ids: map[string]int{"sdc": 3}}}
+}
+
+// A processor does not prove that the slots listed are all there are: with no SES read (UNSPECIFIED) and firmware
+// bays, or with fewer slot records than the enclosure counts, a bay of a drive the host did not see may be missing.
+func TestAProcessorDoesNotProveACompleteSlotList(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(h *host){
+		"firmware bays, read UNSPECIFIED": func(h *host) {
+			h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE, v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED, 2, 1, 2)
+		},
+		"firmware bays, read COMPLETE": func(h *host) {
+			h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_FIRMWARE, v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, 2, 1, 2)
+		},
+		"SES bays, read UNSPECIFIED": func(h *host) {
+			h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED, 2, 1, 2)
+		},
+		"SES bays, read COMPLETE, slot records cut off": func(h *host) {
+			h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, 4, 1, 2)
+		},
+	}
+	for name, enclosure := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, osds := partialHostWith(enclosure)
+			r := build(t, osds, nil, h)
+			s := shelfNamed(t, r, "SHELF24")
+			if !mayBeInShelf(r, s, 0) || !slices.ContainsFunc(s.Notes, func(n string) bool { return strings.Contains(n, "could not see every device") }) {
+				t.Fatalf("shelf %+v", s)
+			}
+		})
+	}
+	// The same shelf read in full, with its count, is proof.
+	h, osds := partialHostWith(func(h *host) {
+		h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_SES, v1.EnclosureRead_ENCLOSURE_READ_COMPLETE, 2, 1, 2)
+	})
+	if r := build(t, osds, nil, h); mayBeInShelf(r, shelfNamed(t, r, "SHELF24"), 0) {
+		t.Fatal("a complete SES list does not disprove")
+	}
+	// KERNEL numbering needs no SES read.
+	h, osds = partialHostWith(func(h *host) {
+		h.sesEnclosure(sharedID, v1.SlotNumberSource_SLOT_NUMBER_SOURCE_KERNEL, v1.EnclosureRead_ENCLOSURE_READ_UNSPECIFIED, 2, 1, 2)
+	})
+	if r := build(t, osds, nil, h); mayBeInShelf(r, shelfNamed(t, r, "SHELF24"), 0) {
+		t.Fatal("a kernel list of the full count does not disprove")
+	}
+}
+
+// With no partial host the RAID shelf lists no slot, which is not a complete list: a drive on its controller that is
+// not a member may be in it, and the simulator is told.
+func TestADriveOfTheControllerThatIsNotAMemberMayBeInTheShelf(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*layout){
+		"another path on another controller": func(l *layout) { l.b.alsoVia(205, "sdq", "0000:88:00.0") },
+		"a path without a controller": func(l *layout) {
+			for _, rec := range l.b.recs {
+				if d := rec.GetPhysicalDrive(); d != nil && d.GetDrive().GetKey() == ref(205).GetKey() {
+					d.Paths[0].ControllerPci = nil
+				}
+			}
+		},
+		"an identity conflict": func(l *layout) {
+			for _, rec := range l.b.recs {
+				if d := rec.GetPhysicalDrive(); d != nil && d.GetDrive().GetKey() == ref(205).GetKey() {
+					d.IdentityConflicts = []string{"two serial numbers"}
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newLayout()
+			l.a.partial, l.b.partial = false, false
+			change(l)
+			r := l.build(t)
+			raid := shelfNamed(t, r, "QUUXBP")
+			if !mayBeInShelf(r, raid, 104) {
+				t.Fatalf("osd.104 may be in the shelf and is not said to: %+v", raid)
+			}
+		})
+	}
+	l := newLayout()
+	l.a.partial, l.b.partial = false, false
+	if r := l.build(t); len(shelfNamed(t, r, "QUUXBP").Unplaced) != 0 {
+		t.Fatal("every drive of the controller is a member here")
+	}
+}
+
+// A concluded membership is not a place for CRUSH: it must not produce an action that moves an OSD.
+func TestAConcludedShelfIsNoCrushMismatch(t *testing.T) {
+	t.Parallel()
+	l := newLayout()
+	bucket := cluster.CrushBucket{ID: -2, Name: "shelfA", Type: "shelf"}
+	for i := range int32(22) {
+		bucket.Children = append(bucket.Children, i)
+	}
+	bucket.Children = append(bucket.Children, 100)
+	buckets := []cluster.CrushBucket{bucket}
+	r := build(t, l.osds, buckets, l.a, l.b)
+	for _, a := range r.Actions {
+		if strings.Contains(a.ID, "CRUSH_SHELF_MISMATCH") {
+			t.Fatalf("action %+v", a)
+		}
+	}
+}
+
+// The entry of a down OSD whose drive is concluded to be behind the controller belongs to that shelf, with its reason.
+func TestADownOSDBehindAControllerIsListedWithItsShelf(t *testing.T) {
+	t.Parallel()
+	l := newLayout()
+	in := Input{MetadataRead: true}
+	for _, o := range l.osds {
+		x := cluster.OSD{ID: o.id, Name: "osd." + itoa(int(o.id)), Host: o.host, Exists: true, Up: o.id != 103, In: true}
+		in.OSDs = append(in.OSDs, x)
+		in.Metadata = append(in.Metadata, o.meta())
+	}
+	r := Build(in, map[string]Topology{"hosta": l.a.topology(), "hostb": l.b.topology()}, Options{Sensitive: true})
+	raid := shelfNamed(t, r, "QUUXBP")
+	for _, e := range r.Look {
+		if e.Why == LookDown && e.OSDs[0].ID == 103 {
+			if e.Shelf != raid.ID || e.ShelfName != raid.Name || e.Slot != "" || !strings.Contains(e.Reason, "same RAID controller") {
+				t.Fatalf("look %+v", e)
+			}
+			return
+		}
+	}
+	t.Fatal("no entry for osd.103")
 }

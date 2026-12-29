@@ -8,10 +8,11 @@ import (
 )
 
 // A RAID controller that presents its drives one by one (a passthrough) gives the kernel no slot for them, and the
-// enclosure behind it may list none either. When the enclosure is the only one on its controller, the drives behind
-// that controller are in it: a controller has one backplane here. That is concluded from the controller, not read
-// from a slot, so the shelf says so, names no slot, and a drive that is not provably behind that controller alone is
-// left out.
+// enclosure behind it may list none either. When the enclosure is the only one that the host reports on its
+// controller, the drives behind that controller are counted as in it. That is concluded from the controller, not read
+// from a slot, so the shelf says so and names no slot. It is a conclusion, not a proof: a drive in a bay that has no
+// enclosure processor (rear or internal bays) or in an enclosure the broker did not report is counted too. A drive
+// that is not provably behind that controller alone is left out, and the shelf then says it may be in it.
 
 // behindSet are the drives concluded to be behind the controller of a shelf.
 type behindSet struct {
@@ -26,7 +27,7 @@ type behindSet struct {
 // A shelf qualifies when:
 //   - it is one enclosure of one host, with no slot listed, and every processor of it is behind one RAID controller
 //     whose PCI address the broker names;
-//   - it is the only enclosure of that host with a processor on that controller;
+//   - it is the only enclosure that the host reports (with a processor) on that controller;
 //   - the host presents no logical volume of that driver: a volume is not tied to a controller, so a controller that
 //     also holds volumes may hold drives that are not single;
 //
@@ -110,7 +111,8 @@ func (b *builder) controllerOut(acc *shelfAcc) *Controller {
 	}
 	c := &Controller{Host: set.host, Driver: set.driver, DriveCount: len(set.keys), Drives: make([]BehindDrive, 0, len(set.keys)),
 		Note: "The hosts list no slot of this enclosure. Its drives are concluded from the RAID controller (" + set.driver + ") of " + set.host +
-			": it is the only enclosure on that controller, and the drives listed here sit behind it. " +
+			": it is the only enclosure that the host reports on that controller, and the drives listed here sit behind it, " +
+			"also those in bays without an enclosure processor (rear or internal bays). " +
 			"The RAID driver gives no slot, so no slot is known for them: a target number of the controller is a device id, not a slot."}
 	for _, key := range set.keys {
 		d := b.drives[key]
