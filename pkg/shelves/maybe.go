@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	v1 "github.com/omniviewdev/systems-broker/api/v1"
+
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 )
 
@@ -24,12 +26,12 @@ func (b *builder) mayBeOn(dev devRef, key string) bool {
 	return !b.excluded(dev.id, key)
 }
 
-// complete: every slot of the shelf is known to be empty or to hold a placed drive, and every host lists all of them,
-// so a drive that is not in its slots is not in the shelf.
+// complete: the shelf lists slots, every one is known to be empty or to hold a placed drive, and every host lists all
+// of them, so a drive that is not in its slots is not in the shelf. A shelf with no slot lists nothing to prove it.
 func (b *builder) complete(shelf string) bool {
 	acc := b.shelves[shelf]
 	if acc.complete == nil {
-		complete := acc.listsAll
+		complete := acc.listsAll && len(acc.slots) > 0
 		for _, id := range acc.slots {
 			if s := b.slots[id]; s.slot.State != SlotEmpty && s.drive == "" {
 				complete = false
@@ -40,7 +42,44 @@ func (b *builder) complete(shelf string) bool {
 	return *acc.complete
 }
 
-// driveMayBeIn: a drive whose bay is not proven may be in the shelf.
+// linked: the shelf lists slots, none of which is empty or unknown: each holds a drive that the slot rule proves, and
+// every enclosure processor was read completely. The slots listed are then the slots there are, provided that every
+// host's enclosure lists them all (listsItsSlots), or that no host of the shelf missed a device: a shelf known only
+// from the bays that hold a drive lacks the bay of a drive that a partial host did not see. A drive of strong
+// identity (a WWN or a serial number, the same on every host) that is in none of them is not in the shelf.
+func (b *builder) linked(shelf string) bool {
+	acc := b.shelves[shelf]
+	if acc.linked == nil {
+		linked := len(acc.slots) > 0 && !acc.badRead
+		for host := range acc.hosts {
+			linked = linked && (acc.sesList || !b.hosts[host].partial)
+		}
+		for _, id := range acc.slots {
+			if s := b.slots[id]; s.slot.State != SlotOccupied || s.drive == "" || !b.strong(s.drive) {
+				linked = false
+				break
+			}
+		}
+		acc.linked = &linked
+	}
+	return *acc.linked
+}
+
+// strong: the drive is named by a WWN or a serial number, so that two hosts' keys of one drive are equal.
+func (b *builder) strong(key string) bool {
+	d := b.drives[key]
+	if d == nil || len(d.conflicts) > 0 {
+		return false
+	}
+	switch d.ref.GetStrength() {
+	case v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_WWN, v1.DriveIdentityStrength_DRIVE_IDENTITY_STRENGTH_SERIAL:
+		return true
+	}
+	return false
+}
+
+// driveMayBeIn: a drive whose bay is not proven may be in the shelf, unless every slot of the shelf holds another drive
+// or the drive is concluded to be behind the RAID controller of another shelf (raid.go).
 func (b *builder) driveMayBeIn(key, shelf string) bool {
 	d := b.drives[key]
 	if d.placed() {
@@ -51,7 +90,7 @@ func (b *builder) driveMayBeIn(key, shelf string) bool {
 			return true
 		}
 	}
-	return !b.complete(shelf)
+	return !b.complete(shelf) && !(b.strong(key) && (b.linked(shelf) || d.behind != "" && d.behind != shelf))
 }
 
 // mayBeIn: the OSD may have a device in the shelf, beyond the devices the slot rule places in it.
@@ -418,6 +457,9 @@ func (b *builder) lookDrive(e Look, key string, names map[string]string) Look {
 		e.Reason = d.placeReason
 	default:
 		e.Reason = "No slot names its drive: it is inside the server, or no enclosure says which slot holds it."
+		if d.behind != "" {
+			e.Shelf, e.ShelfName, e.Reason = d.behind, names[d.behind], b.behindReason(d.behind)
+		}
 	}
 	e.Pull = b.drivePull(key)
 	return e

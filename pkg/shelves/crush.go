@@ -137,7 +137,7 @@ func (b *builder) dataWords(id int32, names map[string]string) []string {
 	return out
 }
 
-// dataShelf is the one shelf that holds the data of a placed OSD, or "".
+// dataShelf is the one shelf that holds the data of a placed OSD in a slot, or "".
 func (b *builder) dataShelf(id int32) string {
 	o := b.placed[id]
 	if o == nil || !o.Known {
@@ -148,7 +148,8 @@ func (b *builder) dataShelf(id int32) string {
 		if d.Role != RoleData {
 			continue
 		}
-		if d.Shelf == "" || shelf != "" && d.Shelf != shelf {
+		// A drive concluded to be behind a RAID controller has a shelf but no slot: that is no place for CRUSH to differ from.
+		if d.Slot == "" || d.Shelf == "" || shelf != "" && d.Shelf != shelf {
 			return ""
 		}
 		shelf = d.Shelf

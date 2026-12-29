@@ -116,6 +116,9 @@ func (b *builder) place(o *OSD, m *cephcmd.OSDMeta) {
 			case drive.placeReason != "":
 				d.Reason = drive.placeReason
 				problem(d.Reason)
+			case !drive.placed() && drive.behind != "":
+				d.Shelf = drive.behind
+				d.Reason = b.behindReason(drive.behind)
 			case !drive.placed():
 				d.Reason = b.noSlotReason(h)
 			default:

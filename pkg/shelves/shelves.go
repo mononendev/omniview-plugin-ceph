@@ -145,8 +145,9 @@ type Report struct {
 	// actionOSDs are the OSDs and shelves of each action, by its id.
 	actionOSDs map[string]actionScope
 	// pull says what pulling the drive of a slot, or the data drive of an OSD, does; views call it for what they show.
-	slotPull func(id string) *analysis.Pull
-	osdPull  func(id int32) *analysis.Pull
+	slotPull  func(id string) *analysis.Pull
+	drivePull func(key string) *analysis.Pull
+	osdPull   func(id int32) *analysis.Pull
 }
 
 type actionScope struct {
@@ -203,6 +204,35 @@ type Shelf struct {
 	// Unplaced, with Report.Anywhere, are the other OSDs that may have a device in the shelf: losing it may lose them.
 	Unplaced []int32  `json:"unplaced"`
 	Notes    []string `json:"notes"`
+	// Controller is set when the enclosure lists no slot and the shelf's drives are concluded from the RAID controller
+	// they share with it.
+	Controller *Controller `json:"controller,omitempty"`
+}
+
+// Controller says which drives are counted as part of a shelf only because they sit behind the same RAID controller.
+// The kernel gives no slot for such an enclosure and the RAID driver gives none for its drives: a SCSI target number
+// of the controller is a device id, not a slot, so none is named.
+type Controller struct {
+	Host   string `json:"host"`
+	Driver string `json:"driver"`
+	// Note says in words how the membership was concluded and what is not known.
+	Note string `json:"note"`
+	// DriveCount is the number of drives behind the controller; Drives lists them, except in the overview.
+	DriveCount int           `json:"drive_count"`
+	Drives     []BehindDrive `json:"drives,omitempty"`
+}
+
+// BehindDrive is one drive behind the controller of a shelf: its slot is not known.
+type BehindDrive struct {
+	// Drive is the Ref of the drive; Device is the host's block device of it.
+	Drive  string `json:"drive"`
+	Device string `json:"device,omitempty"`
+	// Use: see Slot.Use.
+	Use       string         `json:"use"`
+	UseReason string         `json:"use_reason,omitempty"`
+	OSDs      []SlotOSD      `json:"osds"`
+	Pull      *analysis.Pull `json:"pull,omitempty"`
+	key       string
 }
 
 // Slot is one slot of a shelf.
@@ -362,6 +392,7 @@ func Build(in Input, topologies map[string]Topology, opts Options) *Report {
 	b.readHosts()
 	b.mergeSlots()
 	b.placeDrives()
+	b.concludeControllers()
 	b.placeOSDs()
 	b.useSlots()
 	return b.report()
@@ -402,6 +433,21 @@ type hostIndex struct {
 	qual    map[string]bool // qualified keys of the drives it presents
 	partial bool
 	shelves map[string]bool
+	// encs are the enclosures the host reports, with the controllers of their processors; volumes are the drivers of
+	// the RAID controllers that present logical volumes.
+	encs    []hostEnclosure
+	volumes map[string]bool
+}
+
+// hostEnclosure is one enclosure as one host reports it.
+type hostEnclosure struct {
+	shelf string
+	// pcis and drivers are those of its enclosure processors; raid: every processor is behind a RAID controller.
+	pcis    map[string]bool
+	drivers map[string]bool
+	raid    bool
+	// blind: a processor behind a RAID controller names no PCI address, so which controller it is on is not known.
+	blind bool
 }
 
 type driveAcc struct {
@@ -415,6 +461,8 @@ type driveAcc struct {
 	place []string
 	// placeReason says why a drive that slots name has no place.
 	placeReason string
+	// behind is the shelf whose RAID controller the drive sits behind, when that is concluded (raid.go).
+	behind string
 }
 
 // placed: the slot rule gives the drive its bay.
@@ -458,8 +506,16 @@ type shelfAcc struct {
 	// listsAll: every host's enclosure lists every slot (it has an enclosure processor); a shelf known only from the
 	// HBA lists only the bays that hold a drive it sees.
 	listsAll bool
-	// complete caches builder.complete.
+	// sesList: every host's enclosure has a processor, so its slots are those of the enclosure, not only the bays that
+	// hold a drive the host sees. Unlike listsAll it does not depend on the host having seen every device.
+	sesList bool
+	// complete and linked cache builder.complete and builder.linked.
 	complete *bool
+	linked   *bool
+	// badRead: an enclosure processor was not read completely, so its slots may be only those that hold a drive.
+	badRead bool
+	// behind is the host and the RAID controller whose drives are concluded to be in the shelf (raid.go).
+	behind *behindSet
 }
 
 func newBuilder(in Input, topologies map[string]Topology, opts Options) *builder {
@@ -594,7 +650,7 @@ func (b *builder) report() *Report {
 	r.Anywhere = anywhere(r)
 	r.Crush, r.Actions, r.actionOSDs = b.compareCrush(r.Shelves)
 	r.Look = b.look(r.Shelves)
-	r.slotPull, r.osdPull = b.slotPull, b.osdPull
+	r.slotPull, r.osdPull, r.drivePull = b.slotPull, b.osdPull, b.drivePull
 	return r
 }
 
@@ -679,10 +735,13 @@ func (b *builder) shelfOut(id string) Shelf {
 		s.Notes = []string{}
 	}
 	for _, host := range s.Hosts {
-		if b.hosts[host].partial {
+		// True while the shelf is not proven to list every slot: a host that could not see every device does not list a
+		// bay whose drive it did not see, unless the enclosure itself lists the slots (linked).
+		if b.hosts[host].partial && !b.linked(id) {
 			s.Notes = appendOnce(s.Notes, host+" could not see every device: a slot it does not list is not known to be empty.")
 		}
 	}
+	s.Controller = b.controllerOut(acc)
 	s.Unplaced = []int32{}
 	notRead := map[string][]int32{}
 	var noHost []int32
@@ -713,15 +772,21 @@ func (b *builder) shelfOut(id string) Shelf {
 }
 
 // shelfName is the product and the end of the logical identifier (with Sensitive) or of the shelf's id, or the host
-// for a host's own enclosure.
+// for a host's own enclosure. A shelf without a model is named by its hosts and its bays, so that two of them are told
+// apart: "Enclosure in ceph1, 8 slots".
 func (b *builder) shelfName(acc *shelfAcc) string {
 	s := &acc.shelf
 	product := strings.TrimSpace(strings.Join([]string{s.Vendor, s.Product}, " "))
-	if product == "" {
-		product = "Enclosure"
+	hosts := slices.Sorted(maps.Keys(acc.hosts))
+	own := acc.logical == "" && len(hosts) == 1
+	if own && product != "" {
+		return product + " in " + hosts[0]
 	}
-	if acc.logical == "" && len(acc.hosts) == 1 {
-		return product + " in " + slices.Collect(maps.Keys(acc.hosts))[0]
+	if product == "" {
+		product = "Enclosure in " + and(hosts) + ", " + b.bayWords(acc)
+		if own {
+			return product
+		}
 	}
 	id := s.ID
 	if b.opts.Sensitive && acc.logical != "" {
@@ -731,6 +796,26 @@ func (b *builder) shelfName(acc *shelfAcc) string {
 		id = id[len(id)-6:]
 	}
 	return product + " …" + id
+}
+
+// bayWords counts the bays of a shelf: a bay that two numberings both list counts once.
+func (b *builder) bayWords(acc *shelfAcc) string {
+	bays := map[string]bool{}
+	for _, id := range acc.slots {
+		bay := []string{id}
+		if x := b.slots[id]; x != nil && len(x.bay) > 0 {
+			bay = x.bay
+		}
+		bays[slices.Min(bay)] = true
+	}
+	switch len(bays) {
+	case 0:
+		return "no slot listed"
+	case 1:
+		return "1 slot"
+	default:
+		return strconv.Itoa(len(bays)) + " slots"
+	}
 }
 
 func compareSlots(x, y Slot) int {
