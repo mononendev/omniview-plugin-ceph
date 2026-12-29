@@ -1,3 +1,9 @@
+// The race detector finds a data race inside go/types (Named.unpack against Checker.isComplete) while go/packages
+// type-checks packages in parallel: not in this code, which loads one platform after the other. The job "Change
+// safety" runs these tests without it; the job "Go" with -race leaves them out.
+
+//go:build !race
+
 package changesafety
 
 import (
