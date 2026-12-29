@@ -1568,42 +1568,79 @@ func TestADownOSDIsOneAnswer(t *testing.T) {
 	}
 }
 
-// A pool whose rule cannot place every copy with the OSDs that are left does not get them back by waiting: the verdict
-// says so, with the down OSDs to bring back (CephReader; the sandbox: size 3 on 3 OSDs, osd.2 down and out).
+// A group whose rule cannot place every copy with the OSDs that are left does not get it back by waiting; one whose
+// copies Ceph rebuilds does. It is decided for the drive's own groups (CephReader): pool A (hdd, size 3 on 3 OSDs, osd.2
+// down and out) cannot place; pool B (ssd, size 3 on 4 OSDs, osd.6 down and in) recovers once osd.6 is marked out.
 func TestAPullSaysWhenWaitingDoesNotHelp(t *testing.T) {
 	t.Parallel()
-	devs := []dev{{0, "hostA", "hdd"}, {1, "hostA", "hdd"}, {2, "hostA", "hdd"}}
-	pools := []map[string]any{{"pool": 1, "pool_name": "sb", "type": 1, "size": 3, "min_size": 2, "crush_rule": 0, "pg_num": 8}}
-	r := buildCluster(t, devs, pools, designRules()[:1])
+	devs := []dev{{0, "hostA", "hdd"}, {1, "hostA", "hdd"}, {2, "hostA", "hdd"}, {3, "hostA", "ssd"}, {4, "hostA", "ssd"}, {5, "hostA", "ssd"}, {6, "hostA", "ssd"}}
+	pools := []map[string]any{
+		{"pool": 1, "pool_name": "a", "type": 1, "size": 3, "min_size": 1, "crush_rule": 0, "pg_num": 8},
+		{"pool": 2, "pool_name": "b", "type": 1, "size": 3, "min_size": 1, "crush_rule": 1, "pg_num": 8},
+	}
+	r := buildCluster(t, devs, pools, designRules())
 	var dump, brief map[string]any
 	if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
 		t.Fatal(err)
 	}
 	for _, o := range dump["osds"].([]any) {
-		if m := o.(map[string]any); m["osd"].(float64) == 2 {
+		switch m := o.(map[string]any); m["osd"].(float64) {
+		case 2:
 			m["up"], m["in"], m["weight"] = 0, 0, 0
+		case 6:
+			m["up"] = 0
 		}
 	}
 	r.Set("osd_dump.json", mustJSON(dump))
+	var tree map[string]any
+	if err := json.Unmarshal(r.File("osd_tree.json"), &tree); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range tree["nodes"].([]any) {
+		switch m := n.(map[string]any); m["id"].(float64) {
+		case 2:
+			m["status"], m["reweight"] = "down", 0
+		case 6:
+			m["status"] = "down"
+		}
+	}
+	r.Set("osd_tree.json", mustJSON(tree))
 	if err := json.Unmarshal(r.File("pg_dump_pgs_brief.json"), &brief); err != nil {
 		t.Fatal(err)
 	}
+	var rows []any
 	for _, row := range brief["pg_stats"].([]any) {
 		pg := row.(map[string]any)
-		pg["state"], pg["up"], pg["acting"] = "active+undersized+degraded", []int{0, 1}, []int{0, 1}
-		pg["up_primary"], pg["acting_primary"] = 0, 0
+		var left []float64
+		for _, o := range pg["acting"].([]any) {
+			if id := o.(float64); id != 2 && id != 6 {
+				left = append(left, id)
+			}
+		}
+		if len(left) < len(pg["acting"].([]any)) || strings.HasPrefix(pg["pgid"].(string), "1.") {
+			pg["state"], pg["up"], pg["acting"], pg["up_primary"], pg["acting_primary"] = "active+undersized+degraded", left, left, left[0], left[0]
+			// Ceph locates every object on the members left.
+			var shards []string
+			for _, o := range left {
+				shards = append(shards, strconv.Itoa(int(o)))
+			}
+			rows = append(rows, map[string]any{"pgid": pg["pgid"], "state": pg["state"], "up": left, "up_primary": left[0], "acting": left, "acting_primary": left[0],
+				"stats_invalid": false, "stat_sum": map[string]any{"num_objects": 4, "num_objects_unfound": 0}, "avail_no_missing": shards,
+				"object_location_counts": []any{map[string]any{"shards": strings.Join(shards, ","), "objects": 4}}})
+		}
 	}
 	r.Set("pg_dump_pgs_brief.json", mustJSON(brief))
-	p := judge(t, r, []int32{2}, true)
-	if p.Verdict != PullMissing || p.CannotPlace == nil || p.CannotPlace.PGs != 8 || !slices.Equal(p.CannotPlace.Down, []int32{2}) {
-		t.Fatalf("%+v %+v", p, p.CannotPlace)
+	r.Set("pg_ls.json", mustJSON(map[string]any{"pg_ready": true, "pg_stats": rows}))
+	// A drive of pool A: none of its groups gets its copies back by waiting; osd.2 is the OSD of the cause, osd.6 is not.
+	if p := judge(t, r, []int32{0}, true); p.Verdict != PullMissing || p.CannotPlace == nil || p.CannotPlace.PGs != 8 || !slices.Equal(p.CannotPlace.Down, []int32{2}) {
+		t.Fatalf("pool A: %+v %+v", p, p.CannotPlace)
 	}
-	if strings.Contains(p.Reason, "yet") {
-		t.Errorf("waiting is promised: %s", p.Reason)
+	if p := judge(t, r, []int32{0}, true); strings.Contains(p.Reason, "yet") {
+		t.Errorf("waiting is promised to pool A: %s", p.Reason)
 	}
-	// Where the rule places every copy, waiting helps.
-	clean := buildCluster(t, designCase(), designPools(), designRules())
-	if p := judge(t, clean, []int32{0}, true); p.CannotPlace != nil {
-		t.Fatalf("clean: %+v", p.CannotPlace)
+	// A drive of pool B alone: its groups recover once osd.6 is out, although pool A cannot place.
+	p := judge(t, r, []int32{3}, true)
+	if p.Verdict != PullMissing || p.CannotPlace != nil {
+		t.Fatalf("pool B: %+v %+v", p, p.CannotPlace)
 	}
 }

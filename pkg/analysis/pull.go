@@ -88,6 +88,9 @@ type pullPool struct {
 	k, minSize   int
 	known        bool
 	name, reason string
+	// size is the copies or chunks the pool wants, and rule its CRUSH rule.
+	size int
+	rule int64
 }
 
 type pullPG struct {
@@ -267,11 +270,11 @@ type PullJudge struct {
 	now    func() time.Time
 	// lastVerified: the last full placement check of the connection was verified (PlacementMemory).
 	lastVerified bool
-	// snap is what the judge was made from, for the placement groups that the rule cannot place, which are read once and
-	// only for a verdict of missing copies.
-	snap      *cluster.Snapshot
-	cannotOne sync.Once
-	cannot    *CannotPlace
+	// snap is what the judge was made from, for the CRUSH result of the placement groups that miss copies (raws, made
+	// once and only for those).
+	snap    *cluster.Snapshot
+	rawOnce sync.Once
+	raws    *rawSets
 }
 
 // LastCheck tells the judge whether the last full placement check of the connection was verified
@@ -295,7 +298,7 @@ func NewPullJudge(snap *cluster.Snapshot, check *PlacementCheck) *PullJudge {
 		}
 	}
 	for _, p := range snap.Pools {
-		pp := pullPool{erasure: p.Type == "erasure", k: 1, minSize: p.MinSize, known: true, name: p.Name}
+		pp := pullPool{erasure: p.Type == "erasure", k: 1, minSize: p.MinSize, known: true, name: p.Name, size: p.Size, rule: p.CrushRule}
 		if pp.erasure {
 			if p.K == nil || *p.K < 1 {
 				pp.known, pp.reason = false, "the erasure code profile of pool "+p.Name+" gives no k"
@@ -746,10 +749,14 @@ func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull
 	chunks := false // objects of erasure coding are lost: too few chunks are left, not one copy
 	var unreadWhy []string
 	var others []int32 // the OSDs that Ceph says miss no object of a PG whose objects it also counts only on the drive
+	var unplaced []pullPG // the drive's groups that miss copies or recover and that the rule cannot place
 	for i := range held {
 		pg := j.pgs[i]
 		e, objects := j.effectOf(pg, gone)
 		count[e]++
+		if (e == effMissing || e == effRecovering) && j.unplaceable(ctx, pg) {
+			unplaced = append(unplaced, pg)
+		}
 		lostObjects += objects
 		chunks = chunks || objects > 0 && j.pools[pg.pool].erasure
 		switch e {
@@ -849,8 +856,8 @@ func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull
 	missing := count[effMissing] + otherMissing
 	if missing > 0 {
 		why = append(why, pgs(missing)+pick(otherMissing > 0, " of the cluster", " with a copy on it")+" "+pick(missing == 1, "misses copies or moves", "miss copies or move")+" data")
-		// Not "yet" where the rule cannot place the copies: waiting does not rebuild them (CannotPlace says so).
-		if len(need.down) > 0 && maybe == 0 && j.cannotPlace(ctx) == nil {
+		// Not "yet" where the rule cannot place any of them: waiting does not rebuild them (CannotPlace says so).
+		if len(need.down) > 0 && maybe == 0 && len(unplaced) < missing {
 			why = append(why, and(names(need.down))+" "+pick(len(need.down) == 1, "is", "are")+" down: Ceph has not rebuilt everything without "+pick(len(need.down) == 1, "it", "them")+" yet")
 		}
 	}
@@ -946,7 +953,7 @@ func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull
 		}
 	case missing > 0 || recovering > 0 || len(draining) > 0:
 		p.Verdict, p.PGs, p.Reason = PullMissing, missing+recovering, reason
-		p.CannotPlace = j.cannotPlace(ctx)
+		p.CannotPlace = j.cannotPlaceOf(unplaced)
 	case len(unknownPools) > 0:
 		slices.Sort(unknownPools)
 		p.Verdict, p.Reason = PullUnknown, "Whether data would be lost is not known: "+strings.Join(slices.Compact(unknownPools), "; ")+"."
@@ -988,27 +995,73 @@ func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull
 	return p
 }
 
-// cannotPlace says whether the rule cannot place every copy with the OSDs that are left, from the causes of the PG
-// analysis, and which OSDs are down; nil where it can, or where the judge has no snapshot.
-func (j *PullJudge) cannotPlace(ctx context.Context) *CannotPlace {
-	j.cannotOne.Do(func() {
-		if j.snap == nil {
-			return
-		}
-		for _, g := range PGCauses(ctx, j.snap).Causes {
-			if g.Cause != CauseRuleCannot || g.Count == 0 {
-				continue
+// unplaceable says that the rule cannot place every copy of a group with the OSDs that are left: its up set is smaller
+// than the size of its pool, and so is the CRUSH result before down OSDs are taken out. A group whose result is not
+// known is not said to be one.
+func (j *PullJudge) unplaceable(ctx context.Context, pg pullPG) bool {
+	p, ok := j.pools[pg.pool]
+	if !ok || j.snap == nil || live(pg.up) >= p.size {
+		return false
+	}
+	j.rawOnce.Do(func() { j.raws = newRawSets(ctx, j.snap) })
+	raw, known := j.raws.raw(pg.id)
+	return known && live(raw) < p.size
+}
+
+// cannotPlaceOf is what the groups that the rule cannot place say: how many they are, and the OSDs that are down and
+// that their rules could use (under the rule's root, of its device class), which would give it room again. nil for none.
+func (j *PullJudge) cannotPlaceOf(groups []pullPG) *CannotPlace {
+	if len(groups) == 0 {
+		return nil
+	}
+	rules := map[int64]bool{}
+	for _, pg := range groups {
+		rules[j.pools[pg.pool].rule] = true
+	}
+	down := map[int32]bool{}
+	for id := range rules {
+		for _, o := range j.ruleOSDs(id) {
+			if x := j.osds[o]; x != nil && x.Exists && !x.Up && !x.Destroyed {
+				down[o] = true
 			}
-			c := &CannotPlace{PGs: g.Count, Down: []int32{}}
-			for _, o := range j.snap.OSDs {
-				if o.Exists && !o.Up && !o.Destroyed {
-					c.Down = append(c.Down, o.ID)
-				}
-			}
-			j.cannot = c
 		}
-	})
-	return j.cannot
+	}
+	return &CannotPlace{PGs: len(groups), Down: slices.Sorted(maps.Keys(down))}
+}
+
+// ruleOSDs are the OSDs that a rule takes from: those below its root bucket, of its device class.
+func (j *PullJudge) ruleOSDs(id int64) []int32 {
+	i := slices.IndexFunc(j.snap.CrushRules, func(r cluster.CrushRule) bool { return r.ID == id })
+	if i < 0 {
+		return nil
+	}
+	rule := j.snap.CrushRules[i]
+	buckets := map[int32]cluster.CrushBucket{}
+	var stack []int32
+	for _, b := range j.snap.CrushBuckets {
+		buckets[b.ID] = b
+		if b.Name == rule.Root {
+			stack = append(stack, b.ID)
+		}
+	}
+	var out []int32
+	seen := map[int32]bool{}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if id >= 0 {
+			if o := j.osds[id]; o != nil && (rule.Class == "" || o.Class == rule.Class) {
+				out = append(out, id)
+			}
+			continue
+		}
+		stack = append(stack, buckets[id].Children...)
+	}
+	return out
 }
 
 // age is how long ago the oldest data the judge uses were read: at least the age of settled data.

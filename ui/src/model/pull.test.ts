@@ -37,7 +37,15 @@ test('copies that the rule cannot place with the OSDs that are left are not wait
   expect(told.title).toBe('Copies are missing: waiting does not bring them back');
   expect(told.text).toMatch(/Ceph cannot place every copy with the OSDs it has: waiting does not help\. Bring osd\.2 back, or add an OSD where the rule can use it\./);
   expect(told.text).not.toMatch(/wait for recovery|marks .* out/);
-  expect(pullTold(pull('missing', { cannot_place: { pgs: 1, down: [] } }), facts()).text).toMatch(/waiting does not help\. Add an OSD where the rule can use it\./);
+  expect(pullTold(pull('missing', { pgs: 1, cannot_place: { pgs: 1, down: [] } }), facts()).text).toMatch(/waiting does not help\. Add an OSD where the rule can use it\./);
+});
+
+test('where only some groups cannot be placed, the others are still waited for, and a flag is said too', () => {
+  const some = pullTold(pull('missing', { pgs: 5, cannot_place: { pgs: 2, down: [2] } }), facts());
+  expect(some.title).toBe('Copies are missing: waiting brings back only some of them');
+  expect(some.text).toMatch(/cannot place every copy of 2 placement groups with the OSDs it has: waiting does not help them\. Bring osd\.2 back.*when it marks osd\.4 out/);
+  const flagged = pullTold(pull('missing', { pgs: 2, cannot_place: { pgs: 2, down: [2] } }), facts({ flags: ['norecover'] }));
+  expect(flagged.text).toMatch(/waiting does not help\. Bring osd\.2 back.*norecover is set/);
 });
 
 test('good news names an OSD that still runs on the disk', () => {
