@@ -223,9 +223,9 @@ func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) 
 // errNoResult is the end of a session that did not report the result of its command.
 var errNoResult = errors.New("the session ended before the command reported its result")
 
-// failover says whether a failure of one node is a reason to try the next: the node could not be reached. A refused
-// host key, a refused login and a mistake of the configuration are the same on every node and say something the
-// person must see.
+// failover says whether a failure of one node is a reason to try the next: the node could not be reached, or its host
+// is this computer and was not dialled. A refused host key, a refused login and a mistake of the configuration are the
+// same on every node and say something the person must see.
 func failover(err error) bool {
 	var failure *sshaccess.Error
 	if !errors.As(err, &failure) {
@@ -233,7 +233,7 @@ func failover(err error) bool {
 	}
 	switch failure.Class {
 	case sshaccess.ClassNetwork, sshaccess.ClassJump, sshaccess.ClassConnectionLost, sshaccess.ClassNotAnswering,
-		sshaccess.ClassUnknownFailure, sshaccess.ClassSessionLimit, sshaccess.ClassUnknownNode:
+		sshaccess.ClassUnknownFailure, sshaccess.ClassSessionLimit, sshaccess.ClassAddressRefused:
 		return true
 	}
 	return false
