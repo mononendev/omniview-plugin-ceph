@@ -256,6 +256,17 @@ The checks read facts that the plugin computes from what it reads anyway; the on
 
 The Overview's **Next actions** stay the lead on the Overview: they carry the commands to copy, the evidence and the notes of the analysis, and they are there when checks are off for a connection. The findings are the same knowledge in Omniview's own places, where they have a life: since when, not confirmed, snoozed and resolved.
 
+## Accepted risks
+
+A risk of the design can be a choice: a CRUSH rule that spreads copies over OSDs and not over hosts, a pool with one copy or `min_size` 1, a cluster of one host, leftover upmap entries. Such a next action has **Accept…**, for this risk, for its rule, or for every rule of that failure domain, with an optional note. It then leaves the next actions and the headline of the cluster, and its check is clear, so it leaves Omniview's Problems too. A line on the Overview counts what is accepted and takes it back.
+
+- **It comes back when it is worse than on the day:** another host, a changed rule, a weaker failure domain or a worse loss, and for a single risk also a new pool. An accepted rule covers its new pools; the line names them until they are confirmed. More data or more placement groups alone bring nothing back.
+- **A fault is never hidden:** OSDs and hosts that are down, degraded, unfound or damaged data, full OSDs, stopped I/O, flags and Ceph's own health checks have no **Accept…** and are told as before. So are the simulator, the pool pages and what a pull does.
+- **It is kept by fsid** in `~/.config/omniview-ceph/accepted/<fsid>.yaml`, which a person can read, edit and remove. A file that cannot be read accepts nothing, and the Overview says why. Nothing is written to a cluster file or to the cluster.
+- **Omniview's own ways** (snooze, mute) are for one finding or for some time, and only in Problems. Use **Accept…** for a decision about the design.
+
+Agents read what is accepted (`ceph_next_actions`) and cannot accept.
+
 ## Resource types
 
 Every type states the fsid as its environment (`ceph.fsid.v1`, strong and exclusive), so history follows a cluster across connections. The lists come from the newest snapshot of the cluster, which is read at an interval; a watch sends the records that changed and the ones that appeared or went, and nothing for a snapshot in which a kind did not change.

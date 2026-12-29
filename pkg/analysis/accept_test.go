@@ -227,7 +227,7 @@ func TestAcceptOneRisk(t *testing.T) {
 	}
 	// Ceph's own warning of a pool with one copy is Ceph's: there is no risk of the plugin to accept then.
 	raiseIn(t, r, nil, "POOL_NO_REDUNDANCY")
-	snap, rep = analysed(t, r)
+	_, rep = analysed(t, r)
 	if len(riskIDs(rep, "POOL_SIZE_ONE")) != 0 {
 		t.Errorf("risk beside Ceph's own check: %+v", rep.Risks)
 	}
@@ -473,7 +473,7 @@ func TestFaultsNeverReadAcceptances(t *testing.T) {
 			id, ok := n.(*ast.Ident)
 			if ok && slices.Contains(words, id.Name) {
 				// The two fields of Action that carry an offer and a return are set by WithAcceptances alone.
-				if field := fset.Position(id.Pos()); !(name == "actions.go" && (id.Name == "Offer" || id.Name == "Returned")) {
+				if field := fset.Position(id.Pos()); name != "actions.go" || (id.Name != "Offer" && id.Name != "Returned") {
 					t.Errorf("%s reads acceptances: %s", field, id.Name)
 				}
 			}

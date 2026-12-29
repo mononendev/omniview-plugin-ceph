@@ -1,13 +1,17 @@
 import { Button, CellView, DataTable, EmptyState, Link, ListRows, Meter, Notice, PageHeader, ProgressBar, SectionCard, SectionGrid, StatStrip, Stack, Status, ViewFrame, type DataTableColumn, type MeterMark, type PageHeaderState, type StatItem } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
+import { jsonToValue, runAction } from '@omniviewdev/runtime/ui/v2';
 import { useMemo, useState } from 'react';
 
-import { NO_VALUE, counted, formatBytes, formatCount, formatPercent, isUpdating, partLabel, partName, partRole, partWords, rateWords, timeWords, unreadParts, type AnswerData, type ClusterBody, type NextActions, type PartBody, type Ratios } from '../ceph';
+import { NO_VALUE, counted, formatBytes, formatCount, formatPercent, isUpdating, partLabel, partName, partRole, partWords, rateWords, timeWords, unreadParts, type AnswerData, type ClusterBody, type NextAction, type NextActions, type PartBody, type Ratios } from '../ceph';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
-import { ACTIONS, OVERVIEW_PAGE } from '../ids';
+import { useRecords } from '../data/useRecords';
+import { ACCEPT_ACTIONS, ACTIONS, CLUSTER_TYPE, OVERVIEW_PAGE } from '../ids';
 import { ageOf, isSettled, partOf, pendingParts, type Trouble } from '../model/freshness';
 import { stoppedOf } from '../model/stopped';
+import { AcceptedRisks } from '../parts/AcceptedRisks';
+import { AcceptSheet } from '../parts/AcceptSheet';
 import { ActionList } from '../parts/ActionList';
 import { sshLink } from '../links';
 import { Aged, Banner, Paused } from '../parts/Banner';
@@ -252,6 +256,18 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
   const { cluster, connection, trouble } = read;
   const next = useAnswer<NextActions>(connection, ACTIONS.nextActions, {});
   const [every, setEvery] = useState(false);
+  const [asked, setAsked] = useState<NextAction>();
+  const reference = useRecords(connection, CLUSTER_TYPE).records[0]?.record.reference;
+  /** Runs an action of the accepted risks and reads the next actions again; answers why it failed. */
+  const change = async (action: string, input: Readonly<Record<string, string>>): Promise<string | undefined> => {
+    if (reference === undefined || connection.connection === undefined) return 'The cluster is not read yet.';
+    const outcome = await runAction({ pluginID: plugin, request: { route: { connection: connection.connection }, reference, action, input: jsonToValue(input) }, reviewed: true });
+    if (outcome.status === 'ok') {
+      next.retry();
+      return undefined;
+    }
+    return outcome.status === 'error' ? outcome.message : 'Omniview did not run it.';
+  };
   const urgent = useMemo(() => (next.data?.actions ?? []).filter((action) => !action.muted), [next.data]);
   const muted = useMemo(() => (next.data?.actions ?? []).filter((action) => action.muted), [next.data]);
   const states = useMemo(() => [...(cluster?.pg_states ?? [])].sort((a, b) => b.count - a.count), [cluster]);
@@ -284,8 +300,9 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
           actions={hidden > 0 || every ? <Button size="row" variant="ghost" onClick={() => setEvery((now) => !now)} aria-expanded={every}>{every ? 'Show fewer' : `Show ${hidden} more`}</Button> : undefined}
         >
           <Answered answer={next} cluster={cluster} aged={false} what="Next actions">
-            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{isSettled(age) ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} /></>)}
+            {(data) => (urgent.length === 0 && shown.length === 0 ? <div className={styles.pad}><Status role={noActions(cluster, trouble, data.data).role}>{noActions(cluster, trouble, data.data).label}</Status></div> : <>{isSettled(age) ? null : <div className={styles.pad}><Aged data={data.data} cluster={cluster} /></div>}<ActionList label="Next actions" actions={shown} onAccept={setAsked} /></>)}
           </Answered>
+          {next.data === undefined ? null : <AcceptedRisks accepted={next.data.accepted} problem={next.data.accepted_problem} file={next.data.accepted_file} run={(command, key) => change(command === 'stop' ? ACCEPT_ACTIONS.stop : ACCEPT_ACTIONS.confirm, { key })} />}
         </SectionCard>
         <SectionGrid
           sections={[
@@ -330,6 +347,7 @@ function Overview({ context }: { readonly context: CustomPageContextV1 }) {
       }
     >
       {body}
+      {asked === undefined ? null : <AcceptSheet action={asked} onClose={() => setAsked(undefined)} accept={(scope, note) => change(ACCEPT_ACTIONS.accept, { risk: asked.id, scope, ...(note === '' ? {} : { note }) })} />}
     </ViewFrame>
   );
 }
