@@ -194,12 +194,18 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	return v, nil
 }
 
-// mapFacts is what the judgement of a write uses of an OSD map: every OSD's state but those of skip, the flags, the
-// pools' sizes and rules, and the upmap entries when the write names one. The epoch is not among them: it moves with
+// mapFacts is what the judgement of a write uses of an OSD map: the CRUSH version, every OSD's state but those of skip,
+// the flags, the pools' sizes and rules, and the upmap entries when the write names one. The epoch is not among them: it moves with
 // every backfill.
 func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps, skip []int32) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "max %d;", d.MaxOSD)
+	// A change of the CRUSH map (a weight, a bucket, a rule) changes what the judgement computed.
+	if d.CrushVersion != nil {
+		fmt.Fprintf(&b, "crush %d;", *d.CrushVersion)
+	} else {
+		b.WriteString("crush none;")
+	}
 	flags := slices.Clone(d.Flags)
 	slices.Sort(flags)
 	fmt.Fprintf(&b, "flags %s;", strings.Join(flags, ","))

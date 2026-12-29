@@ -249,9 +249,10 @@ func (r *reuse) Write(ctx context.Context, tk *cephgate.Ticket, l cephcmd.Limits
 // seen: nothing is sent, and the refusal says why. Check, which a dry run uses, gives the same words as Send.
 func TestAChangeMadeWhileTheGateJudgesIsSeen(t *testing.T) {
 	for name, change := range map[string]func(m *gatetest.Model){
-		"another out": func(m *gatetest.Model) { m.OSDs[2].In = false; m.Epoch++ },
-		"a flag":      func(m *gatetest.Model) { m.Flags = append(m.Flags, "norebalance"); m.Epoch++ },
-		"a pool size": func(m *gatetest.Model) { m.Pools[0].Size = 2; m.Epoch++ },
+		"another out":   func(m *gatetest.Model) { m.OSDs[2].In = false; m.Epoch++ },
+		"a flag":        func(m *gatetest.Model) { m.Flags = append(m.Flags, "norebalance"); m.Epoch++ },
+		"a pool size":   func(m *gatetest.Model) { m.Pools[0].Size = 2; m.Epoch++ },
+		"the CRUSH map": func(m *gatetest.Model) { m.CrushVersion = 11; m.Epoch++ },
 	} {
 		m := gatetest.Hosts(1, 4, 2)
 		m.OnRead = func(n cephcmd.Name, count int) {

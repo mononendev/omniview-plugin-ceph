@@ -62,6 +62,8 @@ type Model struct {
 	Misplaced uint64
 	Degraded  uint64
 	Unfound   uint64
+	// CrushVersion is the version of the CRUSH map; 0 is 10.
+	CrushVersion uint64
 	// Stretch: the cluster is in stretch mode.
 	Stretch bool
 	// Inconsistent placement groups: active+clean+inconsistent, with no object degraded or misplaced.
@@ -319,7 +321,7 @@ func (m *Model) osdDump() any {
 		primaries = append(primaries, map[string]any{"pgid": pg, "primary_osd": p})
 	}
 	return map[string]any{"fsid": FSID, "epoch": m.Epoch, "modified": m.InSince.UTC().Format("2006-01-02T15:04:05.000000-0700"),
-		"crush_version": 10, "flags_set": nonNil(m.Flags), "flags": strings.Join(m.Flags, ","), "full_ratio": 0.95, "backfillfull_ratio": 0.9, "nearfull_ratio": 0.85,
+		"crush_version": max(m.CrushVersion, 10), "flags_set": nonNil(m.Flags), "flags": strings.Join(m.Flags, ","), "full_ratio": 0.95, "backfillfull_ratio": 0.9, "nearfull_ratio": 0.85,
 		"require_osd_release": "tentacle", "require_min_compat_client": "luminous", "max_osd": m.MaxOSD, "pool_max": 10,
 		"pools": nonNil(pools), "osds": nonNil(osds), "osd_xinfo": []any{}, "pg_upmap": nonNil(upmap), "pg_upmap_items": nonNil(items),
 		"pg_upmap_primaries": nonNil(primaries), "pg_temp": []any{}, "primary_temp": []any{}, "erasure_code_profiles": map[string]any{},
