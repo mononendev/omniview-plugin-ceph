@@ -50,8 +50,9 @@ export function AcceptedRisks({ accepted, problem, file, run }: AcceptedRisksPro
               <ul className={styles.evidence} aria-label="Accepted risks">
                 {accepted.map((item) => (
                   <li key={item.key}>
-                    <Text>{item.sentence}</Text>
-                    <Text tone="muted">{[`Accepted ${timeWords(item.at) ?? item.at}.`, item.note === undefined || item.note === '' ? undefined : `Note: ${item.note}`, item.hides.length === 0 ? 'It hides nothing now.' : `Hidden: ${item.hides.join('; ')}.`].filter((part) => part !== undefined).join(' ')}</Text>
+                    <p className={styles.prose}>{item.sentence}</p>
+                    <p className={`${styles.prose} ${styles.muted}`}>{`Accepted ${timeWords(item.at) ?? item.at}. ${item.hides.length === 0 ? 'It hides nothing now.' : `Hidden: ${item.hides.join('; ')}.`}`}</p>
+                    {item.note === undefined || item.note === '' ? null : <p className={`${styles.prose} ${styles.muted}`}>{`Note: ${item.note}`}</p>}
                     <Button size="row" variant="ghost" {...(busy === undefined ? {} : { disabledReason: 'The last command is still running.' })} onClick={() => start('stop', item.key)}>
                       Stop accepting
                     </Button>
