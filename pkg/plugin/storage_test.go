@@ -129,20 +129,25 @@ func TestStorageReadersLiveWithTheSession(t *testing.T) {
 	var st storageStore
 	rbd, rgw := &countCloser{}, &countCloser{}
 	made := 0
+	var paces []*cephcmd.Pace
 	for range 3 {
-		r, err := st.readerOf(cephcmd.ProgramRBD, func() io.Closer { made++; return rbd })
+		r, err := st.readerOf(cephcmd.ProgramRBD, func(p *cephcmd.Pace) io.Closer { made++; paces = append(paces, p); return rbd })
 		if err != nil || r != rbd {
 			t.Fatalf("%v %v", r, err)
 		}
 	}
-	if r, _ := st.readerOf(cephcmd.ProgramRGW, func() io.Closer { made++; return rgw }); r != rgw || made != 2 {
+	if r, _ := st.readerOf(cephcmd.ProgramRGW, func(p *cephcmd.Pace) io.Closer { made++; paces = append(paces, p); return rgw }); r != rgw || made != 2 {
 		t.Fatalf("readers made %d times", made)
+	}
+	// Both programs take one pace: 30 commands a minute on the connection, not 30 each.
+	if paces[0] == nil || paces[0] != paces[1] {
+		t.Error("the readers have two paces")
 	}
 	st.closeReaders()
 	if rbd.closed != 1 || rgw.closed != 1 {
 		t.Errorf("closed %d and %d times", rbd.closed, rgw.closed)
 	}
-	if _, err := st.readerOf(cephcmd.ProgramRBD, func() io.Closer { made++; return rbd }); err == nil || made != 2 {
+	if _, err := st.readerOf(cephcmd.ProgramRBD, func(*cephcmd.Pace) io.Closer { made++; return rbd }); err == nil || made != 2 {
 		t.Error("a reader was made after the session closed")
 	}
 	st.closeReaders()

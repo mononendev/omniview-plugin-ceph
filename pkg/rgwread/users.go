@@ -81,13 +81,13 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 		if n, ok := counts[raw]; ok {
 			u.Buckets = n
 		}
-		if s, serr, k := r.knownUserStats(raw); k != unknown && serr == nil && s != nil {
+		if s, k, serr := r.knownUserStats(raw); k != unknown && serr == nil && s != nil {
 			u.StatsRead, u.Bytes, u.Objects, u.LastSync = true, s.Stats.Size, s.Stats.NumObjects, s.LastSync
 		}
 		out.Users = append(out.Users, u)
 	}
 	if bad > 0 {
-		notes = append(notes, fmt.Sprintf("%d user ids are not readable by the plugin: they are listed without details.", bad))
+		notes = append(notes, counted(bad, "user id is", "user ids are")+" not readable by the plugin: listed without details.")
 	}
 	if len(out.Users) == 0 {
 		notes = append(notes, "The gateway has no users.")
@@ -118,10 +118,10 @@ func (r *Reader) bucketCounts(ctx context.Context) (map[string]int, error) {
 	return v, err
 }
 
-func (r *Reader) knownUserStats(raw string) (*cephcmd.RGWUserStats, error, known) {
-	v, err, k := r.knownEntry(userKey(raw))
+func (r *Reader) knownUserStats(raw string) (*cephcmd.RGWUserStats, known, error) {
+	v, k, err := r.knownEntry(userKey(raw))
 	s, _ := v.(*cephcmd.RGWUserStats)
-	return s, err, k
+	return s, k, err
 }
 
 // UserStats reads the stored use of the users in ids (as `user list` names them) that the cache does not hold, at most
@@ -132,7 +132,7 @@ func (r *Reader) UserStats(ctx context.Context, ids []string, max int) (read int
 		if _, ok := splitUser(raw); !ok {
 			continue
 		}
-		switch _, _, k := r.knownUserStats(raw); k {
+		switch _, k, _ := r.knownUserStats(raw); k {
 		case unknown:
 			fresh = append(fresh, raw)
 		case stale:
@@ -144,7 +144,7 @@ func (r *Reader) UserStats(ctx context.Context, ids []string, max int) (read int
 			return read
 		}
 		ref, _ := splitUser(raw)
-		cached(ctx, r, userKey(raw), func(ctx context.Context) (*cephcmd.RGWUserStats, error) {
+		_, _, _ = cached(ctx, r, userKey(raw), func(ctx context.Context) (*cephcmd.RGWUserStats, error) {
 			c, err := cephcmd.RGWUserStatsOf(ref)
 			if err != nil {
 				return nil, &Failure{Command: cephcmd.CmdRGWUserStats, Kind: cephcmd.KindFailed}

@@ -2,8 +2,7 @@ import type { Cell, IconName, PageLinkTarget } from '@omniviewdev/kit';
 import type { DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
 
 import { formatBytes, formatCount } from '../ceph';
-import type { Answer } from '../data/useAnswer';
-import type { BucketRef, ImageList, ImageRef, PoolImages } from '../data/useStorage';
+import type { BucketRef, ImageRef, PoolImages } from '../data/useStorage';
 import { IMAGES, told } from '../pages/storage/words';
 import { pairs, text } from './cells';
 
@@ -43,18 +42,15 @@ export const s3UserLink = (user: { readonly tenant: string; readonly id: string 
 /** The list of images of one pool. */
 export const poolImagesLink = (pool: string, namespace?: string): PageLinkTarget => ({ page: IMAGES_PAGE, params: only({ pool, namespace }) });
 
-/** What the pool page says of the block images of a pool: counted when the reader has them, else why not. */
-export function poolImagesSection(read: { readonly state: Answer<ImageList>['state']; readonly message: string | undefined; readonly totals: PoolImages | undefined }): DetailSection {
-  const { state, message, totals } = read;
-  const link: Cell = { kind: 'ref', text: 'Show its block images', to: poolImagesLink(totals?.pool ?? '') };
-  if (totals === undefined) {
-    const rows: Array<[string, Cell | undefined]> =
-      state === 'failed' ? [['Block images', { kind: 'text', text: 'Could not be read', tip: message }]] : state === 'ready' ? [['Block images', text('Not listed by the reader')]] : [['Block images', text('Reading')]];
-    return pairs('images', 'Block images', rows);
-  }
+/**
+ * What the pool page says of the block images of a pool. Opening a pool page reads nothing of rbd: it counts the images only when a page of this window read them, and otherwise links to the images of the pool.
+ */
+export function poolImagesSection(pool: string, totals: PoolImages | undefined): DetailSection {
+  const link: Cell = { kind: 'ref', text: 'Block images of this pool', to: poolImagesLink(pool) };
+  if (totals === undefined) return pairs('images', 'Block images', [['Block images', link]]);
   const words = told(totals.part, IMAGES);
   if (words !== undefined && words.state !== 'partial') {
-    return pairs('images', 'Block images', [['Block images', { kind: 'text', text: words.state === 'reading' || words.state === 'not-read' ? 'Reading' : words.title, tip: words.hint }]]);
+    return pairs('images', 'Block images', [['Block images', { kind: 'text', text: words.state === 'reading' || words.state === 'not-read' ? 'Not read yet' : words.title, tip: words.hint }], ['List', link]]);
   }
   const whole = totals.headers_read >= totals.images;
   return pairs('images', 'Block images', [

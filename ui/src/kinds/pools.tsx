@@ -5,7 +5,7 @@ import { counted, formatBytes, formatCount, formatPercent, rateWords, type Clust
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useRecords } from '../data/useRecords';
-import { usePoolImages } from '../data/useStorage';
+import { useKnownPoolImages } from '../data/useStorage';
 import { poolImagesSection } from './storage';
 import type { CephConnection } from '../data/connection';
 import { ACTIONS, POOL_PAGE, POOL_TYPE, RULE_TYPE } from '../ids';
@@ -129,10 +129,10 @@ export const POOLS: KindDefinition<PoolBody, PoolMore> = {
   useMore: usePoolMore,
   firstTab: { id: 'protection', label: 'Protection', icon: 'shield-check' },
   useDetail: (connection, body, more) => {
-    // Only a pool that has the application rbd is asked about its images: nothing else would be read.
-    const { answer, totals } = usePoolImages(connection, body?.applications.includes('rbd') === true ? body.name : undefined);
-    const { state, message } = answer;
-    const images = useMemo(() => (body?.applications.includes('rbd') === true ? poolImagesSection({ state, message, totals }) : undefined), [body, state, message, totals]);
+    // Opening a pool reads nothing of rbd: the images of a pool with the application rbd are counted only when a page of this window read them.
+    const rbd = body?.applications.includes('rbd') === true ? body.name : undefined;
+    const totals = useKnownPoolImages(connection, rbd);
+    const images = useMemo(() => (rbd === undefined ? undefined : poolImagesSection(rbd, totals)), [rbd, totals]);
     return useMemo(() => (body === undefined || more === undefined ? undefined : poolDetail(body, more, images)), [body, more, images]);
   },
 };

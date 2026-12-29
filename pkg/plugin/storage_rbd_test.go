@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +23,11 @@ type rbdFake struct {
 	// exit and stderr make every command fail.
 	exit   int
 	stderr string
-	// gone: the image that rbd info does not find.
-	gone string
+	// gone: the image that rbd info does not find; names, when set, is what rbd ls prints.
+	gone  string
+	names string
+	// denied: the commands (their words) that cephx refuses.
+	denied map[string]bool
 }
 
 func (f *rbdFake) Close() error { return nil }
@@ -33,7 +37,7 @@ func (f *rbdFake) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephc
 	var words []string
 	opts := map[string]string{}
 	for i := 0; i < len(rest); i++ {
-		if strings.HasPrefix(rest[i], "--") && rest[i] != "--all" {
+		if strings.HasPrefix(rest[i], "--") && rest[i] != "--all" && rest[i] != "--long" {
 			opts[rest[i]] = rest[i+1]
 			i++
 		} else {
@@ -47,17 +51,29 @@ func (f *rbdFake) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephc
 	if f.exit != 0 {
 		return cephcmd.Output{ExitCode: f.exit, Stderr: []byte(f.stderr)}, nil
 	}
+	if f.denied[cmd] {
+		return cephcmd.Output{ExitCode: 13, Stderr: []byte("(13) Permission denied")}, nil
+	}
 	switch cmd {
 	case "namespace ls":
 		return cephcmd.Output{Stdout: []byte(`[]`)}, nil
 	case "ls":
+		f.mu.Lock()
+		names := f.names
+		f.mu.Unlock()
+		if names != "" {
+			return cephcmd.Output{Stdout: []byte(names)}, nil
+		}
 		return cephcmd.Output{Stdout: []byte(`["vm-100-disk-0","gone","stray name"]`)}, nil
 	case "info":
-		if opts["--image"] == f.gone || opts["--image"] == "gone" {
+		f.mu.Lock()
+		gone := f.gone
+		f.mu.Unlock()
+		if opts["--image"] == gone || opts["--image"] == "gone" {
 			return cephcmd.Output{ExitCode: 2, Stderr: []byte("(2) No such file or directory")}, nil
 		}
 		return cephcmd.Output{Stdout: []byte(`{"name":"vm-100-disk-0","id":"5f2c","size":1073741824,"objects":256,"order":22,"object_size":4194304,"snapshot_count":0,"format":2,"features":["layering","exclusive-lock","object-map","fast-diff"],"op_features":[],"flags":[]}`)}, nil
-	case "snap ls --all", "children --all":
+	case "snap ls --all", "children --all", "trash ls --all --long":
 		return cephcmd.Output{Stdout: []byte(`[]`)}, nil
 	case "status":
 		return cephcmd.Output{Stdout: []byte(`{"watchers":[{"address":"192.0.2.11:0/1234","client":4182,"cookie":1}]}`)}, nil
@@ -334,5 +350,60 @@ func TestRBDActionDescriptors(t *testing.T) {
 		if _, ok := ds[1].OutputSchema.Properties[member]; !ok {
 			t.Errorf("storage_image: no %s in the output", member)
 		}
+	}
+}
+
+func storedIDs(s *session, typ string) []string { return s.storage.ids(typ) }
+
+// An image that is deleted leaves the store, whether its own page or a newer list finds out.
+func TestADeletedImageLeavesTheStore(t *testing.T) {
+	withClock(t)
+	f := &rbdFake{}
+	s := rbdSession(t, rbdOn, false, f)
+	open := func() error {
+		_, err := rbdAction(t, s, actionStorageImage, map[string]any{"pool": "vms", "image": "vm-100-disk-0"})
+		return err
+	}
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedIDs(s, typeRBDImage); len(got) != 1 || got[0] != "vms/vm-100-disk-0" {
+		t.Fatalf("stored %v", got)
+	}
+	// Its own page, once the header is read again, finds it gone.
+	f.mu.Lock()
+	f.gone = "vm-100-disk-0"
+	f.mu.Unlock()
+	_ = storageClock.wait(context.Background(), 2*time.Minute)
+	if err := open(); codeOf(err) != "NOT_FOUND" {
+		t.Fatalf("%v", err)
+	}
+	if got := storedIDs(s, typeRBDImage); len(got) != 0 {
+		t.Fatalf("a deleted image stays: %v", got)
+	}
+
+	// A list read after the image's header that no longer names it.
+	f.mu.Lock()
+	f.gone = ""
+	f.mu.Unlock()
+	_ = storageClock.wait(context.Background(), 2*time.Minute)
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.names = `["other"]`
+	f.mu.Unlock()
+	_ = storageClock.wait(context.Background(), 2*time.Minute)
+	m, err := rbdAction(t, s, actionStorageImages, map[string]any{"pool": "vms"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, img := range m["images"].([]any) {
+		if img.(map[string]any)["name"] == "vm-100-disk-0" {
+			t.Error("the list shows a deleted image")
+		}
+	}
+	if got := storedIDs(s, typeRBDImage); slices.Contains(got, "vms/vm-100-disk-0") {
+		t.Fatalf("a deleted image stays: %v", got)
 	}
 }

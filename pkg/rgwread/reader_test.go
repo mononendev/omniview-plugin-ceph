@@ -131,7 +131,7 @@ func (c *clock) sleep(_ context.Context, d time.Duration) error {
 func (c *clock) advance(d time.Duration) { c.mu.Lock(); c.t = c.t.Add(d); c.mu.Unlock() }
 
 func newReader(f cephcmd.Runner, c *clock, opts ...Option) *Reader {
-	return New(f, cephcmd.Tentacle, append([]Option{WithClock(c.now, c.sleep)}, opts...)...)
+	return New(f, cephcmd.Tentacle, cephcmd.NewPace(c.now, c.sleep), append([]Option{WithClock(c.now)}, opts...)...)
 }
 
 func newClock() *clock { return &clock{t: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)} }
@@ -293,7 +293,7 @@ func TestFillStatus(t *testing.T) {
 		entries, shards uint64
 		want            string
 	}{{0, 0, "OK"}, {102399, 1, "WARN 99%"}, {92159, 1, "OK"}, {92160, 1, "WARN 90%"}, {102400, 1, "WARN 100%"}, {102401 * 11, 11, "OVER 100%"}, {204800, 0, "OVER 200%"}} {
-		if got := fill(tc.entries, tc.shards); got != tc.want && !(tc.want == "OVER 100%" && got == "WARN 100%") {
+		if got := fill(tc.entries, tc.shards); got != tc.want && (tc.want != "OVER 100%" || got != "WARN 100%") {
 			t.Errorf("%d in %d: %s, want %s", tc.entries, tc.shards, got, tc.want)
 		}
 	}
@@ -380,7 +380,7 @@ func TestDetailsRoundAndFailures(t *testing.T) {
 	if !byID(l, "alpha").StatsRead || byID(l, "locked").StatsRead || !byID(l, "versioned").StatsRead || byID(l, "quota").StatsRead {
 		t.Errorf("only the first three were tried")
 	}
-	if l.Part.State != storage.StatePartial || !strings.Contains(l.Part.Reason, "details of 1 buckets could not be read") {
+	if l.Part.State != storage.StatePartial || !strings.Contains(l.Part.Reason, "details of 1 bucket could not be read") {
 		t.Errorf("%+v", l.Part)
 	}
 	// Nothing is read twice; a failure is not tried again for 15 seconds.
@@ -494,20 +494,16 @@ func TestThirtyCommandsAMinuteOneAtATime(t *testing.T) {
 	if f.most != 1 {
 		t.Errorf("%d commands ran at once", f.most)
 	}
-	// 10 buckets read: 10 stats + 10 acl + 10 instance = 30 commands: the 31st waits for the first minute to pass.
-	c.slept = nil
-	r.Details(context.Background(), ids[10:12], 10)
+	// 10 buckets read: 10 stats + 10 acl + 10 instance = 30 commands of a list: the 25th waits for the first minute to
+	// pass, for a list leaves cephcmd.PaceReserve commands of a minute to an opened bucket.
 	if len(c.slept) == 0 {
-		t.Fatal("the 31st command did not wait")
+		t.Fatal("the 25th command of a list did not wait")
 	}
 	for _, d := range c.slept {
 		if d <= 0 || d > time.Minute {
 			t.Errorf("waited %s", d)
 		}
 	}
-	// In any window of a minute, at most 30 commands started.
-	var starts []time.Time
-	_ = starts
 }
 
 func TestAnswersAreCachedForAMinute(t *testing.T) {
@@ -731,7 +727,7 @@ func TestOldDetailsAreShownAndRefreshedLast(t *testing.T) {
 	if len(l.Buckets) != 1 {
 		t.Fatalf("%+v", l.Buckets)
 	}
-	if _, _, k := r.knownDetail(cephcmd.BucketRef{Bucket: "alpha"}); k != unknown {
+	if _, k, _ := r.knownDetail(cephcmd.BucketRef{Bucket: "alpha"}); k != unknown {
 		t.Error("a deleted bucket stays in the cache")
 	}
 }

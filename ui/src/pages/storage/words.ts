@@ -99,3 +99,21 @@ export const measureText = (measure: Measure): string => (measure.state === 'mea
 
 /** Why a number was not measured, in the words of the reader; absent for a measured one. */
 export const measureWhy = (measure: Measure): string | undefined => (measure.state === 'measured' ? undefined : measure.why === '' ? 'The reader gave no reason.' : measure.why);
+
+/** What one part of an opened image or bucket says when it is not whole, in one line; undefined when it is whole. The reason of the reader comes first. */
+export function partLine(part: StoragePart): string | undefined {
+  if (part.state === 'ok') return undefined;
+  if (part.reason !== '') return part.reason;
+  switch (part.state) {
+    case 'denied':
+      return 'Ceph refused the cephx user that reads it.';
+    case 'missing':
+      return 'The program that reads it is not where the commands run.';
+    case 'unsupported':
+      return 'This Ceph release does not offer the command that reads it.';
+    case 'failed':
+      return 'It could not be read.';
+    default:
+      return 'Not read yet. This page asks again.';
+  }
+}

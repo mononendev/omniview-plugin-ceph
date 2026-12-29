@@ -18,7 +18,8 @@ import (
 )
 
 // The RGW backend of the explorer: the read actions storage-buckets, storage-bucket and storage-s3-users. Each reads
-// through the session's rgwread.Reader (at most 30 commands a minute, one at a time, cached for 60 seconds), puts what
+// through the session's rgwread.Reader (at the pace of the connection: at most 30 commands a minute together with rbd,
+// one at a time; cached for 60 seconds), puts what
 // it read in the store that the kinds serve, and answers with the state of the part: a part that is off, denied, missing
 // a program, without a gateway or empty is told as such and never as an error.
 const (
@@ -92,13 +93,14 @@ func rgwActionDescriptors() []sdkaction.Descriptor {
 	}
 }
 
-// rgwReaderOptions are given to every reader; tests set a clock.
-var rgwReaderOptions []rgwread.Option
-
 // rgwReader returns the reader of the session, made on first use.
 func rgwReader(s *session, snap *cluster.Snapshot) (*rgwread.Reader, error) {
-	r, err := s.storage.readerOf(cephcmd.ProgramRGW, func() io.Closer {
-		return rgwread.New(s.runner, cephcmd.Release(snap.Release.Major), rgwReaderOptions...)
+	r, err := s.storage.readerOf(cephcmd.ProgramRGW, func(pace *cephcmd.Pace) io.Closer {
+		var opts []rgwread.Option
+		if storageClock.now != nil {
+			opts = append(opts, rgwread.WithClock(storageClock.now))
+		}
+		return rgwread.New(s.runner, cephcmd.Release(snap.Release.Major), pace, opts...)
 	})
 	if err != nil {
 		return nil, err
@@ -263,6 +265,7 @@ func (s *session) storageBucket(ctx context.Context, input resource.Value) (reso
 	d, err := reader.Bucket(ctx, ref)
 	if err != nil {
 		if errors.Is(err, cephcmd.ErrNotFound) {
+			s.storage.remove(typeS3Bucket, string(bucketID(ref.Tenant, ref.Bucket)))
 			return resource.Value{}, resource.NewError("NOT_FOUND", "The gateway has no bucket of that name.")
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

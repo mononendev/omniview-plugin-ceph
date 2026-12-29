@@ -68,7 +68,7 @@ type Page struct {
 }
 
 // Pools reads a page of the images of the pools with the application rbd. It runs at most roundCommands commands, one
-// at a time and at the pace of Rate, and says in the part what it did not read: the next call goes on from what the
+// at a time and at the pace of the connection, and says in the part what it did not read: the next call goes on from what the
 // cache holds. The names of every pool and namespace that the query names come first; headers are read only for the
 // images of the page, and the trash and the mirroring only when one pool is asked for.
 func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page {
@@ -94,7 +94,7 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 		return finish(storage.Part{State: storage.StateNone, Reason: why})
 	}
 
-	rn := rd.newRound(roundCommands)
+	rn := rd.newRound(roundCommands, cephcmd.PaceList)
 	var all []problem
 	reads, unreadLists, unreadPools, unreadNS := 0, 0, 0, 0
 	var refs []imageRef
@@ -268,10 +268,14 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 		extra = append(extra, count(vanished, "image was", "images were")+" deleted while they were read and "+plural(vanished, "is", "are")+" left out.")
 	}
 	if unreadLists > 0 {
-		extra = append(extra, "The names of "+count(unreadLists, "list", "lists")+" (pool or namespace) were not read in this round: the plugin runs at most "+strconv.Itoa(Rate)+" rbd commands a minute, one at a time. Ask again to go on.")
+		extra = append(extra, "The names of "+count(unreadLists, "list", "lists")+" (pool or namespace) were not read in this round: the plugin runs at most "+strconv.Itoa(cephcmd.PaceRate)+" rbd and radosgw-admin commands a minute, one at a time. Ask again to go on.")
 	}
 	if hr.unread > 0 {
-		extra = append(extra, "The headers of "+count(hr.unread, "image", "images")+" of this page are not read yet, for the same reason. Ask again to go on.")
+		why := "for the same reason"
+		if unreadLists == 0 {
+			why = "the plugin runs at most " + strconv.Itoa(cephcmd.PaceRate) + " rbd and radosgw-admin commands a minute, one at a time"
+		}
+		extra = append(extra, "The headers of "+count(hr.unread, "image", "images")+" of this page are not read yet: "+why+". Ask again to go on.")
 	}
 	if age := max(staleLists, hr.stale); age > 0 {
 		extra = append(extra, "Some answers are up to "+age.Round(time.Second).String()+" old: the round had no command left to read them again.")

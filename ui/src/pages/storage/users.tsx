@@ -3,13 +3,13 @@ import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
 
 import { formatBytes, formatCount, timeWords } from '../../ceph';
-import { useBuckets, useS3Users, type Bucket, type S3User, type UserList } from '../../data/useStorage';
+import { useBucketPage, useS3Users, type Bucket, type S3User, type UserList } from '../../data/useStorage';
 import { useCluster } from '../../data/useCluster';
 import { text } from '../../kinds/cells';
 import { bucketLink, s3UserLink, S3_USERS_PAGE } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
-import { Answered } from '../../parts/Shared';
-import { NoteView, StorageFrame, ToldView } from './parts';
+import { NoteView, StorageAnswered, StorageFrame, ToldView } from './parts';
+import { userKey } from './owner';
 import local from './storage.module.css';
 import { noGateway } from './buckets';
 import { blocks, S3_USERS, told } from './words';
@@ -19,11 +19,9 @@ const TITLE = 'S3 users';
 const cell = (view: Cell): ReactNode => <CellView cell={view} />;
 const NOT_READ: Cell = { kind: 'text', text: 'Not read yet', tip: 'The stats of the users are read in rounds. This page asks again.' };
 
-/** The name of a user with its tenant, as the gateway names it. */
-export const userName = (user: Pick<S3User, 'tenant' | 'id'>): string => (user.tenant === '' ? user.id : `${user.tenant}$${user.id}`);
 
 export const USER_COLUMNS: ReadonlyArray<DataTableColumn<S3User>> = [
-  { id: 'id', header: 'User', fit: 'id', required: true, sortKey: (user) => user.id, text: userName, cell: (user) => <Link to={s3UserLink(user)}>{user.id}</Link> },
+  { id: 'id', header: 'User', fit: 'id', required: true, sortKey: (user) => user.id, text: userKey, cell: (user) => <Link to={s3UserLink(user)}>{user.id}</Link> },
   { id: 'tenant', header: 'Tenant', fit: 'fixed', width: 120, cell: (user) => cell(text(user.tenant)), sortKey: (user) => user.tenant },
   { id: 'buckets', header: 'Buckets', fit: 'fixed', width: 88, align: 'end', cell: (user) => formatCount(user.buckets), sortKey: (user) => user.buckets, sortKind: 'number' },
   { id: 'bytes', header: 'Used', fit: 'fixed', width: 96, align: 'end', cell: (user) => cell(user.stats_read ? text(formatBytes(user.bytes)) : NOT_READ), sortKey: (user) => (user.stats_read ? user.bytes : undefined), sortKind: 'number' },
@@ -34,12 +32,13 @@ export const USER_COLUMNS: ReadonlyArray<DataTableColumn<S3User>> = [
 /** What the list of S3 users shows of an answer. Exported for its test. */
 export function UsersBody({ data, query, onQuery }: { readonly data: UserList; readonly query: string; readonly onQuery: (value: string) => void }) {
   const lower = useDeferredValue(query.trim().toLowerCase());
-  const rows = useMemo(() => (lower === '' ? data.users : data.users.filter((user) => userName(user).toLowerCase().includes(lower))), [data.users, lower]);
+  const rows = useMemo(() => (lower === '' ? data.users : data.users.filter((user) => userKey(user).toLowerCase().includes(lower))), [data.users, lower]);
   const words = told(data.part, S3_USERS);
   if (data.users.length === 0 && words !== undefined && words.state !== 'partial') return <ToldView words={words} />;
   return (
     <div className={local.page}>
       {words === undefined ? null : words.state === 'reading' || words.state === 'not-read' ? <Notice tone="info">{words.title}</Notice> : <NoteView words={words} />}
+      {data.pending > 0 ? <Notice tone="info">{`The use of ${formatCount(data.pending)} ${data.pending === 1 ? 'user' : 'users'} is still being read. This page asks again by itself.`}</Notice> : null}
       <div className={local.toolbar}>
         <div className={local.search}>
           <SearchField label="Search S3 users" placeholder="Search by user or tenant" value={query} onValueChange={onQuery} count={lower === '' ? '' : `${formatCount(rows.length)} of ${formatCount(data.users.length)}`} />
@@ -51,7 +50,7 @@ export function UsersBody({ data, query, onQuery }: { readonly data: UserList; r
         <EmptyState compact icon="search" title="No user matches" hint={`No user matches "${query.trim()}".`} />
       ) : (
         <div className={local.table}>
-          <DataTable label="S3 users" rows={rows} getRowKey={userName} columns={USER_COLUMNS} rowsAreImmutable />
+          <DataTable label="S3 users" rows={rows} getRowKey={userKey} columns={USER_COLUMNS} rowsAreImmutable />
         </div>
       )}
       <div className={local.footer}>
@@ -63,16 +62,16 @@ export function UsersBody({ data, query, onQuery }: { readonly data: UserList; r
 
 function UsersPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
-  const { cluster, connection, trouble } = useCluster(plugin, route.connection);
+  const { connection, trouble } = useCluster(plugin, route.connection);
   const [query, setQuery] = useState('');
   const answer = useS3Users(connection);
   const body =
     connection.status === 'failed' ? (
       <NotOpen connection={connection} openPage={openPage} />
     ) : (
-      <Answered answer={answer} cluster={cluster} what="The S3 users" notFound="This cluster does not serve S3 users.">
+      <StorageAnswered answer={answer} what="The S3 users" notFound="This cluster does not serve S3 users.">
         {(data) => <UsersBody data={data} query={query} onQuery={setQuery} />}
-      </Answered>
+      </StorageAnswered>
     );
   return (
     <StorageFrame label="S3 users content" title={TITLE} subtitle={connection.name} icon="users" trouble={trouble} refresh={{ onSelect: answer.retry, ...(answer.data === undefined ? { disabledReason: 'The users are not read yet.' } : {}) }}>
@@ -84,11 +83,11 @@ function UsersPage({ context }: { readonly context: CustomPageContextV1 }) {
 /** The users of the object gateway, read when the page opens. */
 export const usersPage = { kind: 'custom', scope: 'connection', title: TITLE, icon: 'users', layout: 'frame', Body: UsersPage } satisfies CustomPageV1;
 
-/** The buckets that a user owns: the gateway names the owner of a bucket as `tenant$id`, or `id` without a tenant. */
-export const ownedBy = (user: S3User, buckets: readonly Bucket[]): readonly Bucket[] => buckets.filter((bucket) => bucket.owner === userName(user));
+/** The buckets that a user owns: the gateway writes the owner of a bucket as it writes the user (`owner.ts`). */
+export const ownedBy = (user: S3User, buckets: readonly Bucket[]): readonly Bucket[] => buckets.filter((bucket) => bucket.owner === userKey(user));
 
-/** What one user shows, with the buckets it owns when the buckets could be read. Exported for its test. */
-export function UserBody({ user, buckets }: { readonly user: S3User; readonly buckets: { readonly list: readonly Bucket[]; readonly why: string | undefined } | undefined }) {
+/** What one user shows, with the buckets it owns when the buckets could be read. `more` says that the search found more buckets than one answer holds. Exported for its test. */
+export function UserBody({ user, buckets }: { readonly user: S3User; readonly buckets: { readonly list: readonly Bucket[]; readonly why: string | undefined; readonly more?: boolean } | undefined }) {
   const owned = buckets === undefined ? [] : ownedBy(user, buckets.list);
   return (
     <div className={local.detail}>
@@ -114,7 +113,7 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
           <p className={local.muted}>This user owns no bucket.</p>
         ) : (
           <DataTable
-            label={`Buckets of ${userName(user)}`} rows={owned} getRowKey={(bucket) => bucket.id} rowsAreImmutable
+            label={`Buckets of ${userKey(user)}`} rows={owned} getRowKey={(bucket) => bucket.id} rowsAreImmutable
             columns={[
               { id: 'name', header: 'Name', fit: 'id', required: true, sortKey: (bucket) => bucket.name, text: (bucket) => bucket.name, cell: (bucket) => (bucket.readable ? <Link to={bucketLink({ tenant: bucket.tenant, bucket: bucket.name })}>{bucket.name}</Link> : bucket.name) },
               { id: 'size', header: 'Size', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => (bucket.stats_read ? formatBytes(bucket.bytes) : 'Not read yet'), sortKey: (bucket) => (bucket.stats_read ? bucket.bytes : undefined), sortKind: 'number' },
@@ -122,6 +121,7 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
             ]}
           />
         )}
+        {buckets?.more === true ? <p className={local.muted}>More buckets match this user than one answer holds: the S3 buckets page lists them all.</p> : null}
       </SectionCard>
     </div>
   );
@@ -129,25 +129,30 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
 
 function UserPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
-  const { cluster, connection, trouble } = useCluster(plugin, route.connection);
+  const { connection, trouble } = useCluster(plugin, route.connection);
   const { tenant = '', user: id } = route.params;
   const answer = useS3Users(connection, id !== undefined);
-  const buckets = useBuckets(connection);
+  // The buckets whose name, tenant or owner holds the user, as the gateway writes it; only the owner that is the user stays.
+  const buckets = useBucketPage(connection, id === undefined ? undefined : { search: userKey({ tenant, id }) });
   const found = answer.data?.users.find((candidate) => candidate.id === id && candidate.tenant === tenant);
-  const bucketList = buckets.data === undefined ? undefined : { list: buckets.data.buckets, why: blocks(buckets.data.part) ? told(buckets.data.part, { ...S3_USERS, noun: 'S3 buckets' })?.hint : noGateway(buckets.data.gateway) ? 'There is no object gateway.' : undefined };
+  const bucketList =
+    buckets.data === undefined
+      ? undefined
+      : { list: buckets.data.buckets, more: buckets.data.next_cursor !== '', why: blocks(buckets.data.part) ? told(buckets.data.part, { ...S3_USERS, noun: 'S3 buckets' })?.hint : noGateway(buckets.data.gateway) ? 'There is no object gateway.' : undefined };
   const body =
     id === undefined ? (
       <EmptyState compact icon="users" title="No user is named" hint="Open a user from the list of S3 users." action={{ label: 'S3 users', onSelect: () => openPage?.({ page: S3_USERS_PAGE }) }} />
     ) : connection.status === 'failed' ? (
       <NotOpen connection={connection} openPage={openPage} />
     ) : (
-      <Answered answer={answer} cluster={cluster} what="The user" notFound="This user does not exist any more.">
+      <StorageAnswered answer={answer} what="The user" notFound="This user does not exist any more.">
         {(data) => {
           const user = data.users.find((candidate) => candidate.id === id && candidate.tenant === tenant);
           const words = told(data.part, S3_USERS);
-          return user === undefined ? <EmptyState compact icon="users" title="This user is not in the list" hint={words?.state === 'partial' ? words.hint : 'It may have been removed.'} /> : <UserBody user={user} buckets={bucketList} />;
+          if (user !== undefined) return <UserBody user={user} buckets={bucketList} />;
+          return words !== undefined && words.state !== 'partial' ? <ToldView words={words} /> : <EmptyState compact icon="users" title="This user is not in the list" hint={words?.state === 'partial' ? words.hint : 'It may have been removed.'} />;
         }}
-      </Answered>
+      </StorageAnswered>
     );
   return (
     <StorageFrame

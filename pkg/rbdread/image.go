@@ -18,8 +18,11 @@ type Opened struct {
 	Used      storage.Part  `json:"used"`
 }
 
+// PaceUsedUp is the detail of the failure of an opened image that got no command from the pace of the connection.
+const PaceUsedUp = "the tool command pace of the connection is used up"
+
 // notRead is the part of a command that the round had no turn for.
-var notRead = storage.Part{State: storage.StatePartial, Reason: "Not read yet: the plugin runs at most " + strconv.Itoa(Rate) + " rbd commands a minute, one at a time. Ask again."}
+var notRead = storage.Part{State: storage.StatePartial, Reason: "Not read yet: the plugin runs at most " + strconv.Itoa(cephcmd.PaceRate) + " rbd and radosgw-admin commands a minute, one at a time. Ask again."}
 
 func failedPart(scope string, err error) storage.Part {
 	p := problemOf(scope, err)
@@ -31,7 +34,7 @@ func failedPart(scope string, err error) storage.Part {
 // An error is returned only when the header cannot be read: the image is then not shown. An image that is gone is a
 // cephcmd.KindNotFound error, and the lists forget it.
 func (rd *Reader) Image(ctx context.Context, ref cephcmd.ImageRef, sensitive bool) (Opened, error) {
-	rn := rd.newRound(imageCommands)
+	rn := rd.newRound(imageCommands, cephcmd.PaceOpened)
 	id := string(ID(ref.Pool, ref.Namespace, ref.Image))
 	infoCmd, err := cephcmd.RBDInfoOf(ref)
 	if err != nil {
@@ -43,7 +46,7 @@ func (rd *Reader) Image(ctx context.Context, ref cephcmd.ImageRef, sensitive boo
 			rd.forget(id)
 		}
 		if isOver(rn, err) && rn.stopped == nil {
-			return Opened{}, &cephcmd.Error{Command: cephcmd.CmdRBDInfo, Kind: cephcmd.KindUnavailable, Detail: "the rbd command pace is used up"}
+			return Opened{}, &cephcmd.Error{Command: cephcmd.CmdRBDInfo, Kind: cephcmd.KindUnavailable, Detail: PaceUsedUp}
 		}
 		return Opened{}, err
 	}

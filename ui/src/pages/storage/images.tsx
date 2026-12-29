@@ -3,16 +3,14 @@ import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/
 import { useEffect, useState, type ReactNode } from 'react';
 
 import { counted, formatBytes, formatCount, timeWords } from '../../ceph';
-import type { CephConnection } from '../../data/connection';
 import { useCluster } from '../../data/useCluster';
-import { useImage, useImagePage, type Image, type ImageLink, type ImageList, type PoolImages } from '../../data/useStorage';
+import { rowsOf, STORAGE_ACTIONS, useImage, useImagePage, usePages, type Image, type ImageLink, type ImagePage, type OpenedImage, type PoolImages, type StoragePart } from '../../data/useStorage';
 import { IMAGES_PAGE, imageLink, poolImagesLink } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
-import { Answered, answerWords } from '../../parts/Shared';
 import { text } from '../../kinds/cells';
 import local from './storage.module.css';
-import { NoteView, StorageFrame, ToldView } from './parts';
-import { IMAGES, leftOut, measureText, measureWhy, told } from './words';
+import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView } from './parts';
+import { IMAGES, leftOut, measureText, measureWhy, partLine, told } from './words';
 
 const TITLE = 'Block images';
 const SEARCH_DELAY = 500;
@@ -73,7 +71,7 @@ function LeftOut({ pools }: { readonly pools: readonly PoolImages[] }) {
 
 /** What the list of images shows of an answer. Exported for its test. */
 export function ImagesBody({ data, images, total, draft, onDraft, onSearch, searching, pool, onAllPools, more, loadingMore, below }: {
-  readonly data: ImageList;
+  readonly data: ImagePage;
   /** Every image of the pages that were read, one after another. */
   readonly images: readonly Image[];
   readonly total: number;
@@ -97,6 +95,7 @@ export function ImagesBody({ data, images, total, draft, onDraft, onSearch, sear
   return (
     <div className={local.page}>
       {words === undefined ? null : words.state === 'none' || words.state === 'reading' || words.state === 'not-read' ? <Notice tone="info">{words.title}</Notice> : <NoteView words={words} />}
+      {data.pending > 0 ? <Notice tone="info">{`The headers of ${counted(data.pending, 'image', 'images')} on this page are still being read. This page asks again by itself.`}</Notice> : null}
       <LeftOut pools={data.pools} />
       <div className={local.toolbar}>
         <div className={local.search}>
@@ -128,22 +127,9 @@ export function ImagesBody({ data, images, total, draft, onDraft, onSearch, sear
   );
 }
 
-/** One page after the first: it reads its own answer and hands it up. */
-function MorePage({ connection, params, cursor, onPage }: { readonly connection: CephConnection; readonly params: Readonly<Record<string, unknown>>; readonly cursor: string; readonly onPage: (cursor: string, list: ImageList | undefined) => void }) {
-  const answer = useImagePage(connection, { ...params, cursor });
-  const { data } = answer;
-  useEffect(() => {
-    if (data !== undefined) onPage(cursor, data);
-  }, [data, cursor, onPage]);
-  if (answer.state !== 'failed') return null;
-  return <Notice tone="warning" title="The next images could not be read">{answerWords(answer, 'The cluster does not have them.')}</Notice>;
-}
-
-type Paged = { readonly key: string; readonly cursors: readonly string[]; readonly pages: ReadonlyMap<string, ImageList> };
-
 function ImagesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, setParams, openPage } = context;
-  const { cluster, connection, trouble } = useCluster(plugin, route.connection);
+  const { connection, trouble } = useCluster(plugin, route.connection);
   const { pool, namespace } = route.params;
   const [draft, setDraft] = useState('');
   const [search, setSearch] = useState('');
@@ -154,39 +140,25 @@ function ImagesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const params = { ...(pool === undefined || pool === '' ? {} : { pool }), ...(namespace === undefined || namespace === '' ? {} : { namespace }), ...(search === '' ? {} : { search }) };
   const key = JSON.stringify(params);
   const answer = useImagePage(connection, params);
-  const [paged, setPaged] = useState<Paged>({ key, cursors: [], pages: new Map() });
-  // What was read for another question is not part of this list.
-  const now: Paged = paged.key === key ? paged : { key, cursors: [], pages: new Map() };
-  const onPage = (cursor: string, list: ImageList | undefined) =>
-    setPaged((before) => {
-      const base = before.key === key ? before : { key, cursors: [], pages: new Map<string, ImageList>() };
-      return list === undefined ? base : { ...base, pages: new Map(base.pages).set(cursor, list) };
-    });
-  const first = answer.data;
-  const lists = first === undefined ? [] : [first, ...now.cursors.flatMap((cursor) => now.pages.get(cursor) ?? [])];
-  const last = lists[lists.length - 1];
-  const arrived = lists.length === now.cursors.length + 1;
-  const next = arrived && last !== undefined && last.next_cursor !== '' ? last.next_cursor : undefined;
-  const seen = new Set<string>();
-  const images = lists.flatMap((list) => list.images).filter((image) => (seen.has(image.id) ? false : (seen.add(image.id), true)));
+  const pages = usePages<ImagePage>(key, answer.data);
+  const images = rowsOf(connection.connection, 'image', pages.lists, (list) => list.images);
   const body =
     connection.status === 'failed' ? (
       <NotOpen connection={connection} openPage={openPage} />
     ) : (
-      <Answered answer={answer} cluster={cluster} what="The block images" notFound="This cluster does not serve block images.">
+      <StorageAnswered answer={answer} what="The block images" notFound="This cluster has no such pool with the application rbd.">
         {(data) => (
           <ImagesBody
             data={data} images={images} total={Math.max(data.total, images.length)}
             draft={draft} onDraft={setDraft} onSearch={() => setSearch(draft.trim())} searching={search}
             pool={pool === '' ? undefined : pool} onAllPools={pool === undefined || pool === '' ? undefined : () => setParams({})}
-            more={next === undefined ? undefined : () => setPaged({ ...now, cursors: [...now.cursors, next] })}
-            loadingMore={now.cursors.length > 0 && !arrived}
-            below={now.cursors.map((cursor) => (
-              <MorePage key={`${key}\u0000${cursor}`} connection={connection} params={params} cursor={cursor} onPage={onPage} />
+            more={pages.more} loadingMore={pages.loadingMore}
+            below={pages.cursors.map((cursor) => (
+              <MorePage<ImagePage> key={`${key}\u0000${cursor}`} connection={connection} action={STORAGE_ACTIONS.images} params={params} cursor={cursor} onPage={pages.onPage} what="images" />
             ))}
           />
         )}
-      </Answered>
+      </StorageAnswered>
     );
   return (
     <StorageFrame label="Block images content" title={TITLE} subtitle={connection.name} icon="hard-drive" trouble={trouble} refresh={{ onSelect: answer.retry, ...(answer.data === undefined ? { disabledReason: 'The block images are not read yet.' } : {}) }}>
@@ -206,22 +178,30 @@ function Related({ link }: { readonly link: ImageLink }) {
   return link.trash || link.name === '' ? <span>{imageName(link)}</span> : <Link to={imageLink({ pool: link.pool, namespace: link.namespace, image: link.name })}>{imageName(link)}</Link>;
 }
 
-/** What one image shows. Exported for its test. */
-export function ImageBody({ image }: { readonly image: Image }) {
+/** The line under a section whose part was not read whole. */
+function PartNote({ part }: { readonly part: StoragePart }) {
+  const line = partLine(part);
+  return line === undefined ? null : <p className={local.muted}>{line}</p>;
+}
+
+/** What one opened image shows: each part as it was read, and why one is missing. Exported for its test. */
+export function ImageBody({ opened }: { readonly opened: OpenedImage }) {
+  const { image } = opened;
   const why = measureWhy(image.used);
+  const usedLine = partLine(opened.used);
   const facts: KeyValueRow[] = [
     { label: 'Pool', value: <Link to={poolImagesLink(image.pool)}>{image.pool}</Link> },
     ...(image.namespace === '' ? [] : [{ label: 'Namespace', value: image.namespace }]),
     { label: 'Image id', value: image.image_id === '' ? undefined : image.image_id, mono: true },
     { label: 'Size', value: image.header_read ? formatBytes(image.size) : 'Not read yet' },
-    { label: 'Used', value: !image.header_read ? 'Not read yet' : why === undefined ? measureText(image.used) : `Not measured: ${why}` },
+    { label: 'Used', value: !image.header_read ? 'Not read yet' : why === undefined ? measureText(image.used) : `Not measured: ${usedLine ?? why}` },
     { label: 'Object size', value: image.header_read ? formatBytes(image.object_size) : undefined },
     { label: 'Format', value: image.header_read ? `${image.format}` : undefined },
     { label: 'Data pool', value: image.data_pool === '' ? undefined : image.data_pool },
     { label: 'Features', value: image.features.length === 0 ? undefined : image.features.join(', ') },
     { label: 'Created', value: image.created === '' ? undefined : when(image.created) },
     { label: 'Changed', value: image.modified === '' ? undefined : when(image.modified) },
-    { label: 'Looks like', value: looksText(image) === '' ? undefined : looksText(image) },
+    { label: 'Looks like', value: opened.looks_like_note === '' ? undefined : opened.looks_like_note },
   ];
   return (
     <div className={local.detail}>
@@ -231,8 +211,10 @@ export function ImageBody({ image }: { readonly image: Image }) {
         <KeyValue labelWidth={130} rows={facts} />
       </SectionCard>
       <SectionCard title="Snapshots" count={image.snapshots}>
-        {image.snapshot_list.length === 0 ? (
-          <p className={local.muted}>{image.snapshots === 0 ? 'It has no snapshot.' : 'The snapshots are not read yet.'}</p>
+        {opened.snapshots.state !== 'ok' ? (
+          <PartNote part={opened.snapshots} />
+        ) : image.snapshot_list.length === 0 ? (
+          <p className={local.muted}>It has no snapshot.</p>
         ) : (
           <DataTable
             label={`Snapshots of ${image.name}`} rows={image.snapshot_list} getRowKey={(snap) => `${snap.id}`} rowsAreImmutable
@@ -252,17 +234,20 @@ export function ImageBody({ image }: { readonly image: Image }) {
           labelWidth={130}
           rows={[
             { label: 'Parent', value: image.parent === undefined ? (image.header_read ? 'None: it is not a clone' : 'Not read yet') : <Related link={image.parent} /> },
-            { label: 'Clones', value: !image.children_read ? 'Not read yet' : image.children.length === 0 ? 'None' : <span>{image.children.map((link, i) => [i === 0 ? '' : ', ', <Related key={link.id} link={link} />])}</span> },
+            { label: 'Clones', value: !image.children_read ? (partLine(opened.children) ?? 'Not read yet') : image.children.length === 0 ? 'None' : <span>{image.children.map((link, i) => [i === 0 ? '' : ', ', <Related key={link.id} link={link} />])}</span> },
           ]}
         />
       </SectionCard>
       <SectionCard title="Open by" count={image.watchers_read ? image.watchers.length : undefined} pad>
         {!image.watchers_read ? (
-          <p className={local.muted}>Not read yet.</p>
+          <PartNote part={opened.watchers.state === 'ok' ? { ...opened.watchers, state: 'partial' } : opened.watchers} />
         ) : image.watchers.length === 0 ? (
           <p className={local.muted}>No client has this image open.</p>
         ) : (
-          <KeyValue labelWidth={160} rows={image.watchers.map((watcher, i) => ({ id: `${i}`, label: watcher.client, value: watcher.address === '' ? undefined : watcher.address, mono: true }))} />
+          <>
+            <KeyValue labelWidth={160} rows={image.watchers.map((watcher, i) => ({ id: `${i}`, label: watcher.client, value: watcher.address === '' ? undefined : watcher.address, mono: true }))} />
+            {opened.sensitive ? null : <p className={local.muted}>Their addresses are shown only with sensitive: true in the cluster file.</p>}
+          </>
         )}
       </SectionCard>
       {image.mirroring === undefined ? null : (
@@ -276,7 +261,7 @@ export function ImageBody({ image }: { readonly image: Image }) {
 
 function ImagePage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
-  const { cluster, connection, trouble } = useCluster(plugin, route.connection);
+  const { connection, trouble } = useCluster(plugin, route.connection);
   const { pool, namespace = '', image: name } = route.params;
   const answer = useImage(connection, pool === undefined || name === undefined ? undefined : { pool, namespace, image: name });
   const body =
@@ -285,9 +270,9 @@ function ImagePage({ context }: { readonly context: CustomPageContextV1 }) {
     ) : connection.status === 'failed' ? (
       <NotOpen connection={connection} openPage={openPage} />
     ) : (
-      <Answered answer={answer} cluster={cluster} what="The image" notFound="This image does not exist any more. It may have been removed or renamed.">
-        {(data) => <ImageBody image={data} />}
-      </Answered>
+      <StorageAnswered answer={answer} what="The image" notFound="This image does not exist any more. It may have been removed, renamed or moved to the trash.">
+        {(data) => <ImageBody opened={data} />}
+      </StorageAnswered>
     );
   return (
     <StorageFrame

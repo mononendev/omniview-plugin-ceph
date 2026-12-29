@@ -1,6 +1,9 @@
 import { EmptyState, Notice, PageHeader, ViewFrame, type IconName, type PageHeaderFact } from '@omniviewdev/kit';
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 
+import type { CephConnection } from '../../data/connection';
+import type { Answer } from '../../data/useAnswer';
+import { useStoragePage, type Paged, type STORAGE_ACTIONS } from '../../data/useStorage';
 import type { Trouble } from '../../model/freshness';
 import { Banner } from '../../parts/Banner';
 import styles from '../../parts/parts.module.css';
@@ -63,4 +66,60 @@ export function StorageFrame({ label, title, subtitle, icon, facts, refresh, tro
       </div>
     </ViewFrame>
   );
+}
+
+/**
+ * Why a read of the explorer failed. The plugin's own words come first (`read-failure`, through `useAnswer`): they name the part, the cephx user or the program. The words for a code alone are about the storage commands, never
+ * about the OSD map, which these reads do not need.
+ */
+export function storageFailureWords(answer: Pick<Answer<unknown>, 'code' | 'message' | 'reason'>, notFound: string): string {
+  if (answer.code === 'NOT_FOUND') return notFound;
+  if (answer.reason !== undefined) return answer.reason;
+  switch (answer.code) {
+    case 'FORBIDDEN':
+    case 'UNAUTHORIZED':
+      return 'Ceph refused the cephx user that the plugin reads this with.';
+    case 'UNAVAILABLE':
+      return 'The storage commands gave no answer in time: the plugin runs at most 30 of them a minute on a connection. Ask again in a few seconds.';
+    case 'TIMEOUT':
+      return 'The answer took too long. Ask again in a few seconds.';
+    case 'UNSUPPORTED':
+      return 'The plugin cannot read this on this connection: the program is missing, or this Ceph release does not offer the command.';
+    case 'RESOURCE_LIMIT':
+      return 'The answer is larger than a page can hold.';
+    default:
+      return answer.message ?? 'It could not be read.';
+  }
+}
+
+/** The answer of a read of the explorer, or what stands in its place while there is none. A failure beside an earlier answer keeps that answer, under a line that says so. */
+export function StorageAnswered<T>({ answer, what, notFound, children }: { readonly answer: Answer<T>; readonly what: string; readonly notFound: string; readonly children: (data: T) => ReactNode }) {
+  if (answer.data === undefined) {
+    if (answer.state === 'failed') return <EmptyState compact icon="octagon-x" title={`${what} could not be read`} hint={storageFailureWords(answer, notFound)} action={{ label: 'Retry', onSelect: answer.retry }} />;
+    return answer.state === 'idle' ? null : <EmptyState compact icon="loader" title={`Reading ${what.charAt(0).toLowerCase()}${what.slice(1)}`} />;
+  }
+  return (
+    <>
+      {answer.state === 'failed' ? <Notice tone="warning">{`This is the last answer. ${storageFailureWords(answer, 'It could not be read again.')}`}</Notice> : null}
+      {children(answer.data)}
+    </>
+  );
+}
+
+/** One page of a list after the first: it reads its own answer and hands it up, and says when it fails. */
+export function MorePage<T extends Paged>({ connection, action, params, cursor, onPage, what }: {
+  readonly connection: CephConnection;
+  readonly action: typeof STORAGE_ACTIONS.images | typeof STORAGE_ACTIONS.buckets;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly cursor: string;
+  readonly onPage: (cursor: string, list: T) => void;
+  readonly what: string;
+}) {
+  const answer = useStoragePage<T>(connection, action, { ...params, cursor });
+  const { data } = answer;
+  useEffect(() => {
+    if (data !== undefined) onPage(cursor, data);
+  }, [data, cursor, onPage]);
+  if (answer.state !== 'failed') return null;
+  return <Notice tone="warning" title={`The next ${what} could not be read`}>{storageFailureWords(answer, 'They do not exist any more.')}</Notice>;
 }

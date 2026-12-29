@@ -57,17 +57,22 @@ func oneOfEach(t reflect.Type, depth int) reflect.Value {
 // "This data could not be read.": every answer is taken with nothing in it, and with one empty element at each depth.
 func TestAnAnswerWithNothingInItFollowsItsSchema(t *testing.T) {
 	types := map[string]reflect.Type{
-		actionSurvival:      reflect.TypeFor[survivalOutput](),
-		actionNextActions:   reflect.TypeFor[nextActionsOutput](),
-		actionExplainOSD:    reflect.TypeFor[analysis.OSDExplanation](),
-		actionLocateObject:  reflect.TypeFor[analysis.Location](),
-		actionLocatePG:      reflect.TypeFor[analysis.Location](),
-		actionPoolPlacement: reflect.TypeFor[analysis.PoolPlacement](),
-		actionSimulateLoss:  reflect.TypeFor[analysis.LossReport](),
-		actionShelves:       reflect.TypeFor[shelvesOutput](),
-		actionShelvesRetry:  reflect.TypeFor[retryOutput](),
-		actionReadFailure:   reflect.TypeFor[readFailureOutput](),
-		actionPlanChange:    reflect.TypeFor[planOutput](),
+		actionSurvival:       reflect.TypeFor[survivalOutput](),
+		actionNextActions:    reflect.TypeFor[nextActionsOutput](),
+		actionExplainOSD:     reflect.TypeFor[analysis.OSDExplanation](),
+		actionLocateObject:   reflect.TypeFor[analysis.Location](),
+		actionLocatePG:       reflect.TypeFor[analysis.Location](),
+		actionPoolPlacement:  reflect.TypeFor[analysis.PoolPlacement](),
+		actionSimulateLoss:   reflect.TypeFor[analysis.LossReport](),
+		actionShelves:        reflect.TypeFor[shelvesOutput](),
+		actionShelvesRetry:   reflect.TypeFor[retryOutput](),
+		actionReadFailure:    reflect.TypeFor[readFailureOutput](),
+		actionPlanChange:     reflect.TypeFor[planOutput](),
+		actionStorageImages:  reflect.TypeFor[imagesOutput](),
+		actionStorageImage:   reflect.TypeFor[imageOutput](),
+		actionStorageBuckets: reflect.TypeFor[bucketsOutput](),
+		actionStorageBucket:  reflect.TypeFor[bucketOutput](),
+		actionStorageUsers:   reflect.TypeFor[usersOutput](),
 	}
 	for _, d := range newHarness(t).provider.connectionActions().Actions {
 		typ, ok := types[d.ID]

@@ -6,6 +6,7 @@ import (
 	"io"
 	"reflect"
 	"strconv"
+	"strings"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
@@ -17,7 +18,8 @@ import (
 )
 
 // The read actions of the block images. They read nothing until a person or an agent asks, and each ask is bounded by
-// the reader (pkg/rbdread): at most 30 rbd commands a minute, one at a time, answers kept for 60 seconds.
+// the reader (pkg/rbdread) and the pace of the connection (cephcmd.Pace): at most 30 rbd and radosgw-admin commands a
+// minute together, one at a time, an opened image first; answers kept for 60 seconds.
 const (
 	actionStorageImages = "storage_images"
 	actionStorageImage  = "storage_image"
@@ -87,8 +89,12 @@ func (p *provider) runRBDAction(ctx context.Context, s *session, req resource.Ac
 
 // rbdReader returns the reader of the connection, made on first use for the release the cluster runs.
 func (s *session) rbdReader(snap *cluster.Snapshot) (*rbdread.Reader, error) {
-	c, err := s.storage.readerOf(cephcmd.ProgramRBD, func() io.Closer {
-		return rbdread.New(s.runner, cephcmd.Release(snap.Release.Major))
+	c, err := s.storage.readerOf(cephcmd.ProgramRBD, func(pace *cephcmd.Pace) io.Closer {
+		var opts []rbdread.Option
+		if storageClock.now != nil {
+			opts = append(opts, rbdread.WithClock(storageClock.now))
+		}
+		return rbdread.New(s.runner, cephcmd.Release(snap.Release.Major), pace, opts...)
 	})
 	if err != nil {
 		return nil, err
@@ -144,6 +150,7 @@ func (s *session) storageImages(ctx context.Context, req resource.ActionRequest)
 			s.storage.putOne(typeRBDImage, e)
 		}
 	}
+	s.pruneImages(snap, rd)
 	return answer(out)
 }
 
@@ -180,6 +187,7 @@ func (s *session) storageImage(ctx context.Context, req resource.ActionRequest) 
 		return resource.Value{}, &resource.ResourceOperationError{Code: "UNSUPPORTED", Title: "Off", Message: why}
 	}
 	if hasData(snap, cluster.PartOSDMap) && !rbdPool(snap, pool) {
+		s.pruneImages(snap, nil)
 		return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This cluster has no pool named " + strconv.Quote(pool) + " with the application rbd."}
 	}
 	rd, err := s.rbdReader(snap)
@@ -191,12 +199,40 @@ func (s *session) storageImage(ctx context.Context, req resource.ActionRequest) 
 		if ctx.Err() != nil {
 			return resource.Value{}, ctx.Err()
 		}
+		if cephcmd.KindOf(err) == cephcmd.KindNotFound {
+			s.storage.remove(typeRBDImage, string(imageID(ref.Pool, ref.Namespace, ref.Image)))
+		}
 		return resource.Value{}, rbdFailure(ref, err)
 	}
 	if e, err := imageEntry(snap.FSID, opened.Image); err == nil {
 		s.storage.putOne(typeRBDImage, e)
 	}
 	return answer(imageOutput{FSID: snap.FSID, Opened: opened, LooksLike: looksLikeNote(opened.Image), Sensitive: s.spec.Sensitive})
+}
+
+// pruneImages drops from the store the images that are gone: those of a pool that no longer has the application rbd,
+// and those that the reader knows to be deleted (rd may be nil).
+func (s *session) pruneImages(snap *cluster.Snapshot, rd *rbdread.Reader) {
+	ids := s.storage.ids(typeRBDImage)
+	if len(ids) == 0 {
+		return
+	}
+	var gone []string
+	keep := make([]storage.ImageID, 0, len(ids))
+	for _, id := range ids {
+		pool, _, _ := strings.Cut(id, "/")
+		if hasData(snap, cluster.PartOSDMap) && !rbdPool(snap, pool) {
+			gone = append(gone, id)
+		} else {
+			keep = append(keep, storage.ImageID(id))
+		}
+	}
+	if rd != nil {
+		for _, id := range rd.Gone(keep) {
+			gone = append(gone, string(id))
+		}
+	}
+	s.storage.remove(typeRBDImage, gone...)
 }
 
 func rbdPool(snap *cluster.Snapshot, name string) bool {
@@ -225,8 +261,8 @@ func rbdFailure(ref cephcmd.ImageRef, err error) error {
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not offered by this cluster", Message: "This release of Ceph does not know the rbd command that this answer needs."}
 	case cephcmd.KindUnavailable, cephcmd.KindTransport:
 		var ce *cephcmd.Error
-		if errors.As(err, &ce) && ce.Kind == cephcmd.KindUnavailable && ce.Detail == "the rbd command pace is used up" {
-			return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Too many commands", Message: "The plugin runs at most 30 rbd commands a minute and they are in use by a list that is being read. Ask again in a few seconds."}
+		if errors.As(err, &ce) && ce.Kind == cephcmd.KindUnavailable && ce.Detail == rbdread.PaceUsedUp {
+			return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Too many commands", Message: "The plugin runs at most 30 rbd and radosgw-admin commands a minute on a connection, and they are in use. Ask again in a few seconds."}
 		}
 		return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "No answer", Message: "rbd did not answer: the monitors have no quorum, or the connection to the node is lost, or the command took too long."}
 	}

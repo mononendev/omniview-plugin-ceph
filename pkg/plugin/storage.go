@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
@@ -95,27 +96,39 @@ type storageStore struct {
 	changed chan struct{}
 
 	// rbd and rgw are the readers of the two backends (storage_rbd.go, storage_rgw.go), made on first use by
-	// readerOf and closed with the session; closed refuses new ones after that.
+	// readerOf and closed with the session; closed refuses new ones after that. pace is the one pace of their
+	// commands, made with the first reader.
 	readers sync.Mutex
+	pace    *cephcmd.Pace
 	rbd     io.Closer
 	rgw     io.Closer
 	closed  bool
 }
 
-// readerOf returns the reader of a program, made with build on first use. After the session closed it returns
-// errSessionClosed and makes none. A backend asserts the type of its own reader.
-func (st *storageStore) readerOf(p cephcmd.Program, build func() io.Closer) (io.Closer, error) {
+// storageClock is the clock of the explorer's pace and caches, the real one when nil; tests set one that a wait moves.
+var storageClock struct {
+	now  func() time.Time
+	wait func(context.Context, time.Duration) error
+}
+
+// readerOf returns the reader of a program, made with build on first use; build gets the pace of the connection,
+// which both readers share. After the session closed it returns errSessionClosed and makes none. A backend asserts
+// the type of its own reader.
+func (st *storageStore) readerOf(p cephcmd.Program, build func(pace *cephcmd.Pace) io.Closer) (io.Closer, error) {
 	st.readers.Lock()
 	defer st.readers.Unlock()
 	if st.closed {
 		return nil, errSessionClosed
+	}
+	if st.pace == nil {
+		st.pace = cephcmd.NewPace(storageClock.now, storageClock.wait)
 	}
 	slot := &st.rbd
 	if p == cephcmd.ProgramRGW {
 		slot = &st.rgw
 	}
 	if *slot == nil {
-		*slot = build()
+		*slot = build(st.pace)
 	}
 	return *slot, nil
 }
@@ -183,6 +196,35 @@ func (st *storageStore) putOne(typ string, e entry) {
 	}
 	st.lists[typ] = list
 	st.bump()
+}
+
+// remove drops the records of a kind that a read found gone; the lists and sources of the kind then lose them.
+func (st *storageStore) remove(typ string, ids ...string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.init()
+	list := st.lists[typ]
+	n := len(list)
+	for _, id := range ids {
+		if i, found := slices.BinarySearchFunc(list, id, func(x entry, id string) int { return strings.Compare(x.ID, id) }); found {
+			list = slices.Delete(list, i, i+1)
+		}
+	}
+	if len(list) != n {
+		st.lists[typ] = list
+		st.bump()
+	}
+}
+
+// ids returns the ids of the records of a kind.
+func (st *storageStore) ids(typ string) []string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]string, len(st.lists[typ]))
+	for i, e := range st.lists[typ] {
+		out[i] = e.ID
+	}
+	return out
 }
 
 // list returns the records of a kind, its state and the version of the store.

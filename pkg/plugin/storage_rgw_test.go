@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +18,6 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
-	"github.com/mononendev/omniview-plugin-ceph/pkg/rgwread"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/storage"
 )
 
@@ -43,8 +43,8 @@ func (c *testClock) sleep(_ context.Context, d time.Duration) error {
 
 func withClock(t *testing.T) {
 	c := &testClock{t: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)}
-	rgwReaderOptions = []rgwread.Option{rgwread.WithClock(c.now, c.sleep)}
-	t.Cleanup(func() { rgwReaderOptions = nil })
+	storageClock.now, storageClock.wait = c.now, c.sleep
+	t.Cleanup(func() { storageClock.now, storageClock.wait = nil, nil })
 }
 
 // rgwRunner serves the fixtures of testdata/rgw by the words of the command, and notes them.
@@ -53,6 +53,8 @@ type rgwRunner struct {
 	calls  []string
 	answer map[string]cephcmd.Output
 	names  []string
+	// fixture names the fixture of the commands that begin with a key, before the usual one.
+	fixture map[string]string
 }
 
 func (r *rgwRunner) Close() error { return nil }
@@ -82,6 +84,11 @@ func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cep
 		name = "instance.none"
 	case strings.HasPrefix(w, "user stats "):
 		name = "user_stats"
+	}
+	for prefix, file := range r.fixture {
+		if strings.HasPrefix(w, prefix) {
+			name = file
+		}
 	}
 	b, err := os.ReadFile(filepath.Join(rgwFixtures, name+".json"))
 	if err != nil {
@@ -359,5 +366,38 @@ func TestRGWReaderIsOnePerSession(t *testing.T) {
 	s.storage.closeReaders()
 	if _, err := rgwReader(s, snap); err == nil {
 		t.Error("a reader after the session closed")
+	}
+}
+
+// A bucket that its own page finds deleted leaves the store and the list, before the list is read again.
+func TestADeletedBucketLeavesTheStoreAndTheList(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{names: []string{"alpha", "beta"}}
+	s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
+	var out bucketsOutput
+	for range 2 {
+		if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.Total != 2 || len(storedIDs(s, typeS3Bucket)) != 2 {
+		t.Fatalf("%d %v", out.Total, storedIDs(s, typeS3Bucket))
+	}
+	_ = storageClock.wait(context.Background(), 2*time.Minute)
+	run.mu.Lock()
+	run.answer = map[string]cephcmd.Output{"bucket stats --bucket beta": {ExitCode: 2, Stderr: []byte("(2) No such file or directory")}}
+	run.mu.Unlock()
+	var one bucketOutput
+	if err := rgwCall(t, s, actionStorageBucket, `{"bucket":"beta"}`, &one); codeOf(err) != "NOT_FOUND" {
+		t.Fatalf("%v", err)
+	}
+	if got := storedIDs(s, typeS3Bucket); slices.Contains(got, "beta") {
+		t.Errorf("the store keeps a deleted bucket: %v", got)
+	}
+	if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Total != 1 || out.Buckets[0].ID != "alpha" || slices.Contains(storedIDs(s, typeS3Bucket), "beta") {
+		t.Errorf("the list keeps a deleted bucket: %+v", out.Buckets)
 	}
 }

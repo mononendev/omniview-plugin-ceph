@@ -221,8 +221,8 @@ func (f *fakeRBD) total() int {
 }
 
 func (f *fakeRBD) reader() *Reader {
-	rd := New(f, cephcmd.Squid)
-	rd.now, rd.wait = f.clock.now, f.clock.wait
+	rd := New(f, cephcmd.Squid, cephcmd.NewPace(f.clock.now, f.clock.wait))
+	rd.now = f.clock.now
 	return rd
 }
 
@@ -390,7 +390,7 @@ func TestHeadersAreReadInBoundedRoundsAtMostThirtyAMinute(t *testing.T) {
 				n++
 			}
 		}
-		if n > Rate {
+		if n > cephcmd.PaceRate {
 			t.Fatalf("%d commands started within a minute from command %d", n, i)
 		}
 	}

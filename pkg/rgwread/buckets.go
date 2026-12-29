@@ -89,7 +89,7 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 	if rerr != nil {
 		notes = append(notes, PartOf(rerr, "The reshard queue", false).Reason+" Buckets that wait for a reshard are not marked.")
 	}
-	var bad, failed int
+	var bad, failed, deleted int
 	for _, raw := range names {
 		ref, ok := splitBucket(raw)
 		if !ok {
@@ -98,10 +98,16 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 			continue
 		}
 		b := storage.Bucket{ID: bucketID(ref.Tenant, ref.Bucket), Name: ref.Bucket, Tenant: ref.Tenant, Readable: true, Public: "unknown", Quota: storage.Quota{Fill: -1}}
-		if d, derr, k := r.knownDetail(ref); k != unknown {
-			if derr != nil {
+		if r.goneSince(string(b.ID), at) {
+			// Deleted after the list was read: it leaves the list until a newer list names it again.
+			deleted++
+			continue
+		}
+		if d, k, derr := r.knownDetail(ref); k != unknown {
+			switch {
+			case derr != nil:
 				failed++
-			} else {
+			default:
 				b = d.Bucket
 			}
 		}
@@ -112,10 +118,13 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 	}
 	slices.SortFunc(out.Buckets, func(a, b storage.Bucket) int { return strings.Compare(string(a.ID), string(b.ID)) })
 	if bad > 0 {
-		notes = append(notes, fmt.Sprintf("%d names are not readable by the plugin: they are listed without details.", bad))
+		notes = append(notes, counted(bad, "name is", "names are")+" not readable by the plugin: listed without details.")
 	}
 	if failed > 0 {
-		notes = append(notes, fmt.Sprintf("The details of %d buckets could not be read.", failed))
+		notes = append(notes, "The details of "+counted(failed, "bucket", "buckets")+" could not be read.")
+	}
+	if deleted > 0 {
+		notes = append(notes, counted(deleted, "bucket was", "buckets were")+" deleted after the list was read and "+pick(deleted, "is", "are")+" left out.")
 	}
 	if len(out.Buckets) == 0 {
 		notes = append(notes, "The gateway has no buckets.")
@@ -161,32 +170,32 @@ const (
 )
 
 // knownEntry returns what the cache holds for a key without reading.
-func (r *Reader) knownEntry(key string) (val any, err error, k known) {
+func (r *Reader) knownEntry(key string) (val any, k known, err error) {
 	r.mu.Lock()
 	f := r.cache[key]
 	r.mu.Unlock()
 	if f == nil {
-		return nil, nil, unknown
+		return nil, unknown, nil
 	}
 	select {
 	case <-f.done:
 	default:
-		return nil, nil, unknown
+		return nil, unknown, nil
 	}
 	old := r.now().Sub(f.at) >= CacheTTL
 	switch {
 	case f.err != nil && r.now().Sub(f.at) >= FailureTTL:
-		return nil, nil, unknown
+		return nil, unknown, nil
 	case f.err == nil && old:
-		return f.val, nil, stale
+		return f.val, stale, nil
 	}
-	return f.val, f.err, fresh
+	return f.val, fresh, f.err
 }
 
-func (r *Reader) knownDetail(ref cephcmd.BucketRef) (Detail, error, known) {
-	v, err, k := r.knownEntry(detailKey(ref))
+func (r *Reader) knownDetail(ref cephcmd.BucketRef) (Detail, known, error) {
+	v, k, err := r.knownEntry(detailKey(ref))
 	d, _ := v.(Detail)
-	return d, err, k
+	return d, k, err
 }
 
 // Details reads the details of the buckets in ids that the cache does not hold, then those it holds from an old answer,
@@ -203,7 +212,7 @@ func (r *Reader) Details(ctx context.Context, ids []storage.BucketID, max int) (
 		if err != nil {
 			continue
 		}
-		switch _, _, k := r.knownDetail(ref); k {
+		switch _, k, _ := r.knownDetail(ref); k {
 		case unknown:
 			fresh = append(fresh, ref)
 		case stale:
@@ -214,7 +223,7 @@ func (r *Reader) Details(ctx context.Context, ids []storage.BucketID, max int) (
 		if read >= max || ctx.Err() != nil {
 			return read
 		}
-		r.Bucket(ctx, ref)
+		_, _ = r.bucket(ctx, ref)
 		read++
 	}
 	return read
@@ -223,7 +232,15 @@ func (r *Reader) Details(ctx context.Context, ids []storage.BucketID, max int) (
 // Bucket reads one bucket: bucket stats, then its ACL and its bucket instance. A failure of stats is the error; a
 // failure of the other two leaves Public unknown and says why.
 func (r *Reader) Bucket(ctx context.Context, ref cephcmd.BucketRef) (Detail, error) {
+	return r.bucket(opened(ctx), ref)
+}
+
+// bucket reads one bucket at the pace class of ctx: Bucket for an opened one, Details for the rows of a list.
+func (r *Reader) bucket(ctx context.Context, ref cephcmd.BucketRef) (Detail, error) {
 	d, _, err := cached(ctx, r, detailKey(ref), func(ctx context.Context) (Detail, error) { return r.readBucket(ctx, ref) })
+	if errors.Is(err, cephcmd.ErrNotFound) {
+		r.forget(string(bucketID(ref.Tenant, ref.Bucket)))
+	}
 	return d, err
 }
 

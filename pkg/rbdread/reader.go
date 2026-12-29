@@ -7,7 +7,8 @@
 //   - a header (`rbd info`) is read only for an image that a page shows, in rounds of bounded size and time;
 //   - snapshots, clones, watchers and `rbd du` are read only for an image that is opened, and `rbd du` only when the
 //     header shows a valid fast-diff (without it du reads every object of the image);
-//   - the commands run one at a time, at most Rate a minute, and every answer is kept for CacheTTL.
+//   - the commands take the pace of the connection (cephcmd.Pace: one at a time, at most cephcmd.PaceRate a minute
+//     together with radosgw-admin, an opened image before a list), and every answer is kept for CacheTTL.
 //
 // A name that the cluster lists but that the plugin does not put in a command is counted and told, never run.
 package rbdread
@@ -16,16 +17,16 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/storage"
 )
 
 // The limits of the reader.
 const (
-	// Rate is the most commands that run in a minute on one connection.
-	Rate = 30
 	// CacheTTL is how long an answer is kept. After it the next page that needs the answer reads it again.
 	CacheTTL = 60 * time.Second
 	// FailureTTL is how long a failed command is not run again: a refused or hanging command is not repeated by every
@@ -48,21 +49,19 @@ type Reader struct {
 	runner  cephcmd.Runner
 	release cephcmd.Release
 
-	// The clock and the wait are replaced in tests; cmdTimeout, when positive, ends a command earlier than the table
-	// does.
+	// pace is the pace of the connection's tool commands, shared with the reader of the object gateway.
+	pace *cephcmd.Pace
+
+	// The clock is replaced in tests; cmdTimeout, when positive, ends a command earlier than the table does.
 	now        func() time.Time
-	wait       func(ctx context.Context, d time.Duration) error
 	cmdTimeout time.Duration
 
-	lane chan struct{}
 	// life ends in Close: a command that waits or runs then ends with it.
 	life   context.Context
 	finish context.CancelFunc
 
 	mu    sync.Mutex
 	cache map[ckey]*entry
-	// starts are the times of the last Rate commands, oldest first.
-	starts []time.Time
 	// gone are the images that a command found deleted, by id and the time it found out.
 	gone map[string]time.Time
 }
@@ -81,13 +80,24 @@ type entry struct {
 	done chan struct{}
 }
 
-// New returns the reader of a connection. release is the Ceph release of the cluster, 0 when unknown.
-func New(r cephcmd.Runner, release cephcmd.Release) *Reader {
+// Option changes a Reader; the clock is for tests.
+type Option func(*Reader)
+
+// WithClock sets the clock of the caches.
+func WithClock(now func() time.Time) Option { return func(rd *Reader) { rd.now = now } }
+
+// New returns the reader of a connection. release is the Ceph release of the cluster, 0 when unknown; pace is the pace
+// of the connection's tool commands.
+func New(r cephcmd.Runner, release cephcmd.Release, pace *cephcmd.Pace, opts ...Option) *Reader {
 	life, finish := context.WithCancel(context.Background())
-	return &Reader{
-		runner: r, release: release, now: time.Now, wait: sleep, lane: make(chan struct{}, 1), life: life, finish: finish,
+	rd := &Reader{
+		runner: r, release: release, pace: pace, now: time.Now, life: life, finish: finish,
 		cache: map[ckey]*entry{}, gone: map[string]time.Time{},
 	}
+	for _, o := range opts {
+		o(rd)
+	}
+	return rd
 }
 
 // Close ends the commands that wait or run, and makes later ones fail as cancelled. It does not close the runner: the
@@ -97,71 +107,39 @@ func (rd *Reader) Close() error {
 	return nil
 }
 
-func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // round bounds one call: the commands it may still start and the time after which it starts none.
 type round struct {
 	deadline time.Time
 	left     int
+	class    cephcmd.PaceClass
 	// stopped is the failure that ended the round early (a cluster that does not answer), nil otherwise; told is set
 	// when a caller took it as a failure of its own, which is said once.
 	stopped error
 	told    bool
 }
 
-func (rd *Reader) newRound(commands int) *round {
-	return &round{deadline: rd.now().Add(roundWait), left: commands}
+func (rd *Reader) newRound(commands int, class cephcmd.PaceClass) *round {
+	return &round{deadline: rd.now().Add(roundWait), left: commands, class: class}
 }
 
 // errRoundOver says that the round has no command left to start. It is not a failure of the cluster.
 var errRoundOver = errors.New("rbdread: the round of commands is used up")
 
-// pace waits for the right to run one command: no more than Rate commands start in any minute. It returns errRoundOver
-// when the round has none left or the wait would end after it. It must be called with the lane held.
-func (rd *Reader) pace(ctx context.Context, rn *round) error {
+// take waits for the right to run one command of the round. It returns errRoundOver when the round has no command
+// left or the pace of the connection gives none before the round's deadline.
+func (rd *Reader) take(ctx context.Context, rn *round) (func(), error) {
 	if rn.left <= 0 {
-		return errRoundOver
+		return nil, errRoundOver
 	}
-	for {
-		rd.mu.Lock()
-		now := rd.now()
-		if len(rd.starts) < Rate || now.Sub(rd.starts[0]) >= time.Minute {
-			if len(rd.starts) == Rate {
-				rd.starts = rd.starts[1:]
-			}
-			rd.starts = append(rd.starts, now)
-			rd.mu.Unlock()
-			rn.left--
-			return nil
-		}
-		need := rd.starts[0].Add(time.Minute).Sub(now)
-		rd.mu.Unlock()
-		if now.Add(need).After(rn.deadline) {
-			return errRoundOver
-		}
-		if err := rd.wait(ctx, need); err != nil {
-			return err
-		}
+	done, err := rd.pace.Take(ctx, rn.class, rn.deadline)
+	if errors.Is(err, cephcmd.ErrPaceDeadline) {
+		return nil, errRoundOver
 	}
-}
-
-// lock takes the lane: one command at a time on a connection.
-func (rd *Reader) lock(ctx context.Context) error {
-	select {
-	case rd.lane <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if err != nil {
+		return nil, err
 	}
+	rn.left--
+	return done, nil
 }
 
 // stale says that a value is served although its time is past: the round had no command left to read it again.
@@ -252,13 +230,11 @@ func run[T any](ctx context.Context, rd *Reader, rn *round, c cephcmd.Command[T]
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(rd.life, cancel)()
-	if err := rd.lock(ctx); err != nil {
+	done, err := rd.take(ctx, rn)
+	if err != nil {
 		return zero, err
 	}
-	defer func() { <-rd.lane }()
-	if err := rd.pace(ctx, rn); err != nil {
-		return zero, err
-	}
+	defer done()
 	cctx := ctx
 	if rd.cmdTimeout > 0 {
 		var cancel context.CancelFunc
@@ -324,4 +300,57 @@ func (rd *Reader) goneNotes() map[string]time.Time {
 		return nil
 	}
 	return maps.Clone(rd.gone)
+}
+
+// Gone says which of ids the reader knows to be deleted: an image that a command found deleted after its list was
+// read, or one that a list of its pool and namespace, read after the image's own header, does not name. An image whose
+// list was not read, or was read before the image was, is not known to be gone.
+func (rd *Reader) Gone(ids []storage.ImageID) []storage.ImageID {
+	rd.mu.Lock()
+	defer rd.mu.Unlock()
+	var out []storage.ImageID
+	names := map[ckey]map[string]struct{}{}
+	for _, id := range ids {
+		pool, ns, name, ok := splitID(string(id))
+		if !ok {
+			continue
+		}
+		key := ckey{cmd: cephcmd.CmdRBDLs, pool: pool, ns: ns}
+		var listedAt time.Time
+		if e := rd.cache[key]; e != nil && e.done == nil && e.err == nil {
+			listedAt = e.at
+			set, built := names[key]
+			if !built {
+				list, _ := e.val.([]string)
+				set = make(map[string]struct{}, len(list))
+				for _, n := range list {
+					set[n] = struct{}{}
+				}
+				names[key] = set
+			}
+			if _, listed := set[name]; !listed {
+				info := rd.cache[ckey{cmd: cephcmd.CmdRBDInfo, pool: pool, ns: ns, image: name}]
+				if info == nil || info.done != nil || info.at.Before(listedAt) {
+					out = append(out, id)
+					continue
+				}
+			}
+		}
+		if at, found := rd.gone[string(id)]; found && !at.Before(listedAt) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// splitID splits the id of an image (ID) into its pool, namespace and name; pools, namespaces and images hold no "/".
+func splitID(id string) (pool, ns, name string, ok bool) {
+	parts := strings.Split(id, "/")
+	switch len(parts) {
+	case 2:
+		return parts[0], "", parts[1], true
+	case 3:
+		return parts[0], parts[1], parts[2], true
+	}
+	return "", "", "", false
 }

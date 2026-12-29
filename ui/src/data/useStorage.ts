@@ -1,13 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
-import type { AnswerData } from '../ceph';
 import type { CephConnection } from './connection';
 import { useAnswer, type Answer } from './useAnswer';
 
-// The records of the storage explorer, as the read actions of the backend answer them (`pkg/storage`). A page draws what is here and tells what is missing; nothing is read until a page asks.
+// The answers of the storage explorer, as the read actions of the backend give them (`pkg/plugin/storage_rbd.go`, `storage_rgw.go`, records of `pkg/storage`). Their shapes are tested against answers that those actions made
+// (`pages/storage/answers.golden.json`). A page draws what is here and tells what is missing; nothing is read until a page asks.
 
-/** The read actions of the explorer (`pkg/plugin/storage_rbd.go`, `storage_rgw.go`). */
-export const STORAGE_ACTIONS = { images: 'storage-images', image: 'storage-image', buckets: 'storage-buckets', bucket: 'storage-bucket', users: 'storage-s3-users' } as const;
+/** The read actions of the explorer. */
+export const STORAGE_ACTIONS = { images: 'storage_images', image: 'storage_image', buckets: 'storage_buckets', bucket: 'storage_bucket', users: 'storage_s3_users' } as const;
 
 /** How a part of the explorer stands (`storage.State`). */
 export type StorageState = 'off' | 'not-read' | 'reading' | 'ok' | 'partial' | 'denied' | 'missing' | 'unsupported' | 'failed' | 'none';
@@ -16,8 +16,6 @@ export type StoragePart = { readonly state: StorageState; readonly reason: strin
 
 /** A number that is read only when that is cheap. */
 export type Measure = { readonly state: 'measured' | 'not-measured'; readonly bytes: number; readonly why: string };
-
-type Dated = { readonly data?: AnswerData };
 
 export type ImageLink = { readonly id: string; readonly pool: string; readonly namespace: string; readonly name: string; readonly snapshot: string; readonly trash: boolean };
 
@@ -28,7 +26,7 @@ export type Watcher = { readonly client: string; readonly address: string };
 
 export type Mirroring = { readonly mode: string; readonly state: string; readonly primary: boolean };
 
-export type Image = Dated & {
+export type Image = {
   readonly id: string;
   readonly pool: string;
   readonly namespace: string;
@@ -73,12 +71,24 @@ export type PoolImages = {
   readonly part: StoragePart;
 };
 
-export type ImageList = Dated & {
-  readonly part: StoragePart;
-  readonly pools: readonly PoolImages[];
-  readonly images: readonly Image[];
-  readonly total: number;
-  readonly next_cursor: string;
+/** What a page of a list says beside its rows: how many match, where the next page starts ("" at the end), and how many rows of this page wait for their details. */
+export type Paged = { readonly total: number; readonly next_cursor: string; readonly pending: number };
+
+/** The answer of `storage_images`. */
+export type ImagePage = Paged & { readonly fsid: string; readonly part: StoragePart; readonly pools: readonly PoolImages[]; readonly images: readonly Image[] };
+
+/** The answer of `storage_image`: the image, and how each part of it was read. */
+export type OpenedImage = {
+  readonly fsid: string;
+  readonly image: Image;
+  readonly snapshots: StoragePart;
+  readonly children: StoragePart;
+  readonly watchers: StoragePart;
+  readonly used: StoragePart;
+  /** What the name suggests, said as a guess; "" when it suggests nothing. */
+  readonly looks_like_note: string;
+  /** The addresses of the watchers are in the answer. */
+  readonly sensitive: boolean;
 };
 
 export type Gateway = {
@@ -93,7 +103,10 @@ export type Gateway = {
 
 export type Quota = { readonly enabled: boolean; readonly max_bytes: number; readonly max_objects: number; readonly fill: number };
 
-export type Bucket = Dated & {
+/** How a bucket is public: an ACL or a policy lets the world in; `authenticated` lets every user of the gateway in; `unknown` is not "no". */
+export type Public = 'acl' | 'policy' | 'authenticated' | 'no' | 'unknown';
+
+export type Bucket = {
   readonly id: string;
   readonly name: string;
   readonly tenant: string;
@@ -107,14 +120,19 @@ export type Bucket = Dated & {
   readonly placement: string;
   readonly zonegroup: string;
   readonly shards: number;
+  /** "OK", "WARN n%", "OVER n%", "indexless" (a bucket without an index), "no local index" (its index is in another zone group), "" when not read. */
   readonly fill_status: string;
-  readonly reshard: string;
+  readonly reshard: '' | 'queued' | 'in-progress' | 'needed';
   readonly versioning: string;
   readonly object_lock: boolean;
-  readonly public: string;
+  readonly public: Public;
 };
 
-export type BucketList = Dated & { readonly part: StoragePart; readonly gateway: Gateway; readonly buckets: readonly Bucket[] };
+/** The answer of `storage_buckets`. */
+export type BucketPage = Paged & { readonly part: StoragePart; readonly gateway: Gateway; readonly buckets: readonly Bucket[] };
+
+/** The answer of `storage_bucket`: no bucket when the part is not whole (off, no gateway, denied ...). */
+export type OpenedBucket = { readonly part: StoragePart; readonly bucket?: Bucket; readonly public_why: string };
 
 export type S3User = {
   readonly id: string;
@@ -126,13 +144,14 @@ export type S3User = {
   readonly last_sync: string;
 };
 
-export type UserList = Dated & { readonly part: StoragePart; readonly users: readonly S3User[] };
+/** The answer of `storage_s3_users`: every user, without pages. */
+export type UserList = { readonly part: StoragePart; readonly users: readonly S3User[]; readonly total: number; readonly pending: number };
 
 /** What names an image to the action that reads it. */
 export type ImageRef = { readonly pool: string; readonly namespace?: string; readonly image: string };
 export type BucketRef = { readonly tenant?: string; readonly bucket: string };
 
-/** How soon an answer is asked for again while headers or stats are still being read. */
+/** How soon an answer is asked for again while details are still being read. */
 const AGAIN = 4000;
 /** An answer that brings nothing new this many times in a row is not asked for again: the reader has given up on the rest, and the answer says why. */
 const STALLED = 3;
@@ -160,43 +179,141 @@ function useFilling(retry: () => void, left: number | undefined): void {
   }, [waiting, left, retry]);
 }
 
-/** How many images of a list still have no header. */
-export const unreadImages = (list: ImageList | undefined): number | undefined => (list === undefined ? undefined : list.images.filter((image) => image.readable && !image.header_read).length);
+// What this window learnt of the storage of a connection, beyond one page: the totals of the pools whose images were read, and the images and buckets that a page found gone. A page that is opened later uses it
+// without reading anything.
+type Memory = { readonly pools: Map<string, PoolImages>; readonly gone: Map<string, number> };
+const memory: Memory = { pools: new Map(), gone: new Map() };
+let memoryVersion = 0;
+const listeners = new Set<() => void>();
+const changed = (): void => {
+  memoryVersion += 1;
+  for (const listener of listeners) listener();
+};
+const subscribe = (listener: () => void): (() => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+const useMemoryVersion = (): number => useSyncExternalStore(subscribe, () => memoryVersion);
+const keyOf = (...parts: readonly string[]): string => parts.join('\u0000');
+/** A mark of a gone object is dropped after this long: every list has been read again by then. */
+const GONE_FOR = 10 * 60_000;
 
-/** The images of one page of the list. The headers are read in rounds for the page that is shown, so the question is asked again until they are. */
-export function useImagePage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): Answer<ImageList> {
-  const answer = useAnswer<ImageList>(connection, STORAGE_ACTIONS.images, params);
-  useFilling(answer.retry, answer.state === 'failed' ? undefined : unreadImages(answer.data));
+/** Notes that an image or a bucket was found gone by its own page, so that the lists of this window stop showing it until a list that was read later names it again. */
+export function markGone(connection: string | undefined, kind: 'image' | 'bucket', id: string, now = Date.now()): void {
+  if (connection === undefined) return;
+  for (const [key, at] of memory.gone) if (now - at > GONE_FOR) memory.gone.delete(key);
+  memory.gone.set(keyOf(connection, kind, id), now);
+  changed();
+}
+
+/** The rows of a list without those found gone after the list was read (`readAt`, whole seconds). */
+export function withoutGone<T extends { readonly id: string }>(connection: string | undefined, kind: 'image' | 'bucket', rows: readonly T[], readAt: string): readonly T[] {
+  if (connection === undefined || memory.gone.size === 0) return rows;
+  const read = Date.parse(readAt);
+  const kept = rows.filter((row) => {
+    const at = memory.gone.get(keyOf(connection, kind, row.id));
+    // A list read in a later second than the mark is newer: what it names exists again.
+    return at === undefined || (!Number.isNaN(read) && read >= Math.floor(at / 1000) * 1000 + 1000);
+  });
+  return kept.length === rows.length ? rows : kept;
+}
+
+/** The totals of the images of a pool, when a page of this window read them; undefined when none did. Reads nothing. */
+export function useKnownPoolImages(connection: CephConnection, pool: string | undefined): PoolImages | undefined {
+  useMemoryVersion();
+  return connection.connection === undefined || pool === undefined ? undefined : memory.pools.get(keyOf(connection.connection, pool));
+}
+
+/** Marks the object of a page gone when its read says that it does not exist. */
+function useGoneOnNotFound(connection: CephConnection, kind: 'image' | 'bucket', id: string | undefined, code: string | undefined): void {
+  const at = connection.connection;
+  useEffect(() => {
+    if (code === 'NOT_FOUND' && id !== undefined) markGone(at, kind, id);
+  }, [at, kind, id, code]);
+}
+
+/** One page of a list action. Its rows are asked again while some wait for their details. */
+export function useStoragePage<T extends Paged>(connection: CephConnection, action: typeof STORAGE_ACTIONS.images | typeof STORAGE_ACTIONS.buckets, params: Readonly<Record<string, unknown>> | undefined): Answer<T> {
+  const answer = useAnswer<T>(connection, action, params);
+  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.pending);
+  const pools = action === STORAGE_ACTIONS.images ? (answer.data as ImagePage | undefined)?.pools : undefined;
+  const at = connection.connection;
+  useEffect(() => {
+    if (at === undefined || pools === undefined) return;
+    for (const pool of pools) memory.pools.set(keyOf(at, pool.pool), pool);
+    if (pools.length > 0) changed();
+  }, [at, pools]);
+  // A gone mark hides rows of this page: its rows are drawn again when one is set.
+  useMemoryVersion();
   return answer;
 }
 
-export function useImage(connection: CephConnection, ref: ImageRef | undefined): Answer<Image> {
-  const answer = useAnswer<Image>(connection, STORAGE_ACTIONS.image, ref === undefined ? undefined : { pool: ref.pool, namespace: ref.namespace ?? '', image: ref.image });
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.header_read ? 0 : 1);
+export function useImagePage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): Answer<ImagePage> {
+  return useStoragePage<ImagePage>(connection, STORAGE_ACTIONS.images, params);
+}
+
+export function useBucketPage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): Answer<BucketPage> {
+  return useStoragePage<BucketPage>(connection, STORAGE_ACTIONS.buckets, params);
+}
+
+/** The id of an image record, as the backend names it. */
+export const imageIdOf = (ref: ImageRef): string => [ref.pool, ref.namespace ?? '', ref.image].filter((part) => part !== '').join('/');
+
+/** The id of a bucket record, as the backend names it. */
+export const bucketIdOf = (ref: BucketRef): string => ((ref.tenant ?? '') === '' ? ref.bucket : `${ref.tenant}/${ref.bucket}`);
+
+/** The parts of an opened image that the pace of the connection left for the next ask. */
+const waitingParts = (opened: OpenedImage): number =>
+  [opened.snapshots, opened.children, opened.watchers, opened.used].filter((part) => part.state === 'partial' || part.state === 'reading' || part.state === 'not-read').length + (opened.image.header_read ? 0 : 1);
+
+export function useImage(connection: CephConnection, ref: ImageRef | undefined): Answer<OpenedImage> {
+  const answer = useAnswer<OpenedImage>(connection, STORAGE_ACTIONS.image, ref === undefined ? undefined : { pool: ref.pool, namespace: ref.namespace ?? '', image: ref.image });
+  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : waitingParts(answer.data));
+  useGoneOnNotFound(connection, 'image', ref === undefined ? undefined : imageIdOf(ref), answer.state === 'failed' ? answer.code : undefined);
   return answer;
 }
 
-/** The buckets, with the stats that were read so far; the question is asked again while some are not. */
-export function useBuckets(connection: CephConnection): Answer<BucketList> {
-  const answer = useAnswer<BucketList>(connection, STORAGE_ACTIONS.buckets, {});
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.buckets.filter((bucket) => bucket.readable && !bucket.stats_read).length);
-  return answer;
-}
-
-export function useBucket(connection: CephConnection, ref: BucketRef | undefined): Answer<Bucket> {
-  const answer = useAnswer<Bucket>(connection, STORAGE_ACTIONS.bucket, ref === undefined ? undefined : { tenant: ref.tenant ?? '', bucket: ref.bucket });
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.stats_read ? 0 : 1);
+export function useBucket(connection: CephConnection, ref: BucketRef | undefined): Answer<OpenedBucket> {
+  const answer = useAnswer<OpenedBucket>(connection, STORAGE_ACTIONS.bucket, ref === undefined ? undefined : { tenant: ref.tenant ?? '', bucket: ref.bucket });
+  useGoneOnNotFound(connection, 'bucket', ref === undefined ? undefined : bucketIdOf(ref), answer.state === 'failed' ? answer.code : undefined);
   return answer;
 }
 
 export function useS3Users(connection: CephConnection, asked = true): Answer<UserList> {
   const answer = useAnswer<UserList>(connection, STORAGE_ACTIONS.users, asked ? {} : undefined);
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.users.filter((user) => !user.stats_read).length);
+  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.pending);
   return answer;
 }
 
-/** The totals of the images of one pool, for the pool page. Asked only for a pool that has the application rbd: nothing else would be read. */
-export function usePoolImages(connection: CephConnection, pool: string | undefined): { readonly answer: Answer<ImageList>; readonly totals: PoolImages | undefined } {
-  const answer = useImagePage(connection, pool === undefined ? undefined : { pool });
-  return { answer, totals: answer.data?.pools.find((candidate) => candidate.pool === pool) };
+/** The pages of a list that were asked one after another: the first page, then each page that "Show more" asked for. A page after the first is read by a `MorePage` that hands its answer up with `onPage`. */
+export function usePages<T extends Paged>(key: string, first: T | undefined): {
+  readonly lists: readonly T[];
+  readonly cursors: readonly string[];
+  readonly onPage: (cursor: string, list: T) => void;
+  readonly more: (() => void) | undefined;
+  readonly loadingMore: boolean;
+} {
+  type Held = { readonly key: string; readonly cursors: readonly string[]; readonly pages: ReadonlyMap<string, T> };
+  const [held, setHeld] = useState<Held>({ key, cursors: [], pages: new Map() });
+  // What was read for another question is not part of this list.
+  const now: Held = held.key === key ? held : { key, cursors: [], pages: new Map() };
+  const onPage = useCallback(
+    (cursor: string, list: T) =>
+      setHeld((before) => {
+        const base: Held = before.key === key ? before : { key, cursors: [], pages: new Map() };
+        return { ...base, pages: new Map(base.pages).set(cursor, list) };
+      }),
+    [key],
+  );
+  const lists = useMemo(() => (first === undefined ? [] : [first, ...now.cursors.flatMap((cursor) => now.pages.get(cursor) ?? [])]), [first, now.cursors, now.pages]);
+  const last = lists[lists.length - 1];
+  const arrived = lists.length === now.cursors.length + 1;
+  const next = arrived && last !== undefined && last.next_cursor !== '' ? last.next_cursor : undefined;
+  return { lists, cursors: now.cursors, onPage, more: next === undefined ? undefined : () => setHeld({ ...now, cursors: [...now.cursors, next] }), loadingMore: now.cursors.length > 0 && !arrived };
+}
+
+/** The rows of the pages of a list, each once, without those found gone. */
+export function rowsOf<T extends { readonly id: string }, L extends { readonly part: StoragePart }>(connection: string | undefined, kind: 'image' | 'bucket', lists: readonly L[], rows: (list: L) => readonly T[]): readonly T[] {
+  const seen = new Set<string>();
+  return lists.flatMap((list) => withoutGone(connection, kind, rows(list), list.part.read_at)).filter((row) => (seen.has(row.id) ? false : (seen.add(row.id), true)));
 }

@@ -5,8 +5,9 @@
 // It never holds an S3 key: no command it runs prints one, the decoders of cephcmd drop every field that could hold
 // one, and the text of a failure is built from the kind of the failure, never from what radosgw-admin printed.
 //
-// Load: one command at a time, at most 30 a minute, every list and every answer cached for 60 seconds (a failure for
-// 15 seconds), at most 2,000 buckets and 2,000 users.
+// Load: the commands take the pace of the connection (cephcmd.Pace: one at a time, at most 30 a minute together with
+// rbd, an opened bucket before the details of a list), every list and every answer is cached for 60 seconds (a failure
+// for 15 seconds), at most 2,000 buckets and 2,000 users.
 package rgwread
 
 import (
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,8 +26,6 @@ import (
 
 // The limits of the reader.
 const (
-	// MaxPerMinute is the most commands the reader starts in a minute.
-	MaxPerMinute = 30
 	// CacheTTL is how long an answer is kept; a failure is kept for FailureTTL.
 	CacheTTL   = 60 * time.Second
 	FailureTTL = 15 * time.Second
@@ -73,13 +73,13 @@ type Reader struct {
 	release cephcmd.Release
 	log     *slog.Logger
 	now     func() time.Time
-	sleep   func(context.Context, time.Duration) error
-
-	lane   chan struct{} // one command at a time
-	starts []time.Time   // starts of the last minute, held with lane
+	// pace is the pace of the connection's tool commands, shared with the reader of the block images.
+	pace *cephcmd.Pace
 
 	mu    sync.Mutex
 	cache map[string]*flight
+	// gone are the buckets that a command found deleted, by id, and when.
+	gone map[string]time.Time
 }
 
 type flight struct {
@@ -92,60 +92,44 @@ type flight struct {
 // Option changes a Reader; the clock and the sleep are for tests.
 type Option func(*Reader)
 
-// WithClock sets the clock and the wait of the pacing.
-func WithClock(now func() time.Time, sleep func(context.Context, time.Duration) error) Option {
-	return func(r *Reader) { r.now, r.sleep = now, sleep }
+// WithClock sets the clock of the caches.
+func WithClock(now func() time.Time) Option {
+	return func(r *Reader) { r.now = now }
 }
 
 // WithLogger sets a logger for one debug line a command (its name, nothing of its output).
 func WithLogger(l *slog.Logger) Option { return func(r *Reader) { r.log = l } }
 
-// New returns a reader that runs its commands on r. release 0 is a release that is not known.
-func New(r cephcmd.Runner, release cephcmd.Release, opts ...Option) *Reader {
-	rd := &Reader{runner: r, release: release, now: time.Now, sleep: sleep, lane: make(chan struct{}, 1), cache: map[string]*flight{}}
+// New returns a reader that runs its commands on r at pace, the pace of the connection's tool commands. release 0 is a
+// release that is not known.
+func New(r cephcmd.Runner, release cephcmd.Release, pace *cephcmd.Pace, opts ...Option) *Reader {
+	rd := &Reader{runner: r, release: release, now: time.Now, pace: pace, cache: map[string]*flight{}, gone: map[string]time.Time{}}
 	for _, o := range opts {
 		o(rd)
 	}
 	return rd
 }
 
-func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+type classKey struct{}
+
+// opened marks ctx as the read of an object that a person or an agent opened: its commands go before those of a list.
+func opened(ctx context.Context) context.Context {
+	return context.WithValue(ctx, classKey{}, cephcmd.PaceOpened)
 }
 
-// run runs one command: alone, and when fewer than MaxPerMinute started in the last minute.
+func classOf(ctx context.Context) cephcmd.PaceClass {
+	c, _ := ctx.Value(classKey{}).(cephcmd.PaceClass)
+	return c
+}
+
+// run runs one command when the pace of the connection lets it.
 func run[T any](ctx context.Context, r *Reader, c cephcmd.Command[T]) (T, error) {
 	var zero T
-	select {
-	case r.lane <- struct{}{}:
-	case <-ctx.Done():
-		return zero, ctx.Err()
+	done, err := r.pace.Take(ctx, classOf(ctx), time.Time{})
+	if err != nil {
+		return zero, err
 	}
-	defer func() { <-r.lane }()
-	for {
-		now := r.now()
-		keep := r.starts[:0]
-		for _, s := range r.starts {
-			if now.Sub(s) < time.Minute {
-				keep = append(keep, s)
-			}
-		}
-		r.starts = keep
-		if len(r.starts) < MaxPerMinute {
-			break
-		}
-		if err := r.sleep(ctx, r.starts[0].Add(time.Minute).Sub(now)); err != nil {
-			return zero, err
-		}
-	}
-	r.starts = append(r.starts, r.now())
+	defer done()
 	began := r.now()
 	out, err := cephcmd.Exec(ctx, r.runner, r.release, c)
 	if err == nil {
@@ -217,6 +201,28 @@ func cached[T any](ctx context.Context, r *Reader, key string, fn func(context.C
 	}
 }
 
+// forget notes that a command found a bucket deleted. A note older than two lifetimes of a list is dropped: the list
+// is read again by then.
+func (r *Reader) forget(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	for k, at := range r.gone {
+		if now.Sub(at) > 2*CacheTTL {
+			delete(r.gone, k)
+		}
+	}
+	r.gone[id] = now
+}
+
+// goneSince says that a command found the bucket deleted after the time listed.
+func (r *Reader) goneSince(id string, listed time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at, ok := r.gone[id]
+	return ok && !at.Before(listed)
+}
+
 // prune drops the finished entries of a kind whose key is no longer listed: a bucket or user that is gone.
 func (r *Reader) prune(prefix string, listed func(key string) bool) {
 	r.mu.Lock()
@@ -281,3 +287,13 @@ func PartOf(err error, what string, users bool) storage.Part {
 
 // Close ends the reader. It holds no connection (the runner is the session's), so there is nothing to release.
 func (r *Reader) Close() error { return nil }
+
+// counted is n with the word for one or for many: "1 bucket", "2 buckets".
+func counted(n int, one, many string) string { return strconv.Itoa(n) + " " + pick(n, one, many) }
+
+func pick(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
