@@ -271,22 +271,16 @@ func load(t *testing.T) map[string][]*packages.Package {
 	t.Helper()
 	platforms := releasePlatforms(t)
 	loadOnce.Do(func() {
+		// One platform after the other: loads at the same time race inside go/packages (seen with -race).
 		loaded = map[string][]*packages.Package{}
-		var mu sync.Mutex
-		var wg sync.WaitGroup
 		for _, pl := range platforms {
 			goos, goarch, _ := strings.Cut(pl, "_")
-			wg.Go(func() {
-				cfg := &packages.Config{Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
-					Dir: filepath.Join("..", ".."), Env: append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")}
-				pkgs, err := packages.Load(cfg, "./...")
-				mu.Lock()
-				defer mu.Unlock()
-				loaded[pl] = pkgs
-				loadErr = errors.Join(loadErr, err)
-			})
+			cfg := &packages.Config{Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
+				Dir: filepath.Join("..", ".."), Env: append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")}
+			pkgs, err := packages.Load(cfg, "./...")
+			loaded[pl] = pkgs
+			loadErr = errors.Join(loadErr, err)
 		}
-		wg.Wait()
 	})
 	if loadErr != nil {
 		t.Fatal(loadErr)
