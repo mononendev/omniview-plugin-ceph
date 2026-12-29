@@ -1,0 +1,272 @@
+package cephgate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// view is the state of the cluster that the gate judges a write on: read directly before the write, never taken from a
+// dry run, a page or memory.
+type view struct {
+	epoch  uint32
+	flags  []string
+	maxOSD int32
+	osds   map[int32]osdState
+	pools  []cephcmd.Pool
+	// stretch: the cluster or a pool is in stretch mode.
+	stretch bool
+	upmaps  dumpUpmaps
+	// facts is what the judgement used of the OSD map, to compare with the read right before the write; tables says
+	// whether the upmap tables are among them.
+	facts  string
+	tables bool
+
+	// What an out needs besides.
+	crush *cephcmd.CrushDump
+	// minIn is mon_osd_min_in_ratio as stored, or its default.
+	minIn float64
+	// changed is the last time an OSD went in or out (or the OSD map changed, when status does not say), by the
+	// monitors' clock.
+	changed time.Time
+	// now is the time of the cluster when it was read: the stamp of the managers' placement-group statistics, by the
+	// manager's clock. The wait after an in or out compares two times of the cluster, never this computer's clock.
+	now                          time.Time
+	degraded, misplaced, unfound uint64
+	notClean                     uint64
+	notCleanStates               []string
+	pgs                          uint64
+}
+
+type osdState struct {
+	up, in, destroyed bool
+}
+
+// dumpUpmaps are the upmap tables of a raw `osd dump`.
+type dumpUpmaps struct {
+	Upmap []struct {
+		PGID string  `json:"pgid"`
+		OSDs []int32 `json:"osds"`
+	} `json:"pg_upmap"`
+	Items []struct {
+		PGID     string `json:"pgid"`
+		Mappings []struct {
+			From int32 `json:"from"`
+			To   int32 `json:"to"`
+		} `json:"mappings"`
+	} `json:"pg_upmap_items"`
+	Primaries []struct {
+		PGID    string `json:"pgid"`
+		Primary int32  `json:"primary_osd"`
+	} `json:"pg_upmap_primaries"`
+}
+
+// unread is a read that failed: the write is not made.
+type unread struct{ what, why string }
+
+func (u *unread) Error() string {
+	return u.what + " could not be read right before the change (" + u.why + ")"
+}
+
+func failedRead(what string, err error) *unread {
+	why := "the command failed"
+	var ce *cephcmd.Error
+	if errors.As(err, &ce) {
+		why = "the command failed: " + ce.Kind.String()
+	}
+	return &unread{what: what, why: why}
+}
+
+// read reads what the gate needs to judge w, in an order that lets it see an old answer: the status first, then the OSD
+// map, which must not be older than the status says.
+func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Write) (*view, error) {
+	out := w.verb == VerbOut
+	var status *cephcmd.StatusReport
+	if out {
+		st, _, err := cephcmd.Run(ctx, r, release, cephcmd.Status())
+		if err != nil {
+			return nil, failedRead("the status", err)
+		}
+		status = st
+	}
+	dump, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
+	if err != nil {
+		return nil, failedRead("the OSD map", err)
+	}
+	v := &view{epoch: dump.Epoch, flags: dump.Flags, maxOSD: dump.MaxOSD, osds: map[int32]osdState{}, pools: dump.Pools,
+		stretch: dump.StretchMode != nil && *dump.StretchMode}
+	for _, o := range dump.OSDs {
+		if !slices.Contains(o.State, "exists") {
+			continue
+		}
+		v.osds[o.ID] = osdState{up: o.Up, in: o.In, destroyed: slices.Contains(o.State, "destroyed")}
+	}
+	for _, p := range dump.Pools {
+		v.stretch = v.stretch || p.StretchPool
+	}
+	if w.Table() != "" {
+		if err := json.Unmarshal(raw, &v.upmaps); err != nil {
+			return nil, &unread{what: "the upmap tables of the OSD map", why: "not understood"}
+		}
+	}
+	v.tables = w.Table() != ""
+	v.facts = mapFacts(dump, v.upmaps)
+	if !out {
+		return v, nil
+	}
+	switch {
+	case status.FSID != "" && dump.FSID != "" && status.FSID != dump.FSID:
+		return nil, &unread{what: "the OSD map", why: "it is of another cluster than the status"}
+	case dump.Epoch < status.OSDMap.Epoch:
+		return nil, &unread{what: "the OSD map", why: fmt.Sprintf("its epoch %d is older than the %d of the status", dump.Epoch, status.OSDMap.Epoch)}
+	case status.MgrMap == nil || !status.MgrMap.Available:
+		return nil, &unread{what: "the placement-group counts", why: "no manager is active, so they are old"}
+	}
+	pg := status.PGMap
+	v.pgs = pg.NumPGs
+	v.degraded, v.misplaced, v.unfound = deref(pg.DegradedObjects), deref(pg.MisplacedObjects), deref(pg.UnfoundObjects)
+	var sum uint64
+	for _, s := range pg.PGsByState {
+		sum += s.Count
+		if !clean(s.State) {
+			v.notClean += s.Count
+			v.notCleanStates = append(v.notCleanStates, s.State)
+		}
+	}
+	if sum != pg.NumPGs || (len(dump.Pools) > 0 && pg.NumPGs == 0) {
+		return nil, &unread{what: "the placement-group counts", why: "they do not add up to the placement groups of the pools"}
+	}
+	switch {
+	case status.OSDMap.InSince != nil && *status.OSDMap.InSince > 0:
+		v.changed = time.Unix(*status.OSDMap.InSince, 0)
+	case !dump.Modified.IsZero():
+		v.changed = dump.Modified
+	default:
+		return nil, &unread{what: "the OSD map", why: "it does not say when it changed"}
+	}
+	crush, _, err := cephcmd.Run(ctx, r, release, cephcmd.OSDCrushDump())
+	if err != nil {
+		return nil, failedRead("the CRUSH map", err)
+	}
+	v.crush = crush
+	config, _, err := cephcmd.Run(ctx, r, release, cephcmd.ConfigDump())
+	if err != nil {
+		return nil, failedRead("the stored configuration", err)
+	}
+	// Only mon_osd_min_in_ratio is kept; the rest of the configuration is dropped here.
+	ratio, ok := minInRatio(config)
+	if !ok {
+		return nil, &unread{what: "mon_osd_min_in_ratio", why: "its stored value is not a number from 0 to 1"}
+	}
+	v.minIn = ratio
+	// The time of the cluster, read last: its stamp is at least as new as the counts of the status.
+	summary, _, err := cephcmd.Run(ctx, r, release, cephcmd.PGDumpSummary())
+	if err != nil {
+		return nil, failedRead("the time of the placement-group statistics", err)
+	}
+	v.now = summary.Stamp
+	return v, nil
+}
+
+// mapFacts is what the judgement of a write uses of an OSD map: every OSD's state, the flags, the pools' sizes and
+// rules, and the upmap entries when the write names one. The epoch is not among them: it moves with every backfill.
+func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "max %d;", d.MaxOSD)
+	flags := slices.Clone(d.Flags)
+	slices.Sort(flags)
+	fmt.Fprintf(&b, "flags %s;", strings.Join(flags, ","))
+	for _, o := range d.OSDs {
+		fmt.Fprintf(&b, "osd %d %v %v %v;", o.ID, o.Up, o.In, o.State)
+	}
+	for _, p := range d.Pools {
+		fmt.Fprintf(&b, "pool %d %d %d %d;", p.ID, p.Size, p.MinSize, p.CrushRule)
+	}
+	// Each entry on its own, in the order of its text: the order of the tables in the answer does not count.
+	var entries []string
+	for _, u := range upmaps.Upmap {
+		raw, _ := json.Marshal(u)
+		entries = append(entries, string(raw))
+	}
+	for _, u := range upmaps.Items {
+		raw, _ := json.Marshal(u)
+		entries = append(entries, string(raw))
+	}
+	for _, u := range upmaps.Primaries {
+		raw, _ := json.Marshal(u)
+		entries = append(entries, string(raw))
+	}
+	slices.Sort(entries)
+	b.WriteString(strings.Join(entries, ";"))
+	return b.String()
+}
+
+// unchanged reads the OSD map once more, right before the write, and refuses when what the judgement used of it
+// changed meanwhile: somebody else made a change while this one was judged.
+func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) error {
+	dump, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
+	if err != nil {
+		return refuse(failedRead("the OSD map", err).Error() + ", so it was not made.")
+	}
+	var upmaps dumpUpmaps
+	if v.tables {
+		if err := json.Unmarshal(raw, &upmaps); err != nil {
+			return refuse("The upmap tables of the OSD map could not be read right before the change, so it was not made.")
+		}
+	}
+	if mapFacts(dump, upmaps) != v.facts {
+		return refuse(fmt.Sprintf("The OSD map changed while the change was judged (epoch %d, now %d): somebody else changed the cluster at the same moment. Nothing was sent; look at the dry run again.",
+			v.epoch, dump.Epoch))
+	}
+	return nil
+}
+
+// minInRatio is mon_osd_min_in_ratio of the monitors: the stored value of mon, else of global, else Ceph's default.
+func minInRatio(config []cephcmd.ConfigEntry) (float64, bool) {
+	text, rank := "0.75", 0
+	for _, c := range config {
+		if c.Name != "mon_osd_min_in_ratio" || c.Mask != "" {
+			continue
+		}
+		if r := map[string]int{"global": 1, "mon": 2}[c.Section]; r > rank {
+			text, rank = c.Value, r
+		}
+	}
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(f) || f < 0 || f > 1 {
+		return 0, false
+	}
+	return f, true
+}
+
+// clean says whether a state of a placement group is active+clean with nothing that moves or misses data.
+func clean(state string) bool {
+	parts := strings.Split(state, "+")
+	if !slices.Contains(parts, "active") || !slices.Contains(parts, "clean") {
+		return false
+	}
+	for _, p := range parts {
+		switch p {
+		case "active", "clean", "scrubbing", "deep", "snaptrim", "snaptrim_wait", "inconsistent", "laggy", "wait",
+			"scrub_wait", "repair":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func deref(p *uint64) uint64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}

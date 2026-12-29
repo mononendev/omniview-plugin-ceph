@@ -1,0 +1,4 @@
+go test fuzz v1
+string("\x85\x85\x85\x85\x85\x85\x85in")
+[]byte("}")
+string("osd.-1")

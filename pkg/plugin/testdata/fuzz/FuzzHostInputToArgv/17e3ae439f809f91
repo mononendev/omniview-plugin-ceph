@@ -1,0 +1,4 @@
+go test fuzz v1
+string("out")
+[]byte("\xd6\xd6\xd6\xd6{}")
+string("osd.3")

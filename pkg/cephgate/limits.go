@@ -1,0 +1,495 @@
+package cephgate
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// The limits on the effect of a write. They are computed here, from the view read right before the write.
+const (
+	// MaxProtectionsOff is how many of the four flags that hold data back (noout, norebalance, nobackfill, norecover)
+	// may be set at once. Two covers a planned restart (noout with norebalance); a third leaves a cluster that neither
+	// moves nor rebuilds data. noscrub and nodeep-scrub do not count: stopping scrubs for a while loses no copy.
+	MaxProtectionsOff = 2
+	// Settle is how long after the last OSD went in or out a new out waits: the managers report the placement groups a
+	// few seconds after the monitors change the map, and a clean count from before the last out proves nothing.
+	Settle = 60 * time.Second
+	// MinInFloor is the smallest share of the OSDs that stays in, whatever mon_osd_min_in_ratio says.
+	MinInFloor = 0.75
+)
+
+// protections are the flags that hold data back.
+var protections = []string{"noout", "norebalance", "nobackfill", "norecover"}
+
+// judge says why w may not be made on the cluster v, or nil.
+func judge(v *view, w Write) error {
+	switch w.verb {
+	case VerbSet:
+		return judgeSet(v, w.flag)
+	case VerbUnset:
+		// Clearing a flag gives a protection back.
+		return nil
+	case VerbIn:
+		return judgeExist(v, w.ids)
+	case VerbOut:
+		return judgeOut(v, w.ids)
+	case VerbRmUpmap, VerbRmUpmapItems, VerbRmUpmapPrimary:
+		return judgeUpmap(v, w)
+	}
+	return refuse("This is not a change the plugin makes.")
+}
+
+func judgeSet(v *view, f cephcmd.Flag) error {
+	after := slices.Clone(v.flags)
+	if !slices.Contains(after, string(f)) {
+		after = append(after, string(f))
+	}
+	var off []string
+	for _, p := range protections {
+		if slices.Contains(after, p) {
+			off = append(off, p)
+		}
+	}
+	if len(off) > MaxProtectionsOff {
+		return refuse(fmt.Sprintf("It would set %s at once: at most %d of noout, norebalance, nobackfill and norecover may be set together. Clear one first.",
+			strings.Join(off, ", "), MaxProtectionsOff))
+	}
+	if slices.Contains(after, "noout") && (slices.Contains(after, "norecover") || slices.Contains(after, "nobackfill")) {
+		return refuse("noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first.")
+	}
+	return nil
+}
+
+func judgeExist(v *view, ids []int32) error {
+	for _, id := range ids {
+		o, ok := v.osds[id]
+		switch {
+		case !ok:
+			return refuse(fmt.Sprintf("osd.%d does not exist in the OSD map.", id))
+		case o.destroyed:
+			return refuse(fmt.Sprintf("osd.%d is destroyed.", id))
+		}
+	}
+	return nil
+}
+
+func osdNames(ids []int32) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = "osd." + strconv.Itoa(int(id))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func judgeOut(v *view, ids []int32) error {
+	if err := judgeExist(v, ids); err != nil {
+		return err
+	}
+	if v.stretch {
+		return refuse("The cluster or a pool is in stretch mode: the gate does not compute an out there.")
+	}
+	var take []int32
+	for _, id := range ids {
+		if v.osds[id].in {
+			take = append(take, id)
+		}
+	}
+	if len(take) == 0 {
+		// All of them are out already: nothing changes.
+		return nil
+	}
+	// Both times are the cluster's: the monitors' for the in or out, the manager's for the statistics.
+	switch age := v.now.Sub(v.changed); {
+	case age < 0:
+		return refuse("The managers' placement-group statistics are from before the last in or out of an OSD, so the counts of moving data do not show it yet. Try again in a minute.")
+	case age < Settle:
+		return refuse(fmt.Sprintf("An OSD went in or out %s ago by the cluster's clock: the counts of moving data may not show it yet. Try again in a minute.",
+			age.Round(time.Second)))
+	}
+	if v.unfound > 0 {
+		return refuse(fmt.Sprintf("%d objects are unfound: an out can take away the last copy that is looked for.", v.unfound))
+	}
+	unfinished := v.degraded > 0 || v.misplaced > 0 || v.notClean > 0
+	var out, down []int32
+	for id, o := range v.osds {
+		if !o.in {
+			out = append(out, id)
+		}
+		if !o.up {
+			down = append(down, id)
+		}
+	}
+	slices.Sort(out)
+	slices.Sort(down)
+	if unfinished && len(out) > 0 {
+		return refuse(fmt.Sprintf("%s %s out, and the cluster has not finished moving data (%d degraded and %d misplaced objects, %d placement groups not active+clean: %s). A new out waits until every placement group is active+clean.",
+			firstNames(out), isAre(out), v.degraded, v.misplaced, v.notClean, strings.Join(firstStates(v.notCleanStates), ", ")))
+	}
+	exists, in := 0, 0
+	for _, o := range v.osds {
+		exists++
+		if o.in {
+			in++
+		}
+	}
+	after := in - len(take)
+	ratio := max(v.minIn, MinInFloor)
+	if after < 1 {
+		return refuse("It would take the last OSD out.")
+	}
+	if float64(after) < ratio*float64(exists) {
+		return refuse(fmt.Sprintf("Afterwards %d of %d OSDs would be in, below %.0f %% (mon_osd_min_in_ratio %g, and the plugin keeps at least %.0f %%).",
+			after, exists, ratio*100, v.minIn, MinInFloor*100))
+	}
+	t := newTree(v)
+	gone := func(id int32) bool { return slices.Contains(take, id) }
+	if err := t.keepsClassesAndRoots(gone); err != nil {
+		return err
+	}
+	affected := slices.Clone(take)
+	if unfinished {
+		// Data is missing already: what is down counts as lost with the out.
+		for _, id := range down {
+			if !slices.Contains(affected, id) {
+				affected = append(affected, id)
+			}
+		}
+	}
+	seen := map[int64]bool{}
+	for _, p := range v.pools {
+		if seen[p.CrushRule] {
+			continue
+		}
+		shape, err := t.shapeOf(p.CrushRule)
+		if err != nil {
+			return refuse(fmt.Sprintf("Pool %s: %v, so the gate refuses an out.", p.Name, err))
+		}
+		domains := map[int64]bool{}
+		var names []string
+		for _, id := range affected {
+			if !t.member(shape, id) {
+				continue
+			}
+			d, ok := t.ancestor(id, shape.domain())
+			if !ok {
+				return refuse(fmt.Sprintf("Pool %s: osd.%d has no %s above it in the CRUSH map.", p.Name, id, shape.domain()))
+			}
+			if !domains[d] {
+				domains[d] = true
+				names = append(names, t.name(d))
+			}
+		}
+		if len(domains) > 1 {
+			return refuse(fmt.Sprintf("Pool %s keeps its copies in different %ss: this would take OSDs of %d of them (%s) at once. At most one failure domain at a time.",
+				p.Name, shape.domain(), len(domains), strings.Join(names, ", ")))
+		}
+		seen[p.CrushRule] = true
+	}
+	for _, p := range v.pools {
+		shape, _ := t.shapeOf(p.CrushRule)
+		live := func(id int32) bool { o := v.osds[id]; return o.up && o.in }
+		before := t.available(shape, p.Size, live)
+		afterOut := t.available(shape, p.Size, func(id int32) bool { return live(id) && !gone(id) })
+		if afterOut < p.MinSize && afterOut < before {
+			return refuse(fmt.Sprintf("Pool %s would have %d of the %d places its min_size needs: its I/O would stop.", p.Name, afterOut, p.MinSize))
+		}
+	}
+	return nil
+}
+
+func isAre(ids []int32) string {
+	if len(ids) == 1 {
+		return "is"
+	}
+	return "are"
+}
+
+func firstNames(ids []int32) string {
+	if len(ids) > 4 {
+		return osdNames(ids[:4]) + fmt.Sprintf(" and %d more", len(ids)-4)
+	}
+	return osdNames(ids)
+}
+
+func firstStates(s []string) []string {
+	if len(s) > 3 {
+		return append(slices.Clone(s[:3]), "…")
+	}
+	return s
+}
+
+func judgeUpmap(v *view, w Write) error {
+	pool, ps := w.PG()
+	if !slices.ContainsFunc(v.pools, func(p cephcmd.Pool) bool { return p.ID == pool }) {
+		return refuse(fmt.Sprintf("Pool %d does not exist.", pool))
+	}
+	pg := pgText(pool, ps)
+	// gone: an id that Ceph ignores in an upmap entry, since no OSD has it.
+	gone := func(id int32) bool {
+		_, ok := v.osds[id]
+		return id >= 0 && id < v.maxOSD && !ok
+	}
+	found, ignored := false, false
+	switch w.Table() {
+	case TableUpmap:
+		for _, e := range v.upmaps.Upmap {
+			if e.PGID == pg {
+				found, ignored = true, slices.ContainsFunc(e.OSDs, gone)
+			}
+		}
+	case TableItems:
+		for _, e := range v.upmaps.Items {
+			if e.PGID == pg {
+				found, ignored = true, len(e.Mappings) > 0
+				for _, m := range e.Mappings {
+					ignored = ignored && (gone(m.From) || gone(m.To))
+				}
+			}
+		}
+	case TablePrimaries:
+		for _, e := range v.upmaps.Primaries {
+			if e.PGID == pg {
+				found, ignored = true, gone(e.Primary)
+			}
+		}
+	}
+	switch {
+	case !found:
+		return refuse(fmt.Sprintf("%s has no entry for %s.", w.Table(), pg))
+	case !ignored:
+		return refuse(fmt.Sprintf("The %s entry of %s names OSDs that exist: removing it would move data.", w.Table(), pg))
+	}
+	return nil
+}
+
+// tree is the CRUSH map as the gate reads it.
+type tree struct {
+	v       *view
+	buckets map[int32]cephcmd.CrushBucket
+	parent  map[int32]int32
+	class   map[int32]string
+}
+
+func newTree(v *view) *tree {
+	t := &tree{v: v, buckets: map[int32]cephcmd.CrushBucket{}, parent: map[int32]int32{}, class: map[int32]string{}}
+	for _, b := range v.crush.Buckets {
+		t.buckets[b.ID] = b
+		if b.Shadow {
+			continue
+		}
+		for _, it := range b.Items {
+			t.parent[it.ID] = b.ID
+		}
+	}
+	for _, d := range v.crush.Devices {
+		t.class[d.ID] = d.Class
+	}
+	return t
+}
+
+func (t *tree) name(d int64) string {
+	if d >= 0 {
+		return "osd." + strconv.FormatInt(d, 10)
+	}
+	return t.buckets[int32(d)].Name
+}
+
+// ancestor is the bucket of type typ above the OSD id, or the OSD itself for the type osd.
+func (t *tree) ancestor(id int32, typ string) (int64, bool) {
+	if typ == "osd" {
+		return int64(id), true
+	}
+	at := id
+	for range 64 {
+		p, ok := t.parent[at]
+		if !ok {
+			return 0, false
+		}
+		if t.buckets[p].TypeName == typ {
+			return int64(p), true
+		}
+		at = p
+	}
+	return 0, false
+}
+
+func (t *tree) under(id, root int32) bool {
+	at := id
+	for range 64 {
+		if at == root {
+			return true
+		}
+		p, ok := t.parent[at]
+		if !ok {
+			return false
+		}
+		at = p
+	}
+	return false
+}
+
+// keepsClassesAndRoots refuses an out that takes the last in OSD of a device class or of a CRUSH root.
+func (t *tree) keepsClassesAndRoots(gone func(int32) bool) error {
+	inBefore, inAfter := map[string]int{}, map[string]int{}
+	roots := map[int32]bool{}
+	for _, b := range t.v.crush.Buckets {
+		if _, has := t.parent[b.ID]; !has && !b.Shadow {
+			roots[b.ID] = true
+		}
+	}
+	for id, o := range t.v.osds {
+		if !o.in {
+			continue
+		}
+		keys := []string{"class " + cmp.Or(t.class[id], "(none)")}
+		for r := range roots {
+			if t.under(id, r) {
+				keys = append(keys, "CRUSH root "+t.buckets[r].Name)
+			}
+		}
+		for _, k := range keys {
+			inBefore[k]++
+			if !gone(id) {
+				inAfter[k]++
+			}
+		}
+	}
+	for k, n := range inBefore {
+		if n > 0 && inAfter[k] == 0 {
+			return refuse("It would take every OSD of " + k + " out.")
+		}
+	}
+	return nil
+}
+
+// step is one choose step of a rule. leaf: chooseleaf, or choose of OSDs; it ends at OSDs.
+type step struct {
+	typ  string
+	num  int32
+	leaf bool
+}
+
+// shape is a CRUSH rule of a form the gate computes: one take, one or two choose steps, one emit.
+type shape struct {
+	root  int32
+	class string
+	steps []step
+}
+
+func (s shape) domain() string { return s.steps[len(s.steps)-1].typ }
+
+func (t *tree) shapeOf(id int64) (shape, error) {
+	i := slices.IndexFunc(t.v.crush.Rules, func(r cephcmd.CrushRule) bool { return r.ID == id })
+	if i < 0 {
+		return shape{}, fmt.Errorf("its CRUSH rule %d is not in the CRUSH map", id)
+	}
+	r := t.v.crush.Rules[i]
+	if r.Type != 1 && r.Type != 3 {
+		return shape{}, fmt.Errorf("its CRUSH rule %s is of a kind (%d) the gate does not compute", r.Name, r.Type)
+	}
+	var s shape
+	took, emitted := false, false
+	for _, st := range r.Steps {
+		switch {
+		case strings.HasPrefix(st.Op, "set_"):
+		case st.Op == "take" && !took && st.Item != nil:
+			b, ok := t.buckets[*st.Item]
+			if !ok {
+				return shape{}, fmt.Errorf("its CRUSH rule %s takes an item that is not a bucket", r.Name)
+			}
+			s.root = b.ID
+			if b.Shadow {
+				base, class, _ := strings.Cut(b.Name, "~")
+				j := slices.IndexFunc(t.v.crush.Buckets, func(o cephcmd.CrushBucket) bool { return !o.Shadow && o.Name == base })
+				if j < 0 || class == "" || class != b.Class {
+					return shape{}, fmt.Errorf("its CRUSH rule %s takes a class tree the gate cannot place", r.Name)
+				}
+				s.root, s.class = t.v.crush.Buckets[j].ID, class
+			}
+			took = true
+		case took && !emitted && (st.Op == "choose_firstn" || st.Op == "choose_indep" || st.Op == "chooseleaf_firstn" || st.Op == "chooseleaf_indep") && st.Num != nil && st.Type != "":
+			// One step: chooseleaf of a domain, or choose of OSDs. Two steps: choose of a bucket type, then a step that
+			// ends at OSDs.
+			leaf := strings.HasPrefix(st.Op, "chooseleaf") || st.Type == "osd"
+			if len(s.steps) == 2 || (len(s.steps) == 1 && (s.steps[0].leaf || !leaf)) {
+				return shape{}, fmt.Errorf("its CRUSH rule %s chooses in a way the gate does not compute", r.Name)
+			}
+			s.steps = append(s.steps, step{typ: st.Type, num: *st.Num, leaf: leaf})
+		case st.Op == "emit" && took && len(s.steps) > 0 && !emitted:
+			emitted = true
+		default:
+			return shape{}, fmt.Errorf("its CRUSH rule %s has a step (%s) the gate does not compute", r.Name, st.Op)
+		}
+	}
+	switch {
+	case !emitted || !s.steps[len(s.steps)-1].leaf:
+		return shape{}, fmt.Errorf("its CRUSH rule %s does not end at OSDs as the gate computes", r.Name)
+	case len(s.steps) == 2 && s.steps[1].num <= 0:
+		return shape{}, fmt.Errorf("its CRUSH rule %s chooses a number in its second step that the gate does not compute", r.Name)
+	}
+	return s, nil
+}
+
+// member says whether an OSD is one that the rule s can choose.
+func (t *tree) member(s shape, id int32) bool {
+	return t.under(id, s.root) && (s.class == "" || t.class[id] == s.class)
+}
+
+func count(num int32, size int) int {
+	if num > 0 {
+		return int(num)
+	}
+	return size + int(num)
+}
+
+// available is how many places for a copy or a shard the rule s finds among the OSDs for which live is true.
+func (t *tree) available(s shape, size int, live func(int32) bool) int {
+	first := s.steps[0]
+	if len(s.steps) == 1 {
+		places := map[int64]bool{}
+		for id := range t.v.osds {
+			if live(id) && t.member(s, id) {
+				if d, ok := t.ancestor(id, first.typ); ok {
+					places[d] = true
+				}
+			}
+		}
+		return min(len(places), count(first.num, size))
+	}
+	second := s.steps[1]
+	inner := map[int64]map[int64]bool{}
+	for id := range t.v.osds {
+		if !live(id) || !t.member(s, id) {
+			continue
+		}
+		outer, ok1 := t.ancestor(id, first.typ)
+		d, ok2 := t.ancestor(id, second.typ)
+		if !ok1 || !ok2 {
+			continue
+		}
+		if inner[outer] == nil {
+			inner[outer] = map[int64]bool{}
+		}
+		inner[outer][d] = true
+	}
+	var per []int
+	for _, ds := range inner {
+		per = append(per, min(len(ds), int(second.num)))
+	}
+	slices.Sort(per)
+	slices.Reverse(per)
+	total := 0
+	for i, n := range per {
+		if i == count(first.num, size) {
+			break
+		}
+		total += n
+	}
+	return total
+}

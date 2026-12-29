@@ -4,14 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
 
 // The change table is a second table, apart from the read table: the commands that change the cluster, which the
 // plugin runs only on a connection whose entry in the plugin's own cluster file says `changes: true`, and only through
-// the guarded actions (pkg/plugin). It has its own allowlist test and its own capabilities (ChangeCapabilities), for a
+// the guarded actions (pkg/plugin). This file holds only what the table is; a write is built, judged and sent by the
+// change gate (pkg/cephgate) alone, and the runners take no change from anywhere else. It has its own allowlist test and its own capabilities (ChangeCapabilities), for a
 // cephx user of its own. No entry takes `--yes-i-really-mean-it` or any other confirmation flag, and no entry can stop
 // client I/O, hide a failure, remove an OSD or change CRUSH, a pool, the configuration or a key.
 
@@ -43,18 +43,16 @@ const (
 // ChangeFlags are the flags that OSDSet and OSDUnset take, in the order a person reads them.
 var ChangeFlags = []Flag{FlagNoOut, FlagNoRebalance, FlagNoBackfill, FlagNoRecover, FlagNoScrub, FlagNoDeepScrub}
 
-// MaxChangeOSDs is the most OSDs one out or in names.
-const MaxChangeOSDs = 64
-
-// Said is the answer of a change: Ceph prints its words ("noout is set", "marked out osd.3.") on standard error, and
-// nothing a change needs on standard output.
-type Said struct{}
+// MaxChangeOSDs is the most OSDs one out or in names. Four: one command moves the data of at most four OSDs, the
+// OSDs of a small host or a slice of a large one; a large host is drained in steps, and the change gate (pkg/cephgate)
+// lets the next step start only when the cluster has finished the last. Ceph itself takes any number, `all` and `any`.
+const MaxChangeOSDs = 4
 
 var changeTable = []Spec{
 	{Name: CmdOSDSet, Prefix: []string{"osd", "set"}, Params: []string{"flag (one of ChangeFlags)"}},
 	{Name: CmdOSDUnset, Prefix: []string{"osd", "unset"}, Params: []string{"flag (one of ChangeFlags)"}},
-	{Name: CmdOSDOut, Prefix: []string{"osd", "out"}, Params: []string{"ids (1 to 64 distinct OSD ids, ascending)"}},
-	{Name: CmdOSDIn, Prefix: []string{"osd", "in"}, Params: []string{"ids (1 to 64 distinct OSD ids, ascending)"}},
+	{Name: CmdOSDOut, Prefix: []string{"osd", "out"}, Params: []string{"ids (1 to 4 distinct OSD ids, ascending)"}},
+	{Name: CmdOSDIn, Prefix: []string{"osd", "in"}, Params: []string{"ids (1 to 4 distinct OSD ids, ascending)"}},
 	{Name: CmdRmPGUpmap, Prefix: []string{"osd", "rm-pg-upmap"}, Params: []string{"pgid (pool.ps in hex)"}},
 	{Name: CmdRmPGUpmapItems, Prefix: []string{"osd", "rm-pg-upmap-items"}, Params: []string{"pgid (pool.ps in hex)"}},
 	{Name: CmdRmPGUpmapPrimary, Prefix: []string{"osd", "rm-pg-upmap-primary"}, Params: []string{"pgid (pool.ps in hex)"}, MinRelease: Reef},
@@ -90,15 +88,6 @@ func LookupChange(n Name) (Spec, bool) {
 	return Spec{}, false
 }
 
-func changeSpec(n Name) *Spec {
-	for i := range changeTable {
-		if changeTable[i].Name == n {
-			return &changeTable[i]
-		}
-	}
-	panic("cephcmd: no change entry " + string(n))
-}
-
 // ChangeCapabilities returns the mon capabilities of the change user: `osd set` and `osd unset` only with one of the
 // six flags, and out, in and the removal of upmap entries with any arguments (`osd out any` included: a capability
 // cannot limit them, see sshrunner.ChangeUserWarning). Every entry is a monitor
@@ -118,23 +107,6 @@ func ChangeCapabilities() string {
 	return strings.Join(m, ", ")
 }
 
-func newChange(n Name, args ...string) Command[Said] {
-	return Command[Said]{spec: changeSpec(n), args: args, decode: func([]byte) (Said, error) { return Said{}, nil }}
-}
-
-func flagCommand(n Name, f Flag) (Command[Said], error) {
-	if !slices.Contains(ChangeFlags, f) {
-		return Command[Said]{}, fmt.Errorf("cephcmd: the flag %q is not one the plugin changes", f)
-	}
-	return newChange(n, string(f)), nil
-}
-
-// OSDSet builds `ceph osd set <flag>`.
-func OSDSet(f Flag) (Command[Said], error) { return flagCommand(CmdOSDSet, f) }
-
-// OSDUnset builds `ceph osd unset <flag>`.
-func OSDUnset(f Flag) (Command[Said], error) { return flagCommand(CmdOSDUnset, f) }
-
 // ChangeIDs checks the OSDs of an out or in and returns them ascending: 1 to MaxChangeOSDs distinct ids, none negative.
 func ChangeIDs(ids []int32) ([]int32, error) {
 	if len(ids) == 0 || len(ids) > MaxChangeOSDs {
@@ -148,49 +120,4 @@ func ChangeIDs(ids []int32) ([]int32, error) {
 		}
 	}
 	return sorted, nil
-}
-
-func idsCommand(n Name, ids []int32) (Command[Said], error) {
-	sorted, err := ChangeIDs(ids)
-	if err != nil {
-		return Command[Said]{}, err
-	}
-	args := make([]string, len(sorted))
-	for i, id := range sorted {
-		args[i] = strconv.FormatInt(int64(id), 10)
-	}
-	return newChange(n, args...), nil
-}
-
-// OSDOut builds `ceph osd out <ids>`.
-func OSDOut(ids []int32) (Command[Said], error) { return idsCommand(CmdOSDOut, ids) }
-
-// OSDIn builds `ceph osd in <ids>`.
-func OSDIn(ids []int32) (Command[Said], error) { return idsCommand(CmdOSDIn, ids) }
-
-// PGIDText writes a placement group id as Ceph does: the pool in decimal, the seed in hex.
-func PGIDText(pool int64, ps uint32) string {
-	return strconv.FormatInt(pool, 10) + "." + strconv.FormatUint(uint64(ps), 16)
-}
-
-func pgCommand(n Name, pool int64, ps uint32) (Command[Said], error) {
-	if pool < 0 {
-		return Command[Said]{}, errors.New("cephcmd: a pool id is not negative")
-	}
-	return newChange(n, PGIDText(pool, ps)), nil
-}
-
-// RmPGUpmap builds `ceph osd rm-pg-upmap <pgid>`.
-func RmPGUpmap(pool int64, ps uint32) (Command[Said], error) {
-	return pgCommand(CmdRmPGUpmap, pool, ps)
-}
-
-// RmPGUpmapItems builds `ceph osd rm-pg-upmap-items <pgid>`.
-func RmPGUpmapItems(pool int64, ps uint32) (Command[Said], error) {
-	return pgCommand(CmdRmPGUpmapItems, pool, ps)
-}
-
-// RmPGUpmapPrimary builds `ceph osd rm-pg-upmap-primary <pgid>`.
-func RmPGUpmapPrimary(pool int64, ps uint32) (Command[Said], error) {
-	return pgCommand(CmdRmPGUpmapPrimary, pool, ps)
 }

@@ -21,6 +21,7 @@ import (
 	utilexec "k8s.io/client-go/util/exec"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
 )
 
@@ -157,15 +158,13 @@ func (t *Toolbox) command(argv []string) ([]string, error) {
 	return t.remote(argv, false), nil
 }
 
-// commandFor is command for a command of either table: see Runner.commandFor.
-func (t *Toolbox) commandFor(argv []string) ([]string, bool, error) {
-	if validVector(argv) {
-		return t.remote(argv, false), false, nil
+// changeCommand is the vector of ceph in the pod for an approval of the change gate: see Runner.changeCommand.
+func (t *Toolbox) changeCommand(ticket *cephgate.Ticket) ([]string, error) {
+	argv, err := changeVector(t.changes, ticket)
+	if err != nil {
+		return nil, err
 	}
-	if !t.changes || !validChangeVector(argv) {
-		return nil, false, fmt.Errorf("sshrunner: the argument vector is not a command this connection may run: %w", cephcmd.ErrNotAllowed)
-	}
-	return t.remote(argv, true), true, nil
+	return t.remote(argv, true), nil
 }
 
 func (t *Toolbox) remote(argv []string, change bool) []string {
@@ -176,12 +175,44 @@ func (t *Toolbox) remote(argv []string, change bool) []string {
 	return append(out, argv...)
 }
 
-// Run runs one command of the table. See cephcmd.Runner.
+// Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
 func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	remote, change, err := t.commandFor(argv)
+	remote, err := t.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
+	return t.send(ctx, remote, limits)
+}
+
+// Write runs the write that the change gate approved with ticket, once. See cephgate.Target.
+// The approval is taken only once a pod of the right cluster is there: see changeVector.
+func (t *Toolbox) Write(ctx context.Context, ticket *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	if err := changeUsable(t.changes, ticket); err != nil {
+		return cephcmd.Output{}, err
+	}
+	p, err := t.acquire(ctx)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// The command never reached a pod: not connected within the time.
+			return cephcmd.Output{}, transport(err)
+		}
+		return cephcmd.Output{}, err
+	}
+	if !p.verified.Load() {
+		// A change goes only to a pod that answered with the fsid of the connection.
+		if err := t.confirm(ctx, p); err != nil {
+			return cephcmd.Output{}, err
+		}
+	}
+	remote, err := t.changeCommand(ticket)
+	if err != nil {
+		return cephcmd.Output{}, err
+	}
+	// A change is never sent twice: its result is read from the cluster instead.
+	return t.exec(ctx, p, remote, limits)
+}
+
+func (t *Toolbox) send(ctx context.Context, remote []string, limits cephcmd.Limits) (cephcmd.Output, error) {
 	for attempt := 0; ; attempt++ {
 		p, err := t.acquire(ctx)
 		if err != nil {
@@ -191,16 +222,10 @@ func (t *Toolbox) Run(ctx context.Context, argv []string, limits cephcmd.Limits)
 			}
 			return cephcmd.Output{}, err
 		}
-		if change && !p.verified.Load() {
-			// A change goes only to a pod that answered with the fsid of the connection.
-			if err := t.confirm(ctx, p); err != nil {
-				return cephcmd.Output{}, err
-			}
-		}
 		out, err := t.exec(ctx, p, remote, limits)
 		// A read that did not come back, or a pod that went away under it, is asked for once more, from the pod that is
-		// there now. A change is never sent twice: its result is read from the cluster instead.
-		if !change && attempt == 0 && ctx.Err() == nil && (errors.Is(err, errNoResult) || isPodLost(err) || isNotToolbox(err)) {
+		// there now.
+		if attempt == 0 && ctx.Err() == nil && (errors.Is(err, errNoResult) || isPodLost(err) || isNotToolbox(err)) {
 			continue
 		}
 		if err == nil && out.ExitCode == 0 && !p.verified.Load() {

@@ -18,6 +18,7 @@ var allowlist = []string{
 	"osd tree",
 	"osd df tree",
 	"pg dump pgs_brief",
+	"pg dump summary",
 	"pg ls degraded undersized remapped peered recovering recovery_wait recovery_toofull forced_recovery backfilling backfill_wait backfill_toofull forced_backfill recovery_unfound backfill_unfound",
 	"osd pool ls detail",
 	"df detail",
@@ -95,7 +96,7 @@ func allCommands(t *testing.T) []AnyCommand {
 		t.Fatal(err)
 	}
 	return []AnyCommand{Status(), HealthDetail(), OSDDump(), OSDCrushDump(), OSDTree(0), OSDTree(41), OSDDFTree(),
-		PGDumpBrief(), PGLsNotClean(), PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
+		PGDumpBrief(), PGDumpSummary(), PGLsNotClean(), PoolLsDetail(), DFDetail(), PoolStats(), ECProfileLs(), ecg, AutoscaleStatus(),
 		BalancerStatus(), Progress(), ConfigDump(), OSDMetadata(), MonDump(), MgrDump(), FSDump(), Versions(),
 		DeviceLs(), CrashLs(), LogLast(LogShort), LogLast(LogLong)}
 }
@@ -147,7 +148,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 	}{
 		CmdStatus: {"status", ServiceMon}, CmdHealthDetail: {"health", ServiceMon}, CmdOSDDump: {"osd dump", ServiceMon},
 		CmdOSDCrushDump: {"osd crush dump", ServiceMon}, CmdOSDTree: {"osd tree", ServiceMon}, CmdOSDDFTree: {"osd df", ServiceMgr},
-		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPGLsNotClean: {"pg ls", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
+		CmdPGDumpBrief: {"pg dump", ServiceMgr}, CmdPGDumpSummary: {"pg dump", ServiceMgr}, CmdPGLsNotClean: {"pg ls", ServiceMgr}, CmdPoolLsDetail: {"osd pool ls", ServiceMon},
 		CmdDFDetail: {"df", ServiceMgr}, CmdPoolStats: {"osd pool stats", ServiceMgr},
 		CmdECProfileLs: {"osd erasure-code-profile ls", ServiceMon}, CmdECProfileGet: {"osd erasure-code-profile get", ServiceMon},
 		CmdAutoscaleStatus: {"osd pool autoscale-status", ServiceMgr}, CmdBalancerStatus: {"balancer status", ServiceMgr},

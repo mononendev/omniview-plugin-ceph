@@ -27,7 +27,7 @@ func fixture(t testing.TB, rel, file string) []byte {
 func commands(t testing.TB) []cephcmd.AnyCommand {
 	ecg, _ := cephcmd.ECProfileGet("default")
 	return []cephcmd.AnyCommand{cephcmd.Status(), cephcmd.HealthDetail(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(),
-		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
+		cephcmd.OSDTree(41), cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGDumpSummary(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(),
 		cephcmd.PoolStats(), cephcmd.ECProfileLs(), ecg, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(),
 		cephcmd.Progress(), cephcmd.ConfigDump(), cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(),
 		cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(), cephcmd.CrashLs(), cephcmd.LogLast(cephcmd.LogShort)}

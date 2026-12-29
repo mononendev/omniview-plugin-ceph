@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"action\":\"\",\"0\x8eaa\":[100000000]}")

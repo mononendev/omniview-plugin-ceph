@@ -9,6 +9,6 @@ The OSD map keeps exceptions (`pg_upmap_items` and others) for OSDs that were re
 
 ## Then
 
-- `ceph osd rm-pg-upmap-items PGID` removes one exception. Remove only those that name an OSD that does not exist.
-
 > **Warning:** An exception that still has an effect (it also maps to OSDs that exist) moves data when it is removed: its placement group goes back to where CRUSH puts it, which is a backfill. Remove those one at a time, when the cluster is clean.
+
+- `ceph osd rm-pg-upmap-items PGID` removes one exception. Remove only those that name an OSD that does not exist.

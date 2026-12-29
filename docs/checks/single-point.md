@@ -10,6 +10,6 @@ Some placement groups keep every copy, or more chunks than the pool can lose, on
 
 ## Then
 
-- Move the pool to a rule that spreads over hosts: `ceph osd pool set POOL crush_rule RULE`.
-
 > **Warning:** Changing the rule moves the data of the pool. It takes time and load, and needs room on the target OSDs.
+
+- Move the pool to a rule that spreads over hosts: `ceph osd pool set POOL crush_rule RULE`.

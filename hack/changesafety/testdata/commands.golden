@@ -1,0 +1,52 @@
+# Every command the plugin can send. A change of this file is a change of what the plugin may do to a
+# cluster: it is written by hand, and reviewed. TestTheCommandsAreTheGoldenOnes prints what the code says.
+
+## Reads (the read-only user)
+mon  ceph status
+mon  ceph health detail
+mon  ceph osd dump
+mon  ceph osd crush dump
+mon  ceph osd tree <epoch (optional, uint32 > 0)>
+mgr  ceph osd df tree
+mgr  ceph pg dump pgs_brief
+mgr  ceph pg dump summary
+mgr  ceph pg ls degraded undersized remapped peered recovering recovery_wait recovery_toofull forced_recovery backfilling backfill_wait backfill_toofull forced_backfill recovery_unfound backfill_unfound
+mon  ceph osd pool ls detail
+mgr  ceph df detail
+mgr  ceph osd pool stats
+mon  ceph osd erasure-code-profile ls
+mon  ceph osd erasure-code-profile get <name (from ls; [A-Za-z0-9][A-Za-z0-9_.-]{0,127})>
+mgr  ceph osd pool autoscale-status
+mgr  ceph balancer status
+mgr  ceph progress json
+mon  ceph config dump
+mon  ceph osd metadata
+mon  ceph mon dump
+mon  ceph mgr dump
+mon  ceph fs dump
+mon  ceph versions
+mgr  ceph device ls
+mgr  ceph crash ls
+mon  ceph log last <num (500 or 10000)> <level (info)> <channel (cluster)>
+
+caps mon: allow command "status", allow command "health", allow command "osd dump", allow command "osd crush dump", allow command "osd tree", allow command "osd pool ls", allow command "osd erasure-code-profile ls", allow command "osd erasure-code-profile get", allow command "config dump", allow command "osd metadata", allow command "mon dump", allow command "mgr dump", allow command "fs dump", allow command "versions", allow command "log last", allow service mon r
+caps mgr: allow command "osd df", allow command "pg dump", allow command "pg ls", allow command "df", allow command "osd pool stats", allow command "osd pool autoscale-status", allow command "balancer status", allow command "progress json", allow command "device ls", allow command "crash ls"
+
+## Writes (the change user, only through the change gate)
+mon  ceph osd set <flag (one of ChangeFlags)>
+mon  ceph osd unset <flag (one of ChangeFlags)>
+mon  ceph osd out <ids (1 to 4 distinct OSD ids, ascending)>
+mon  ceph osd in <ids (1 to 4 distinct OSD ids, ascending)>
+mon  ceph osd rm-pg-upmap <pgid (pool.ps in hex)>
+mon  ceph osd rm-pg-upmap-items <pgid (pool.ps in hex)>
+mon  ceph osd rm-pg-upmap-primary <pgid (pool.ps in hex)>
+
+flags: noout norebalance nobackfill norecover noscrub nodeep-scrub
+caps mon: allow command "osd set" with key="noout", allow command "osd set" with key="norebalance", allow command "osd set" with key="nobackfill", allow command "osd set" with key="norecover", allow command "osd set" with key="noscrub", allow command "osd set" with key="nodeep-scrub", allow command "osd unset" with key="noout", allow command "osd unset" with key="norebalance", allow command "osd unset" with key="nobackfill", allow command "osd unset" with key="norecover", allow command "osd unset" with key="noscrub", allow command "osd unset" with key="nodeep-scrub", allow command "osd out", allow command "osd in", allow command "osd rm-pg-upmap", allow command "osd rm-pg-upmap-items", allow command "osd rm-pg-upmap-primary"
+
+## Limits of the gate
+OSDs per out or in: 4
+protections off at once: 2
+wait after an OSD went in or out: 1m0s
+share of OSDs that stays in: 0.75
+kill switch: OMNIVIEW_CEPH_NO_CHANGES

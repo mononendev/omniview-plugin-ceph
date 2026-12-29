@@ -1,0 +1,1 @@
+{"pg_ready":true,"pg_map":{"version":5623,"stamp":"2026-12-27T12:00:02.516763+0000","last_osdmap_epoch":0,"last_pg_scan":0,"pg_stats_sum":{"stat_sum":{"num_bytes":67568229,"num_objects":11,"num_objects_degraded":0,"num_objects_misplaced":0,"num_objects_unfound":0}},"osd_stats_sum":{"num_osds":36,"num_per_pool_osds":36},"pg_stats_delta":{"stat_sum":{},"stamp_delta":"2.001019"}}}

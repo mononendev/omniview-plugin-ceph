@@ -70,14 +70,6 @@ func TestOnlyTheSixFlags(t *testing.T) {
 	if !slices.Equal(ChangeFlags, want) {
 		t.Fatalf("flags %v", ChangeFlags)
 	}
-	for _, bad := range []Flag{"pause", "pauserd", "pausewr", "nodown", "noup", "noin", "full", "sortbitwise", "", "noout ", "noout;rm"} {
-		if _, err := OSDSet(bad); err == nil {
-			t.Errorf("OSDSet(%q) accepted", bad)
-		}
-		if _, err := OSDUnset(bad); err == nil {
-			t.Errorf("OSDUnset(%q) accepted", bad)
-		}
-	}
 	mon := ChangeCapabilities()
 	for _, f := range want {
 		if !strings.Contains(mon, `allow command "osd set" with key="`+string(f)+`"`) || !strings.Contains(mon, `allow command "osd unset" with key="`+string(f)+`"`) {
@@ -91,56 +83,5 @@ func TestOnlyTheSixFlags(t *testing.T) {
 	}
 	if strings.Contains(mon, `allow command "osd set",`) || strings.HasSuffix(mon, `allow command "osd set"`) {
 		t.Errorf("osd set without a key: %s", mon)
-	}
-}
-
-func TestChangeArgv(t *testing.T) {
-	set, _ := OSDSet(FlagNoOut)
-	out, _ := OSDOut([]int32{3, 1})
-	in, _ := OSDIn([]int32{7})
-	rm, _ := RmPGUpmapItems(2, 0x1f)
-	rp, _ := RmPGUpmapPrimary(2, 0)
-	ru, _ := RmPGUpmap(10, 255)
-	for _, tc := range []struct {
-		c    AnyCommand
-		want string
-	}{
-		{set, "--connect-timeout 15 osd set noout --format json"},
-		{out, "--connect-timeout 15 osd out 1 3 --format json"},
-		{in, "--connect-timeout 15 osd in 7 --format json"},
-		{rm, "--connect-timeout 15 osd rm-pg-upmap-items 2.1f --format json"},
-		{rp, "--connect-timeout 15 osd rm-pg-upmap-primary 2.0 --format json"},
-		{ru, "--connect-timeout 15 osd rm-pg-upmap 10.ff --format json"},
-	} {
-		c, want := tc.c, tc.want
-		if got := strings.Join(c.Argv(), " "); got != want {
-			t.Errorf("argv %q, want %q", got, want)
-		}
-		if !c.Spec().Change {
-			t.Errorf("%s: not marked as a change", c.Name())
-		}
-		for _, a := range c.Argv() {
-			if strings.Contains(a, "yes-i-really") || strings.Contains(a, "force") {
-				t.Errorf("%s: %q", c.Name(), a)
-			}
-		}
-	}
-}
-
-func TestChangeConstructorsRefuseBadParameters(t *testing.T) {
-	many := make([]int32, MaxChangeOSDs+1)
-	for i := range many {
-		many[i] = int32(i)
-	}
-	for _, ids := range [][]int32{nil, {}, {-1}, {1, 1}, many} {
-		if _, err := OSDOut(ids); err == nil {
-			t.Errorf("OSDOut(%v) accepted", ids)
-		}
-		if _, err := OSDIn(ids); err == nil {
-			t.Errorf("OSDIn(%v) accepted", ids)
-		}
-	}
-	if _, err := RmPGUpmapItems(-1, 0); err == nil {
-		t.Error("negative pool accepted")
 	}
 }

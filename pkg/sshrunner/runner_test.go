@@ -685,7 +685,7 @@ func TestEveryCommandOfThePluginPassesEveryRunner(t *testing.T) {
 	}
 	commands := []cephcmd.AnyCommand{
 		cephcmd.Status(), cephcmd.HealthDetail(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(), cephcmd.OSDTree(0), cephcmd.OSDTree(4242),
-		cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(), cephcmd.PoolStats(),
+		cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGDumpSummary(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(), cephcmd.PoolStats(),
 		cephcmd.ECProfileLs(), profile, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(), cephcmd.Progress(), cephcmd.ConfigDump(),
 		cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(), cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(),
 		cephcmd.CrashLs(), cephcmd.LogLast(cephcmd.LogShort), cephcmd.LogLast(cephcmd.LogLong),

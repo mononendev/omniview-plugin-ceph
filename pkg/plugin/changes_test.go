@@ -17,6 +17,7 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
@@ -118,18 +119,35 @@ func (r *cephWrites) apply(spec cephcmd.Spec, args []string) {
 	})
 }
 
+// Run answers the reads; a change is refused here, as the runners of the plugin refuse it.
 func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
-	spec, args, change := isChange(argv)
+	if _, _, change := isChange(argv); change {
+		return cephcmd.Output{}, cephcmd.ErrNotAllowed
+	}
 	r.mu.Lock()
-	if r.gone {
-		r.mu.Unlock()
+	gone := r.gone
+	r.mu.Unlock()
+	if gone {
 		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
 	}
-	if !change {
-		r.mu.Unlock()
-		return r.Runner.Run(ctx, argv, limits)
+	return r.Runner.Run(ctx, argv, limits)
+}
+
+// Write takes a change only as an approval of the change gate.
+func (r *cephWrites) Write(ctx context.Context, t *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv, err := t.Argv()
+	if err != nil {
+		return cephcmd.Output{}, err
 	}
+	spec, args, change := isChange(argv)
+	if !change {
+		return cephcmd.Output{}, cephcmd.ErrNotAllowed
+	}
+	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.gone {
+		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
+	}
 	r.sent++
 	r.gone = r.deaf
 	if r.before != nil {
@@ -351,14 +369,14 @@ func TestALostConnectionIsNotKnownUntilTheReadSaysSo(t *testing.T) {
 	waitFlag(t, s, "nodeep-scrub", true)
 	// Lost before it arrived: the read shows nothing, which does not prove that it will not arrive.
 	w.cutPost, w.cutPre = false, true
-	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norecover"})
-	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "norecover"}, p.Revision); resource.IsWriteRefused(err) || codeOf(err) != "UNAVAILABLE" {
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"})
+	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"}, p.Revision); resource.IsWriteRefused(err) || codeOf(err) != "UNAVAILABLE" {
 		t.Fatalf("%v", err)
 	}
 	// Nothing answers after the write: not known.
 	w.cutPre, w.deaf = false, true
-	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "nobackfill"})
-	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "nobackfill"}, p.Revision); resource.IsWriteRefused(err) || !strings.Contains(fmt.Sprint(err), "not known") {
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	if _, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); resource.IsWriteRefused(err) || !strings.Contains(fmt.Sprint(err), "not known") {
 		t.Fatalf("%v", err)
 	}
 }
@@ -708,7 +726,8 @@ func TestAChangeBySomebodyElseMeanwhileIsJudgedWithIt(t *testing.T) {
 		w.edit(func(d map[string]any) {
 			d["nearfull_ratio"], d["backfillfull_ratio"], d["full_ratio"] = 0.01, between, 0.99
 		})
-	})
+	}, settled)
+	simpleRules(w)
 	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
 	if len(p.Blockers) != 0 {
 		t.Fatalf("%+v", p)
@@ -724,6 +743,35 @@ func TestAChangeBySomebodyElseMeanwhileIsJudgedWithIt(t *testing.T) {
 		!strings.Contains(msg, "(backfillfull)") || !strings.Contains(msg, "ceph osd in 11") {
 		t.Fatalf("%q %v", msg, meanwhile)
 	}
+}
+
+// settled makes the status of the fixture say that no data moves: every placement group active+clean. The change gate
+// refuses an out while an OSD is out and data still moves, as it does on the fixture as recorded.
+func settled(w *cephWrites) {
+	var status map[string]any
+	_ = json.Unmarshal(w.File("status.json"), &status)
+	pg := status["pgmap"].(map[string]any)
+	for _, k := range []string{"degraded_objects", "degraded_total", "degraded_ratio", "inactive_pgs_ratio"} {
+		delete(pg, k)
+	}
+	pg["pgs_by_state"] = []any{map[string]any{"state_name": "active+clean", "count": pg["num_pgs"]}}
+	raw, _ := json.Marshal(status)
+	w.Set("status.json", raw)
+}
+
+// simpleRules gives every CRUSH rule of the fixture the steps of rep_host, once the connection has read the map: the
+// change gate refuses an out on a rule it does not compute (hybrid, two_step_firstn), and the snapshot keeps the
+// rules as recorded.
+func simpleRules(w *cephWrites) {
+	var crush map[string]any
+	_ = json.Unmarshal(w.File("osd_crush_dump.json"), &crush)
+	rules := crush["rules"].([]any)
+	steps := rules[0].(map[string]any)["steps"]
+	for _, r := range rules {
+		r.(map[string]any)["steps"] = steps
+	}
+	raw, _ := json.Marshal(crush)
+	w.Set("osd_crush_dump.json", raw)
 }
 
 // A write whose read afterwards timed out says so, not "cancelled", and says what Ceph answered.
