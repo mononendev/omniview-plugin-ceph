@@ -1,0 +1,52 @@
+{
+ "key": "bucket.instance:alpha",
+ "ver": {
+  "tag": "x",
+  "ver": 2
+ },
+ "mtime": "2026-12-21T09:00:00.000000Z",
+ "data": {
+  "bucket_info": {
+   "bucket": {
+    "name": "alpha",
+    "bucket_id": "x"
+   },
+   "creation_time": "2026-12-20T10:11:12.123456Z",
+   "owner": "alice",
+   "flags": 34,
+   "zonegroup": "z",
+   "placement_rule": "default-placement",
+   "quota": {
+    "enabled": false,
+    "check_on_raw": false,
+    "max_size": -1,
+    "max_size_kb": 0,
+    "max_objects": -1
+   },
+   "swift_keys": [
+    {
+     "access_key": "@ACCESS@",
+     "secret_key": "@SECRET@"
+    }
+   ]
+  },
+  "attrs": [
+   {
+    "key": "user.rgw.acl",
+    "val": "QFNFQ1JFVEA="
+   },
+   {
+    "key": "user.rgw.x-amz-meta-key",
+    "val": "QEFDQ0VTU0A="
+   },
+   {
+    "key": "user.rgw.tail",
+    "val": "@SECRET_B64@"
+   },
+   {
+    "key": "user.rgw.iam-policy",
+    "val": "eyJWZXJzaW9uIjogIjIwMTItMTAtMTciLCAiU3RhdGVtZW50IjogW3siRWZmZWN0IjogIkFsbG93IiwgIlByaW5jaXBhbCI6IHsiQVdTIjogWyJhcm46YXdzOmlhbTo6UkdXMDAwMTp1c2VyL2JvYiJdfSwgIkFjdGlvbiI6ICJzMzpHZXRPYmplY3QiLCAiUmVzb3VyY2UiOiAiKiJ9XX0="
+   }
+  ]
+ }
+}
