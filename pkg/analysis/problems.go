@@ -260,6 +260,11 @@ func ProblemsOf(ctx context.Context, snap *cluster.Snapshot, design *Design) *Pr
 func (f *facts) cluster(c Facts) {
 	if f.healthy {
 		f.healthCheck(c, "pgsInactive", "PG_AVAILABILITY", f.inactiveCause)
+		// Ceph's health is behind the placement groups for a few seconds at the end of a repair: the latest read of them
+		// finds none inactive, which is said instead of a cause that is not known.
+		if m := c["pgsInactive"].Map; m["state"] == stateFault && m["cause"] == "" && f.pgs != nil {
+			m["noneInactive"] = "true"
+		}
 		f.healthCheck(c, "objectsUnfound", "OBJECT_UNFOUND", nil)
 		damaged := Fact{Map: map[string]string{"state": StateOK}}
 		for _, code := range []string{"OSD_SCRUB_ERRORS", "PG_DAMAGED"} {
@@ -759,6 +764,13 @@ func (f *facts) osdFacts(out *Problems) {
 			down["hostDown"] = strconv.FormatBool(o.Host != "" && f.hostDown(o.Host))
 			down["noout"] = strconv.FormatBool(o.NoOut || slices.Contains(f.snap.Flags, "noout"))
 			down["in"] = strconv.FormatBool(o.In)
+			// Whether Ceph marks it out by itself, by the model of the failure simulator: a whole CRUSH bucket of the
+			// subtree limit down, or too few OSDs in, keeps it in for as long as that lasts.
+			if o.In && down["noout"] == "false" {
+				if mo := markOut(f.snap, map[int32]bool{o.ID: true}); mo.Automatic == 0 && len(mo.Reasons) > 0 {
+					down["staysIn"] = cut(mo.Reasons[0])
+				}
+			}
 			f.dated(down, cluster.DownKey(o.ID), o.DownSince)
 		}
 		facts["osdDown"] = Fact{Map: down}

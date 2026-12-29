@@ -31,18 +31,30 @@ type failedStart struct {
 	at          time.Time
 }
 
-// startFailures keeps the last failed start of each connection until one starts.
+// startFailures keeps the last failed start of each connection until one starts, and when each connection that runs
+// started: one that started and then lost its cluster did not fail to start.
 type startFailures struct {
-	mu   sync.Mutex
-	byID map[string]failedStart
+	mu      sync.Mutex
+	byID    map[string]failedStart
+	running map[string]time.Time
 }
 
-func newStartFailures() *startFailures { return &startFailures{byID: map[string]failedStart{}} }
+func newStartFailures() *startFailures {
+	return &startFailures{byID: map[string]failedStart{}, running: map[string]time.Time{}}
+}
 
 // started forgets the failure of a connection that started.
 func (f *startFailures) started(id string) {
 	f.mu.Lock()
 	delete(f.byID, id)
+	f.running[id] = time.Now().UTC()
+	f.mu.Unlock()
+}
+
+// stopped says that a connection runs no longer.
+func (f *startFailures) stopped(id string) {
+	f.mu.Lock()
+	delete(f.running, id)
 	f.mu.Unlock()
 }
 
@@ -65,6 +77,7 @@ func (f *startFailures) failed(id string, err error) error {
 	}
 	f.mu.Lock()
 	f.byID[id] = record
+	delete(f.running, id)
 	f.mu.Unlock()
 	wire := *op
 	wire.Message, wire.Suggestions = foldAdvice(op.Message, op.Suggestions), nil
@@ -84,12 +97,16 @@ func hostWordsOnly(code string) bool {
 	return false
 }
 
-// value is the answer of the action: the failures, by connection id.
+// value is the answer of the action: the failures, by connection id, and when each connection that runs started.
 func (f *startFailures) value() (resource.Value, error) {
 	f.mu.Lock()
 	records := make([]failedStart, 0, len(f.byID))
 	for _, r := range f.byID {
 		records = append(records, r)
+	}
+	running := make(map[string]any, len(f.running))
+	for id, at := range f.running {
+		running[id] = at.Format(time.RFC3339)
 	}
 	f.mu.Unlock()
 	sort.Slice(records, func(i, j int) bool { return records[i].connection < records[j].connection })
@@ -104,7 +121,7 @@ func (f *startFailures) value() (resource.Value, error) {
 			"class": r.class, "node": r.node, "at": r.at.Format(time.RFC3339),
 		})
 	}
-	return resource.ValueFromNative(map[string]any{"failures": out})
+	return resource.ValueFromNative(map[string]any{"failures": out, "started": running})
 }
 
 // startClient and startSession are the lifecycle's start callbacks: each failure is recorded for the start page.

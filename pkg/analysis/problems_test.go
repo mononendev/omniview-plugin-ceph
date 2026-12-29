@@ -269,3 +269,45 @@ func TestStalePlacementGroupsNameTheDownHost(t *testing.T) {
 		t.Fatalf("cause %q", got)
 	}
 }
+
+// A down OSD that Ceph does not mark out by itself says why, instead of saying that Ceph will (FinalProof's sandbox: osd.2
+// alone on CRUSH bucket shelf2 stayed in for 15 minutes; here mon_osd_min_in_ratio).
+func TestDownOSDThatCephKeepsInSaysWhy(t *testing.T) {
+	t.Parallel()
+	for _, outs := range [][]float64{{}, {0, 1, 2}} {
+		r := buildCluster(t, designCase(), designPools(), designRules())
+		var dump map[string]any
+		if err := json.Unmarshal(r.File("osd_dump.json"), &dump); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range dump["osds"].([]any) {
+			m := o.(map[string]any)
+			if m["osd"].(float64) == 9 {
+				m["up"] = 0
+			}
+			if slices.Contains(outs, m["osd"].(float64)) {
+				m["in"] = 0
+			}
+		}
+		r.Set("osd_dump.json", mustJSON(dump))
+		m := problemsOf(t, r).OSDs[9]["osdDown"].Map
+		if m["state"] != stateFault || m["in"] != "true" {
+			t.Fatalf("osd.9 %v", m)
+		}
+		if stays := m["staysIn"]; (len(outs) == 0) != (stays == "") || len(outs) > 0 && !strings.Contains(stays, "mon_osd_min_in_ratio") {
+			t.Errorf("%d out: staysIn %q", len(outs), stays)
+		}
+	}
+}
+
+// Ceph's PG_AVAILABILITY is behind the placement groups for a few seconds at the end of a repair: the latest read finds
+// none inactive. The fact says so, and names no cause (FinalProof: "Placement groups by cause: not known.").
+func TestPGAvailabilityBehindTheReadSaysNoneInactive(t *testing.T) {
+	t.Parallel()
+	r := buildCluster(t, designCase(), designPools(), designRules())
+	raiseIn(t, r, nil, "PG_AVAILABILITY")
+	m := problemsOf(t, r).Cluster["pgsInactive"].Map
+	if m["state"] != stateFault || m["cause"] != "" || m["noneInactive"] != "true" {
+		t.Fatalf("fact %v", m)
+	}
+}

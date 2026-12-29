@@ -126,6 +126,9 @@ func TestSSHHostKeyIsApprovedWhileTheConnectionCannotStart(t *testing.T) {
 	if suggestions, _ := failure["suggestions"].([]any); len(suggestions) == 0 {
 		t.Errorf("the advice is kept: %v", failure)
 	}
+	if started, _ := failures["started"].(map[string]any); len(started) != 0 {
+		t.Errorf("a connection that did not start is said to run: %v", started)
+	}
 	state, err := sshAction(t, h, actionSSHState, map[string]any{"connection": "lab"})
 	if err != nil {
 		t.Fatal(err)
@@ -147,8 +150,19 @@ func TestSSHHostKeyIsApprovedWhileTheConnectionCannotStart(t *testing.T) {
 	if status, err := h.client.StartConnection(ctx, "lab"); err != nil || status.Status != types.ConnectionStatusConnected {
 		t.Fatalf("after approval: %+v %v", status, err)
 	}
-	if failures, err := sshAction(t, h, actionStartFailures, map[string]any{}); err != nil || len(failures["failures"].([]any)) != 0 {
+	failures, err = sshAction(t, h, actionStartFailures, map[string]any{})
+	if err != nil || len(failures["failures"].([]any)) != 0 {
 		t.Errorf("a start that worked clears the failure: %v %v", failures, err)
+	}
+	// The start page tells a connection that started and then lost its cluster from one that did not start.
+	if started, _ := failures["started"].(map[string]any); started["lab"] == nil || started["lab"] == "" {
+		t.Errorf("a connection that started is not said to run: %v", failures)
+	}
+	if _, err := h.client.StopConnection(ctx, "lab"); err != nil {
+		t.Fatal(err)
+	}
+	if failures, err := sshAction(t, h, actionStartFailures, map[string]any{}); err != nil || len(failures["started"].(map[string]any)) != 0 {
+		t.Errorf("a stopped connection is said to run: %v %v", failures, err)
 	}
 	if node.Conns.Load() < 2 {
 		t.Errorf("the check and the start both dialled: %d", node.Conns.Load())

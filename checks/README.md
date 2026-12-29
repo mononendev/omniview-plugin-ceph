@@ -4,7 +4,7 @@
 
 ## Unknown is never healthy
 
-A fact is absent while the data it needs is not fresh: the connection is not `ok`, or a part that the fact is made of (status, OSD map, usage, placement groups) is not `ok`. A check is then unknown: a finding that it made stays open and is shown as not confirmed. Only a clear resolves it. An SSH connection that ends makes every finding of the cluster old, never resolved.
+A fact is absent while the data it needs is not fresh: the connection is not `ok`, or a part that the fact is made of (status, OSD map, usage, placement groups) is not `ok`. A check is then unknown: a finding that it made stays open, and Omniview moves it out of the problems into "Couldn't evaluate" (see [Data that is not current](#data-that-is-not-current)). Only a clear resolves it. An SSH connection that ends never resolves a finding.
 
 A health check that somebody muted in Ceph (`ceph health mute`) is no problem for the plugin either: the check that judges it clears.
 
@@ -69,7 +69,13 @@ During a rebalance every finished backfill makes a new OSD map epoch, so the OSD
 
 `since` is never later than when this connection first saw a fault, nor later than now: the monitors' clock can differ from the host's. A code that the long read of the log did not date is not looked up again until it clears.
 
-When the connection is lost, or a part has no fresh data, its facts are absent: a check cannot tell, and an open finding stays open with the mark that it is not confirmed. Omniview 0.37.0 lists such a finding under "Couldn't evaluate", after the problems, and not in their count; it comes back as a problem with its first time when the data is fresh again. The plugin does not keep old facts to hold it among the problems: a check whose wait ends during the outage would then report what nobody saw. The connection's own row ("Not responding") follows when Omniview next asks for the state of the connection.
+When the connection is lost, or a part has no fresh data, its facts are absent: a check cannot tell, and an open finding stays open. What a person sees in Omniview 0.37.0 (seen with the SSH connection cut for 80 seconds, `osd.down` open):
+
+- Within seconds the finding leaves the problems: the row, the count and the badge go down by one, and it is not in the Resolved list. At the foot of the list, "Couldn't evaluate (N)" appears, closed: opened, it lists the finding with its sentence first, then one row "A check could not decide for some objects." for each check that could not tell.
+- About 30 seconds later, the connection's own row "Not responding – <cluster>: The source is unavailable." is a problem of its own.
+- When SSH answers again, the finding comes back among the problems as it was, with its first time, and "Not responding" resolves.
+
+The plugin does not keep old facts to hold it among the problems: a check whose wait ends during the outage would then report what nobody saw.
 
 `OSDMAP_FLAGS` is judged by the flags that its message names, not by the OSD map that the connection read: the health check follows the map, and is behind or ahead of the read for a while.
 
@@ -77,6 +83,7 @@ When the connection is lost, or a part has no fresh data, its facts are absent: 
 
 - A pool and the cluster carry a name for a person (the pool's name, the connection's name); Omniview 0.37.0 shows it where it may.
 - `osd.down` names the host as the owner of the OSD (`ownerKind`, `ownerName`) while every OSD of the host is down, and its message says so then: Omniview takes the owner when the sentence changes, and lists the OSD under the host's finding. While the host is up the two values are empty, and Omniview shows them as they are: an evidence value is always there.
+- An OSD whose row was on screen before its host's finding came stays a row of its own while the list stays open, with "↳ <host>" beside it: Omniview 0.37.0 moves no row that a person already sees (`ui-next/plugins/host/problems/list.ts`, `asOf`; `backend/pkg/problems/arrange.go`, `pinned`). The badge counts it under the host already. When the person opens the list again or searches, it is under the host. Seen with osd.2 down six minutes before osd.0 and osd.1: "Every OSD of a host is down · 2 under it" and "An OSD is down ↳ pve-sandbox" in the open list, "3 under it" after the list was opened again. When the host comes back and one OSD stays down, that OSD is a row of its own again, with no owner, also in a list that stays open. The owner is no cause: the rule that a fault that began more than a minute before its cause's is not put under it (`explains`, `since`) does not apply to it.
 - The fix pages name the plugin's pages (Failure simulator, Shelves, the OSD page) in bold: Omniview 0.37.0 has no link into a plugin's page from a fix page.
 
 ## Fixtures

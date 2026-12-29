@@ -21,9 +21,12 @@ checks:
       && now - timestamp('since' in self.facts.pgsInactive ? self.facts.pgsInactive.since : self.facts.pgsInactive.seen) > duration(string(params.waitMinutes) + 'm')
     evidence:
       message: self.facts.pgsInactive.message
-      cause: "'cause' in self.facts.pgsInactive ? self.facts.pgsInactive.cause : 'not known'"
+      cause: >-
+        'cause' in self.facts.pgsInactive ? 'Placement groups by cause: ' + self.facts.pgsInactive.cause + '.'
+        : ('noneInactive' in self.facts.pgsInactive ? "The latest read of the placement groups finds none inactive: Ceph's health is behind it."
+        : 'Their causes are not read yet: the placement groups are read again.')
       since: "'since' in self.facts.pgsInactive ? self.facts.pgsInactive.since : self.facts.pgsInactive.seen"
-    message: '{evidence.message}: clients wait for these placement groups. Placement groups by cause: {evidence.cause}.'
+    message: '{evidence.message}: clients wait for these placement groups. {evidence.cause}'
     fixes:
       - {id: find-cause, title: 'Find why the placement groups are inactive', steps: docs/checks/data-unavailable.md}
     docs: docs/checks/data-unavailable.md
@@ -342,7 +345,8 @@ checks:
       dated: "'since' in self.facts.osdDown ? 'since' : 'first seen by this connection at'"
       note: >-
         self.facts.osdDown.noout == 'true' ? ' noout is set: Ceph does not rebuild its data on other OSDs.'
-        : (self.facts.osdDown['in'] == 'true' ? ' Ceph marks it out and rebuilds its data elsewhere after mon_osd_down_out_interval.' : ' It is out: Ceph rebuilds or has rebuilt its data on other OSDs.')
+        : (self.facts.osdDown['in'] == 'true' ? ('staysIn' in self.facts.osdDown ? ' Ceph does not mark it out by itself: ' + self.facts.osdDown.staysIn + '.'
+        : ' Ceph marks it out and rebuilds its data elsewhere after mon_osd_down_out_interval.') : ' It is out: Ceph rebuilds its data on other OSDs, as far as the rule finds places for it.')
       ownerKind: "self.facts.osdDown.hostDown == 'true' ? 'Host' : ''"
       ownerName: "self.facts.osdDown.hostDown == 'true' ? self.facts.osdDown.host : ''"
       whole: "self.facts.osdDown.hostDown == 'true' ? ' Every OSD of host ' + self.facts.osdDown.host + ' is down.' : ''"

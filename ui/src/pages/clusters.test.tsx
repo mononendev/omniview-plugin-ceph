@@ -84,12 +84,39 @@ test('says the window’s reason when the plugin has none of its own', async () 
   expect(screen.getAllByText('The source is unavailable.').length).toBeGreaterThan(0);
 });
 
+test('a cluster that started and then lost its connection is not said to have failed to start', async () => {
+  vi.mocked(runtime.callAction).mockImplementation(() => Promise.resolve(answer({ failures: [], started: { x: '2026-12-29T01:09:00Z' } })));
+  render(pageOf([connection({ key: 'x', name: 'X', state: 'unreachable', word: 'Not responding', reason: 'X does not answer since 01:44.' })]));
+  expect(await screen.findByText('X: lost its connection')).toBeInTheDocument();
+  expect(screen.getByText(/X does not answer since 01:44\. It started at .*The plugin tries again by itself\./)).toBeInTheDocument();
+  expect(screen.queryByText('X: did not start')).not.toBeInTheDocument();
+});
+
+test('a failed Connect is not told beside the cluster once it is connected', async () => {
+  vi.mocked(runtime.callAction).mockImplementation(() => Promise.resolve(answer({ failures: [] })));
+  const connect = () => Promise.resolve({ ok: false, reason: 'The source is unavailable.' });
+  const down = connection({ key: 'x', name: 'X', state: 'disconnected', word: 'Disconnected', role: 'stopped', reason: undefined });
+  const { rerender } = render(pageOf([down], { connect }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
+  expect(await screen.findByText("Couldn't connect X")).toBeInTheDocument();
+  rerender(pageOf([{ ...down, state: 'connected', word: 'Connected', role: 'healthy' }], { connect }));
+  await waitFor(() => expect(screen.queryByText("Couldn't connect X")).not.toBeInTheDocument());
+});
+
 test('with no cluster says where clusters come from, and opens the settings', async () => {
   const open = vi.fn();
   render(pageOf([], {}, { open }));
   expect(await screen.findByText('No Ceph cluster is configured')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   expect(open).toHaveBeenCalled();
+});
+
+test('a page of a connection that is not open says why on the Clusters page, without saying that it did not start', () => {
+  const openPage = vi.fn();
+  render(<NotOpen connection={{ connection: 'x', message: 'X does not answer since 01:44.', retry: () => {} }} openPage={openPage} />);
+  expect(screen.queryByRole('button', { name: 'Why it did not start' })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Why it is not open' }));
+  expect(openPage).toHaveBeenCalledWith({ page: 'clusters' });
 });
 
 test('a page of a connection opened with none says so and leads to the Clusters page, never a spinner', () => {
