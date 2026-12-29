@@ -1,0 +1,69 @@
+import type { Cell, IconName, PageLinkTarget } from '@omniviewdev/kit';
+import type { DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
+
+import { formatBytes, formatCount } from '../ceph';
+import type { Answer } from '../data/useAnswer';
+import type { BucketRef, ImageList, ImageRef, PoolImages } from '../data/useStorage';
+import { IMAGES, told } from '../pages/storage/words';
+import { pairs, text } from './cells';
+
+// The three types of the storage explorer as the sidebar needs them. They are not records of the host's resource lists: the explorer reads only when a page is opened (`data/useStorage.ts`), and its pages are their own.
+
+export const IMAGE_TYPE = 'ceph::v1::RBDImage';
+export const S3_BUCKET_TYPE = 'ceph::v1::S3Bucket';
+export const S3_USER_TYPE = 'ceph::v1::S3User';
+
+export const IMAGES_PAGE = 'list-rbd-image';
+export const IMAGE_PAGE = 'detail-rbd-image';
+export const S3_BUCKETS_PAGE = 'list-s3-bucket';
+export const S3_BUCKET_PAGE = 'detail-s3-bucket';
+export const S3_USERS_PAGE = 'list-s3-user';
+export const S3_USER_PAGE = 'detail-s3-user';
+
+export type ExplorerEntry = { readonly type: string; readonly label: string; readonly icon: IconName; readonly listPage: string; readonly keywords: readonly string[] };
+
+/** The pages of the explorer in the order of the sidebar, after the pools. */
+export const EXPLORER_ENTRIES: readonly ExplorerEntry[] = [
+  { type: IMAGE_TYPE, label: 'Block images', icon: 'hard-drive', listPage: IMAGES_PAGE, keywords: ['rbd', 'image', 'disk', 'volume', 'snapshot'] },
+  { type: S3_BUCKET_TYPE, label: 'S3 buckets', icon: 'package', listPage: S3_BUCKETS_PAGE, keywords: ['rgw', 'bucket', 'object', 'gateway', 'radosgw'] },
+  { type: S3_USER_TYPE, label: 'S3 users', icon: 'users', listPage: S3_USERS_PAGE, keywords: ['rgw', 'user', 'owner', 'object', 'gateway', 'radosgw'] },
+];
+
+const only = (params: Record<string, string | undefined>): Record<string, string> => Object.fromEntries(Object.entries(params).filter((entry): entry is [string, string] => entry[1] !== undefined && entry[1] !== ''));
+
+/** The page of one image, by pool, namespace and name. */
+export const imageLink = (ref: ImageRef): PageLinkTarget => ({ page: IMAGE_PAGE, params: only({ pool: ref.pool, namespace: ref.namespace, image: ref.image }) });
+
+/** The page of one bucket, by tenant and name. */
+export const bucketLink = (ref: BucketRef): PageLinkTarget => ({ page: S3_BUCKET_PAGE, params: only({ tenant: ref.tenant, bucket: ref.bucket }) });
+
+/** The page of one S3 user, by tenant and id. */
+export const s3UserLink = (user: { readonly tenant: string; readonly id: string }): PageLinkTarget => ({ page: S3_USER_PAGE, params: only({ tenant: user.tenant, user: user.id }) });
+
+/** The list of images of one pool. */
+export const poolImagesLink = (pool: string, namespace?: string): PageLinkTarget => ({ page: IMAGES_PAGE, params: only({ pool, namespace }) });
+
+/** What the pool page says of the block images of a pool: counted when the reader has them, else why not. */
+export function poolImagesSection(read: { readonly state: Answer<ImageList>['state']; readonly message: string | undefined; readonly totals: PoolImages | undefined }): DetailSection {
+  const { state, message, totals } = read;
+  const link: Cell = { kind: 'ref', text: 'Show its block images', to: poolImagesLink(totals?.pool ?? '') };
+  if (totals === undefined) {
+    const rows: Array<[string, Cell | undefined]> =
+      state === 'failed' ? [['Block images', { kind: 'text', text: 'Could not be read', tip: message }]] : state === 'ready' ? [['Block images', text('Not listed by the reader')]] : [['Block images', text('Reading')]];
+    return pairs('images', 'Block images', rows);
+  }
+  const words = told(totals.part, IMAGES);
+  if (words !== undefined && words.state !== 'partial') {
+    return pairs('images', 'Block images', [['Block images', { kind: 'text', text: words.state === 'reading' || words.state === 'not-read' ? 'Reading' : words.title, tip: words.hint }]]);
+  }
+  const whole = totals.headers_read >= totals.images;
+  return pairs('images', 'Block images', [
+    ['Images', text(formatCount(totals.images))],
+    ['Namespaces', text(formatCount(totals.namespaces))],
+    ['Provisioned', whole ? text(formatBytes(totals.provisioned)) : { kind: 'text', text: `At least ${formatBytes(totals.provisioned)}`, tip: `Counted from the headers of ${formatCount(totals.headers_read)} of ${formatCount(totals.images)} images read so far.` }],
+    ['In the trash', text(formatCount(totals.trash))],
+    ['Mirroring', totals.mirroring === '' ? undefined : text(totals.mirroring)],
+    ['Partly read', words === undefined ? undefined : { kind: 'text', text: words.title, tip: words.hint }],
+    ['List', link],
+  ]);
+}
