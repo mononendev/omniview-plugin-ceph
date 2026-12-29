@@ -46,6 +46,8 @@ type session struct {
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
 	brokers *nodebroker.Brokers
 	drives  drives
+	// failedReads keeps why a read action failed, for the page that shows the failure.
+	failedReads failedReads
 
 	mu      sync.Mutex
 	latest  *cluster.Snapshot
