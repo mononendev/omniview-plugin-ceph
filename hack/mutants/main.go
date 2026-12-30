@@ -409,7 +409,7 @@ var mutants = []mutant{
 		old: "//go:build !race\n", new: "//go:build !race && plan9\n",
 		pkgs: []string{"./hack/changesafety/"}, run: "BuildConstraints"},
 	{name: "flags over the limit after a set are not told", file: "pkg/plugin/changes.go",
-		old: "if breach := flagsBreach(pl, after.Flags); breach != \"\" {", new: "if breach := flagsBreach(pl, after.Flags); false {",
+		old: "if breach := flagsBreach(pl, after); breach != \"\" {\n\t\t\t// Several processes", new: "if breach := flagsBreach(pl, after); false {\n\t\t\t// Several processes",
 		pkgs: []string{"./pkg/plugin/"}, run: "PastTheLimitAreToldFirst"},
 	{name: "the window drops the flags of others", file: "pkg/plugin/changes.go",
 		old: "return slices.Equal(others(m[1]), others(m[2]))", new: "return slices.Equal(others(m[1]), others(m[1]))",
