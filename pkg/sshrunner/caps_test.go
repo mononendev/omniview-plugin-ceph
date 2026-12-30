@@ -26,15 +26,20 @@ func TestCapabilitiesAreTheTable(t *testing.T) {
 	if !strings.Contains(mon, "allow service mon r") || strings.Count(all, "allow service") != 1 {
 		t.Error("the monitors need the read of their maps and nothing else of that kind")
 	}
-	if grants != len(cephcmd.Table()) {
-		t.Errorf("%d grants for %d commands", grants, len(cephcmd.Table()))
+	// One grant per prefix: `pg dump pgs_brief` and `pg dump summary` share `pg dump`.
+	prefixes := map[string]bool{}
+	for _, spec := range cephcmd.Table() {
+		prefixes[string(spec.Service)+" "+spec.CapabilityPrefix()] = true
+	}
+	if grants != len(prefixes) {
+		t.Errorf("%d grants for %d command prefixes", grants, len(prefixes))
 	}
 	for _, forbidden := range []string{"balancer execute", "balancer optimize", "config-key", `"auth`, `"tell`, `"daemon`, "allow r", "allow *", "allow rw", " set", "delete", "purge"} {
 		if strings.Contains(all, forbidden) {
 			t.Errorf("the capabilities hold %q", forbidden)
 		}
 	}
-	if !strings.HasPrefix(CreateUserCommand("omniview"), "ceph auth get-or-create client.omniview mon '") {
+	if !strings.HasPrefix(CreateUserCommand("omniview"), "(umask 077; ceph auth get-or-create client.omniview mon '") {
 		t.Error(CreateUserCommand("omniview"))
 	}
 }

@@ -289,7 +289,7 @@ func (p *provider) connectionActions() *resource.ConnectionActionRegistration[se
 					Required:             []string{"mode"},
 					AdditionalProperties: new(false),
 				}, reflect.TypeFor[analysis.LossReport]()),
-		}, shelvesDescriptors()...),
+		}, append(shelvesDescriptors(), planDescriptor())...),
 	}
 	outputs := make(map[string]*sdkaction.Validator, len(registration.Actions))
 	for _, d := range registration.Actions {
@@ -514,6 +514,8 @@ func (p *provider) runConnectionAction(ctx context.Context, s *session, req reso
 		return resource.Value{}, err
 	}
 	switch req.Action {
+	case actionPlanChange:
+		return p.planChangeAction(ctx, s, req)
 	case actionSurvival:
 		params, err := parameters(req.Input, "pool")
 		if err != nil {

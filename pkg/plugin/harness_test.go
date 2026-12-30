@@ -97,7 +97,8 @@ func (f *fakeRunner) status() []byte {
 	return raw
 }
 
-func (f *fakeRunner) Run(ctx context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
+func (f *fakeRunner) Run(ctx context.Context, v cephcmd.Vector, _ cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -158,6 +159,8 @@ type harness struct {
 	ceph     string
 	pve      string
 	provider *provider
+	// override replaces the runner of a connection, by its id.
+	override map[string]cephcmd.Runner
 }
 
 // harnessOptions let a test replace the cluster file and reach the cluster over SSH instead of the fake runners.
@@ -220,6 +223,9 @@ func newHarnessOpts(t *testing.T, opts harnessOptions) *harness {
 
 	plugin := sdk.NewPlugin(sdk.PluginOpts{ID: "ceph", Settings: Settings()})
 	dial := func(_ context.Context, spec connections.Spec) (cephcmd.Runner, error) {
+		if r, ok := h.override[spec.ID]; ok {
+			return r, nil
+		}
 		switch spec.ID {
 		case "full":
 			return h.fixtures, nil

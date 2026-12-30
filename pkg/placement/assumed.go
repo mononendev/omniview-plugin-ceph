@@ -194,6 +194,29 @@ func (e Effect) String() string {
 	return "unknown"
 }
 
+// UpmapEntry is the whole entry of an upmap table for a PG, flattened: the OSDs of pg_upmap, the from and to pairs of
+// pg_upmap_items, the primary of pg_upmap_primaries. ok is false when the table has none for the PG.
+func (s *Snapshot) UpmapEntry(pg PGID, table string) (osds []int32, ok bool) {
+	switch table {
+	case "pg_upmap":
+		l, ok := s.upmap[pg]
+		return slices.Clone(l), ok
+	case "pg_upmap_items":
+		pairs, ok := s.upmapItems[pg]
+		for _, p := range pairs {
+			osds = append(osds, p[0], p[1])
+		}
+		return osds, ok
+	case "pg_upmap_primaries":
+		q, ok := s.upmapPrimaries[pg]
+		if !ok {
+			return nil, false
+		}
+		return []int32{q}, true
+	}
+	return nil, false
+}
+
 // LeftoverUpmaps lists the upmap entries that name OSDs that do not exist,
 // in PG and table order. An entry whose effect cannot be computed (refused
 // pool, work limit) is listed with EffectUnknown and the reason in
@@ -312,4 +335,10 @@ func cmpInt(a, b int64) int {
 		return 1
 	}
 	return 0
+}
+
+// Stretch says whether the OSD map puts the cluster in stretch mode or has a stretch pool: availability then follows
+// peering rules over sites that the engine does not model, not min_size.
+func (s *Snapshot) Stretch() bool {
+	return s.osd.stretchMode || slices.ContainsFunc(s.pools, func(p *pool) bool { return p.stretch })
 }

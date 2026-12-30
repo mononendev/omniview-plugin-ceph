@@ -107,8 +107,15 @@ func TestCommandsAreOnlyTheTable(t *testing.T) {
 		{"osd", "dump", "--format", "json", "--yes-i-really-mean-it"},
 		{},
 	} {
-		if _, err := r.Run(context.Background(), argv, limits); err == nil || errors.Is(err, cephcmd.ErrTransport) {
+		// Run takes only a cephcmd.Vector, which only the read table makes; the check below it refuses the rest at run
+		// time as well.
+		if _, err := r.command(argv); !errors.Is(err, cephcmd.ErrNotAllowed) {
 			t.Errorf("%q: %v", argv, err)
+		}
+	}
+	for _, run := range []cephcmd.Runner{r, newToolbox(t, sshdtest.NewKube(t, fsidA), sshdtest.KubeconfigOptions{}, "", fsidA)} {
+		if _, err := run.Run(context.Background(), cephcmd.Vector{}, limits); !errors.Is(err, cephcmd.ErrNotAllowed) {
+			t.Errorf("%T: the zero vector: %v", run, err)
 		}
 	}
 	if n.Conns.Load() != 0 {
@@ -134,7 +141,7 @@ func TestArgumentVectors(t *testing.T) {
 			t.Fatal(err)
 		}
 		r, _ := New(Options{Access: acc, Run: tc.run, FSID: tc.fsid})
-		got, err := r.command(statusArgv)
+		got, err := r.command(statusArgv.Words())
 		if err != nil || strings.Join(got, " ") != tc.want {
 			t.Errorf("%v: %q %v", tc.run, got, err)
 		}
@@ -143,7 +150,7 @@ func TestArgumentVectors(t *testing.T) {
 	acc, _ := NewAccess(c.Spec(connections.RunPlain))
 	defer acc.Close()
 	rook, _ := New(Options{Access: acc, Run: connections.Run{Mode: connections.RunRook}})
-	if _, err := rook.command(statusArgv); err == nil {
+	if _, err := rook.command(statusArgv.Words()); err == nil {
 		t.Error("rook runs on no node")
 	}
 }
@@ -685,7 +692,7 @@ func TestEveryCommandOfThePluginPassesEveryRunner(t *testing.T) {
 	}
 	commands := []cephcmd.AnyCommand{
 		cephcmd.Status(), cephcmd.HealthDetail(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(), cephcmd.OSDTree(0), cephcmd.OSDTree(4242),
-		cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(), cephcmd.PoolStats(),
+		cephcmd.OSDDFTree(), cephcmd.PGDumpBrief(), cephcmd.PGDumpSummary(), cephcmd.PGLsNotClean(), cephcmd.PoolLsDetail(), cephcmd.DFDetail(), cephcmd.PoolStats(),
 		cephcmd.ECProfileLs(), profile, cephcmd.AutoscaleStatus(), cephcmd.BalancerStatus(), cephcmd.Progress(), cephcmd.ConfigDump(),
 		cephcmd.OSDMetadata(), cephcmd.MonDump(), cephcmd.MgrDump(), cephcmd.FSDump(), cephcmd.Versions(), cephcmd.DeviceLs(),
 		cephcmd.CrashLs(), cephcmd.LogLast(cephcmd.LogShort), cephcmd.LogLast(cephcmd.LogLong),
@@ -699,7 +706,7 @@ func TestEveryCommandOfThePluginPassesEveryRunner(t *testing.T) {
 	for _, c := range commands {
 		covered[c.Spec().Name] = true
 		for name, command := range runners {
-			if _, err := command(c.Argv()); err != nil {
+			if _, err := command(c.Argv().Words()); err != nil {
 				t.Errorf("%s refuses %v: %v", name, c.Argv(), err)
 			}
 		}

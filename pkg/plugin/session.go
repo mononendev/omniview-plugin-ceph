@@ -43,6 +43,12 @@ type session struct {
 	placements analysis.PlacementMemory
 	// simulations holds one token while a simulated failure is computed.
 	simulations chan struct{}
+	// changing is held while a change runs: one change at a time on a connection.
+	changing sync.Mutex
+	// wrote is the OSD map epoch read after this connection's last write: a dry run waits for a snapshot of it.
+	wrote atomic.Uint32
+	// reviewed are the facts of recent dry runs by revision, to say what differs when a run is refused.
+	reviewed reviewedFacts
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
 	brokers *nodebroker.Brokers
 	drives  drives

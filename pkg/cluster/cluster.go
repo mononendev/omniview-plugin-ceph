@@ -45,6 +45,8 @@ type Options struct {
 	// Sensitive opts in to configuration values (secret options stay
 	// hidden). Object names are only ever given by the caller.
 	Sensitive bool
+	// Changes is the connection's opt-in to the guarded changes; the snapshot says it so that a page offers them.
+	Changes bool
 	// Interval is the status cadence of Watch; 0 means 10 s, minimum 2 s.
 	Interval time.Duration
 	// UsageInterval bounds the age of OSD and pool usage; 0 means 30 s.
@@ -455,3 +457,24 @@ func managerPart(p Part) bool {
 
 // PartCommands returns the commands that fill a part.
 func PartCommands(p Part) []cephcmd.Name { return slices.Clone(partCommands[p]) }
+
+// ReadAnnounced reads `status`, then at once those of parts that status reports newer than the snapshot holds, without
+// the gap that otherwise holds such a read back, and returns the newest snapshot. A change that is about to be judged
+// asks for it, so that it judges the data the status announces.
+func (c *Cluster) ReadAnnounced(ctx context.Context, parts ...Part) (*Snapshot, error) {
+	if err := c.readStatus(ctx); err != nil {
+		return c.latest.Load(), err
+	}
+	c.mu.Lock()
+	now := time.Now()
+	for _, p := range parts {
+		if ps := c.st.parts[p]; ps != nil && ps.failures == 0 && c.st.changed(p) {
+			ps.changeAt = now
+		}
+	}
+	c.mu.Unlock()
+	if err := c.readParts(ctx); err != nil {
+		return c.latest.Load(), err
+	}
+	return c.latest.Load(), nil
+}

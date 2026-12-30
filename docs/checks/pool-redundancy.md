@@ -9,7 +9,7 @@ A pool with size 1 loses data when one disk fails. A pool with `min_size` 1 take
 
 ## Then
 
+> **Warning:** More copies take more raw space at once, and data moves while they are made.
+
 - `ceph osd pool set POOL size 3` and `ceph osd pool set POOL min_size 2` for a replicated pool.
 - A scratch pool can be meant to keep one copy: mute `POOL_NO_REDUNDANCY` in Ceph (`ceph health mute POOL_NO_REDUNDANCY`) and the plugin leaves it alone.
-
-> **Warning:** More copies take more raw space at once, and data moves while they are made.

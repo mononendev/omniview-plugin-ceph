@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"action\":\"rm\",\"table\":\"pg_upmap_items\",\"p\x9eol\":1,\"ps\":0}")

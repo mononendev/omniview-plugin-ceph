@@ -67,6 +67,7 @@ func TestAnAnswerWithNothingInItFollowsItsSchema(t *testing.T) {
 		actionShelves:       reflect.TypeFor[shelvesOutput](),
 		actionShelvesRetry:  reflect.TypeFor[retryOutput](),
 		actionReadFailure:   reflect.TypeFor[readFailureOutput](),
+		actionPlanChange:    reflect.TypeFor[planOutput](),
 	}
 	for _, d := range newHarness(t).provider.connectionActions().Actions {
 		typ, ok := types[d.ID]

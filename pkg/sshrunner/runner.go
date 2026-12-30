@@ -19,6 +19,7 @@ import (
 	"github.com/omniviewdev/systems-broker/pkg/sshshell"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
 )
 
@@ -38,6 +39,9 @@ type Options struct {
 	// SetFSID gives it later.
 	FSID    string
 	Backoff Backoff
+	// Changes is the opt-in of the connection (`changes: true`): only then does the runner run a command of the change
+	// table, as Run.ChangeUser. Without it every change is refused before a connection is used.
+	Changes bool
 }
 
 // ClusterMismatchError says that a node reached another cluster than the one the connection is for. It is not a
@@ -78,6 +82,7 @@ type Runner struct {
 	acc     *Access
 	run     connections.Run
 	backoff Backoff
+	changes bool
 
 	life   context.Context
 	cancel context.CancelFunc
@@ -117,7 +122,7 @@ func New(o Options) (*Runner, error) {
 		o.Backoff = DefaultBackoff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions)}, nil
+	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions)}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -172,6 +177,54 @@ func (r *Runner) command(argv []string) ([]string, error) {
 		// The plugin built it: its fault, never a reason to doubt the connection.
 		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
 	}
+	return r.remote(argv, false)
+}
+
+// changeCommand is the vector that runs the write of an approval of the change gate on a node: only when the
+// connection opted in, as the change user, and only a vector that reads as a change here too.
+func (r *Runner) changeCommand(t *cephgate.Ticket) ([]string, error) {
+	argv, err := changeVector(r.changes, t)
+	if err != nil {
+		return nil, err
+	}
+	return r.remote(argv, true)
+}
+
+// optedIn refuses a change on a connection without the opt-in.
+func optedIn(changes bool) error {
+	if !changes {
+		return fmt.Errorf("sshrunner: this connection makes no changes: %w", cephcmd.ErrNotAllowed)
+	}
+	return nil
+}
+
+// changeUsable refuses, before a connection is used, a write without the opt-in or without an approval that can still
+// be taken.
+func changeUsable(changes bool, t *cephgate.Ticket) error {
+	if err := optedIn(changes); err != nil {
+		return err
+	}
+	return t.Usable()
+}
+
+// changeVector takes the vector of an approval: refused without the opt-in, without a valid approval, or when it does
+// not read as a command of the change table. A runner calls it once it is connected, right before it sends: the
+// approval runs out after a while, and a slow connection must not carry an old judgement to the cluster.
+func changeVector(changes bool, t *cephgate.Ticket) ([]string, error) {
+	if err := optedIn(changes); err != nil {
+		return nil, err
+	}
+	argv, err := t.Argv()
+	if err != nil {
+		return nil, err
+	}
+	if !validChangeVector(argv) {
+		return nil, fmt.Errorf("sshrunner: the argument vector is not a change of the table: %w", cephcmd.ErrNotAllowed)
+	}
+	return argv, nil
+}
+
+func (r *Runner) remote(argv []string, change bool) ([]string, error) {
 	r.mu.Lock()
 	fsid := r.fsid
 	r.mu.Unlock()
@@ -191,24 +244,62 @@ func (r *Runner) command(argv []string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("sshrunner: this mode cannot run on a node: %w", os.ErrInvalid)
 	}
-	if r.run.User != "" {
-		out = append(out, "--id", r.run.User)
+	if user := changeUser(r.run, change); user != "" {
+		out = append(out, "--id", user)
 	}
 	return append(out, argv...), nil
 }
 
-// Run runs one command of the table. See cephcmd.Runner.
-func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+// changeUser is the cephx user of a command: the change user for a change when the file names one, else the user of
+// the reads.
+func changeUser(run connections.Run, change bool) string {
+	if change && run.ChangeUser != "" {
+		return run.ChangeUser
+	}
+	return run.User
+}
+
+// Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
+func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
-	lease, err := r.acquire(ctx)
+	return r.send(ctx, remote, limits)
+}
+
+// Write runs the write that the change gate approved with t, once. See cephgate.Target.
+// The approval is taken only after the connection is there: see changeVector.
+func (r *Runner) Write(ctx context.Context, t *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	if err := changeUsable(r.changes, t); err != nil {
+		return cephcmd.Output{}, err
+	}
+	lease, err := r.connected(ctx)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			// The command never reached a node: not connected within the time.
-			return cephcmd.Output{}, transport(err)
-		}
+		return cephcmd.Output{}, err
+	}
+	remote, err := r.changeCommand(t)
+	if err != nil {
+		return cephcmd.Output{}, err
+	}
+	// A change is never sent twice: its result is read from the cluster instead.
+	return r.exec(ctx, lease, remote, limits)
+}
+
+// connected is the lease of the connection, dialled when there is none.
+func (r *Runner) connected(ctx context.Context) (*sshaccess.Lease, error) {
+	lease, err := r.acquire(ctx)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		// The command never reached a node: not connected within the time.
+		return nil, transport(err)
+	}
+	return lease, err
+}
+
+func (r *Runner) send(ctx context.Context, remote []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+	lease, err := r.connected(ctx)
+	if err != nil {
 		return cephcmd.Output{}, err
 	}
 	out, err := r.exec(ctx, lease, remote, limits)
@@ -436,7 +527,8 @@ type onLease struct {
 
 func (o onLease) Close() error { return nil }
 
-func (o onLease) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (o onLease) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := o.r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err

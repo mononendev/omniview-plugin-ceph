@@ -32,13 +32,97 @@ env:
   PLATFORMS: darwin_arm64 darwin_amd64 linux_amd64 linux_arm64 windows_amd64
 
 jobs:
+  # No release without the checks that bound what a change of the plugin can do (hack/change-safety.sh).
+  change-safety:
+    name: Change safety (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        part: [checks, mutants]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Change safety
+        run: hack/change-safety.sh ${{ matrix.part }}
+
+  # The Go tests with the race detector and the package with the UI checks, as on a pull request.
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test
+        run: go vet ./... && go test -race ./...
+        env:
+          GOWORK: "off"
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/ov/go.sum
+
+      - uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          version: 12.14.0
+          node-version-file: "false"
+          install: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "26.13.0"
+
+      - run: hack/package.sh 0.1.0 linux_amd64
+
   publish:
+    needs: [change-safety, go, package]
     runs-on: [homelab]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           # No step pushes; the token stays out of .git/config for the build and the third-party actions.
           persist-credentials: false
+          # The whole history, so that the commit can be compared with main.
+          fetch-depth: 0
+
+      # Only a commit of main is published: a tag or a dispatch on a commit that did not pass review is refused here,
+      # whatever its own copy of this file says (the tag ruleset and the release environment are the rest; README).
+      - name: The commit is on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_SHA is not on main: only a commit of main is published"
+            exit 1
+          }
 
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:

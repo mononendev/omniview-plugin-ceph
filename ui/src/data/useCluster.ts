@@ -1,3 +1,4 @@
+import type { ResourceReference } from '@omniviewdev/runtime/ui/v2';
 import { useMemo } from 'react';
 
 import { clusterOf, isUpdating, type ClusterBody } from '../ceph';
@@ -11,6 +12,8 @@ import { useRecords } from './useRecords';
 export type ClusterRead = {
   readonly connection: CephConnection;
   readonly cluster: ClusterBody | undefined;
+  /** The reference of the cluster record, with its incarnation: the target of a change. */
+  readonly reference: ResourceReference | undefined;
   readonly loading: boolean;
   /** Why what the pages show is old. Every page says it over what it shows. */
   readonly trouble: Trouble | undefined;
@@ -50,6 +53,7 @@ export function useCluster(plugin: string, connectionID: string | undefined): Cl
   return {
     connection,
     cluster,
+    reference: record?.record.reference,
     trouble,
     loading: cluster === undefined && (connection.status === 'loading' || read.state.kind === 'loading'),
     // A cluster that was read stays on the page, under what says that it is old.

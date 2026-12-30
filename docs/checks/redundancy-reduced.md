@@ -16,6 +16,8 @@ Progress is what this connection saw: the count of degraded objects falling. On 
 
 ## Then
 
+> **Warning:** `high_recovery_ops` and higher recovery limits take disk and network time from the clients: their I/O slows while recovery runs. Set them back when it is done.
+
 - Clear a flag that a maintenance left: `ceph osd unset norecover` (or `nobackfill`, `norebalance`).
 - Give recovery room: `ceph config set osd osd_mclock_profile high_recovery_ops`, or raise the recovery limits you lowered; set them back when it is done.
 - A placement group that waits on peering: restart the primary OSD of it (`ceph pg PGID query` names it) on its host, or `ceph orch daemon restart osd.ID` with cephadm.

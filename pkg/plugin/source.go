@@ -90,6 +90,9 @@ func (k *kind) record(ref resource.ResourceReference, e entry) (resource.Record,
 	if err != nil {
 		return resource.Record{}, &resource.ResourceOperationError{Err: err, Code: "PROVIDER_ERROR", Title: "Unreadable record", Message: "The record of " + k.noun + " " + e.ID + " is not a JSON object."}
 	}
+	if e.Incarnation != "" {
+		ref.Incarnation = &e.Incarnation
+	}
 	rec := resource.Record{Reference: ref, Body: body, Representation: nativeRepresentation(), Coverage: resource.Coverage{Kind: "complete"}}
 	if e.Facts != nil {
 		rec.Derived = &resource.DerivedFacts{Facts: e.Facts}

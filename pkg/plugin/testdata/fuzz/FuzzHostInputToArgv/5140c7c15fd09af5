@@ -1,0 +1,4 @@
+go test fuzz v1
+string("set-flag")
+[]byte("{\"flag\":\"noou}\"t")
+string("")

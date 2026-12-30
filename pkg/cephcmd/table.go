@@ -26,6 +26,8 @@ const (
 	CmdOSDTree      Name = "osd tree"
 	CmdOSDDFTree    Name = "osd df tree"
 	CmdPGDumpBrief  Name = "pg dump pgs_brief"
+	// CmdPGDumpSummary gives the change gate the time of the cluster: the stamp of the managers' statistics.
+	CmdPGDumpSummary Name = "pg dump summary"
 	// CmdPGLsNotClean lists the PGs in one of pgLsStates, with where their objects are.
 	CmdPGLsNotClean    Name = "pg ls degraded undersized remapped peered recovering recovery_wait recovery_toofull forced_recovery backfilling backfill_wait backfill_toofull forced_backfill recovery_unfound backfill_unfound"
 	CmdPoolLsDetail    Name = "osd pool ls detail"
@@ -75,6 +77,8 @@ type Spec struct {
 	// Sensitive: the output holds configuration values or similar data that
 	// stays off until the connection opts in.
 	Sensitive bool
+	// Change: the entry is of the change table (changes.go), never of the read table.
+	Change bool
 }
 
 // Capabilities returns the cephx capability strings of a user that may run
@@ -147,6 +151,7 @@ var table = []Spec{
 	{Name: CmdOSDTree, Prefix: []string{"osd", "tree"}, Params: []string{"epoch (optional, uint32 > 0)"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdOSDDFTree, Prefix: []string{"osd", "df"}, Args: []string{"tree"}, Service: ServiceMgr, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdPGDumpBrief, Prefix: []string{"pg", "dump"}, Args: []string{"pgs_brief"}, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
+	{Name: CmdPGDumpSummary, Prefix: []string{"pg", "dump"}, Args: []string{"summary"}, Service: ServiceMgr, MaxBytes: 1 * mib, Timeout: 20 * time.Second},
 	{Name: CmdPGLsNotClean, Prefix: []string{"pg", "ls"}, Args: pgLsStates, Service: ServiceMgr, MaxBytes: 64 * mib, Timeout: 120 * time.Second},
 	{Name: CmdPoolLsDetail, Prefix: []string{"osd", "pool", "ls"}, Args: []string{"detail"}, Service: ServiceMon, MaxBytes: 8 * mib, Timeout: 30 * time.Second},
 	{Name: CmdDFDetail, Prefix: []string{"df"}, Args: []string{"detail"}, Service: ServiceMgr, MaxBytes: 4 * mib, Timeout: 30 * time.Second},
@@ -215,7 +220,7 @@ type AnyCommand interface {
 	Name() Name
 	Spec() Spec
 	// Argv is the argument vector given to the Runner.
-	Argv() []string
+	Argv() Vector
 	// DecodeAny decodes the output; the error is an *Error of KindMalformed.
 	DecodeAny(stdout []byte) (any, error)
 }
@@ -235,17 +240,29 @@ func newCmd[T any](n Name, decode func([]byte) (T, error), args ...string) Comma
 func (c Command[T]) Name() Name { return c.spec.Name }
 
 // Spec returns the table entry.
-func (c Command[T]) Spec() Spec { s, _ := Lookup(c.spec.Name); return s }
+func (c Command[T]) Spec() Spec {
+	s := *c.spec
+	s.Prefix, s.Args, s.Params = slices.Clone(s.Prefix), slices.Clone(s.Args), slices.Clone(s.Params)
+	return s
+}
 
 // Argv returns --connect-timeout, prefix, typed parameters and "--format json".
-func (c Command[T]) Argv() []string {
+func (c Command[T]) Argv() Vector {
 	out := make([]string, 0, len(c.spec.Prefix)+len(c.spec.Args)+len(c.args)+4)
 	out = append(out, c.spec.ConnectArgs()...)
 	out = append(out, c.spec.Prefix...)
 	out = append(out, c.spec.Args...)
 	out = append(out, c.args...)
-	return append(out, "--format", "json")
+	return Vector{words: append(out, "--format", "json")}
 }
+
+// Vector is the argument vector of a built command of the read table. Only this package makes one (Command.Argv), so a
+// runner cannot be given a vector built of strings; a write reaches a runner only as a ticket of the change gate. The
+// zero Vector is no command, and every runner refuses it.
+type Vector struct{ words []string }
+
+// Words are the words of the vector, a copy. Empty for the zero Vector.
+func (v Vector) Words() []string { return slices.Clone(v.words) }
 
 // Decode decodes standard output. The error is an *Error of KindMalformed
 // whose Path names the bad location.
@@ -302,9 +319,20 @@ func Run[T any](ctx context.Context, r Runner, release Release, c Command[T]) (T
 	return v, out.Stdout, nil
 }
 
-// Exec runs a command without decoding. A non-zero exit is an *Error.
+// Exec runs a command of the read table without decoding. A non-zero exit is an *Error. A change is refused here: it
+// goes only through the change gate (pkg/cephgate).
 func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output, error) {
 	s := c.Spec()
+	if s.Change {
+		return Output{}, &Error{Command: s.Name, Kind: KindFailed, Detail: "a change goes only through the change gate", cause: ErrNotAllowed}
+	}
+	return Call(ctx, s, release, func(ctx context.Context, l Limits) (Output, error) { return r.Run(ctx, c.Argv(), l) })
+}
+
+// Call runs one call of the entry s under its release, time and size limits, and maps its failure to an *Error as Exec
+// does. call gets the bounded context and the limits; it never gets an argument vector from here. Exec and the change
+// gate are its only callers (a static test in hack/changesafety holds that).
+func Call(ctx context.Context, s Spec, release Release, call func(context.Context, Limits) (Output, error)) (Output, error) {
 	if release != 0 && release < s.MinRelease {
 		return Output{}, &Error{Command: s.Name, Kind: KindUnsupported,
 			Detail: fmt.Sprintf("needs %s (%d) or later, cluster runs %s", s.MinRelease, int(s.MinRelease), release)}
@@ -314,7 +342,7 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 	}
 	rctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
-	out, err := r.Run(rctx, c.Argv(), Limits{MaxBytes: s.MaxBytes, MaxStderrBytes: maxStderr, Timeout: s.Timeout})
+	out, err := call(rctx, Limits{MaxBytes: s.MaxBytes, MaxStderrBytes: maxStderr, Timeout: s.Timeout})
 	if err != nil {
 		e := &Error{Command: s.Name, cause: err}
 		switch {
@@ -379,6 +407,9 @@ func OSDDFTree() Command[*OSDDFReport] { return newCmd(CmdOSDDFTree, decodeOSDDF
 
 // PGDumpBrief builds `ceph pg dump pgs_brief`.
 func PGDumpBrief() Command[*PGBriefReport] { return newCmd(CmdPGDumpBrief, decodePGBrief) }
+
+// PGDumpSummary builds `ceph pg dump summary`; only its stamp is kept.
+func PGDumpSummary() Command[*PGSummary] { return newCmd(CmdPGDumpSummary, decodePGSummary) }
 
 // PoolLsDetail builds `ceph osd pool ls detail`.
 func PoolLsDetail() Command[[]Pool] { return newCmd(CmdPoolLsDetail, decodePoolList) }

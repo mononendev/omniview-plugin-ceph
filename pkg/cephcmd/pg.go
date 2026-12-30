@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // PGID identifies a placement group.
@@ -190,4 +191,41 @@ func str(p *string) string {
 		return ""
 	}
 	return *p
+}
+
+// PGSummary is the decoded output of `ceph pg dump summary`: only the time of the managers' placement-group statistics.
+type PGSummary struct {
+	// Stamp is when the active manager last folded the statistics of the OSDs into its placement-group map, by the
+	// manager's clock: a time of the cluster, not of this computer.
+	Stamp time.Time
+}
+
+func decodePGSummary(b []byte) (*PGSummary, error) {
+	// Since Nautilus the summary stands in a pg_map member; older releases printed it bare.
+	var env struct {
+		Map   json.RawMessage `json:"pg_map"`
+		Stamp *string         `json:"stamp"`
+	}
+	if err := unmarshal(b, &env, ""); err != nil {
+		return nil, err
+	}
+	path, stamp := "stamp", env.Stamp
+	if !isNull(env.Map) {
+		var m struct {
+			Stamp *string `json:"stamp"`
+		}
+		if err := unmarshal(env.Map, &m, "pg_map"); err != nil {
+			return nil, err
+		}
+		path, stamp = "pg_map.stamp", m.Stamp
+	}
+	text, err := need(stamp, path)
+	if err != nil {
+		return nil, err
+	}
+	at, err := time.Parse(logStamp, text)
+	if err != nil || at.Unix() <= 0 {
+		return nil, perr(path, "not a time")
+	}
+	return &PGSummary{Stamp: at}, nil
 }

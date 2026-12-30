@@ -159,7 +159,8 @@ func (r *Runner) Overlapped() bool { return r.overlap.Load() }
 func (r *Runner) Closed() bool { return r.closed.Load() }
 
 // Run implements cephcmd.Runner.
-func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	if r.active.Add(1) > 1 {
 		r.overlap.Store(true)
 	}

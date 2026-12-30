@@ -114,18 +114,19 @@ func newProvider(files func() (connections.Files, error), opts Options) (*provid
 		accepted: newAcceptedStore(opts.AcceptedDir)}
 	registrations := make([]resource.Registration[session], len(kinds))
 	for i, k := range kinds {
+		// The actions of the cluster (accepted risks, and the changes with the opt-in) come from resolveRegistration.
 		registrations[i] = k.registration()
-		if k.typ == typeCluster {
-			registrations[i].Actions, registrations[i].Action = acceptDescriptors(), p.runClusterAction
-		}
 	}
 	controller, err := resource.NewController(resource.Config[session]{
-		Catalog:            p.catalog,
-		Registrations:      registrations,
-		ConnectionActions:  p.connectionActions(),
-		PluginActions:      p.pluginActions(),
-		ConnectionMetadata: p.connectionMetadata,
-		ErrorClassifier:    classifier{},
+		Catalog:       p.catalog,
+		Registrations: registrations,
+		// The changes exist only on a started connection that opted in (changes.go).
+		ResolveRegistration:   p.resolveRegistration,
+		DynamicActionRevision: true,
+		ConnectionActions:     p.connectionActions(),
+		PluginActions:         p.pluginActions(),
+		ConnectionMetadata:    p.connectionMetadata,
+		ErrorClassifier:       classifier{},
 		Lifecycle: &resource.Lifecycle[session]{
 			LoadConnections: func(ctx context.Context) ([]types.Connection, error) {
 				f, err := files()
@@ -201,7 +202,7 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 			setter.SetFSID(fsid)
 		}
 	}
-	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Interval: refreshInterval})
+	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Changes: spec.Changes, Interval: refreshInterval})
 	if err != nil {
 		_ = runner.Close()
 		err = startFailure(spec, runner, err)
@@ -384,12 +385,23 @@ func (p *provider) catalog(ctx context.Context, req resource.CatalogRequest) (re
 	if !started {
 		return resource.Catalog{}, resource.NewError("INVALID_REQUEST", errNotStarted.Error()+".")
 	}
+	// The change actions (changes.go) exist only on a connection that opted in: there the Cluster and OSD types
+	// declare actions, and the catalog has a revision of its own.
+	s, _ := p.sessions.get(req.Route.Connection)
+	changes := s != nil && s.spec.Changes
+	revision := catalogRevision + "-" + fsid[:8]
+	if changes {
+		revision += "-changes"
+	}
 	types := make([]resource.ResourceType, len(kinds))
 	for i, k := range kinds {
 		types[i] = k.resourceType(fsid)
+		if changes && (k.typ == typeCluster || k.typ == typeOSD) {
+			types[i].Capabilities = append(types[i].Capabilities, resource.Capability{Operation: resource.OperationAction, Scope: scopeAny()})
+		}
 	}
 	return resource.Catalog{
-		Provider: providerID, Types: types, Revision: catalogRevision + "-" + fsid[:8], Coverage: resource.Coverage{Kind: "complete"},
+		Provider: providerID, Types: types, Revision: revision, Coverage: resource.Coverage{Kind: "complete"},
 		ConnectionKeys: []link.ConnectionKey{{Kind: link.KindCephFSID, Value: fsid}},
 	}, nil
 }

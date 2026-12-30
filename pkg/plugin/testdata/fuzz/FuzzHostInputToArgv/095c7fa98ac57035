@@ -1,0 +1,4 @@
+go test fuzz v1
+string("out-osds")
+[]byte("{\"osds\":[1,2]}")
+string("9")
