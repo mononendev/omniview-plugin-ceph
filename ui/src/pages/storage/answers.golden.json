@@ -5,6 +5,7 @@
       "bucket": "versioned"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 10,
         "created": "2026-12-20T10:11:12Z",
@@ -45,6 +46,7 @@
       "bucket": "alpha"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "",
         "reason": "The bucket was refused by cephx. The cephx user of the gateway (run.rgw_user) does not exist, its key changed, or it may not read it: see the README for its rights.",
@@ -59,6 +61,7 @@
       "bucket": "indexless"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 0,
         "created": "2026-12-20T10:11:12Z",
@@ -99,6 +102,7 @@
       "bucket": "alpha"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "",
         "reason": "The cluster has no pool of an object gateway (application rgw, names .rgw.*).",
@@ -120,6 +124,7 @@
       "bucket": "alpha"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "",
         "reason": "The cluster file names no cephx user for radosgw-admin (run.rgw_user), so this part is off. The README shows the user to create, with read-only rights.",
@@ -135,6 +140,7 @@
       "tenant": "acme"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 2199023255552,
         "created": "2026-12-20T10:11:12Z",
@@ -175,6 +181,7 @@
       "bucket": "alpha"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 5120,
         "created": "2026-12-20T10:11:12Z",
@@ -215,6 +222,7 @@
       "bucket": "huge"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 9007199254740993,
         "created": "2026-12-20T10:11:12Z",
@@ -255,6 +263,7 @@
       "bucket": "locked"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 10,
         "created": "2026-12-20T10:11:12Z",
@@ -295,6 +304,7 @@
       "bucket": "quota"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 500,
         "created": "2026-12-20T10:11:12Z",
@@ -335,6 +345,7 @@
       "bucket": "resharding"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "bucket": {
         "bytes": 1,
         "created": "2026-12-20T10:11:12Z",
@@ -373,6 +384,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [],
       "gateway": {
         "daemons": 0,
@@ -406,6 +418,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [],
       "gateway": {
         "daemons": 0,
@@ -439,6 +452,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [],
       "gateway": {
         "daemons": 0,
@@ -468,6 +482,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [],
       "gateway": {
         "daemons": 0,
@@ -497,6 +512,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [],
       "gateway": {
         "daemons": 0,
@@ -526,6 +542,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [
         {
           "bytes": 5120,
@@ -5760,6 +5777,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [
         {
           "bytes": 2199023255552,
@@ -6054,6 +6072,7 @@
     "action": "storage_buckets",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [
         {
           "bytes": 2199023255552,
@@ -6350,6 +6369,7 @@
       "search": "sbx-alice"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [
         {
           "bytes": 0,
@@ -6698,6 +6718,7 @@
       "search": "acme"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "buckets": [
         {
           "bytes": 2199023255552,
@@ -6777,6 +6798,7 @@
       "pool": "vms"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "children": {
         "read_at": "",
         "reason": "",
@@ -6850,6 +6872,7 @@
       "pool": "vms"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "children": {
         "read_at": "",
         "reason": "",
@@ -6918,6 +6941,7 @@
       "pool": "vms"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "children": {
         "read_at": "",
         "reason": "",
@@ -6990,6 +7014,7 @@
       "pool": "vms"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [],
       "next_cursor": "",
@@ -7027,6 +7052,7 @@
       "pool": "vms"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [],
       "next_cursor": "",
@@ -7066,6 +7092,7 @@
       "search": "disk"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [
         {
@@ -7174,6 +7201,7 @@
     "action": "storage_images",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [],
       "next_cursor": "",
@@ -7191,6 +7219,7 @@
     "action": "storage_images",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [],
       "next_cursor": "",
@@ -7208,6 +7237,7 @@
     "action": "storage_images",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [
         {
@@ -7313,6 +7343,7 @@
       "pool": "vms"
     },
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [
         {
@@ -8369,6 +8400,7 @@
     "action": "storage_images",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "fsid": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
       "images": [],
       "next_cursor": "",
@@ -8386,6 +8418,7 @@
     "action": "storage_s3_users",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "",
         "reason": "The user list was refused by cephx. The cephx user of the gateway (run.rgw_user) does not exist, its key changed, or it lacks the extra right to read the user records (pool <zone>.rgw.meta, namespace users.uid; default.rgw.meta in the zone default): see the README, which also says what that right allows.",
@@ -8400,6 +8433,7 @@
     "action": "storage_s3_users",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "",
         "reason": "The cluster has no pool of an object gateway (application rgw, names .rgw.*).",
@@ -8414,6 +8448,7 @@
     "action": "storage_s3_users",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "",
         "reason": "The cluster file names no cephx user for radosgw-admin (run.rgw_user), so this part is off. The README shows the user to create, with read-only rights.",
@@ -8428,6 +8463,7 @@
     "action": "storage_s3_users",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "",
@@ -8508,6 +8544,7 @@
     "action": "storage_s3_users",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "",
@@ -8558,6 +8595,7 @@
     "action": "storage_s3_users",
     "input": {},
     "answer": {
+      "answered_at": 1767323045000,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "",

@@ -34,6 +34,7 @@ const (
 
 // bucketsOutput is the answer of storage-buckets: a page of the matching buckets.
 type bucketsOutput struct {
+	Stamp
 	storage.BucketList
 	// Total is the number of buckets that match, NextCursor the id after which the next page starts ("" at the end).
 	Total      int    `json:"total"`
@@ -48,6 +49,7 @@ type bucketsOutput struct {
 
 // bucketOutput is the answer of storage-bucket.
 type bucketOutput struct {
+	Stamp
 	Part   storage.Part    `json:"part"`
 	Bucket *storage.Bucket `json:"bucket,omitempty"`
 	// PublicWhy says what proves, or keeps from proving, the bucket's Public.
@@ -56,6 +58,7 @@ type bucketOutput struct {
 
 // usersOutput is the answer of storage-s3-users.
 type usersOutput struct {
+	Stamp
 	storage.UserList
 	Total int `json:"total"`
 	// Pending is how many users have no stats yet: ask again, a few are read each time.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -478,5 +479,28 @@ func TestReadAgainSkipsTheCache(t *testing.T) {
 	}
 	if _, err := rbdAction(t, s, actionStorageImages, map[string]any{"again": -1}); err == nil {
 		t.Error("a negative again was taken")
+	}
+}
+
+// A page that asks again until nothing is left to read tells an answer that brought nothing from none by the host's generation, and the host shows no
+// answer that equals the one before. Two runs of an action therefore never answer equal, also when nothing was read, the cache served the lists and the clock stood.
+func TestTwoRunsOfAnActionNeverAnswerEqual(t *testing.T) {
+	withClock(t)
+	f := &rbdFake{}
+	s := rbdSession(t, rbdOn, false, f)
+	var seen []string
+	for range 3 {
+		out, err := rbdAction(t, s, actionStorageImages, map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := out["answered_at"].(float64)
+		if raw == 0 {
+			t.Fatalf("no answered_at: %v", out)
+		}
+		seen = append(seen, fmt.Sprint(raw))
+	}
+	if seen[0] == seen[1] || seen[1] == seen[2] || seen[0] == seen[2] {
+		t.Errorf("equal stamps %v", seen)
 	}
 }

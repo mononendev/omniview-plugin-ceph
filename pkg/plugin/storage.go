@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
@@ -175,10 +178,53 @@ func (p *provider) runStorageAction(ctx context.Context, s *session, req resourc
 	if err != nil {
 		return resource.Value{}, isStorageAction(req.Action), err
 	}
-	if out, handled, err := p.runRBDAction(ctx, s, req); handled {
-		return out, true, err
+	out, handled, err := p.runRBDAction(ctx, s, req)
+	if !handled {
+		out, handled, err = p.runRGWAction(ctx, s, req)
 	}
-	return p.runRGWAction(ctx, s, req)
+	if handled && err == nil {
+		out, err = stamped(out)
+	}
+	return out, handled, err
+}
+
+// Stamp is in every answer of the explorer: the time of this run of the action, in ms. The host shows no answer that equals the one before (the data
+// and the generation stay), so a page that asks again until nothing is left to read could not tell an answer that brought nothing from none. Two runs
+// never carry the same stamp, whatever the clock says. The host runs the action for each ask that it takes, and the plugin keeps no answer of an
+// action: only the readers keep their lists (storage.TTL), so the stamp of an answer is always new.
+type Stamp struct {
+	// AnsweredAt is when this run of the action answered, in ms since the epoch; it is not when the cluster was read (part.read_at). Pages never show it.
+	AnsweredAt int64 `json:"answered_at"`
+}
+
+// stampClock is the clock of the stamps, the real one when nil; the tests of the golden answers fix it.
+var stampClock func() time.Time
+
+var lastStamp atomic.Int64
+
+func nextStamp() int64 {
+	now := time.Now()
+	if stampClock != nil {
+		now = stampClock()
+	}
+	for {
+		last := lastStamp.Load()
+		next := max(now.UnixMilli(), last+1)
+		if lastStamp.CompareAndSwap(last, next) {
+			return next
+		}
+	}
+}
+
+// stamped sets answered_at in an answer: the one place where the answers of the explorer get it.
+func stamped(v resource.Value) (resource.Value, error) {
+	if v.Kind != "map" {
+		return v, nil
+	}
+	members := maps.Clone(v.Map)
+	members["answered_at"] = resource.Value{Kind: "int64", Int: strconv.FormatInt(nextStamp(), 10)}
+	v.Map = members
+	return v, nil
 }
 
 func (st *storageStore) init() {

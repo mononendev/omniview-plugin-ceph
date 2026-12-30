@@ -12,6 +12,9 @@ const questions = new Set<string>();
 let answering = true;
 // 'equal': an ask is answered with an equal answer (the runtime keeps data and generation); 'reject': the refresh rejects.
 let mode: 'new' | 'equal' | 'reject' = 'new';
+// The runtime opens another view for another binding, which has no data until the host answers it: a question without `again` is blank at first.
+let blankPlain = false;
+const blank = new Set<string>();
 vi.mock('./useAnswer', async () => {
   const react = await import('react');
   return {
@@ -21,9 +24,10 @@ vi.mock('./useAnswer', async () => {
       // Each ask that is answered brings a new answer with the same count of waiting rows.
       const [answers, setAnswers] = react.useState(0);
       const data = react.useMemo(() => ({ pending: 5, total: 5, buckets: [], next_cursor: '', owners_unknown: 0, n: answers }), [answers]);
+      const empty = blankPlain && params !== undefined && !('again' in params) && !blank.has(JSON.stringify(params));
       return {
-        data,
-        state: 'ready',
+        data: empty ? undefined : data,
+        state: empty ? 'loading' : 'ready',
         code: undefined,
         message: undefined,
         generation: answers + 1,
@@ -47,6 +51,8 @@ beforeEach(() => {
   questions.clear();
   answering = true;
   mode = 'new';
+  blankPlain = false;
+  blank.clear();
 });
 afterEach(() => vi.useRealTimers());
 
@@ -122,4 +128,25 @@ test('only the explicit "Read again" asks with `again`, and the automatic asks a
   expect(before.filter((q) => q.includes('again'))).toHaveLength(1);
   // After the answer to the explicit ask, the question is the plain one again.
   expect(askedFor('x')).toBeGreaterThan(0);
+});
+
+// Every answer carries answered_at, so each delivery differs and the runtime counts it: five answers that bring nothing new stop the asking in about 30 s, without the 90 s rule.
+test('five answers that differ only in answered_at stop the asking in about 30 s', () => {
+  const { result } = renderHook(() => useBucketPage(connection, { search: 'stamp' }));
+  pass(26_000);
+  expect(result.current.stopped).toBe(false);
+  pass(10_000);
+  expect(result.current.stopped).toBe(true);
+  expect(askedFor('stamp')).toBe(5);
+});
+
+test('the last answer of a question stays while the binding changes under it (`again` dropped)', () => {
+  const { result } = renderHook(() => useBucketPage(connection, { search: 'keep' }));
+  expect(result.current.data).toBeDefined();
+  blankPlain = true;
+  act(() => result.current.retry());
+  pass(1_000);
+  // The plain question has no data in its new view; the page still shows the answer it had, as ready.
+  expect(result.current.data).toBeDefined();
+  expect(result.current.state).toBe('ready');
 });

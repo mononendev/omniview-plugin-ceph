@@ -63,12 +63,14 @@ func rbdActionDescriptors() []sdkaction.Descriptor {
 
 // imagesOutput is the answer of storage-images: a page, and the state of the read.
 type imagesOutput struct {
+	Stamp
 	FSID string `json:"fsid"`
 	rbdread.Page
 }
 
 // imageOutput is the answer of storage-image.
 type imageOutput struct {
+	Stamp
 	FSID string `json:"fsid"`
 	rbdread.Opened
 	// LooksLike is a sentence about what the name suggests, "" when it suggests nothing: a guess, never a fact.

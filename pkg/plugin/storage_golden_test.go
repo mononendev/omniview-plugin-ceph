@@ -33,7 +33,11 @@ type recorded struct {
 func record(t *testing.T, s *session, action string, input map[string]any) recorded {
 	t.Helper()
 	p := &provider{}
+	// The stamp of an answer is the time of its run: fixed here, so that the golden answers do not move.
+	stampClock = func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }
+	lastStamp.Store(0)
 	out, handled, err := p.runStorageAction(context.Background(), s, resource.ActionRequest{Action: action, Input: mustValue(t, input)})
+	stampClock = nil
 	if !handled {
 		t.Fatalf("%s is not handled", action)
 	}

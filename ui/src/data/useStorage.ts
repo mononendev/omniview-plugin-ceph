@@ -76,13 +76,15 @@ export type PoolImages = {
 };
 
 /** What a page of a list says beside its rows: how many match, where the next page starts ("" at the end), and how many rows of this page wait for their details. */
-export type Paged = { readonly total: number; readonly next_cursor: string; readonly pending: number };
+/** Every answer of the explorer carries the time of its run in ms: it makes each delivery differ, which the runtime counts (an equal answer is not shown). Pages never show it. */
+export type Stamped = { readonly answered_at: number };
+export type Paged = Stamped & { readonly total: number; readonly next_cursor: string; readonly pending: number };
 
 /** The answer of `storage_images`. */
 export type ImagePage = Paged & { readonly fsid: string; readonly part: StoragePart; readonly pools: readonly PoolImages[]; readonly images: readonly Image[] };
 
 /** The answer of `storage_image`: the image, and how each part of it was read. */
-export type OpenedImage = {
+export type OpenedImage = Stamped & {
   readonly fsid: string;
   readonly image: Image;
   readonly snapshots: StoragePart;
@@ -138,7 +140,7 @@ export type Bucket = {
 export type BucketPage = Paged & { readonly part: StoragePart; readonly gateway: Gateway; readonly buckets: readonly Bucket[]; readonly owners_unknown: number };
 
 /** The answer of `storage_bucket`: no bucket when the part is not whole (off, no gateway, denied ...). */
-export type OpenedBucket = { readonly part: StoragePart; readonly bucket?: Bucket; readonly public_why: string };
+export type OpenedBucket = Stamped & { readonly part: StoragePart; readonly bucket?: Bucket; readonly public_why: string };
 
 export type S3User = {
   readonly id: string;
@@ -153,7 +155,7 @@ export type S3User = {
 };
 
 /** The answer of `storage_s3_users`: every user, without pages. */
-export type UserList = { readonly part: StoragePart; readonly users: readonly S3User[]; readonly total: number; readonly pending: number };
+export type UserList = Stamped & { readonly part: StoragePart; readonly users: readonly S3User[]; readonly total: number; readonly pending: number };
 
 /** What names an image to the action that reads it. */
 export type ImageRef = { readonly pool: string; readonly namespace?: string; readonly image: string };
@@ -250,12 +252,18 @@ function useFilled<T>(connection: CephConnection, action: string, params: Readon
   const asked = useMemo(() => (params === undefined || again === undefined || !asking ? params : { ...params, again: again.n }), [params, again, asking]);
   const answer = useAnswer<T>(connection, action, asked);
   if (asking && again !== undefined && answer.state === 'ready' && answer.data !== undefined) setAgain({ ...again, done: true });
-  const { stopped, again: restart } = useFilling(question, answer.ask ?? (() => Promise.resolve()), answer.state === 'failed' || answer.data === undefined ? undefined : left(answer.data), answer.generation ?? 0);
+  // The answer of the same question stays on the page while the binding changes under it (`again` is added for the explicit ask and dropped after it): the runtime opens another view for another binding, which has no data until the
+  // host answers it.
+  const [kept, setKept] = useState<{ readonly question: string; readonly data: T }>();
+  if (answer.data !== undefined && (kept?.data !== answer.data || kept.question !== question)) setKept({ question, data: answer.data });
+  const shown = answer.data ?? (kept?.question === question ? kept.data : undefined);
+  const holding = answer.data === undefined && shown !== undefined && answer.state === 'loading';
+  const { stopped, again: restart } = useFilling(question, answer.ask ?? (() => Promise.resolve()), answer.state === 'failed' || shown === undefined ? undefined : left(shown), answer.generation ?? 0);
   const retry = useCallback(() => {
     restart();
     setAgain((before) => ({ question, n: (before?.question === question ? before.n : 0) + 1, done: false }));
   }, [restart, question]);
-  return useMemo(() => ({ ...answer, retry, stopped }), [answer, retry, stopped]);
+  return useMemo(() => (holding ? { ...answer, data: shown, state: 'ready' as const, retry, stopped } : { ...answer, retry, stopped }), [answer, holding, shown, retry, stopped]);
 }
 
 // What this window learnt of the storage of a connection, beyond one page: the totals of the pools whose images were read, and the images and buckets that a page found gone. A page that is opened later uses it
