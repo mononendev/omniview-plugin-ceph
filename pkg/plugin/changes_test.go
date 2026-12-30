@@ -1023,9 +1023,14 @@ func TestADryRunAndARunWaitForTheMapThatTheStatusAnnounces(t *testing.T) {
 		return st.State == cluster.StateStale && st.Cause == cluster.CauseChanged
 	})
 	slow.Store(false)
+	start := time.Now()
 	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "nodeep-scrub"})
 	if len(p.Blockers) != 0 || p.Revision == "" {
 		t.Fatalf("%+v", p.Blockers)
+	}
+	// It asked for the read: the refresh of its own would come only after its gap of at least 10 s.
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the dry run waited %s for the map", took)
 	}
 	if out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "nodeep-scrub"}, p.Revision); err != nil || out["outcome"] != "done" {
 		t.Fatalf("%v %v", out, err)

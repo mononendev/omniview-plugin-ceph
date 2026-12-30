@@ -369,7 +369,7 @@ var mutants = []mutant{
 		old: "case err != nil && notSent(err):", new: "case err != nil:",
 		pkgs: []string{"./pkg/cephgate/", "./pkg/plugin/"}, run: "LostAnswerInTheMiddle"},
 	{name: "the opt-in is not read before each OSD", file: "pkg/plugin/changes.go",
-		old: "out, err := cephgate.Send(ctx, target, release, w, func(ctx context.Context) error { return optInWords(p.optIn(ctx, s)) })", new: "out, err := cephgate.Send(ctx, target, release, w)",
+		old: "if why := p.optedOut(ctx, s); why != \"\" {\n\t\t\t\treturn errors.New(why)", new: "if why := p.optedOut(ctx, s); false && why != \"\" {\n\t\t\t\treturn errors.New(why)",
 		pkgs: []string{"./pkg/plugin/"}, run: "OptInIsReadBeforeEachOSD"},
 	{name: "ci_mutants_build: the mutants are built, not run", file: "hack/change-safety.sh",
 		old: "\tgo run ./hack/mutants\n", new: "\tgo build ./hack/mutants\n",
