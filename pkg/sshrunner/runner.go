@@ -184,7 +184,11 @@ func (r *Runner) command(argv []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		return r.remoteAs(string(program), user, argv[1:])
+		out, err := r.remoteAs(string(program), user, argv[1:])
+		if err == nil && !identityOnce(out, len(argv)-1, user) {
+			return nil, fmt.Errorf("sshrunner: the vector does not name its one cephx user once: %w", cephcmd.ErrNotAllowed)
+		}
+		return out, err
 	}
 	return r.remote(argv, false)
 }

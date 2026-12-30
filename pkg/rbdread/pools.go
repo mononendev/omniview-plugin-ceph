@@ -378,6 +378,9 @@ func (rd *Reader) readHeaders(ctx context.Context, rn *round, page []imageRef) h
 			h.unreadable++
 			// Listed by its shown name, under an id of its own made from the raw name: never a key or a link.
 			img.Name, img.ID = storage.Shown(r.name), UnreadableID(r.id)
+			rd.mu.Lock()
+			rd.unreadable[img.ID] = ckey{cmd: cephcmd.CmdRBDLs, pool: r.pool, ns: r.ns, image: r.name}
+			rd.mu.Unlock()
 			h.images[r.id] = img
 			continue
 		}

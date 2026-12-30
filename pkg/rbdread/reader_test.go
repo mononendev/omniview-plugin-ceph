@@ -968,3 +968,28 @@ func TestUnreadableNamesStayApart(t *testing.T) {
 		t.Fatalf("%d images of %d", len(page.Images), page.Total)
 	}
 }
+
+// An image listed under an unreadable: id is found gone when a later list of its pool no longer names it.
+func TestAnUnreadableImageIsFoundGone(t *testing.T) {
+	f := newFake(t)
+	f.images["vms"] = map[string]map[string]*cephcmd.RBDInfo{"": {"vm\x07": nil, "ok": info("ok", 1<<30)}}
+	rd := f.reader()
+	var id storage.ImageID
+	for _, img := range rd.Pools(context.Background(), []cluster.Pool{rbdPool("vms")}, Query{}).Images {
+		if !img.Readable {
+			id = img.ID
+		}
+	}
+	if id == "" {
+		t.Fatal("no unreadable image")
+	}
+	if gone := rd.Gone([]storage.ImageID{id}); len(gone) != 0 {
+		t.Fatalf("listed, yet gone: %v", gone)
+	}
+	delete(f.images["vms"][""], "vm\x07")
+	f.clock.advance(time.Hour)
+	rd.Pools(context.Background(), []cluster.Pool{rbdPool("vms")}, Query{})
+	if gone := rd.Gone([]storage.ImageID{id}); len(gone) != 1 {
+		t.Fatalf("deleted, yet kept: %v", gone)
+	}
+}

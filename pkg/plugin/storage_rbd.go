@@ -222,7 +222,8 @@ func (s *session) pruneImages(snap *cluster.Snapshot, rd *rbdread.Reader) {
 	for _, id := range ids {
 		pool, _, _ := strings.Cut(id, "/")
 		if strings.HasPrefix(id, "unreadable:") {
-			// The id of a name the plugin does not read holds no pool; a newer list replaces it.
+			// The id of a name the plugin does not read holds no pool: the reader knows where it was listed, and
+			// Gone says when a later list of that pool no longer names it.
 			keep = append(keep, storage.ImageID(id))
 			continue
 		}

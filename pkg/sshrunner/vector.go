@@ -77,13 +77,14 @@ func validChangeVector(argv []string) bool {
 
 // toolVector says which program argv runs when it is the complete vector of a command that the tool constructors of
 // cephcmd build: the program and its time bounds, the words and fixed arguments of the entry, its typed options in the
-// order of the entry with values that pass their check, then `--format json`. A vector that holds a word of
-// refusedToolWord is refused whatever the table says.
+// order of the entry with values that pass their check, then `--format json`. A vector that does not have the runner's
+// own closed form (closedToolForm), or that holds a word of refusedTool, is refused whatever the table says.
 func toolVector(argv []string) (cephcmd.Program, bool) {
 	if len(argv) < 3 || argv[len(argv)-2] != "--format" || argv[len(argv)-1] != "json" {
 		return "", false
 	}
-	if refusedToolVector(argv) {
+	// Three nets: the runner's closed form, its refused words, and the table of cephcmd.
+	if !closedToolForm(argv) || refusedToolVector(argv) {
 		return "", false
 	}
 	body := argv[:len(argv)-2]
@@ -135,7 +136,10 @@ var refusedTool = regexp.MustCompile(`^(key|keys|caps|subuser|role|role-policy|u
 	`flatten|resize|lock|unlock|clone|copy|cp|deep|mv|move|protect|unprotect|rollback|revert|restore|promote|demote|resync|` +
 	`peer|bootstrap|import|import-diff|export|export-diff|map|unmap|device|feature|config|image-meta|bench|write|put|` +
 	`check|fix|reshard-process|stale-instances|chown|period|pull|update|commit|--commit|default|--sync-stats|--fix|--check-objects|--purge-data|--purge-objects|` +
-	`--yes-i-really-mean-it|--force|-l|--long-format|--keyring|-k|--key|--secret.*|--access-key.*|--gen-.*|--key-type|.*secret.*|.*access.?key.*)$`)
+	`--yes-i-really-mean-it|--force|-l|--long-format|--keyring|-k|--key|--secret.*|--access-key.*|--gen-.*|--key-type|.*secret.*|.*access.?key.*|` +
+	`sparsify|encryption|watch|migration|prepare|execute|abort|clear|suspend|rewrite|mdlog|autotrim|` +
+	`--id|--id=.*|-i|--name|--name=.*|-n|--user|-c|--conf|--conf=.*|--keyfile|-m|--mon-host|--mon_host|--admin-socket|--log-file|--log_file|` +
+	`--rgw.enable.gc.threads|--rgw.*=.*|--setuser|--setgroup|--cluster)$`)
 
 // refusedToolVector holds the rules of refusedTool and the two reads that print S3 keys: `user info` and `metadata
 // get` of anything but a bucket instance. `bucket limit check` holds the word check, and is the only one let through.

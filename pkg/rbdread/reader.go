@@ -64,6 +64,9 @@ type Reader struct {
 	cache map[ckey]*entry
 	// gone are the images that a command found deleted, by id and the time it found out.
 	gone map[string]time.Time
+	// unreadable are the images listed under an unreadable: id, by that id: where their raw name was listed, so that
+	// Gone can tell when a later list of the pool no longer names them.
+	unreadable map[storage.ImageID]ckey
 }
 
 // ckey names a cached command: what it reads and where. A struct key costs no allocation to look up.
@@ -92,7 +95,7 @@ func New(r cephcmd.Runner, release cephcmd.Release, pace *cephcmd.Pace, opts ...
 	life, finish := context.WithCancel(context.Background())
 	rd := &Reader{
 		runner: r, release: release, pace: pace, now: time.Now, life: life, finish: finish,
-		cache: map[ckey]*entry{}, gone: map[string]time.Time{},
+		cache: map[ckey]*entry{}, gone: map[string]time.Time{}, unreadable: map[storage.ImageID]ckey{},
 	}
 	for _, o := range opts {
 		o(rd)
@@ -315,6 +318,10 @@ func (rd *Reader) Gone(ids []storage.ImageID) []storage.ImageID {
 	names := map[ckey]map[string]struct{}{}
 	for _, id := range ids {
 		pool, ns, name, ok := splitID(string(id))
+		if u, unreadable := rd.unreadable[id]; unreadable {
+			// The id holds no name: the raw name of the list where it was seen does.
+			pool, ns, name, ok = u.pool, u.ns, u.image, true
+		}
 		if !ok {
 			continue
 		}
@@ -335,6 +342,7 @@ func (rd *Reader) Gone(ids []storage.ImageID) []storage.ImageID {
 				info := rd.cache[ckey{cmd: cephcmd.CmdRBDInfo, pool: pool, ns: ns, image: name}]
 				if info == nil || info.done != nil || info.at.Before(listedAt) {
 					out = append(out, id)
+					delete(rd.unreadable, id)
 					continue
 				}
 			}

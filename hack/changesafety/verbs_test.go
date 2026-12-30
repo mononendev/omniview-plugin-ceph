@@ -351,4 +351,39 @@ func TestTheToolTableIsClosed(t *testing.T) {
 			t.Errorf("%q is listed but not in the table", line)
 		}
 	}
+	// Every word of the fixed head, for every release: the program, then only the listed options of the head with
+	// their fixed values (the time bounds a number), each once, then the words and fixed arguments of the entry.
+	for _, s := range cephcmd.ToolTable() {
+		for _, r := range []cephcmd.Release{0, cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle, cephcmd.Tentacle + 1} {
+			head := s.HeadFor(r)
+			words := append(append([]string{}, s.Prefix...), s.Args...)
+			if len(head) < 1+len(words) || head[0] != string(s.Program) || !slices.Equal(head[len(head)-len(words):], words) {
+				t.Errorf("%s, release %d: the head %q is not the program, options and the entry's words", s.Name, r, head)
+				continue
+			}
+			opts := head[1 : len(head)-len(words)]
+			seenOpt := map[string]bool{}
+			for i := 0; i < len(opts); i += 2 {
+				want, ok := headOptions[opts[i]]
+				switch {
+				case !ok || i+1 >= len(opts) || seenOpt[opts[i]]:
+					t.Errorf("%s, release %d: the head holds %q: %q", s.Name, r, opts[i], head)
+				case want == "" && !headSeconds.MatchString(opts[i+1]), want != "" && opts[i+1] != want:
+					t.Errorf("%s, release %d: %s %q", s.Name, r, opts[i], opts[i+1])
+				}
+				seenOpt[opts[i]] = true
+			}
+		}
+	}
 }
+
+// headOptions are the only options of the fixed head of a tool vector, with their value ("" for a number of seconds).
+var headOptions = map[string]string{
+	"--client_mount_timeout": "",
+	"--rados_mon_op_timeout": "",
+	"--rados_osd_op_timeout": "",
+	"--rgw_cache_enabled":    "false",
+	"--rgw_restore_max_objs": "0",
+}
+
+var headSeconds = regexp.MustCompile(`^[1-9][0-9]{0,3}$`)

@@ -339,6 +339,15 @@ test('one S3 user that owns only a bucket without an index: never "owns no bucke
   expect(screen.queryByText('This user owns no bucket.')).toBeNull();
 });
 
+test('one S3 user and a cut bucket list: never "owns no bucket"', () => {
+  const alice = usersOf('real-19.2.9').users.find((candidate) => candidate.id === 'sbx-alice')!;
+  const lone = { ...alice, buckets: 0, bucket_ids: [] };
+  inPage(<UserBody user={lone} buckets={{ list: [], why: undefined, ownersUnknown: 0, cut: 'Only the first 2000 buckets were listed.' }} />);
+  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
+  expect(screen.getByText(/The bucket list is not complete, so this user may own more: Only the first 2000/)).toBeInTheDocument();
+  expect(screen.getByText('Not known')).toBeInTheDocument();
+});
+
 test('a page that stopped asking says so and reads again on demand', async () => {
   const again = vi.fn();
   inPage(<StillReading text="The stats of 3 buckets are still being read." stopped={again} />);

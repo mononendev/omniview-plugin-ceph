@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -161,7 +162,11 @@ func (t *Toolbox) command(argv []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return remoteAs(string(program), user, argv[1:]), nil
+	out := remoteAs(string(program), user, argv[1:])
+	if !identityOnce(out, len(argv)-1, user) {
+		return nil, fmt.Errorf("sshrunner: the vector does not name its one cephx user once: %w", cephcmd.ErrNotAllowed)
+	}
+	return out, nil
 }
 
 // changeCommand is the vector of ceph in the pod for an approval of the change gate: see Runner.changeCommand.

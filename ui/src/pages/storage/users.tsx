@@ -103,7 +103,15 @@ const namedOnly = (id: string): Bucket => {
 };
 
 /** What the page knows of the buckets: a list (a search by the user's name), why it could not be read, whether it holds more, and how many buckets have no known owner yet. */
-export type UserBuckets = { readonly list: readonly Bucket[]; readonly why: string | undefined; readonly more?: boolean; readonly ownersUnknown?: number; readonly stopped?: (() => void) | undefined };
+export type UserBuckets = {
+  readonly list: readonly Bucket[];
+  readonly why: string | undefined;
+  readonly more?: boolean;
+  readonly ownersUnknown?: number;
+  readonly stopped?: (() => void) | undefined;
+  /** Why the bucket list is not complete (cut after its first names, or names not readable); undefined when it is. */
+  readonly cut?: string | undefined;
+};
 
 
 /**
@@ -123,7 +131,7 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
   const owned = ids.map((id) => byId.get(id) ?? namedOnly(id));
   const unknown = listRead ? (buckets.ownersUnknown ?? 0) : 0;
   // The count is known only when the bucket list was read whole and every owner in it is known.
-  const complete = listRead && unknown === 0 && buckets.more !== true;
+  const complete = listRead && unknown === 0 && buckets.more !== true && buckets.cut === undefined;
   const count = complete ? formatCount(owned.length) : owned.length === 0 ? 'Not known' : `At least ${formatCount(owned.length)}`;
   return (
     <div className={local.detail}>
@@ -157,6 +165,7 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
         ) : null}
         {buckets?.why !== undefined ? <p className={local.muted}>{`The bucket list could not be read: ${buckets.why}${user.bucket_ids.length > 0 ? ' The buckets shown are those bucket limit check names, which leaves out buckets without an index.' : ''}`}</p> : null}
         {unknown > 0 ? <StillReading text={`The owner of ${counted(unknown, 'bucket is', 'buckets are')} not known yet: their stats are read now.`} stopped={buckets?.stopped} /> : null}
+        {listRead && buckets.cut !== undefined ? <p className={local.muted}>{`The bucket list is not complete, so this user may own more: ${buckets.cut}`}</p> : null}
         {listRead && buckets.more === true ? <p className={local.muted}>More buckets match this user than one answer holds: the S3 buckets page lists them all.</p> : null}
       </SectionCard>
     </div>
@@ -177,7 +186,7 @@ function UserPage({ context }: { readonly context: CustomPageContextV1 }) {
   const bucketList =
     buckets.data === undefined
       ? undefined
-      : { list: buckets.data.buckets, more: buckets.data.next_cursor !== '', ownersUnknown: buckets.data.owners_unknown, stopped: buckets.stopped ? buckets.retry : undefined, why: blocks(buckets.data.part) ? told(buckets.data.part, { ...S3_USERS, noun: 'S3 buckets' })?.hint : noGateway(buckets.data.gateway) ? 'There is no object gateway.' : undefined };
+      : { list: buckets.data.buckets, more: buckets.data.next_cursor !== '', ownersUnknown: buckets.data.owners_unknown, stopped: buckets.stopped ? buckets.retry : undefined, cut: buckets.data.part.state === 'partial' ? buckets.data.part.reason : undefined, why: blocks(buckets.data.part) ? told(buckets.data.part, { ...S3_USERS, noun: 'S3 buckets' })?.hint : noGateway(buckets.data.gateway) ? 'There is no object gateway.' : undefined };
   const body =
     id === undefined ? (
       <EmptyState compact icon="users" title="No user is named" hint="Open a user from the list of S3 users." action={{ label: 'S3 users', onSelect: () => openPage?.({ page: S3_USERS_PAGE }) }} />
