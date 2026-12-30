@@ -169,8 +169,8 @@ const AGAIN = 5500;
  * stall (the storage commands run one at a time, at most 30 a minute, and a bucket takes three).
  */
 const STALLED = Math.ceil(75_000 / AGAIN);
-/** Never more asks than this for one question while its page is open, whatever the answers do: ten minutes. */
-const MOST_ASKS = 150;
+/** Never more asks than this for one question while its page is open, whatever the answers do: ten minutes (110 asks 5.5 s apart). */
+const MOST_ASKS = 110;
 /**
  * An ask that is still out after this long counts as answered with nothing new. The runtime shows no equal answer (data and generation stay: useBinding), so a stalled reader looks the same as a running one; a round of
  * storage commands takes up to a minute at the pace of the connection and 20 s of reads, so 90 s is a read that really ran, and no ask is made over it before.
@@ -257,7 +257,7 @@ function useFilled<T>(connection: CephConnection, action: string, params: Readon
   // host answers it.
   const [kept, setKept] = useState<{ readonly question: string; readonly data: T }>();
   if (answer.data !== undefined && (kept?.data !== answer.data || kept.question !== question)) setKept({ question, data: answer.data });
-  const shown = answer.data ?? (kept?.question === question ? kept.data : undefined);
+  const shown = answer.data ?? (kept?.question === question && connection.status === 'ready' ? kept.data : undefined);
   const holding = answer.data === undefined && shown !== undefined && answer.state === 'loading';
   const { stopped, again: restart } = useFilling(question, answer.ask ?? (() => Promise.resolve()), answer.state === 'failed' || shown === undefined ? undefined : left(shown), answer.generation ?? 0);
   const retry = useCallback(() => {

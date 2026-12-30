@@ -269,9 +269,16 @@ func TestRecordsLeaveOutWhatIsNotKnown(t *testing.T) {
 	if got := has(e, "bytes", "objects"); got[0] || got[1] {
 		t.Errorf("an indexless bucket: %v", got)
 	}
-	e, _ = userEntry("a", storage.S3User{ID: "a"})
+	e, _ = userEntry("a", storage.S3User{ID: "a", Buckets: -1})
 	if got := has(e, "bytes", "objects"); got[0] || got[1] {
 		t.Errorf("a user without stats: %v", got)
+	}
+	if got := has(e, "buckets"); got[0] {
+		t.Errorf("a user whose buckets are not known (-1): %v", got)
+	}
+	e, _ = userEntry("a", storage.S3User{ID: "a", Buckets: 0, StatsRead: true})
+	if got := has(e, "buckets"); !got[0] {
+		t.Errorf("a user with no bucket (0 is known): %v", got)
 	}
 	e, _ = userEntry("a", storage.S3User{ID: "a", StatsRead: true})
 	if got := has(e, "bytes", "objects"); !got[0] || !got[1] {

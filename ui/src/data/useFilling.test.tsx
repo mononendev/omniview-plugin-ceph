@@ -11,20 +11,21 @@ const asks = new Map<string, number>();
 const questions = new Set<string>();
 let answering = true;
 // 'equal': an ask is answered with an equal answer (the runtime keeps data and generation); 'reject': the refresh rejects.
-let mode: 'new' | 'equal' | 'reject' = 'new';
+let mode: 'new' | 'equal' | 'reject' | 'moving' = 'new';
 // The runtime opens another view for another binding, which has no data until the host answers it: a question without `again` is blank at first.
 let blankPlain = false;
 const blank = new Set<string>();
 vi.mock('./useAnswer', async () => {
   const react = await import('react');
   return {
-    useAnswer: (_connection: CephConnection, action: string, params: Readonly<Record<string, unknown>> | undefined): Answer<unknown> => {
+    useAnswer: (conn: CephConnection, action: string, params: Readonly<Record<string, unknown>> | undefined): Answer<unknown> => {
       const question = `${action} ${JSON.stringify(params)}`;
       questions.add(JSON.stringify(params));
       // Each ask that is answered brings a new answer with the same count of waiting rows.
       const [answers, setAnswers] = react.useState(0);
-      const data = react.useMemo(() => ({ pending: 5, total: 5, buckets: [], next_cursor: '', owners_unknown: 0, n: answers }), [answers]);
-      const empty = blankPlain && params !== undefined && !('again' in params) && !blank.has(JSON.stringify(params));
+      const data = react.useMemo(() => ({ pending: mode === 'moving' ? 5 + answers : 5, total: 5, buckets: [], next_cursor: '', owners_unknown: 0, n: answers }), [answers]);
+      const unready = conn.status !== 'ready';
+      const empty = unready || blankPlain && params !== undefined && !('again' in params) && !blank.has(JSON.stringify(params));
       return {
         data: empty ? undefined : data,
         state: empty ? 'loading' : 'ready',
@@ -35,7 +36,7 @@ vi.mock('./useAnswer', async () => {
         ask: async () => {
           asks.set(question, (asks.get(question) ?? 0) + 1);
           if (mode === 'reject') throw new Error('not taken');
-          if (answering && mode === 'new') setAnswers((n) => n + 1);
+          if (answering && (mode === 'new' || mode === 'moving')) setAnswers((n) => n + 1);
         },
       } as unknown as Answer<unknown>;
     },
@@ -149,4 +150,22 @@ test('the last answer of a question stays while the binding changes under it (`a
   // The plain question has no data in its new view; the page still shows the answer it had, as ready.
   expect(result.current.data).toBeDefined();
   expect(result.current.state).toBe('ready');
+});
+
+// A connection that is not ready has no binding: the page must not show the last answer as a current one then.
+test('the last answer is held only while the connection is ready', () => {
+  const { result, rerender } = renderHook(({ c }: { c: CephConnection }) => useBucketPage(c, { search: 'hold' }), { initialProps: { c: connection } });
+  expect(result.current.data).toBeDefined();
+  rerender({ c: { ...connection, status: 'loading' } as CephConnection });
+  expect(result.current.data).toBeUndefined();
+  expect(result.current.state).toBe('loading');
+});
+
+// An answer that always moves is never a stall; the cap ends the asking, and it says ten minutes.
+test('a page whose answers keep moving stops after ten minutes of asks', () => {
+  mode = 'moving';
+  renderHook(() => useBucketPage(connection, { search: 'moving' }));
+  pass(700_000);
+  expect(askedFor('moving')).toBeGreaterThanOrEqual(105);
+  expect(askedFor('moving')).toBeLessThanOrEqual(110);
 });

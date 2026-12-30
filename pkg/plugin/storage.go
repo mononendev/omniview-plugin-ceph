@@ -504,11 +504,14 @@ func bucketEntry(b storage.Bucket) (entry, error) {
 	return jsonEntry(string(b.ID), b.Name, b, unknown...)
 }
 
-// userEntry is the entry of an S3 user record: its use is absent until the stats of the user were read.
+// userEntry is the entry of an S3 user record: its use is absent until the stats of the user were read, and its buckets until they are known.
 func userEntry(id string, u storage.S3User) (entry, error) {
 	var unknown []string
 	if !u.StatsRead {
 		unknown = []string{"bytes", "objects"}
+	}
+	if u.Buckets < 0 {
+		unknown = append(unknown, "buckets")
 	}
 	return jsonEntry(id, u.ID, u, unknown...)
 }
@@ -517,7 +520,7 @@ func userEntry(id string, u storage.S3User) (entry, error) {
 var recordMayLack = map[string][]string{
 	typeRBDImage: {"size", "snapshots"},
 	typeS3Bucket: {"bytes", "objects"},
-	typeS3User:   {"bytes", "objects"},
+	typeS3User:   {"bytes", "objects", "buckets"},
 }
 
 // storageBody writes a record of the explorer: a nil slice or map is an empty one, for the schemas have no null.
