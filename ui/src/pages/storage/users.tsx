@@ -8,10 +8,10 @@ import { useCluster } from '../../data/useCluster';
 import { text } from '../../kinds/cells';
 import { bucketLink, s3UserLink, S3_USERS_PAGE } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
-import { NoteView, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
+import { NoteView, readWords, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import { userKey } from './owner';
 import local from './storage.module.css';
-import { noGateway } from './buckets';
+import { measured, noGateway } from './buckets';
 import { blocks, S3_USERS, told } from './words';
 
 const TITLE = 'S3 users';
@@ -24,7 +24,7 @@ const NOT_READ: Cell = { kind: 'text', text: 'Not read yet', tip: 'The stats of 
 const bucketCount = (user: S3User): Cell =>
   user.buckets < 0
     ? { kind: 'text', text: 'Not known', tip: 'bucket limit check, which counts the buckets of each user, could not be read, or did not name this user.' }
-    : { kind: 'text', text: formatCount(user.buckets), tip: 'As bucket limit check counts them: without buckets that have no index. The page of the user adds those whose stats name it.' };
+    : { kind: 'text', text: `At least ${formatCount(user.buckets)}`, tip: 'As bucket limit check counts them: without buckets that have no index. The page of the user adds those whose stats name it.' };
 
 export const USER_COLUMNS: ReadonlyArray<DataTableColumn<S3User>> = [
   { id: 'id', header: 'User', fit: 'id', required: true, sortKey: (user) => user.id, text: userKey, cell: (user) => <Link to={s3UserLink(user)}>{user.id}</Link> },
@@ -60,7 +60,7 @@ export function UsersBody({ data, query, onQuery, stopped }: { readonly data: Us
         </div>
       )}
       <div className={local.footer}>
-        <span>{`${formatCount(data.users.length)} ${data.users.length === 1 ? 'user' : 'users'}. Their names, keys and quotas are not read: the plugin never runs the command that prints keys.`}</span>
+        <span>{`${formatCount(data.users.length)} ${data.users.length === 1 ? 'user' : 'users'}. Their names, keys and quotas are not read: the plugin never runs the command that prints keys${readWords(data.part.read_at)}.`}</span>
       </div>
     </div>
   );
@@ -97,7 +97,7 @@ const namedOnly = (id: string): Bucket => {
   const slash = id.indexOf('/');
   const [tenant, name] = slash < 0 ? ['', id] : [id.slice(0, slash), id.slice(slash + 1)];
   return {
-    id, name, tenant, owner: '', readable: true, stats_read: false, bytes: 0, objects: 0, quota: { enabled: false, max_bytes: -1, max_objects: -1, fill: -1 }, created: '', placement: '', zonegroup: '',
+    id, name, tenant, owner: '', readable: true, stats_read: false, size_known: false, bytes: 0, objects: 0, quota: { enabled: false, max_bytes: -1, max_objects: -1, fill: -1 }, created: '', placement: '', zonegroup: '',
     shards: 0, fill_status: '', reshard: '', versioning: '', object_lock: false, public: 'unknown',
   };
 };
@@ -132,6 +132,9 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
   const unknown = listRead ? (buckets.ownersUnknown ?? 0) : 0;
   // The count is known only when the bucket list was read whole and every owner in it is known.
   const complete = listRead && unknown === 0 && buckets.more !== true && buckets.cut === undefined;
+  // The gateway counts no object of a bucket without an index: the use of the user leaves those out.
+  const noIndex = owned.filter((bucket) => bucket.stats_read && !bucket.size_known).length;
+  const uncounted = noIndex === 0 ? '' : `, without ${counted(noIndex, 'bucket', 'buckets')} without an index, whose size the gateway does not count`;
   const count = complete ? formatCount(owned.length) : owned.length === 0 ? 'Not known' : `At least ${formatCount(owned.length)}`;
   return (
     <div className={local.detail}>
@@ -142,8 +145,8 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
             { label: 'User', value: user.id },
             ...(user.tenant === '' ? [] : [{ label: 'Tenant', value: user.tenant }]),
             { label: 'Buckets', value: count },
-            { label: 'Used', value: user.stats_read ? formatBytes(user.bytes) : 'Not read yet' },
-            { label: 'Objects', value: user.stats_read ? formatCount(user.objects) : 'Not read yet' },
+            { label: 'Used', value: user.stats_read ? `${formatBytes(user.bytes)}${uncounted}` : 'Not read yet' },
+            { label: 'Objects', value: user.stats_read ? `${formatCount(user.objects)}${uncounted}` : 'Not read yet' },
             { label: 'Last stats sync', value: user.stats_read ? (timeWords(user.last_sync) ?? 'Not synced yet') : 'Not read yet' },
           ]}
         />
@@ -154,8 +157,8 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
             label={`Buckets of ${userKey(user)}`} rows={owned} getRowKey={(bucket) => bucket.id} rowsAreImmutable
             columns={[
               { id: 'name', header: 'Name', fit: 'id', required: true, sortKey: (bucket) => bucket.name, text: (bucket) => bucket.name, cell: (bucket) => (bucket.readable ? <Link to={bucketLink({ tenant: bucket.tenant, bucket: bucket.name })}>{bucket.name}</Link> : bucket.name) },
-              { id: 'size', header: 'Size', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => (bucket.stats_read ? formatBytes(bucket.bytes) : 'Not read yet'), sortKey: (bucket) => (bucket.stats_read ? bucket.bytes : undefined), sortKind: 'number' },
-              { id: 'objects', header: 'Objects', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => (bucket.stats_read ? formatCount(bucket.objects) : 'Not read yet'), sortKey: (bucket) => (bucket.stats_read ? bucket.objects : undefined), sortKind: 'number' },
+              { id: 'size', header: 'Size', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => <CellView cell={measured(bucket, formatBytes(bucket.bytes))} />, sortKey: (bucket) => (bucket.size_known ? bucket.bytes : undefined), sortKind: 'number' },
+              { id: 'objects', header: 'Objects', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => <CellView cell={measured(bucket, formatCount(bucket.objects))} />, sortKey: (bucket) => (bucket.size_known ? bucket.objects : undefined), sortKind: 'number' },
             ]}
           />
         ) : complete ? (

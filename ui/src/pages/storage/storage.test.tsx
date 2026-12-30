@@ -8,7 +8,7 @@ import { markGone, rememberPools, rowsOf, STORAGE_ACTIONS, useKnownPoolImages, w
 import { poolImagesSection } from '../../kinds/storage';
 import type { CephConnection } from '../../data/connection';
 import answers from './answers.golden.json';
-import { BucketBody, BucketsBody } from './buckets';
+import { BucketBody, BucketsBody, measured } from './buckets';
 import { ImageBody, ImagesBody } from './images';
 import { ownerRef } from './owner';
 import { StillReading, storageFailureWords } from './parts';
@@ -118,7 +118,7 @@ test('block images: 5,000 rows are one table of a few mounted rows, and the rest
   showImages({ ...data, images, total: 7200, next_cursor: 'c' }, { more: () => {} });
   expect(performance.now() - started).toBeLessThan(5000);
   expect(screen.getAllByRole('row').length).toBeLessThan(400);
-  expect(screen.getByText('5,000 of 7,200 listed')).toBeInTheDocument();
+  expect(screen.getByText(/^5,000 of 7,200 listed/)).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /Show more \(2,200 left\)/ })).toBeInTheDocument();
 });
 
@@ -254,6 +254,9 @@ test('one bucket: a reshard in progress, an indexless bucket and a part that is 
   resharding.unmount();
   const indexless = inPage(<BucketBody opened={bucketOf('indexless')} />);
   expect(screen.getByText(/Indexless: the bucket has no index/)).toBeInTheDocument();
+  // Its stats say 0 and 0, which measure nothing: size and objects are not known, never 0.
+  expect(screen.getAllByText(/^Not known: the bucket has no index here/)).toHaveLength(2);
+  expect(screen.queryByText('0 B')).toBeNull();
   indexless.unmount();
   const denied = inPage(<BucketBody opened={bucketOf('denied')} />);
   expect(screen.getByText('Ceph refused the user of radosgw-admin')).toBeInTheDocument();
@@ -337,6 +340,17 @@ test('one S3 user that owns only a bucket without an index: never "owns no bucke
   inPage(<UserBody user={alice} buckets={{ list: [], why: 'Ceph refused the user.' }} />);
   expect(screen.getByText(/The bucket list could not be read: Ceph refused the user\./)).toBeInTheDocument();
   expect(screen.queryByText('This user owns no bucket.')).toBeNull();
+});
+
+test('the bucket list and the page of a user: an indexless bucket has no size, and the use of its owner says it leaves it out', () => {
+  const list = bucketsOf('real-19.2.9-alice');
+  const indexless = list.buckets.find((bucket) => bucket.id === 'sbx-indexless')!;
+  expect(indexless.size_known).toBe(false);
+  expect(measured(indexless, '0 B')).toMatchObject({ text: 'Not known' });
+  const alice = usersOf('real-19.2.9').users.find((candidate) => candidate.id === 'sbx-alice')!;
+  inPage(<UserBody user={alice} buckets={{ list: [indexless], why: undefined, ownersUnknown: 0 }} />);
+  // Used and Objects both say it.
+  expect(screen.getAllByText(/without 1 bucket without an index, whose size the gateway does not count/).length).toBeGreaterThanOrEqual(2);
 });
 
 test('one S3 user and a cut bucket list: never "owns no bucket"', () => {

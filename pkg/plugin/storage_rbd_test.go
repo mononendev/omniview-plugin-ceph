@@ -109,7 +109,7 @@ func rbdSession(t *testing.T, run connections.Run, sensitive bool, f *rbdFake) *
 func rbdAction(t *testing.T, s *session, action string, input any) (map[string]any, error) {
 	t.Helper()
 	p := &provider{}
-	out, handled, err := p.runRBDAction(context.Background(), s, resource.ActionRequest{Action: action, Input: mustValue(t, input)})
+	out, handled, err := p.runStorageAction(context.Background(), s, resource.ActionRequest{Action: action, Input: mustValue(t, input)})
 	if !handled {
 		t.Fatalf("%s is not handled", action)
 	}
@@ -417,5 +417,66 @@ func TestAnOpenedImageBehindABusyLaneSaysSo(t *testing.T) {
 	var op *resource.ResourceOperationError
 	if !errors.As(err, &op) || !strings.Contains(op.Message, "still running") || strings.Contains(op.Message, "30") {
 		t.Errorf("%v", err)
+	}
+}
+
+// The host takes a page of the storage kinds only in the form of the SDK: with records and without, with the part off
+// and on. A page it refuses (an unknown count kind) leaves the kinds out of search, links and problems.
+func TestStoragePagesHaveTheFormOfTheSDK(t *testing.T) {
+	f := &rbdFake{}
+	for _, s := range []*session{rbdSession(t, rbdOn, false, f), rbdSession(t, connections.Run{User: "ro"}, false, f)} {
+		for _, typ := range []string{typeRBDImage, typeS3Bucket, typeS3User} {
+			k := kindOf(t, typ)
+			page, err := k.storageEnumerate(context.Background(), s, resource.EnumerateRequest{Target: target("lab", typ, nil)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := resource.ValidateSourcePage(page); err != nil {
+				t.Errorf("%s, empty store: %v", typ, err)
+			}
+		}
+	}
+	s := rbdSession(t, rbdOn, false, f)
+	if _, err := rbdAction(t, s, actionStorageImages, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := kindOf(t, typeRBDImage).storageEnumerate(context.Background(), s, resource.EnumerateRequest{Target: target("lab", typeRBDImage, nil)})
+	if err != nil || len(page.Records) == 0 {
+		t.Fatalf("%d records, %v", len(page.Records), err)
+	}
+	if err := resource.ValidateSourcePage(page); err != nil {
+		t.Errorf("with records: %v", err)
+	}
+}
+
+// An explicit "Read again" reads anew what is older than a few seconds; the automatic asks keep the cache.
+func TestReadAgainSkipsTheCache(t *testing.T) {
+	withClock(t)
+	f := &rbdFake{}
+	s := rbdSession(t, rbdOn, false, f)
+	ls := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		n := 0
+		for _, c := range f.calls {
+			if strings.HasPrefix(c, "ls ") {
+				n++
+			}
+		}
+		return n
+	}
+	if _, err := rbdAction(t, s, actionStorageImages, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	first := ls()
+	if _, err := rbdAction(t, s, actionStorageImages, map[string]any{}); err != nil || ls() != first {
+		t.Fatalf("an automatic ask read again: %d then %d, %v", first, ls(), err)
+	}
+	_ = storageClock.wait(context.Background(), 10*time.Second)
+	if _, err := rbdAction(t, s, actionStorageImages, map[string]any{"again": 1}); err != nil || ls() == first {
+		t.Fatalf("Read again kept the minute-old list: %d then %d, %v", first, ls(), err)
+	}
+	if _, err := rbdAction(t, s, actionStorageImages, map[string]any{"again": -1}); err == nil {
+		t.Error("a negative again was taken")
 	}
 }

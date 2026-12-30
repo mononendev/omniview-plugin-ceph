@@ -993,3 +993,20 @@ func TestAnUnreadableImageIsFoundGone(t *testing.T) {
 		t.Fatalf("deleted, yet kept: %v", gone)
 	}
 }
+
+// A pool that refuses its namespaces and its names is one refusal, said once.
+func TestARefusedPoolIsSaidOnce(t *testing.T) {
+	f := newFake(t)
+	f.images["vms"] = map[string]map[string]*cephcmd.RBDInfo{"": {"a": info("a", 1<<30)}}
+	f.refuse["namespace ls vms"] = fail{13, "rbd: (13) Permission denied"}
+	f.refuse["ls vms"] = fail{13, "rbd: listing images failed: (13) Permission denied"}
+	page := f.reader().Pools(context.Background(), []cluster.Pool{rbdPool("vms")}, Query{})
+	all := page.Part.Reason
+	for _, p := range page.Pools {
+		all += " " + p.Part.Reason
+	}
+	t.Logf("%s", all)
+	if n := strings.Count(page.Part.Reason, "cephx refused"); n != 1 {
+		t.Errorf("said %d times: %s", n, page.Part.Reason)
+	}
+}

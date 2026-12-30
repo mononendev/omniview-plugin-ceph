@@ -141,3 +141,18 @@ func TestToolFormNamesOneIdentity(t *testing.T) {
 		}
 	}
 }
+
+// A bucket named like a key word (secret-photos, my-access-key) is a name, not a word: its bucket instance key, which
+// has a form of its own, is read.
+func TestABucketNamedLikeAKeyIsRead(t *testing.T) {
+	for _, key := range []string{"bucket.instance:secret-photos:abc.1", "bucket.instance:acme/my-access-key:abc.1"} {
+		v := with(t, cephcmd.CmdRGWBucketInstance, replaceWord("bucket.instance:acme/photos:abc.123.1", key))
+		if _, ok := toolVector(v); !ok {
+			t.Errorf("refused: %q", v)
+		}
+	}
+	// The exception is that one key: a key word anywhere else is still refused.
+	if v := with(t, cephcmd.CmdRGWBucketInstance, replaceWord("bucket.instance:acme/photos:abc.123.1", "user:secret")); !refusedToolVector(v) {
+		t.Errorf("taken: %q", v)
+	}
+}

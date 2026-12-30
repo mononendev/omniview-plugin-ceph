@@ -263,7 +263,10 @@ func (r *Reader) readBucket(ctx context.Context, ref cephcmd.BucketRef) (Detail,
 		Created: created(st.Created), Placement: st.PlacementRule, Zonegroup: st.Zonegroup, Versioning: st.Versioning, ObjectLock: st.ObjectLock,
 	}
 	bytes, objects, indexed := st.Objects()
-	b.Bytes, b.Objects = bytes, objects
+	b.SizeKnown = indexed
+	if indexed {
+		b.Bytes, b.Objects = bytes, objects
+	}
 	b.Quota = quota(st.Quota, bytes, objects, indexed)
 	switch {
 	case !indexed && st.IndexType == "Indexless":

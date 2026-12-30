@@ -152,6 +152,11 @@ func refusedToolVector(argv []string) bool {
 		if i > 0 && slices.Contains(nameFlags, argv[i-1]) {
 			continue
 		}
+		// The bucket instance key of `metadata get` is a name too, with a form of its own (the closed form checks it):
+		// a bucket called secret-photos is read like any other.
+		if i > 1 && argv[i-2] == "metadata" && argv[i-1] == "get" && instance.MatchString(w) {
+			continue
+		}
 		if refusedTool.MatchString(w) {
 			return true
 		}

@@ -9,10 +9,13 @@ import { objectOf } from '../ssh/hostKey';
 
 export type FailedRead = { readonly plugin: string; readonly connection: string; readonly action: string; /** The input of the action, as JSON. */ readonly input: string; /** The code of the failure, as the window knows it. */ readonly code: string | undefined };
 
-/** The reason in an answer of `read-failure` (as JSON) for a failure with this code, or undefined when the plugin does not know one: the reason of an earlier failure is not the reason of this one. */
+/**
+ * The reason in an answer of `read-failure` (as JSON) for a failure with this code, or undefined when the plugin does not know one: the reason of an earlier failure is not the reason of this one. A failure that the host
+ * tells by its phase alone has no code (undefined): the last failure that the plugin kept for this read is its reason.
+ */
 export function reasonOf(answer: unknown, code: string | undefined): string | undefined {
   const told = objectOf(answer);
-  return told?.known === true && told.code === code && typeof told.message === 'string' && told.message !== '' ? told.message : undefined;
+  return told?.known === true && (code === undefined || told.code === code) && typeof told.message === 'string' && told.message !== '' ? told.message : undefined;
 }
 
 let question = Date.now();

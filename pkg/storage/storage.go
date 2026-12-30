@@ -6,8 +6,10 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -220,7 +222,10 @@ type Bucket struct {
 	Owner    string   `json:"owner"`
 	Readable bool     `json:"readable"`
 	// StatsRead is false until bucket stats was read for this bucket.
-	StatsRead  bool   `json:"stats_read"`
+	StatsRead bool `json:"stats_read"`
+	// SizeKnown: the stats count the size and the objects. A bucket without an index here (indexless, or indexed in
+	// another zone group) has none: its stats say 0 and 0, which measure nothing.
+	SizeKnown  bool   `json:"size_known"`
 	Bytes      uint64 `json:"bytes"`
 	Objects    uint64 `json:"objects"`
 	Quota      Quota  `json:"quota"`
@@ -308,4 +313,22 @@ func unsafeRune(r rune) bool {
 		return true
 	}
 	return unicode.Is(unicode.Cf, r)
+}
+
+type againKey struct{}
+
+// AgainAfter is how old an answer must be before an explicit "Read again" reads it anew; younger answers are kept, so
+// that pressing it twice does not run every command twice. The pace of the connection still holds.
+const AgainAfter = 5 * time.Second
+
+// WithAgain marks a read that a person asked for explicitly ("Read again"): the readers read anew what is older than
+// AgainAfter, instead of what their caches keep for a minute.
+func WithAgain(ctx context.Context) context.Context { return context.WithValue(ctx, againKey{}, true) }
+
+// TTL is how long a kept answer serves a read of ctx: ttl, or AgainAfter for an explicit "Read again".
+func TTL(ctx context.Context, ttl time.Duration) time.Duration {
+	if again, _ := ctx.Value(againKey{}).(bool); again {
+		return min(ttl, AgainAfter)
+	}
+	return ttl
 }

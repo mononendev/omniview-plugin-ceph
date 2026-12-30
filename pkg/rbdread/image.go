@@ -25,7 +25,7 @@ const PaceUsedUp = "the tool command pace of the connection is used up"
 const PaceBusy = "another tool command of the connection ran until the end of the round"
 
 // notRead is the part of a command that the round had no turn for.
-var notRead = storage.Part{State: storage.StatePartial, Reason: "Not read yet: the plugin runs at most " + strconv.Itoa(cephcmd.PaceRate) + " rbd and radosgw-admin commands a minute, one at a time. Ask again."}
+var notRead = storage.Part{State: storage.StatePartial, Reason: "Not read yet: the plugin runs at most " + strconv.Itoa(cephcmd.PaceRate) + " rbd and radosgw-admin commands a minute, one at a time. It is read in a next round."}
 
 func failedPart(scope string, err error) storage.Part {
 	p := problemOf(scope, err)

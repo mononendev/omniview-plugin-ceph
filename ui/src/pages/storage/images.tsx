@@ -9,7 +9,7 @@ import { IMAGES_PAGE, imageLink, poolImagesLink } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
 import { text } from '../../kinds/cells';
 import local from './storage.module.css';
-import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
+import { MorePage, NoteView, readWords, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import { IMAGES, leftOut, measureText, measureWhy, partLine, told } from './words';
 
 const TITLE = 'Block images';
@@ -30,7 +30,12 @@ const looksText = (image: Pick<Image, 'looks_like' | 'guest'>): string => {
 const nameOf = (image: Pick<Image, 'pool' | 'namespace' | 'name'>): string => [image.pool, image.namespace, image.name].filter((part) => part !== '').join('/');
 
 /** A number whose header the reader has not come to yet: said so, and not as zero. */
-const unread = (image: Image): Cell | undefined => (image.header_read ? undefined : { kind: 'text', text: 'Not read yet', tip: 'The headers are read in rounds, for the images that are listed. This page asks again.' });
+const UNREADABLE: Cell = { kind: 'text', text: 'Not read', tip: 'The name is not readable by the plugin: it is never put in a command, so its header is not read.' };
+const unread = (image: Image): Cell | undefined =>
+  image.header_read ? undefined : !image.readable ? UNREADABLE : { kind: 'text', text: 'Not read yet', tip: 'The headers are read in rounds, for the images that are listed. This page asks again.' };
+
+/** The pool of an image, with its namespace: two images of one name in two namespaces are two images. */
+export const placeOf = (image: Pick<Image, 'pool' | 'namespace'>): string => (image.namespace === '' ? image.pool : `${image.pool}/${image.namespace}`);
 
 function usedCell(image: Image): Cell {
   const waiting = unread(image);
@@ -47,7 +52,7 @@ export const IMAGE_COLUMNS: ReadonlyArray<DataTableColumn<Image>> = [
     id: 'name', header: 'Name', fit: 'id', required: true, sortKey: (image) => image.name, text: (image) => image.name,
     cell: (image) => (image.readable ? <Link to={imageLink({ pool: image.pool, namespace: image.namespace, image: image.name })}>{image.name}</Link> : cell({ kind: 'text', text: image.name, tip: 'The name is not readable by the plugin: it has a character that the plugin does not put in a command.' })),
   },
-  { id: 'pool', header: 'Pool', fit: 'fixed', width: 140, cell: (image) => image.pool, sortKey: (image) => image.pool, text: (image) => image.pool },
+  { id: 'pool', header: 'Pool', fit: 'fixed', width: 160, cell: (image) => placeOf(image), sortKey: placeOf, text: placeOf },
   { id: 'namespace', header: 'Namespace', fit: 'fixed', width: 120, cell: (image) => cell(text(image.namespace)), sortKey: (image) => image.namespace, defaultHidden: true },
   { id: 'size', header: 'Size', fit: 'fixed', width: 96, align: 'end', cell: (image) => cell(unread(image) ?? text(formatBytes(image.size))), sortKey: (image) => (image.header_read ? image.size : undefined), sortKind: 'number' },
   { id: 'used', header: 'Used', fit: 'fixed', width: 112, align: 'end', cell: (image) => cell(usedCell(image)), sortKey: (image) => (image.header_read && image.used.state === 'measured' ? image.used.bytes : undefined), sortKind: 'number' },
@@ -57,8 +62,12 @@ export const IMAGE_COLUMNS: ReadonlyArray<DataTableColumn<Image>> = [
 ];
 
 /** The pools whose images are left out, each with the reason, before the rows: three, and the count of the rest. */
-function LeftOut({ pools }: { readonly pools: readonly PoolImages[] }) {
-  const out = leftOut(pools);
+function LeftOut({ pools, said }: { readonly pools: readonly PoolImages[]; readonly said: string }) {
+  // A reason that the part of the page says already is not said again.
+  const out = leftOut(pools).filter(({ pool }) => {
+    const reason = pools.find((p) => p.pool === pool)?.part.reason ?? '';
+    return reason === '' || !said.includes(reason);
+  });
   return (
     <>
       {out.slice(0, 3).map(({ pool, why }) => (
@@ -98,7 +107,7 @@ export function ImagesBody({ data, images, total, draft, onDraft, onSearch, sear
     <div className={local.page}>
       {words === undefined ? null : words.state === 'none' || words.state === 'reading' || words.state === 'not-read' ? <Notice tone="info">{words.title}</Notice> : <NoteView words={words} />}
       {data.pending > 0 ? <StillReading text={`The headers of ${counted(data.pending, 'image', 'images')} on this page are still being read.`} stopped={stopped} /> : null}
-      <LeftOut pools={data.pools} />
+      <LeftOut pools={data.pools} said={data.part.reason} />
       <div className={local.toolbar}>
         <div className={local.search}>
           <SearchField label="Search block images" placeholder="Search by pool, namespace or name" value={draft} onValueChange={onDraft} onSubmit={onSearch} count={searching === '' ? '' : `${formatCount(total)} found`} />
@@ -119,7 +128,7 @@ export function ImagesBody({ data, images, total, draft, onDraft, onSearch, sear
       {below}
       {images.length === 0 ? null : (
         <div className={local.footer}>
-          <span>{total > images.length ? `${formatCount(images.length)} of ${formatCount(total)} listed` : `${formatCount(images.length)} listed`}</span>
+          <span>{`${total > images.length ? `${formatCount(images.length)} of ${formatCount(total)} listed` : `${formatCount(images.length)} listed`}${readWords(data.part.read_at)}`}</span>
           {more === undefined ? null : (
             <Button variant="ghost" size="row" busy={loadingMore} onClick={more}>{`Show more (${formatCount(total - images.length)} left)`}</Button>
           )}

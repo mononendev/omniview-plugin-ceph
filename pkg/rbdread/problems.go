@@ -26,7 +26,8 @@ func problemOf(scope string, err error) problem {
 	var text string
 	switch k {
 	case cephcmd.KindDenied:
-		text = "cephx refused the rbd user (it needs the read-only rbd profile on the pool)"
+		// A user that was removed, or whose key changed, is refused the same way as one without the right.
+		text = "cephx refused the rbd user (it does not exist, its key changed, or it lacks the read-only rbd profile on the pool)"
 	case cephcmd.KindMissing:
 		text = "the rbd program is not on the node or in the toolbox"
 	case cephcmd.KindUnsupported:

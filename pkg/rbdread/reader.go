@@ -169,10 +169,10 @@ func read[T any](ctx context.Context, rd *Reader, rn *round, key ckey, c cephcmd
 			case <-ctx.Done():
 				return zero, nil, ctx.Err()
 			}
-		case e != nil && e.err != nil && rd.now().Sub(e.at) < FailureTTL:
+		case e != nil && e.err != nil && rd.now().Sub(e.at) < storage.TTL(ctx, FailureTTL):
 			rd.mu.Unlock()
 			return zero, nil, e.err
-		case e != nil && e.err == nil && rd.now().Sub(e.at) < CacheTTL:
+		case e != nil && e.err == nil && rd.now().Sub(e.at) < storage.TTL(ctx, CacheTTL):
 			v := e.val.(T)
 			rd.mu.Unlock()
 			return v, nil, nil
@@ -264,14 +264,14 @@ func run[T any](ctx context.Context, rd *Reader, rn *round, c cephcmd.Command[T]
 }
 
 // held returns the value kept for the key, whatever its age, and whether it is still within CacheTTL.
-func held[T any](rd *Reader, key ckey) (v T, ok, fresh bool) {
+func held[T any](ctx context.Context, rd *Reader, key ckey) (v T, ok, fresh bool) {
 	rd.mu.Lock()
 	defer rd.mu.Unlock()
 	e := rd.cache[key]
 	if e == nil || e.done != nil || e.err != nil {
 		return v, false, false
 	}
-	return e.val.(T), true, rd.now().Sub(e.at) < CacheTTL
+	return e.val.(T), true, rd.now().Sub(e.at) < storage.TTL(ctx, CacheTTL)
 }
 
 // readAt is when the key was last read successfully, the zero time when it was not.

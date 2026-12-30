@@ -400,7 +400,8 @@ func classifyTool(exit int, stderr []byte) Kind {
 	case strings.Contains(s, "(110) connection timed out"), strings.Contains(s, "(11) resource temporarily unavailable"),
 		strings.Contains(s, "error connecting to the cluster"), strings.Contains(s, "failed to initialize"):
 		return KindUnavailable
-	case strings.Contains(s, "(2) no such file or directory"), strings.Contains(s, "does not exist"):
+	// (2002) is ERR_NO_SUCH_BUCKET of the gateway, which radosgw-admin prints as "Unknown error 2002".
+	case strings.Contains(s, "(2) no such file or directory"), strings.Contains(s, "does not exist"), strings.Contains(s, "(2002)"):
 		return KindNotFound
 	case strings.Contains(s, "(95) operation not supported"), strings.Contains(s, "unrecognised option"),
 		strings.Contains(s, "unrecognized option"), strings.Contains(s, "unknown command"), strings.Contains(s, "invalid command"):

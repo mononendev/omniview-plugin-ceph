@@ -164,6 +164,7 @@ func cached[T any](ctx context.Context, r *Reader, key string, fn func(context.C
 				if f.err != nil {
 					ttl = FailureTTL
 				}
+				ttl = storage.TTL(ctx, ttl)
 				if r.now().Sub(f.at) < ttl {
 					r.mu.Unlock()
 					v, _ := f.val.(T)
@@ -255,9 +256,10 @@ func PartOf(err error, what string, users bool) storage.Part {
 	}
 	switch f.Kind {
 	case cephcmd.KindDenied:
-		need := "The cephx user of the gateway (run.rgw_user) may not read it: see the README for its rights."
+		// A user that was removed, or whose key changed, is refused the same way as one without the right.
+		need := "The cephx user of the gateway (run.rgw_user) does not exist, its key changed, or it may not read it: see the README for its rights."
 		if users {
-			need = "The cephx user of the gateway (run.rgw_user) lacks the extra right to read the user records (pool .rgw.meta, namespace users.uid): see the README, which also says what that right allows."
+			need = "The cephx user of the gateway (run.rgw_user) does not exist, its key changed, or it lacks the extra right to read the user records (pool <zone>.rgw.meta, namespace users.uid; default.rgw.meta in the zone default): see the README, which also says what that right allows."
 		}
 		return storage.Part{State: storage.StateDenied, Reason: what + " was refused by cephx. " + need}
 	case cephcmd.KindMissing:

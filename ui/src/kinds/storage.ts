@@ -60,7 +60,7 @@ export function poolImagesSection(pool: string, known: KnownPool | undefined): D
     ['Namespaces', text(formatCount(totals.namespaces))],
     ['Provisioned', whole ? text(formatBytes(totals.provisioned)) : { kind: 'text', text: `At least ${formatBytes(totals.provisioned)}`, tip: `Counted from the headers of ${formatCount(totals.headers_read)} of ${formatCount(totals.images)} images read so far.` }],
     ['In the trash', totals.trash_read ? text(formatCount(totals.trash)) : { kind: 'text', text: 'Not read', tip: 'The trash is read when the block images of this pool alone are listed.' }],
-    ['Mirroring', !totals.mirroring_read ? { kind: 'text', text: 'Not read', tip: 'Mirroring is read when the block images of this pool alone are listed and one of them is mirrored.' } : text(totals.mirroring)],
+    ['Mirroring health', !totals.mirroring_read ? { kind: 'text', text: 'Not read', tip: 'Mirroring is read when the block images of this pool alone are listed and one of them is mirrored.' } : { kind: 'text', text: totals.mirroring, tip: 'The worst health that rbd mirror pool status reports. The mirroring mode of the pool is not read (rbd mirror pool info is never run, as it can name the peers); the page of a mirrored image shows its mode.' }],
     ['Read', read],
     ['Partly read', words === undefined ? undefined : { kind: 'text', text: words.title, tip: words.hint }],
     ['List', link],

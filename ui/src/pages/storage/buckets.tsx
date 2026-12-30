@@ -8,7 +8,7 @@ import { useCluster } from '../../data/useCluster';
 import { status, text } from '../../kinds/cells';
 import { bucketLink, s3UserLink, S3_BUCKETS_PAGE } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
-import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
+import { MorePage, NoteView, readWords, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import local from './storage.module.css';
 import { BUCKETS, told } from './words';
 import { ownerRef } from './owner';
@@ -17,15 +17,26 @@ const TITLE = 'S3 buckets';
 const SEARCH_DELAY = 500;
 
 const cell = (view: Cell): ReactNode => <CellView cell={view} />;
-const NOT_READ: Cell = { kind: 'text', text: 'Not read yet', tip: 'The stats of the buckets are read in rounds. This page asks again.' };
+const NOT_READ_YET: Cell = { kind: 'text', text: 'Not read yet', tip: 'The stats of the buckets are read in rounds. This page asks again.' };
+const UNREADABLE: Cell = { kind: 'text', text: 'Not read', tip: 'The name is not readable by the plugin: it is never put in a command, so its stats are not read.' };
+/** What a value of the stats is while there are none: not read yet, or never for a name the plugin does not read. */
+const notRead = (bucket: Bucket): Cell => (bucket.readable ? NOT_READ_YET : UNREADABLE);
 
 /** The name of a bucket with its tenant, as the gateway names it. */
 export const bucketName = (bucket: Pick<Bucket, 'tenant' | 'name'>): string => (bucket.tenant === '' ? bucket.name : `${bucket.tenant}/${bucket.name}`);
 
+/** Why a bucket without an index has no size: the gateway counts neither its bytes nor its objects. */
+export const NO_INDEX_SIZE = 'The bucket has no index here, so the gateway counts neither its size nor its objects.';
+const NOT_KNOWN_SIZE: Cell = { kind: 'text', text: 'Not known', tip: NO_INDEX_SIZE };
+
+/** A size or a count of the stats of a bucket, or why it is not there. */
+export const measured = (bucket: Bucket, value: string): Cell => (!bucket.stats_read ? notRead(bucket) : !bucket.size_known ? NOT_KNOWN_SIZE : text(value));
+
 /** How full the quota is, or that there is none. */
 function quotaCell(bucket: Bucket): Cell {
-  if (!bucket.stats_read) return NOT_READ;
+  if (!bucket.stats_read) return notRead(bucket);
   const { quota } = bucket;
+  if (quota.enabled && !bucket.size_known) return NOT_KNOWN_SIZE;
   if (!quota.enabled || quota.fill < 0) return text('No quota');
   return { kind: 'text', text: `${formatPercent(100 * quota.fill)} of the quota`, ...(quota.fill >= 1 ? { tip: 'The bucket has reached its quota.' } : {}) };
 }
@@ -42,7 +53,7 @@ function publicCell(bucket: Bucket): Cell {
     case 'no':
       return { kind: 'text', text: 'Not by the bucket', tip: 'Neither the bucket ACL nor the bucket policy lets everybody in; the page of the bucket says what they grant. The ACLs of single objects are not read.' };
     default:
-      return bucket.stats_read ? { kind: 'text', text: 'Not known', tip: 'The ACL or the policy could not be judged: the page of the bucket says why.' } : NOT_READ;
+      return bucket.stats_read ? { kind: 'text', text: 'Not known', tip: 'The ACL or the policy could not be judged: the page of the bucket says why.' } : notRead(bucket);
   }
 }
 
@@ -52,7 +63,7 @@ function reshardCell(bucket: Bucket): Cell {
   if (bucket.fill_status === 'indexless') return text('Indexless');
   if (bucket.fill_status === 'no local index') return { kind: 'text', text: 'No index here', tip: 'The index of this bucket is in another zone group.' };
   if (bucket.reshard === 'needed') return status('Needs a reshard', 'attention', `The ${bucket.shards} index shards hold more than their limit.`);
-  return bucket.stats_read ? text(bucket.shards === 0 ? undefined : `${formatCount(bucket.shards)} shards`) : NOT_READ;
+  return bucket.stats_read ? text(bucket.shards === 0 ? undefined : `${formatCount(bucket.shards)} shards`) : notRead(bucket);
 }
 
 export const BUCKET_COLUMNS: ReadonlyArray<DataTableColumn<Bucket>> = [
@@ -62,8 +73,8 @@ export const BUCKET_COLUMNS: ReadonlyArray<DataTableColumn<Bucket>> = [
   },
   { id: 'tenant', header: 'Tenant', fit: 'fixed', width: 112, cell: (bucket) => cell(text(bucket.tenant)), sortKey: (bucket) => bucket.tenant, defaultHidden: true },
   { id: 'owner', header: 'Owner', fit: 'fixed', width: 140, cell: (bucket) => cell(text(bucket.owner)), sortKey: (bucket) => bucket.owner, text: (bucket) => bucket.owner },
-  { id: 'size', header: 'Size', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => cell(bucket.stats_read ? text(formatBytes(bucket.bytes)) : NOT_READ), sortKey: (bucket) => (bucket.stats_read ? bucket.bytes : undefined), sortKind: 'number' },
-  { id: 'objects', header: 'Objects', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => cell(bucket.stats_read ? text(formatCount(bucket.objects)) : NOT_READ), sortKey: (bucket) => (bucket.stats_read ? bucket.objects : undefined), sortKind: 'number' },
+  { id: 'size', header: 'Size', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => cell(measured(bucket, formatBytes(bucket.bytes))), sortKey: (bucket) => (bucket.size_known ? bucket.bytes : undefined), sortKind: 'number' },
+  { id: 'objects', header: 'Objects', fit: 'fixed', width: 96, align: 'end', cell: (bucket) => cell(measured(bucket, formatCount(bucket.objects))), sortKey: (bucket) => (bucket.size_known ? bucket.objects : undefined), sortKind: 'number' },
   { id: 'quota', header: 'Quota', fit: 'fixed', width: 128, cell: (bucket) => cell(quotaCell(bucket)), sortKey: (bucket) => (bucket.stats_read && bucket.quota.enabled && bucket.quota.fill >= 0 ? bucket.quota.fill : undefined), sortKind: 'number' },
   { id: 'public', header: 'Public', fit: 'fixed', width: 132, cell: (bucket) => cell(publicCell(bucket)), sortKey: (bucket) => bucket.public },
   { id: 'versioning', header: 'Versioning', fit: 'fixed', width: 96, cell: (bucket) => cell(text(bucket.versioning)), sortKey: (bucket) => bucket.versioning, defaultHidden: true },
@@ -118,7 +129,7 @@ export function BucketsBody({ data, buckets, draft, onDraft, onSearch, searching
       )}
       {below}
       <div className={local.footer}>
-        <span>{`${total > buckets.length ? `${formatCount(buckets.length)} of ${formatCount(total)}` : formatCount(buckets.length)} ${total === 1 ? 'bucket' : 'buckets'}${data.gateway.zone === '' ? '' : ` in zone ${data.gateway.zone}`}`}</span>
+        <span>{`${total > buckets.length ? `${formatCount(buckets.length)} of ${formatCount(total)}` : formatCount(buckets.length)} ${total === 1 ? 'bucket' : 'buckets'}${data.gateway.zone === '' ? '' : ` in zone ${data.gateway.zone}`}${readWords(data.part.read_at)}`}</span>
         {more === undefined ? null : (
           <Button variant="ghost" size="row" busy={loadingMore} onClick={more}>{`Show more (${formatCount(total - buckets.length)} left)`}</Button>
         )}
@@ -202,7 +213,7 @@ export function BucketBody({ opened }: { readonly opened: OpenedBucket }) {
   const words = told(opened.part, BUCKETS);
   if (bucket === undefined) return words === undefined ? <EmptyState compact icon="package" title="The bucket was not read" /> : <ToldView words={words} />;
   const { quota } = bucket;
-  const read = (value: string): string => (bucket.stats_read ? value : 'Not read yet');
+  const read = (value: string): string => (!bucket.stats_read ? 'Not read yet' : !bucket.size_known ? `Not known: ${NO_INDEX_SIZE.charAt(0).toLowerCase()}${NO_INDEX_SIZE.slice(1)}` : value);
   const facts: KeyValueRow[] = [
     { label: 'Owner', value: ownerValue(bucket) },
     ...(bucket.tenant === '' ? [] : [{ label: 'Tenant', value: bucket.tenant }]),
@@ -216,7 +227,7 @@ export function BucketBody({ opened }: { readonly opened: OpenedBucket }) {
   ];
   const limits: KeyValueRow[] = [
     { label: 'Quota', value: !bucket.stats_read ? 'Not read yet' : quota.enabled ? [quota.max_bytes >= 0 ? formatBytes(quota.max_bytes) : '', quota.max_objects >= 0 ? `${formatCount(quota.max_objects)} objects` : ''].filter((part) => part !== '').join(', ') || 'No limit' : 'No quota' },
-    { label: 'Fill', value: quota.enabled && quota.fill >= 0 ? formatPercent(100 * quota.fill) : undefined },
+    { label: 'Fill', value: quota.enabled && bucket.stats_read && !bucket.size_known ? 'Not known' : quota.enabled && quota.fill >= 0 ? formatPercent(100 * quota.fill) : undefined },
     { label: 'Public', value: PUBLIC_WORDS[bucket.public] },
     { label: 'Why', value: opened.public_why === '' ? undefined : opened.public_why },
   ];

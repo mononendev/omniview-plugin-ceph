@@ -117,6 +117,8 @@ export type Bucket = {
   readonly owner: string;
   readonly readable: boolean;
   readonly stats_read: boolean;
+  /** The stats count the size and the objects: false for a bucket without an index here, whose stats say 0 and 0. */
+  readonly size_known: boolean;
   readonly bytes: number;
   readonly objects: number;
   readonly quota: Quota;
@@ -159,46 +161,63 @@ export type BucketRef = { readonly tenant?: string; readonly bucket: string };
 
 /** How soon an answer is asked for again while details are still being read. */
 const AGAIN = 4000;
-/** An answer that brings nothing new this many times in a row is not asked for again: the reader has given up on the rest, and the answer says why. */
-const STALLED = 3;
+/**
+ * Answers that bring nothing new this many times in a row are not asked for again: the reader has given up on the rest, and the answer says why. Only answers count: an ask whose answer has not come yet is not a
+ * stall (the storage commands run one at a time, at most 30 a minute, and a bucket takes three).
+ */
+const STALLED = 5;
 /** Never more asks than this for one question while its page is open, whatever the answers do: ten minutes. */
 const MOST_ASKS = 150;
 
 /**
  * Asks the same question again while the reader is still filling what it was asked about, and stops when it fills nothing more. `left` is how many records still wait; undefined is nothing to wait for.
  */
-function useFilling(question: string, retry: () => void, left: number | undefined): { readonly stopped: boolean; readonly again: () => void } {
+function useFilling(question: string, retry: () => void, left: number | undefined, answered: unknown): { readonly stopped: boolean; readonly again: () => void } {
   // Where it gave up, for this question and this count: a new count is progress, and a new question starts over.
   const [gaveUp, setGaveUp] = useState<{ readonly question: string; readonly left: number }>();
   const stopped = left !== undefined && left > 0 && gaveUp !== undefined && gaveUp.question === question && gaveUp.left === left;
   const waiting = left !== undefined && left > 0 && !stopped;
   // The asks of the question live beside the timer, so that a new identity of `retry` does not start the count again.
-  const still = useRef<{ question: string; left: number | undefined; asks: number; all: number }>({ question, left: undefined, asks: 0, all: 0 });
+  // seen: the answer at the last ask; out: an ask whose answer has not come yet.
+  const still = useRef<{ question: string; left: number | undefined; asks: number; all: number; seen: unknown; out: boolean }>({ question, left: undefined, asks: 0, all: 0, seen: undefined, out: false });
   const ask = useRef(retry);
+  // The last answer, to tell an ask that was answered from one that is still on its way.
+  const latest = useRef(answered);
   useEffect(() => {
     ask.current = retry;
-  }, [retry]);
+    latest.current = answered;
+  }, [retry, answered]);
   useEffect(() => {
     if (!waiting) return undefined;
-    if (still.current.question !== question) still.current = { question, left, asks: 0, all: 0 };
-    else if (still.current.left !== left) still.current = { ...still.current, left, asks: 0 };
+    if (still.current.question !== question) still.current = { question, left, asks: 0, all: 0, seen: latest.current, out: false };
+    else if (still.current.left !== left) still.current = { ...still.current, left, asks: 0, seen: latest.current, out: false };
     const timer = setInterval(() => {
-      still.current.asks += 1;
       still.current.all += 1;
+      // No answer since the last ask: that read is still running (a round of storage commands can take 20 s), and an ask
+      // now would stand in its place. It is not a stall either. A new answer with the same count is.
+      if (still.current.out && latest.current === still.current.seen) {
+        if (still.current.all >= MOST_ASKS) {
+          clearInterval(timer);
+          setGaveUp({ question, left: left ?? 0 });
+        }
+        return;
+      }
+      if (still.current.out) still.current.asks += 1;
+      still.current.seen = latest.current;
       if (still.current.asks >= STALLED || still.current.all >= MOST_ASKS) {
         clearInterval(timer);
         setGaveUp({ question, left: left ?? 0 });
         return;
       }
+      still.current.out = true;
       ask.current();
     }, AGAIN);
     return () => clearInterval(timer);
   }, [waiting, left, question]);
   // "Read again" starts the asks of the question over.
   const again = useCallback(() => {
-    still.current = { question, left: undefined, asks: 0, all: 0 };
+    still.current = { question, left: undefined, asks: 0, all: 0, seen: latest.current, out: false };
     setGaveUp(undefined);
-    ask.current();
   }, [question]);
   return { stopped, again };
 }
@@ -207,10 +226,18 @@ function useFilling(question: string, retry: () => void, left: number | undefine
 export type FillingAnswer<T> = Answer<T> & { readonly stopped: boolean };
 
 function useFilled<T>(connection: CephConnection, action: string, params: Readonly<Record<string, unknown>> | undefined, left: (data: T) => number): FillingAnswer<T> {
-  const answer = useAnswer<T>(connection, action, params);
   const question = useMemo(() => JSON.stringify([connection.connection ?? '', action, params ?? null]), [connection.connection, action, params]);
-  const { stopped, again } = useFilling(question, answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : left(answer.data));
-  return useMemo(() => ({ ...answer, retry: again, stopped }), [answer, again, stopped]);
+  // An explicit "Read again" asks with `again` counted up: the plugin then reads anew what is older than a few seconds, where the automatic asks take what it keeps for a minute.
+  const [again, setAgain] = useState<{ readonly question: string; readonly n: number }>();
+  const n = again?.question === question ? again.n : 0;
+  const asked = useMemo(() => (params === undefined || n === 0 ? params : { ...params, again: n }), [params, n]);
+  const answer = useAnswer<T>(connection, action, asked);
+  const { stopped, again: restart } = useFilling(question, answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : left(answer.data), answer.data);
+  const retry = useCallback(() => {
+    restart();
+    setAgain((before) => ({ question, n: (before?.question === question ? before.n : 0) + 1 }));
+  }, [restart, question]);
+  return useMemo(() => ({ ...answer, retry, stopped }), [answer, retry, stopped]);
 }
 
 // What this window learnt of the storage of a connection, beyond one page: the totals of the pools whose images were read, and the images and buckets that a page found gone. A page that is opened later uses it

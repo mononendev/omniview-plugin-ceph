@@ -77,6 +77,7 @@ func rgwActionDescriptors() []sdkaction.Descriptor {
 			"Lists the buckets of the object gateway, read-only, with owner, size, quota, versioning, index shards and whether each is public. A bucket is public only when its ACL or policy proves it; otherwise public is unknown, and the bucket's own answer says why. Sizes are read a few buckets at a time (pending counts those not read yet): ask again. At most 2,000 buckets are listed. Never a key, and never the content of a bucket.",
 			&sdkaction.Schema{
 				Properties: map[string]sdkaction.SchemaProperty{
+					"again":  againParam,
 					"search": {Type: sdkaction.SchemaString, Description: "Only buckets whose name, tenant or owner contains this text."},
 					"cursor": {Type: sdkaction.SchemaString, Description: "The next_cursor of the previous answer: the page after it."},
 				},
@@ -86,6 +87,7 @@ func rgwActionDescriptors() []sdkaction.Descriptor {
 			"Reads one bucket of the object gateway, read-only. It also says why the bucket is public, or why that is not known.",
 			&sdkaction.Schema{
 				Properties: map[string]sdkaction.SchemaProperty{
+					"again":  againParam,
 					"tenant": {Type: sdkaction.SchemaString, Description: "The tenant of the bucket; empty or left out for none."},
 					"bucket": {Type: sdkaction.SchemaString, Description: "The name of the bucket.", MinLength: new(uint64(1))},
 				},
@@ -94,7 +96,7 @@ func rgwActionDescriptors() []sdkaction.Descriptor {
 			}, reflect.TypeFor[bucketOutput]()),
 		storageDescriptor(actionStorageUsers, "List S3 users", "users",
 			"Lists the S3 users of the object gateway, read-only, with tenant, number of buckets and stored use. It needs the extra cephx right to read the user records, which the README explains; without it the answer says denied. Never a key, a display name or a quota: only the key-printing user info gives them, and it is never run.",
-			&sdkaction.Schema{AdditionalProperties: new(false)}, reflect.TypeFor[usersOutput]()),
+			&sdkaction.Schema{Properties: map[string]sdkaction.SchemaProperty{"again": againParam}, AdditionalProperties: new(false)}, reflect.TypeFor[usersOutput]()),
 	}
 }
 

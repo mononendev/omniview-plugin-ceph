@@ -8,7 +8,6 @@ import (
 	"io"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -162,7 +161,16 @@ func storageActionDescriptors() []sdkaction.Descriptor {
 }
 
 // runStorageAction runs a read action of the explorer: each backend says whether the action is its own.
+// againParam is the parameter of an explicit "Read again": a number that the page counts up. The readers then read
+// anew what is older than storage.AgainAfter, at the pace of the connection.
+var againParam = sdkaction.SchemaProperty{Type: sdkaction.SchemaInteger, Minimum: sdkaction.Number("0"), Maximum: sdkaction.Number("1000000"),
+	Description: "Set (counted up) when a person asks to read again: answers older than 5 s are read anew instead of kept for a minute."}
+
 func (p *provider) runStorageAction(ctx context.Context, s *session, req resource.ActionRequest) (resource.Value, bool, error) {
+	ctx, req, err := withoutAgain(ctx, req)
+	if err != nil {
+		return resource.Value{}, isStorageAction(req.Action), err
+	}
 	if out, handled, err := p.runRBDAction(ctx, s, req); handled {
 		return out, true, err
 	}
@@ -321,9 +329,10 @@ func (k *kind) storageEnumerate(_ context.Context, s *session, req resource.Enum
 		}
 		records = append(records, rec)
 	}
-	total := strconv.Itoa(len(entries))
+	// The store holds what the pages read, not every object of the cluster: the count of the cluster is not known.
+	// The SDK knows the count kinds exact, estimate and unknown, and refuses a page of any other.
 	page := resource.SourcePage{
-		Records: records, Count: resource.Count{Kind: "atLeast", Value: &total},
+		Records: records, Count: resource.Count{Kind: "unknown"},
 		Coverage: storagePartial(storageReason(s, k, part)), Consistency: "bestEffort",
 	}
 	if end < len(entries) && end > start {
@@ -458,4 +467,55 @@ func jsonEntry(id, name string, v any) (entry, error) {
 		return entry{}, err
 	}
 	return entry{ID: id, Raw: raw, Name: name}, nil
+}
+
+func isStorageAction(a string) bool {
+	switch a {
+	case actionStorageImages, actionStorageImage, actionStorageBuckets, actionStorageBucket, actionStorageUsers:
+		return true
+	}
+	return false
+}
+
+// withoutAgain takes the parameter again out of the input of a storage action, and marks ctx when it is above 0.
+func withoutAgain(ctx context.Context, req resource.ActionRequest) (context.Context, resource.ActionRequest, error) {
+	if !isStorageAction(req.Action) || req.Input.Kind == "" || req.Input.Kind == "null" {
+		return ctx, req, nil
+	}
+	native, err := resource.NativeFromValue(req.Input)
+	params, ok := native.(map[string]any)
+	if err != nil || !ok {
+		return ctx, req, nil
+	}
+	v, present := params["again"]
+	if !present {
+		return ctx, req, nil
+	}
+	var n float64
+	switch x := v.(type) {
+	case int64:
+		n = float64(x)
+	case uint64:
+		n = float64(x)
+	case float64:
+		n = x
+	default:
+		n = -1
+	}
+	if n < 0 || n != float64(int64(n)) {
+		return ctx, req, invalidInput("again", "A whole number of 0 or more.")
+	}
+	rest := make(map[string]any, len(params)-1)
+	for k, x := range params {
+		if k != "again" {
+			rest[k] = x
+		}
+	}
+	if req.Input, err = resource.ValueFromNative(rest); err != nil {
+		return ctx, req, err
+	}
+	if n > 0 {
+		ctx = storage.WithAgain(ctx)
+	}
+	return ctx, req, nil
 }

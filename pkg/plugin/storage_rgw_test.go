@@ -549,3 +549,19 @@ func TestRGWRunsOnlyTheClustersRelease(t *testing.T) {
 		t.Errorf("%+v %v", out.Part, run.calls)
 	}
 }
+
+// A bucket without an index has no counted size: its stats say 0 and 0, which are no measure. Real output of 19.2.9.
+func TestAnIndexlessBucketHasNoKnownSize(t *testing.T) {
+	s := rgwSession(&rgwRunner{real: "../cephcmd/testdata/real/19.2.9/rgw", binary: "19.2.9"}, "ro-rgw", ".rgw.root", "default.rgw.meta")
+	s.latest.Release.Major = 19
+	for name, known := range map[string]bool{"sbx-indexless": false, "sbx-quota": true} {
+		got := record(t, s, actionStorageBucket, map[string]any{"bucket": name})
+		b, _ := got.Answer.(map[string]any)["bucket"].(map[string]any)
+		if b == nil || b["stats_read"] != true || b["size_known"] != known {
+			t.Errorf("%s: %v", name, got)
+		}
+		if q, _ := b["quota"].(map[string]any); !known && q != nil && fmt.Sprint(q["fill"]) != "-1" {
+			t.Errorf("%s: a quota share %v", name, q["fill"])
+		}
+	}
+}

@@ -1,6 +1,7 @@
 import { Button, EmptyState, Notice, PageHeader, ViewFrame, type IconName, type PageHeaderFact } from '@omniviewdev/kit';
 import { useEffect, type ReactNode } from 'react';
 
+import { timeWords } from '../../ceph';
 import type { CephConnection } from '../../data/connection';
 import type { Answer } from '../../data/useAnswer';
 import { useStoragePage, type Paged, type STORAGE_ACTIONS } from '../../data/useStorage';
@@ -136,3 +137,9 @@ export function StillReading({ text, stopped }: { readonly text: string; readonl
     </Notice>
   );
 }
+
+/** When the list was read: what the plugin keeps is served for a minute, so the list can be older than the page. */
+export const readWords = (at: string): string => {
+  const words = timeWords(at);
+  return words === undefined ? '' : `. Read ${words}`;
+};

@@ -12,6 +12,8 @@ import { useHeld } from './useHeld';
 import { useRecords } from './useRecords';
 
 const STALE: readonly string[] = ['stale'];
+/** The code of a failure that the host tells by its phase alone. */
+const PHASE_CODES: Readonly<Record<string, string>> = { 'not-found': 'NOT_FOUND', replaced: 'NOT_FOUND', denied: 'FORBIDDEN', unavailable: 'UNAVAILABLE' };
 const NOTHING: readonly string[] = [];
 const NO_WAITS: readonly Wait[] = [];
 
@@ -57,6 +59,9 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
   const data = useMemo(() => (answer === undefined || !held ? answer : late ? { ...answer, data: { ...told, late } } : withHeldDoubt(answer)), [answer, told, held, late]);
   const { phase, error } = result.state;
   const broken = id !== undefined && input !== undefined && binding !== undefined && phase !== 'ready' && phase !== 'idle' && phase !== 'loading' && error?.code !== 'CONFLICT';
+  // The host tells some failures by the phase alone, without an error (measured in Omniview 0.37.0: a read whose object
+  // is gone is the phase not-found and nothing more): the code then comes from the phase.
+  const code = error?.code ?? PHASE_CODES[phase];
   const reason = useReadFailure(broken ? { plugin, connection: id, action, input, code: error?.code } : undefined);
   if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry };
   if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry };
@@ -64,5 +69,5 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
   if (error?.code === 'CONFLICT') return { data: undefined, state: 'failed', code: error.code, message: error.message, retry };
   if (phase === 'ready') return { data, state: 'ready', code: undefined, message: undefined, retry };
   if (phase === 'idle' || phase === 'loading') return { data, state: data === undefined ? 'loading' : 'ready', code: undefined, message: undefined, retry };
-  return { data, state: 'failed', code: error?.code, message: error?.message ?? 'The answer could not be read.', reason, retry };
+  return { data, state: 'failed', code, message: error?.message ?? 'The answer could not be read.', reason, retry };
 }

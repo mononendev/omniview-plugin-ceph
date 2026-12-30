@@ -75,8 +75,14 @@ type Page struct {
 // images of the page, and the trash and the mirroring only when one pool is asked for.
 func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page {
 	out := Page{ImageList: storage.ImageList{Pools: []storage.PoolImages{}, Images: []storage.Image{}}}
+	// The answer is as old as the oldest list of names it holds: a list that the cache kept is not read now.
+	var oldest time.Time
 	finish := func(p storage.Part) Page {
-		p.ReadAt = rd.now().UTC().Format(time.RFC3339)
+		at := rd.now()
+		if !oldest.IsZero() && oldest.Before(at) {
+			at = oldest
+		}
+		p.ReadAt = at.UTC().Format(time.RFC3339)
 		out.Part = p
 		return out
 	}
@@ -159,6 +165,9 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 				staleLists = max(staleLists, ageOf(st))
 				at := rd.readAt(key)
 				ps.lists = append(ps.lists, list{ns: ns, at: at})
+				if oldest.IsZero() || (!at.IsZero() && at.Before(oldest)) {
+					oldest = at
+				}
 				for _, n := range names {
 					id := string(ID(p.Name, ns, n))
 					if t, ok := gone[id]; ok && t.After(at) {
@@ -171,7 +180,11 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 				ps.unread++
 				unreadLists++
 			default:
-				ps.problems = append(ps.problems, problemOf(scopeOf(p.Name, ns), err))
+				pr := problemOf(scopeOf(p.Name, ns), err)
+				// A pool whose namespaces were refused refuses its names too: one refusal is said once.
+				if !slices.ContainsFunc(ps.problems, func(q problem) bool { return q.kind == pr.kind && pr.kind == cephcmd.KindDenied }) {
+					ps.problems = append(ps.problems, pr)
+				}
 			}
 		}
 		all = append(all, ps.problems...)
@@ -223,7 +236,7 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 			if r.pool != ps.pool {
 				continue
 			}
-			if info, ok, _ := held[*cephcmd.RBDInfo](rd, ckey{cmd: cephcmd.CmdRBDInfo, pool: r.pool, ns: r.ns, image: r.name}); ok {
+			if info, ok, _ := held[*cephcmd.RBDInfo](ctx, rd, ckey{cmd: cephcmd.CmdRBDInfo, pool: r.pool, ns: r.ns, image: r.name}); ok {
 				pi.HeadersRead++
 				pi.Provisioned += info.Size
 			}
@@ -273,14 +286,14 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 		extra = append(extra, count(vanished, "image was", "images were")+" deleted while they were read and "+plural(vanished, "is", "are")+" left out.")
 	}
 	if unreadLists > 0 {
-		extra = append(extra, "The names of "+count(unreadLists, "list", "lists")+" (pool or namespace) were not read in this round: the plugin runs at most "+strconv.Itoa(cephcmd.PaceRate)+" rbd and radosgw-admin commands a minute, one at a time. Ask again to go on.")
+		extra = append(extra, "The names of "+count(unreadLists, "list", "lists")+" (pool or namespace) were not read in this round: the plugin runs at most "+strconv.Itoa(cephcmd.PaceRate)+" rbd and radosgw-admin commands a minute, one at a time. They are read in the next rounds.")
 	}
 	if hr.unread > 0 {
 		why := "for the same reason"
 		if unreadLists == 0 {
 			why = "the plugin runs at most " + strconv.Itoa(cephcmd.PaceRate) + " rbd and radosgw-admin commands a minute, one at a time"
 		}
-		extra = append(extra, "The headers of "+count(hr.unread, "image", "images")+" of this page are not read yet: "+why+". Ask again to go on.")
+		extra = append(extra, "The headers of "+count(hr.unread, "image", "images")+" of this page are not read yet: "+why+". They are read in the next rounds.")
 	}
 	if age := max(staleLists, hr.stale); age > 0 {
 		extra = append(extra, "Some answers are up to "+age.Round(time.Second).String()+" old: the round had no command left to read them again.")
@@ -397,7 +410,7 @@ func (rd *Reader) readHeaders(ctx context.Context, rn *round, page []imageRef) h
 			if slices.Contains(h.gone, t.ref.id) || denied[t.ref.pool] || ctx.Err() != nil {
 				continue
 			}
-			_, have, fresh := held[*cephcmd.RBDInfo](rd, key)
+			_, have, fresh := held[*cephcmd.RBDInfo](ctx, rd, key)
 			if fresh || (wantMissing && have) {
 				continue
 			}
@@ -431,7 +444,7 @@ func (rd *Reader) readHeaders(ctx context.Context, rn *round, page []imageRef) h
 			continue
 		}
 		key := ckey{cmd: cephcmd.CmdRBDInfo, pool: t.ref.pool, ns: t.ref.ns, image: t.ref.name}
-		info, ok, _ := held[*cephcmd.RBDInfo](rd, key)
+		info, ok, _ := held[*cephcmd.RBDInfo](ctx, rd, key)
 		if !ok {
 			if !denied[t.ref.pool] {
 				h.unread++

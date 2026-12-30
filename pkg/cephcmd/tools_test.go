@@ -260,8 +260,10 @@ func TestClassifyTool(t *testing.T) {
 		"failed to fetch mon config (--no-mon-config to skip)":                     KindFailed,
 		"2026-12-29T10:00:00 7f monclient: get_monmap: (110) Connection timed out": KindUnavailable,
 		"could not init bucket: (2) No such file or directory":                     KindNotFound,
-		"rbd: unrecognised option '--all'":                                         KindUnsupported,
-		"ERROR: failed to initialize watch: (13) Permission denied":                KindDenied,
+		// radosgw-admin 20.2 on a removed bucket: ERR_NO_SUCH_BUCKET (measured in the sandbox).
+		"failure: (2002) Unknown error 2002":                        KindNotFound,
+		"rbd: unrecognised option '--all'":                          KindUnsupported,
+		"ERROR: failed to initialize watch: (13) Permission denied": KindDenied,
 		// Real stderr of radosgw-admin 20.2.5 for user list with the buckets-only right (exit 5).
 		"ERROR: lists_keys_next(): (5) Input/output error\n2026-12-30T00:44:25.167+0000 7b27 1 rgw_list_pool: Failed to begin iteration of pool default.rgw.meta with error rados_nobjects_list_next2: Operation not permitted": KindDenied,
 		// Real stderr of rbd 20.2.5 on Proxmox VE when the keyring is not where ceph.conf names it (exit 2).
