@@ -63,7 +63,7 @@ const pass = (ms: number): void => {
 
 test('a page that gave up on one question asks for the next, and "Read again" starts the asks over', () => {
   const { result, rerender } = renderHook(({ search }: { search: string }) => useBucketPage(connection, { search }), { initialProps: { search: 'a' } });
-  pass(60_000);
+  pass(90_000);
   expect(result.current.stopped).toBe(true);
   const gaveUpAfter = askedFor('a');
   expect(gaveUpAfter).toBeGreaterThan(0);
@@ -72,7 +72,7 @@ test('a page that gave up on one question asks for the next, and "Read again" st
   expect(result.current.stopped).toBe(false);
   pass(6_000);
   expect(askedFor('b')).toBe(1);
-  pass(60_000);
+  pass(90_000);
   expect(result.current.stopped).toBe(true);
   // Read again: a new read with `again` counted up (the plugin then reads anew what is older than a few seconds), and the page asks by itself again.
   act(() => result.current.retry());
@@ -98,24 +98,24 @@ test('an ask whose answer has not come is no stall, and is not asked again over 
 
 // The runtime keeps the data object and the generation for an equal answer (useBinding: "an equal delivery changes nothing"), so an answer that brings nothing
 // is not seen at all. An ask that is still out after 90 s counts as an answer without progress: the page neither waits ten minutes nor asks over a running read.
-test('an equal answer, which the runtime does not show, is no reason to wait for ever: the page asks again after 90 s and gives up after 5', () => {
+test('an equal answer, which the runtime does not show, is no reason to wait for ever: the page asks again after 90 s and stops at the most asks', () => {
   mode = 'equal';
   const { result } = renderHook(() => useBucketPage(connection, { search: 'same' }));
   pass(80_000);
   expect(askedFor('same')).toBe(1);
   pass(20_000);
   expect(askedFor('same')).toBe(2);
-  pass(600_000);
+  pass(800_000);
   expect(result.current.stopped).toBe(true);
-  expect(askedFor('same')).toBe(5);
+  expect(askedFor('same')).toBeLessThan(12);
 });
 
-test('a refresh that the host could not take is no running ask: the next tick asks again, and the page gives up after 5', async () => {
+test('a refresh that the host could not take is no running ask: the next tick asks again, and the page gives up after a minute', async () => {
   mode = 'reject';
   const { result } = renderHook(() => useBucketPage(connection, { search: 'rejected' }));
   for (let t = 0; t < 120_000; t += 1000) await act(async () => vi.advanceTimersByTimeAsync(1000));
   expect(result.current.stopped).toBe(true);
-  expect(askedFor('rejected')).toBe(5);
+  expect(askedFor('rejected')).toBe(14);
 });
 
 test('only the explicit "Read again" asks with `again`, and the automatic asks after its answer do not', () => {
@@ -130,14 +130,14 @@ test('only the explicit "Read again" asks with `again`, and the automatic asks a
   expect(askedFor('x')).toBeGreaterThan(0);
 });
 
-// Every answer carries answered_at, so each delivery differs and the runtime counts it: five answers that bring nothing new stop the asking in about 30 s, without the 90 s rule.
-test('five answers that differ only in answered_at stop the asking in about 30 s', () => {
+// Every answer carries answered_at, so each delivery differs and the runtime counts it. The lists may have used the commands of this minute (24 of 30), and then nothing moves until the next one: that is no stall.
+test('a minute without progress is no stall, and longer than that stops the asking', () => {
   const { result } = renderHook(() => useBucketPage(connection, { search: 'stamp' }));
-  pass(26_000);
+  pass(65_000);
   expect(result.current.stopped).toBe(false);
-  pass(10_000);
+  expect(askedFor('stamp')).toBeGreaterThan(10);
+  pass(25_000);
   expect(result.current.stopped).toBe(true);
-  expect(askedFor('stamp')).toBe(5);
 });
 
 test('the last answer of a question stays while the binding changes under it (`again` dropped)', () => {

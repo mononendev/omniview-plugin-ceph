@@ -164,10 +164,11 @@ export type BucketRef = { readonly tenant?: string; readonly bucket: string };
 /** How soon an answer is asked for again while details are still being read. */
 const AGAIN = 5500;
 /**
- * Answers that bring nothing new this many times in a row are not asked for again: the reader has given up on the rest, and the answer says why. Only answers count: an ask whose answer has not come yet is not a
+ * Answers that bring nothing new this many times in a row are not asked for again: the reader has given up on the rest, and the answer says why. That takes longer than a minute, because the lists may have used the
+ * commands of this minute, and then nothing moves until the next one. Only answers count: an ask whose answer has not come yet is not a
  * stall (the storage commands run one at a time, at most 30 a minute, and a bucket takes three).
  */
-const STALLED = 5;
+const STALLED = Math.ceil(75_000 / AGAIN);
 /** Never more asks than this for one question while its page is open, whatever the answers do: ten minutes. */
 const MOST_ASKS = 150;
 /**
