@@ -278,7 +278,7 @@ func (s *session) storageBuckets(ctx context.Context, input resource.Value) (res
 	}
 	entries := make([]entry, 0, len(list.Buckets))
 	for _, b := range list.Buckets {
-		e, err := jsonEntry(string(b.ID), b.Name, b)
+		e, err := bucketEntry(b)
 		if err != nil {
 			return resource.Value{}, err
 		}
@@ -341,7 +341,7 @@ func (s *session) storageBucket(ctx context.Context, input resource.Value) (reso
 		}
 		return answer(bucketOutput{Part: rgwread.PartOf(err, "The bucket", false)})
 	}
-	if e, err := jsonEntry(string(d.Bucket.ID), d.Bucket.Name, d.Bucket); err == nil {
+	if e, err := bucketEntry(d.Bucket); err == nil {
 		s.storage.putOne(typeS3Bucket, e)
 	}
 	return answer(bucketOutput{Part: storage.Part{State: storage.StateOK}, Bucket: &d.Bucket, PublicWhy: d.PublicWhy})
@@ -400,7 +400,7 @@ func (s *session) storageUsers(ctx context.Context, input resource.Value) (resou
 	}
 	entries := make([]entry, 0, len(list.Users))
 	for _, u := range list.Users {
-		e, err := jsonEntry(rgwread.UserKey(u.Tenant, u.ID), u.ID, u)
+		e, err := userEntry(rgwread.UserKey(u.Tenant, u.ID), u)
 		if err != nil {
 			return resource.Value{}, err
 		}

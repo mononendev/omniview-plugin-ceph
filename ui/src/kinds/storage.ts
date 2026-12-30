@@ -53,6 +53,7 @@ export function storageTarget(type: string, id: string): PageLinkTarget | undefi
     }
     case S3_BUCKET_TYPE: {
       const [first = '', second = ''] = parts;
+      if (id.startsWith('unreadable:')) return undefined;
       if (parts.length === 1) return first === '' ? undefined : { page: S3_BUCKET_PAGE, params: { bucket: first } };
       return parts.length === 2 && first !== '' && second !== '' ? { page: S3_BUCKET_PAGE, params: { tenant: first, bucket: second } } : undefined;
     }

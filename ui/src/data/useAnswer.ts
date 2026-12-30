@@ -28,6 +28,10 @@ export type Answer<T> = {
   /** Why it failed, in the plugin's words; undefined until they are read, or when the plugin does not know. The host's `message` never says why. */
   readonly reason?: string | undefined;
   readonly retry: () => void;
+  /** Which delivery `data` is of (0 before the host answered). An equal answer is not a delivery: the runtime keeps data and generation for it. */
+  readonly generation?: number;
+  /** Asks the host to read again; rejects when it could not take the request. `retry` is this, with the rejection swallowed. */
+  readonly ask?: () => Promise<void>;
 };
 
 /**
@@ -50,6 +54,7 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
     },
     [refresh],
   );
+  const { generation } = result;
   useAgain(result.state.error?.code === 'UNAVAILABLE', readKey(clusterOf(useRecords(connection, CLUSTER_TYPE).records[0]?.record.body), 'osdmap'), retry);
   const answer = useMemo(() => (result.data === undefined ? undefined : (valueToJSON(result.data) as T)), [result.data]);
   const told = (answer as { readonly data?: AnswerData } | undefined)?.data;
@@ -62,12 +67,12 @@ export function useAnswer<T>(connection: CephConnection, action: string, params:
   // The host tells some failures by the phase alone, without an error (measured in Omniview 0.37.0: a read whose object
   // is gone is the phase not-found and nothing more): the code then comes from the phase.
   const code = error?.code ?? PHASE_CODES[phase];
-  const reason = useReadFailure(broken ? { plugin, connection: id, action, input, code: error?.code } : undefined);
-  if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry };
-  if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry };
-  if (binding === undefined) return { data: undefined, state: 'loading', code: undefined, message: undefined, retry };
-  if (error?.code === 'CONFLICT') return { data: undefined, state: 'failed', code: error.code, message: error.message, retry };
-  if (phase === 'ready') return { data, state: 'ready', code: undefined, message: undefined, retry };
-  if (phase === 'idle' || phase === 'loading') return { data, state: data === undefined ? 'loading' : 'ready', code: undefined, message: undefined, retry };
-  return { data, state: 'failed', code, message: error?.message ?? 'The answer could not be read.', reason, retry };
+  const reason = useReadFailure(broken ? { plugin, connection: id, action, input, code } : undefined);
+  if (input === undefined) return { data: undefined, state: 'idle', code: undefined, message: undefined, retry, generation, ask: refresh };
+  if (status === 'failed') return { data: undefined, state: 'failed', code: undefined, message: connection.message, retry: connection.retry, generation, ask: refresh };
+  if (binding === undefined) return { data: undefined, state: 'loading', code: undefined, message: undefined, retry, generation, ask: refresh };
+  if (error?.code === 'CONFLICT') return { data: undefined, state: 'failed', code: error.code, message: error.message, retry, generation, ask: refresh };
+  if (phase === 'ready') return { data, state: 'ready', code: undefined, message: undefined, retry, generation, ask: refresh };
+  if (phase === 'idle' || phase === 'loading') return { data, state: data === undefined ? 'loading' : 'ready', code: undefined, message: undefined, retry, generation, ask: refresh };
+  return { data, state: 'failed', code, message: error?.message ?? 'The answer could not be read.', reason, retry, generation, ask: refresh };
 }

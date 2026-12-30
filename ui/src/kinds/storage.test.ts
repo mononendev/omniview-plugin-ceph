@@ -21,7 +21,7 @@ test('a user id is written as the gateway writes it: id, or tenant$id', () => {
 
 // A record that no page is addressed by opens nothing, rather than a page that reads another object.
 test('an id that names no object of a page opens nothing', () => {
-  for (const [type, id] of [[IMAGE_TYPE, 'vms'], [IMAGE_TYPE, 'a/b/c/d'], [S3_BUCKET_TYPE, 'a/b/c'], [S3_USER_TYPE, 'ns$a$b'], [S3_USER_TYPE, 'unreadable:0badf00d'], [S3_USER_TYPE, '']] as const) {
+  for (const [type, id] of [[IMAGE_TYPE, 'vms'], [IMAGE_TYPE, 'a/b/c/d'], [S3_BUCKET_TYPE, 'a/b/c'], [S3_BUCKET_TYPE, 'unreadable:0badf00d'], [S3_USER_TYPE, 'ns$a$b'], [S3_USER_TYPE, 'unreadable:0badf00d'], [S3_USER_TYPE, '']] as const) {
     expect(storageTarget(type, id), `${type} ${id}`).toBeUndefined();
   }
   expect(storageTarget('ceph::v1::Pool', 'a')).toBeUndefined();

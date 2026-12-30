@@ -229,3 +229,72 @@ func TestImageNamesItsPoolByTheKeyThePoolHolds(t *testing.T) {
 		t.Errorf("%+v %v", body, err)
 	}
 }
+
+// The host shows these members in its own tables and search. A size that is not known is absent from the record, never 0 (the pages of the plugin
+// say "Not read yet" and "Not known"); the schema says the member may be absent.
+func TestRecordsLeaveOutWhatIsNotKnown(t *testing.T) {
+	has := func(e entry, names ...string) []bool {
+		var m map[string]any
+		if err := json.Unmarshal(e.Raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]bool, len(names))
+		for i, n := range names {
+			_, out[i] = m[n]
+		}
+		return out
+	}
+	img := storage.Image{ID: "vms/a", Pool: "vms", Name: "a", Readable: true}
+	e, _ := imageEntry(storageFSID, img)
+	if got := has(e, "size", "snapshots", "name"); got[0] || got[1] || !got[2] {
+		t.Errorf("an image without a header: %v", got)
+	}
+	img.HeaderRead, img.Size = true, 0
+	e, _ = imageEntry(storageFSID, img)
+	if got := has(e, "size", "snapshots"); !got[0] || !got[1] {
+		t.Errorf("an image with a header (an empty one is 0): %v", got)
+	}
+	b := storage.Bucket{ID: "b", Name: "b"}
+	e, _ = bucketEntry(b)
+	if got := has(e, "bytes", "objects"); got[0] || got[1] {
+		t.Errorf("a bucket without stats: %v", got)
+	}
+	b.StatsRead, b.SizeKnown = true, true
+	e, _ = bucketEntry(b)
+	if got := has(e, "bytes", "objects"); !got[0] || !got[1] {
+		t.Errorf("a bucket with counted stats: %v", got)
+	}
+	b.SizeKnown = false
+	e, _ = bucketEntry(b)
+	if got := has(e, "bytes", "objects"); got[0] || got[1] {
+		t.Errorf("an indexless bucket: %v", got)
+	}
+	e, _ = userEntry("a", storage.S3User{ID: "a"})
+	if got := has(e, "bytes", "objects"); got[0] || got[1] {
+		t.Errorf("a user without stats: %v", got)
+	}
+	e, _ = userEntry("a", storage.S3User{ID: "a", StatsRead: true})
+	if got := has(e, "bytes", "objects"); !got[0] || !got[1] {
+		t.Errorf("a user with stats: %v", got)
+	}
+	// Both shapes follow the schema of the record.
+	for typ, raw := range map[string]entry{typeS3Bucket: mustEntry(t)(bucketEntry(storage.Bucket{ID: "b"})), typeRBDImage: mustEntry(t)(imageEntry(storageFSID, storage.Image{ID: "a/b", Pool: "a", Name: "b"}))} {
+		document, _ := schemaDocument(typ)
+		var schema map[string]any
+		var body any
+		_ = json.Unmarshal(document, &schema)
+		_ = json.Unmarshal(raw.Raw, &body)
+		if problem := conforms(schema, body, typ); problem != "" {
+			t.Error(problem)
+		}
+	}
+}
+
+func mustEntry(t *testing.T) func(entry, error) entry {
+	return func(e entry, err error) entry {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+}

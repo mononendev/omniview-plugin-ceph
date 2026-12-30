@@ -442,7 +442,36 @@ func imageEntry(fsid string, img storage.Image) (entry, error) {
 		b.Keys.RBDImage = keyValue(link.KindCephRBDImage, fsid, string(imageID(img.Pool, img.Namespace, img.Name)))
 		b.Keys.Pool = keyValue(link.KindCephPool, fsid, img.Pool)
 	}
-	return jsonEntry(string(b.ID), img.Name, b)
+	var unknown []string
+	if !img.HeaderRead {
+		unknown = []string{"size", "snapshots"}
+	}
+	return jsonEntry(string(b.ID), img.Name, b, unknown...)
+}
+
+// bucketEntry is the entry of a bucket record: its size and objects are absent until the stats count them.
+func bucketEntry(b storage.Bucket) (entry, error) {
+	var unknown []string
+	if !b.SizeKnown {
+		unknown = []string{"bytes", "objects"}
+	}
+	return jsonEntry(string(b.ID), b.Name, b, unknown...)
+}
+
+// userEntry is the entry of an S3 user record: its use is absent until the stats of the user were read.
+func userEntry(id string, u storage.S3User) (entry, error) {
+	var unknown []string
+	if !u.StatsRead {
+		unknown = []string{"bytes", "objects"}
+	}
+	return jsonEntry(id, u.ID, u, unknown...)
+}
+
+// recordMayLack names the members that a record leaves out while they are not known: the schema does not require them.
+var recordMayLack = map[string][]string{
+	typeRBDImage: {"size", "snapshots"},
+	typeS3Bucket: {"bytes", "objects"},
+	typeS3User:   {"bytes", "objects"},
 }
 
 // storageBody writes a record of the explorer: a nil slice or map is an empty one, for the schemas have no null.
@@ -466,11 +495,24 @@ func bucketID(tenant, name string) storage.BucketID {
 	return storage.BucketID(tenant + "/" + name)
 }
 
-// jsonEntry is the entry of a bucket or user record.
-func jsonEntry(id, name string, v any) (entry, error) {
+// jsonEntry is the entry of a bucket or user record. The members in unknown are left out: the host's tables and search
+// show a member that is there, and a size that is not known must not read as 0.
+func jsonEntry(id, name string, v any, unknown ...string) (entry, error) {
 	raw, err := storageBody(v)
 	if err != nil {
 		return entry{}, err
+	}
+	if len(unknown) > 0 {
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &members); err != nil {
+			return entry{}, err
+		}
+		for _, name := range unknown {
+			delete(members, name)
+		}
+		if raw, err = json.Marshal(members); err != nil {
+			return entry{}, err
+		}
 	}
 	return entry{ID: id, Raw: raw, Name: name}, nil
 }

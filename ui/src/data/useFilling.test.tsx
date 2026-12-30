@@ -10,6 +10,8 @@ import { STORAGE_ACTIONS, useBucketPage } from './useStorage';
 const asks = new Map<string, number>();
 const questions = new Set<string>();
 let answering = true;
+// 'equal': an ask is answered with an equal answer (the runtime keeps data and generation); 'reject': the refresh rejects.
+let mode: 'new' | 'equal' | 'reject' = 'new';
 vi.mock('./useAnswer', async () => {
   const react = await import('react');
   return {
@@ -24,9 +26,12 @@ vi.mock('./useAnswer', async () => {
         state: 'ready',
         code: undefined,
         message: undefined,
-        retry: () => {
+        generation: answers + 1,
+        retry: () => {},
+        ask: async () => {
           asks.set(question, (asks.get(question) ?? 0) + 1);
-          if (answering) setAnswers((n) => n + 1);
+          if (mode === 'reject') throw new Error('not taken');
+          if (answering && mode === 'new') setAnswers((n) => n + 1);
         },
       } as unknown as Answer<unknown>;
     },
@@ -41,6 +46,7 @@ beforeEach(() => {
   asks.clear();
   questions.clear();
   answering = true;
+  mode = 'new';
 });
 afterEach(() => vi.useRealTimers());
 
@@ -58,7 +64,7 @@ test('a page that gave up on one question asks for the next, and "Read again" st
   // A new question with the same count of waiting rows is asked again: the stop belonged to the other question.
   rerender({ search: 'b' });
   expect(result.current.stopped).toBe(false);
-  pass(5_000);
+  pass(6_000);
   expect(askedFor('b')).toBe(1);
   pass(60_000);
   expect(result.current.stopped).toBe(true);
@@ -66,8 +72,11 @@ test('a page that gave up on one question asks for the next, and "Read again" st
   act(() => result.current.retry());
   expect(result.current.stopped).toBe(false);
   expect(asks.has(`${STORAGE_ACTIONS.buckets} ${JSON.stringify({ search: 'b', again: 1 })}`) || questions.has(JSON.stringify({ search: 'b', again: 1 }))).toBe(true);
-  pass(5_000);
-  expect(asks.get(`${STORAGE_ACTIONS.buckets} ${JSON.stringify({ search: 'b', again: 1 })}`)).toBe(1);
+  // Its answer is in at once here: the question is the plain one again, and the asks that follow are the automatic ones.
+  const before = askedFor('b');
+  pass(6_000);
+  expect(askedFor('b')).toBe(before + 1);
+  expect(asks.get(`${STORAGE_ACTIONS.buckets} ${JSON.stringify({ search: 'b', again: 1 })}`)).toBeUndefined();
   expect(askedFor('a')).toBe(gaveUpAfter);
 });
 
@@ -80,3 +89,37 @@ test('an ask whose answer has not come is no stall, and is not asked again over 
   expect(askedFor('slow')).toBe(1);
 });
 
+
+// The runtime keeps the data object and the generation for an equal answer (useBinding: "an equal delivery changes nothing"), so an answer that brings nothing
+// is not seen at all. An ask that is still out after 90 s counts as an answer without progress: the page neither waits ten minutes nor asks over a running read.
+test('an equal answer, which the runtime does not show, is no reason to wait for ever: the page asks again after 90 s and gives up after 5', () => {
+  mode = 'equal';
+  const { result } = renderHook(() => useBucketPage(connection, { search: 'same' }));
+  pass(80_000);
+  expect(askedFor('same')).toBe(1);
+  pass(20_000);
+  expect(askedFor('same')).toBe(2);
+  pass(600_000);
+  expect(result.current.stopped).toBe(true);
+  expect(askedFor('same')).toBe(5);
+});
+
+test('a refresh that the host could not take is no running ask: the next tick asks again, and the page gives up after 5', async () => {
+  mode = 'reject';
+  const { result } = renderHook(() => useBucketPage(connection, { search: 'rejected' }));
+  for (let t = 0; t < 120_000; t += 1000) await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(result.current.stopped).toBe(true);
+  expect(askedFor('rejected')).toBe(5);
+});
+
+test('only the explicit "Read again" asks with `again`, and the automatic asks after its answer do not', () => {
+  const { result } = renderHook(() => useBucketPage(connection, { search: 'x' }));
+  act(() => result.current.retry());
+  expect(questions.has(JSON.stringify({ search: 'x', again: 1 }))).toBe(true);
+  pass(1_000);
+  const before = [...questions];
+  pass(20_000);
+  expect(before.filter((q) => q.includes('again'))).toHaveLength(1);
+  // After the answer to the explicit ask, the question is the plain one again.
+  expect(askedFor('x')).toBeGreaterThan(0);
+});

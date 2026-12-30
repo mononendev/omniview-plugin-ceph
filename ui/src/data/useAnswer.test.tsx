@@ -46,3 +46,14 @@ test('an owner that cannot be reached is UNAVAILABLE, and an error the host give
   failedWith('failed', { code: 'TIMEOUT', message: 'This data could not be read.' });
   expect(renderHook(() => useAnswer(connection, 'storage_images', {})).result.current.code).toBe('TIMEOUT');
 });
+
+// The reason belongs to the failure that is told: a failure of another code that the plugin kept for the same read is not its reason.
+test('a refusal told by the phase alone does not take the reason of a failure of another code', () => {
+  vi.mocked(runtime.useBinding).mockReset().mockImplementation(((binding: { readonly action?: string } | undefined) => {
+    if (binding?.action === 'read-failure') return { data: runtime.jsonToValue({ ...KEPT, code: 'UNSUPPORTED' }), state: { phase: 'ready' }, refresh: async () => {} };
+    return { data: undefined, state: { phase: 'unavailable' }, refresh: async () => {} };
+  }) as never);
+  const { result } = renderHook(() => useAnswer(connection, 'storage_images', {}));
+  expect(result.current.code).toBe('UNAVAILABLE');
+  expect(result.current.reason).toBeUndefined();
+});
