@@ -1,5 +1,5 @@
 {
- "_about": "Where each fixture comes from. No file here is a recording of a live cluster: each was written from the source of the rbd tool in the Ceph branches reef (18), squid (19) and tentacle (20), then checked against the decoder. Names, ids, addresses and times are invented (documentation addresses 192.0.2.0/24). A recording on a live cluster would raise the confidence of each entry; that is not done yet.",
+ "_about": "Where each fixture comes from. No file here is a recording of a live cluster: each was written from the source of the rbd tool in the Ceph branches reef (18), squid (19) and tentacle (20), then checked against the decoder. Names, ids, addresses and times are invented (documentation addresses 192.0.2.0/24). Every kind was compared with real output of Ceph 20.2.5 (testdata/real/20.2.5): the member names and types agree; the members that only some images have (parent, group, data_pool, journal, migration) were not all present there.",
  "ls.json": {
   "source": "src/tools/rbd/action/List.cc do_list, no -l: open_array_section(\"images\") + dump_string(\"name\") per image, a JSON array of names",
   "releases": "18,19,20",

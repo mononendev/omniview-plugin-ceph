@@ -214,6 +214,15 @@ func TestToolCapabilities(t *testing.T) {
 	for _, p := range Programs {
 		for _, users := range []bool{false, true} {
 			mon, osd := ToolCapabilities(p, []string{"rbd", "vms"}, users)
+			if p == ProgramRGW {
+				// The one write-mode right, exactly: the watch of radosgw-admin's start on one object.
+				if strings.Count(osd, RGWDataLogWatch("rbd")) != 1 {
+					t.Errorf("rgw caps without the data log watch: %s", osd)
+				}
+				osd = strings.Replace(osd, RGWDataLogWatch("rbd"), "", 1)
+			} else if strings.Contains(osd, "data_loggenerations") {
+				t.Errorf("%s caps hold the data log watch: %s", p, osd)
+			}
 			for _, caps := range []string{mon, osd} {
 				for _, bad := range []string{"allow *", "allow rw", "allow w", " w ", "x ", "auth", "config-key", "allow r,", "blocklist", "profile rbd ", "profile rbd,"} {
 					if strings.Contains(caps+",", bad) {
@@ -248,6 +257,10 @@ func TestClassifyTool(t *testing.T) {
 		"could not init bucket: (2) No such file or directory":                     KindNotFound,
 		"rbd: unrecognised option '--all'":                                         KindUnsupported,
 		"ERROR: failed to initialize watch: (13) Permission denied":                KindDenied,
+		// Real stderr of radosgw-admin 20.2.5 for user list with the buckets-only right (exit 5).
+		"ERROR: lists_keys_next(): (5) Input/output error\n2026-12-30T00:44:25.167+0000 7b27 1 rgw_list_pool: Failed to begin iteration of pool default.rgw.meta with error rados_nobjects_list_next2: Operation not permitted": KindDenied,
+		// Real stderr of rbd 20.2.5 on Proxmox VE when the keyring is not where ceph.conf names it (exit 2).
+		"monclient: Key loading failed with: unable to find a keyring via 'keyring' config /etc/pve/priv/ceph.client.x.keyring: (2) No such file or directory\nrbd: couldn't connect to the cluster!": KindDenied,
 	} {
 		if got := classifyTool(1, []byte(stderr)); got != want {
 			t.Errorf("%q: %s, want %s", stderr, got, want)
@@ -275,5 +288,30 @@ func TestToolDecodersRefuseNull(t *testing.T) {
 	v, err := inst.Decode([]byte(`{"key":"bucket.instance:photos:abc.1","data":{"bucket_info":{"flags":34},"attrs":[{"key":"user.rgw.acl","val":"AAA="},{"key":"user.rgw.iam-policy","val":"e30="},{"key":"user.rgw.x-amz-secret","val":"c2VjcmV0"}]}}`))
 	if err != nil || v.Flags != 34 || len(v.Attrs) != 1 || v.Attrs[0].Key != "user.rgw.iam-policy" {
 		t.Errorf("bucket instance %+v %v", v, err)
+	}
+}
+
+// radosgw-admin starts without its cache in every release, and without restore shards from Ceph 20 on: an older
+// release refuses the unknown flag (EINVAL), so it never gets it. rbd gets neither.
+func TestRGWVectorOfEachRelease(t *testing.T) {
+	for _, tc := range []struct {
+		r       Release
+		restore bool
+	}{{Reef, false}, {Squid, false}, {Tentacle, true}} {
+		argv := RGWBucketList().ArgvFor(tc.r)
+		joined := strings.Join(argv, " ")
+		if !strings.Contains(joined, " --rgw_cache_enabled false ") {
+			t.Errorf("%s: %s", tc.r, joined)
+		}
+		if strings.Contains(joined, "--rgw_restore_max_objs 0") != tc.restore {
+			t.Errorf("%s: restore shards: %s", tc.r, joined)
+		}
+		if argv[0] != string(ProgramRGW) || !strings.HasSuffix(joined, "bucket list --format json") {
+			t.Errorf("%s: %s", tc.r, joined)
+		}
+	}
+	ls, _ := RBDLs(PoolRef{Pool: "rbd"})
+	if strings.Contains(strings.Join(ls.ArgvFor(Tentacle), " "), "--rgw") {
+		t.Error("rbd gets gateway options")
 	}
 }

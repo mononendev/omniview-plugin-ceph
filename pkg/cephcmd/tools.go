@@ -220,12 +220,35 @@ func (s Spec) ToolArgs() []string {
 	}
 }
 
+// RGWDataLogWatch is the one write-mode right of radosgw-admin: the watch on the data log's generation record of the
+// zone, which every start of radosgw-admin sets (see ToolCapabilities).
+func RGWDataLogWatch(zone string) string {
+	return "allow rw pool=" + zone + ".rgw.log object_prefix data_loggenerations_metadata"
+}
+
+// RGWServiceArgs are the options that keep radosgw-admin from writing at its start, measured on 20.2: without its
+// cache it makes no notify objects in the control pool, and without restore shards (Ceph 20 and later, which other
+// releases refuse as an unknown flag) it makes no restore queue in the log pool. Neither changes what a read shows.
+func RGWServiceArgs(r Release) []string {
+	out := []string{"--rgw_cache_enabled", "false"}
+	if r >= Tentacle {
+		out = append(out, "--rgw_restore_max_objs", "0")
+	}
+	return out
+}
+
 // Head is the fixed start of a vector of the entry: for ceph the --connect-timeout, the prefix and the fixed
 // arguments; for a tool the program, its time bounds, the prefix and the fixed arguments.
-func (s Spec) Head() []string {
+func (s Spec) Head() []string { return s.HeadFor(0) }
+
+// HeadFor is Head for a cluster of release r (0 when not known): radosgw-admin takes RGWServiceArgs of its release.
+func (s Spec) HeadFor(r Release) []string {
 	var out []string
 	if s.Program != "" {
 		out = append([]string{string(s.Program)}, s.ToolArgs()...)
+		if s.Program == ProgramRGW {
+			out = append(out, RGWServiceArgs(r)...)
+		}
 	} else {
 		out = s.ConnectArgs()
 	}
@@ -285,6 +308,12 @@ func optionArgs(n Name, values ...string) ([]string, error) {
 // or a manager command. For radosgw-admin, users adds the namespace of the meta pool that holds the user records: the
 // holder of that key can read every S3 key with `rados`. Without users the buckets are read and the users are not:
 // `user list`, `user stats` and `bucket limit check` (which lists the users) need it.
+//
+// radosgw-admin needs one write-mode right even to read, measured on 20.2: every start sets a watch on the data log's
+// generation record (RGWDataChangesLog::start, which fails the command without it), and a watch is a write-mode op.
+// The right is held to that one object (RGWDataLogWatch). Its holder could overwrite the record, which breaks the data
+// log of the zone (multisite sync) until it is repaired; the README says so. The other writes of its start are turned
+// off in the vector (RGWServiceArgs), not granted.
 func ToolCapabilities(p Program, pools []string, users bool) (mon, osd string) {
 	switch p {
 	case ProgramRBD:
@@ -304,10 +333,12 @@ func ToolCapabilities(p Program, pools []string, users bool) (mon, osd string) {
 			zone = pools[0]
 		}
 		parts := []string{
-			"allow r pool=.rgw.root",
+			// The zone and zone group are read through cls_version: class-read.
+			"allow r class-read pool=.rgw.root",
 			"allow r class-read pool=" + zone + ".rgw.meta namespace=root",
 			"allow r class-read pool=" + zone + ".rgw.buckets.index",
 			"allow r class-read pool=" + zone + ".rgw.log",
+			RGWDataLogWatch(zone),
 		}
 		if users {
 			parts = append(parts, "allow r class-read pool="+zone+".rgw.meta namespace=users.uid")
@@ -325,6 +356,8 @@ func classifyTool(exit int, stderr []byte) Kind {
 	case exit == 127, strings.Contains(s, "command not found"), strings.Contains(s, "executable file not found"):
 		return KindMissing
 	case strings.Contains(s, "(1) operation not permitted"), strings.Contains(s, "(13) permission denied"),
+		// radosgw-admin 20.2 says a refused listing of a pool so, and exits 5 (EIO).
+		strings.Contains(s, "list_next2: operation not permitted"),
 		strings.Contains(s, "handle_auth_bad_method"), strings.Contains(s, "unable to find a keyring"), strings.Contains(s, "no keyring found"):
 		return KindDenied
 	case strings.Contains(s, "(110) connection timed out"), strings.Contains(s, "(11) resource temporarily unavailable"),

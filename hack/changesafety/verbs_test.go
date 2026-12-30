@@ -53,6 +53,9 @@ func verbs() string {
 	}
 	_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"<zone>"}, true)
 	fmt.Fprintf(&b, "caps %s osd with users (reads S3 keys): %s\n", cephcmd.ProgramRGW, osd)
+	for _, r := range []cephcmd.Release{cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle} {
+		fmt.Fprintf(&b, "start options of %s on %s: %s\n", cephcmd.ProgramRGW, r, strings.Join(cephcmd.RGWServiceArgs(r), " "))
+	}
 	b.WriteString("\n## Writes (the change user, only through the change gate)\n")
 	for _, s := range cephcmd.ChangeTable() {
 		words := append([]string{"ceph"}, s.Prefix...)
@@ -154,6 +157,9 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 	for _, p := range cephcmd.Programs {
 		for _, users := range []bool{false, true} {
 			tm, to := cephcmd.ToolCapabilities(p, []string{"rbd"}, users)
+			if p == cephcmd.ProgramRGW {
+				to = withoutTheWatch(to, "rbd")
+			}
 			caps = append(caps, tm, to)
 		}
 	}
@@ -166,5 +172,49 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 	}
 	if slices.ContainsFunc(cephcmd.ChangeFlags, func(f cephcmd.Flag) bool { return denied.MatchString(string(f)) }) {
 		t.Errorf("a denied flag: %v", cephcmd.ChangeFlags)
+	}
+}
+
+// theWatch is the one write-mode right of all capabilities: the watch that every start of radosgw-admin sets on the
+// data log's generation record of the zone, measured on 20.2 (cephcmd.ToolCapabilities). It is spelled here a second
+// time, apart from cephcmd, so that a change of the constant there is a change of this test too.
+const theWatch = "allow rw pool=%s.rgw.log object_prefix data_loggenerations_metadata"
+
+// withoutTheWatch takes the watch out of the capabilities of the S3 user, exactly as spelled; anything else with a
+// write stays in and is found.
+func withoutTheWatch(caps, zone string) string {
+	return strings.Replace(caps, fmt.Sprintf(theWatch, zone), "", 1)
+}
+
+// The exception is the watch exactly: another prefix, no prefix, another pool or a wider right is a write that the
+// check of the capabilities finds, and the RBD user never has it.
+func TestOnlyTheDataLogWatchIsAWrite(t *testing.T) {
+	if got := cephcmd.RGWDataLogWatch("default"); got != fmt.Sprintf(theWatch, "default") {
+		t.Fatalf("the watch of radosgw-admin changed: %q", got)
+	}
+	writes := func(caps string) bool {
+		caps = withoutTheWatch(caps, "default")
+		return strings.Contains(caps, "allow rw") || strings.Contains(caps, "allow w") || strings.Contains(caps, "allow *") || strings.Contains(caps, " x")
+	}
+	_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"default"}, true)
+	if writes(osd) {
+		t.Fatalf("the S3 user writes more than the watch: %s", osd)
+	}
+	for name, wider := range map[string]string{
+		"another prefix": "allow rw pool=default.rgw.log object_prefix data_log",
+		"no prefix":      "allow rw pool=default.rgw.log",
+		"another pool":   "allow rw pool=default.rgw.meta object_prefix data_loggenerations_metadata",
+		"a wider right":  "allow rwx pool=default.rgw.log object_prefix data_loggenerations_metadata",
+		"twice":          fmt.Sprintf(theWatch, "default") + ", " + fmt.Sprintf(theWatch, "default"),
+		"another zone":   fmt.Sprintf(theWatch, "other"),
+	} {
+		if !writes(osd + ", " + wider) {
+			t.Errorf("%s passes the check: %s", name, wider)
+		}
+	}
+	for _, users := range []bool{false, true} {
+		if _, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRBD, []string{"default"}, users); strings.Contains(osd, "data_loggenerations") || writes(osd) {
+			t.Errorf("the RBD user writes: %s", osd)
+		}
 	}
 }

@@ -254,6 +254,22 @@ func (r RunEntry) run() (Run, error) {
 	if run.RGWUser != "" && !validToken(run.RGWUser) {
 		return Run{}, errors.New("run.rgw_user is not a cephx user name")
 	}
+	// Each program has a user of its own: the S3 user holds the one write-mode right of radosgw-admin (the watch of its
+	// start), which no other user may have, and admin is never one of them.
+	for _, u := range []struct{ field, name string }{{"rbd_user", run.RBDUser}, {"rgw_user", run.RGWUser}} {
+		if u.name == "" {
+			continue
+		}
+		others := []string{"admin", run.User, run.ChangeUser}
+		if u.field == "rgw_user" {
+			others = append(others, run.RBDUser)
+		}
+		for _, o := range others {
+			if o != "" && strings.EqualFold(strings.TrimPrefix(u.name, "client."), strings.TrimPrefix(o, "client.")) {
+				return Run{}, errors.New("run." + u.field + " must be a cephx user of its own: not admin, not run.user, not run.change_user, and the RBD and S3 users differ")
+			}
+		}
+	}
 	if run.Cluster != "" {
 		if run.Mode != RunPlain {
 			return Run{}, errors.New("run.cluster applies to mode plain only")

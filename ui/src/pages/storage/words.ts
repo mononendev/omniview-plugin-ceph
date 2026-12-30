@@ -63,7 +63,7 @@ export function told(part: StoragePart, subject: Subject): Told | undefined {
     case 'off':
       return {
         state, icon: 'power', tone: 'info', lines: offLines(subject), title: `${subject.noun} are off`,
-        hint: `The cluster file names no cephx user for ${subject.program}, so nothing is read. Add these lines to the entry of this cluster, with a user that has read-only rights (the README shows them), and connect again.`,
+        hint: `The cluster file names no cephx user for ${subject.program}, so nothing is read. Add these lines to the entry of this cluster, with a user of its own whose rights the README shows, and connect again.${subject.program === 'radosgw-admin' ? " The plugin runs only read commands, but Ceph's own tool needs write permission on one object to start: somebody who has this key can damage the gateway's change log, which multisite sync relies on." : ' Its rights are read-only.'}`,
       };
     case 'denied':
       return { state, icon: 'shield-off', tone: 'error', title: `Ceph refused the user of ${subject.program}`, hint: joined(reason, `The cephx user ${subject.field} names needs the read-only rights that the README lists.`) };

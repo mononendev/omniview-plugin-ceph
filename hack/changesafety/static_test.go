@@ -319,14 +319,17 @@ func walk(pkgs []*packages.Package) findings {
 	return f
 }
 
-// isArgvCall says whether e is X.Argv() of a built command of cephcmd.
+// isArgvCall says whether e is X.Argv() or X.ArgvFor(release) of a built command of cephcmd.
 func isArgvCall(info *types.Info, e ast.Expr) bool {
 	call, ok := ast.Unparen(e).(*ast.CallExpr)
-	if !ok || len(call.Args) != 0 {
+	if !ok {
 		return false
 	}
 	fn := calleeOf(info, call)
-	return fn != nil && fn.Name() == "Argv" && fn.Pkg() != nil && fn.Pkg().Path() == module+"/pkg/cephcmd"
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != module+"/pkg/cephcmd" {
+		return false
+	}
+	return (fn.Name() == "Argv" && len(call.Args) == 0) || (fn.Name() == "ArgvFor" && len(call.Args) == 1)
 }
 
 // buildersIn are the []string literals with a command word, the fmt calls with a command in their text and a value

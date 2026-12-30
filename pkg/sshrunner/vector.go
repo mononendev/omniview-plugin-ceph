@@ -88,12 +88,15 @@ func toolVector(argv []string) (cephcmd.Program, bool) {
 	}
 	body := argv[:len(argv)-2]
 	for _, spec := range cephcmd.ToolTable() {
-		head := spec.Head()
-		if len(body) < len(head) || !slices.Equal(body[:len(head)], head) {
-			continue
-		}
-		if validOptions(spec.Options, body[len(head):]) {
-			return spec.Program, true
+		// The head of each release: radosgw-admin takes options of its release (cephcmd.RGWServiceArgs).
+		for _, r := range []cephcmd.Release{0, cephcmd.Tentacle} {
+			head := spec.HeadFor(r)
+			if len(body) < len(head) || !slices.Equal(body[:len(head)], head) {
+				continue
+			}
+			if validOptions(spec.Options, body[len(head):]) {
+				return spec.Program, true
+			}
 		}
 	}
 	return "", false

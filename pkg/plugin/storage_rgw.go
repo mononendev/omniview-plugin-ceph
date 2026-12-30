@@ -6,6 +6,7 @@ import (
 	"io"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
@@ -112,6 +113,20 @@ func rgwReader(s *session, snap *cluster.Snapshot) (*rgwread.Reader, error) {
 	return reader, nil
 }
 
+// rgwRelease says why radosgw-admin is not run on the release of the cluster, "" when it is. Its vector holds options
+// of the release (cephcmd.RGWServiceArgs) that keep its start from writing, measured per release: a release that is
+// not known, or newer than the plugin was measured on, gets no guess.
+func rgwRelease(snap *cluster.Snapshot) string {
+	r := cephcmd.Release(snap.Release.Major)
+	switch {
+	case r == 0:
+		return "The Ceph release of the cluster is not known yet, and radosgw-admin is run only with the options of a known release."
+	case r < cephcmd.OldestSupported || r > cephcmd.NewestTested:
+		return "This Ceph release (" + strconv.Itoa(int(r)) + ") is not supported for the S3 part yet: radosgw-admin is run only with options measured on Ceph 18 to 20."
+	}
+	return ""
+}
+
 func offPart(reason string) storage.Part {
 	return storage.Part{State: storage.StateOff, Reason: reason}
 }
@@ -156,6 +171,11 @@ func (s *session) storageBuckets(ctx context.Context, input resource.Value) (res
 	out := bucketsOutput{BucketList: storage.BucketList{Buckets: []storage.Bucket{}, Gateway: storage.Gateway{Realms: []string{}, Zonegroups: []string{}, Zones: []string{}}}}
 	if off := storageOff(s, cephcmd.ProgramRGW); off != "" {
 		out.Part = offPart(off)
+		s.storage.putList(typeS3Bucket, nil, out.Part)
+		return answer(out)
+	}
+	if why := rgwRelease(snap); why != "" {
+		out.Part = storage.Part{State: storage.StateUnsupported, Reason: why}
 		s.storage.putList(typeS3Bucket, nil, out.Part)
 		return answer(out)
 	}
@@ -254,6 +274,9 @@ func (s *session) storageBucket(ctx context.Context, input resource.Value) (reso
 	if off := storageOff(s, cephcmd.ProgramRGW); off != "" {
 		return answer(bucketOutput{Part: offPart(off)})
 	}
+	if why := rgwRelease(snap); why != "" {
+		return answer(bucketOutput{Part: storage.Part{State: storage.StateUnsupported, Reason: why}})
+	}
 	reader, err := rgwReader(s, snap)
 	if err != nil {
 		return resource.Value{}, err
@@ -290,6 +313,11 @@ func (s *session) storageUsers(ctx context.Context, input resource.Value) (resou
 	out := usersOutput{UserList: storage.UserList{Users: []storage.S3User{}}}
 	if off := storageOff(s, cephcmd.ProgramRGW); off != "" {
 		out.Part = offPart(off)
+		s.storage.putList(typeS3User, nil, out.Part)
+		return answer(out)
+	}
+	if why := rgwRelease(snap); why != "" {
+		out.Part = storage.Part{State: storage.StateUnsupported, Reason: why}
 		s.storage.putList(typeS3User, nil, out.Part)
 		return answer(out)
 	}

@@ -60,7 +60,12 @@ type rgwRunner struct {
 func (r *rgwRunner) Close() error { return nil }
 
 func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
-	w := strings.Join(argv[7:len(argv)-2], " ")
+	// The head: the program, then its option pairs (time bounds and the options of the release).
+	i := 1
+	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") {
+		i += 2
+	}
+	w := strings.Join(argv[i:len(argv)-2], " ")
 	r.mu.Lock()
 	r.calls = append(r.calls, w)
 	r.mu.Unlock()
@@ -399,5 +404,27 @@ func TestADeletedBucketLeavesTheStoreAndTheList(t *testing.T) {
 	}
 	if out.Total != 1 || out.Buckets[0].ID != "alpha" || slices.Contains(storedIDs(s, typeS3Bucket), "beta") {
 		t.Errorf("the list keeps a deleted bucket: %+v", out.Buckets)
+	}
+}
+
+// radosgw-admin runs only on a release whose start options were measured; a newer or unknown one runs nothing.
+func TestRGWRunsOnlyOnAMeasuredRelease(t *testing.T) {
+	withClock(t)
+	for _, major := range []int{0, 17, 21} {
+		run := &rgwRunner{}
+		s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
+		s.latest.Release.Major = major
+		var out bucketsOutput
+		if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil || out.Part.State != storage.StateUnsupported || len(run.calls) != 0 {
+			t.Errorf("release %d: %+v %v %v", major, out.Part, err, run.calls)
+		}
+		var one bucketOutput
+		if err := rgwCall(t, s, actionStorageBucket, `{"bucket":"alpha"}`, &one); err != nil || one.Part.State != storage.StateUnsupported {
+			t.Errorf("release %d: %+v %v", major, one.Part, err)
+		}
+		var users usersOutput
+		if err := rgwCall(t, s, actionStorageUsers, "", &users); err != nil || users.Part.State != storage.StateUnsupported || len(run.calls) != 0 {
+			t.Errorf("release %d: %+v %v", major, users.Part, err)
+		}
 	}
 }

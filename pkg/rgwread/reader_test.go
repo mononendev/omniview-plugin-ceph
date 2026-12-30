@@ -59,7 +59,15 @@ func newFake(t testing.TB, rel string) *fake {
 	return &fake{t: t, rel: rel, answer: map[string]func() (cephcmd.Output, error){}, file: map[string]string{}}
 }
 
-func words(argv []string) string { return strings.Join(argv[7:len(argv)-2], " ") }
+// words are the words and options of a vector after its head: the program and its option pairs (time bounds and the
+// options of the release).
+func words(argv []string) string {
+	i := 1
+	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") {
+		i += 2
+	}
+	return strings.Join(argv[i:len(argv)-2], " ")
+}
 
 func (f *fake) Close() error { return nil }
 
@@ -729,5 +737,87 @@ func TestOldDetailsAreShownAndRefreshedLast(t *testing.T) {
 	}
 	if _, k, _ := r.knownDetail(cephcmd.BucketRef{Bucket: "alpha"}); k != unknown {
 		t.Error("a deleted bucket stays in the cache")
+	}
+}
+
+// The output of the real radosgw-admin 20.2.5 of the sandbox, sanitized (testdata/real/20.2.5/rgw): one bucket of each
+// kind, made with S3 calls. What the reader makes of it is what the gateway was told.
+func TestRealGatewayOutput(t *testing.T) {
+	f := newFake(t, "../real/20.2.5/rgw")
+	f.file["user stats --uid sbx-alice"] = "user_stats.sbx-alice"
+	f.file["user stats --uid sbx-bob --tenant sbt"] = "user_stats.sbt_sbx-bob"
+	for _, b := range []string{"sbt/sbx-photos", "sbx-auth", "sbx-condition", "sbx-indexless", "sbx-lock", "sbx-many", "sbx-pab", "sbx-private", "sbx-public-acl", "sbx-public-policy", "sbx-quota", "sbx-suspended", "sbx-versioned"} {
+		file := strings.ReplaceAll(b, "/", "_")
+		f.file["policy --bucket "+b] = "policy." + file
+		st, err := cephcmd.RGWBucketStatsOf(cephcmd.BucketRef{Bucket: b})
+		if strings.Contains(b, "/") {
+			tenant, name, _ := strings.Cut(b, "/")
+			st, err = cephcmd.RGWBucketStatsOf(cephcmd.BucketRef{Tenant: tenant, Bucket: name})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := st.Decode(fixture(t, f.rel, "bucket_stats."+file))
+		if err != nil {
+			t.Fatalf("%s: %v", b, err)
+		}
+		f.file["metadata get bucket.instance:"+b+":"+v.ID] = "instance." + file
+	}
+	r := newReader(f, newClock())
+	ctx := context.Background()
+	list := r.Buckets(ctx)
+	if list.Part.State != storage.StateOK || len(list.Buckets) != 13 {
+		t.Fatalf("%+v %d", list.Part, len(list.Buckets))
+	}
+	got := map[storage.BucketID]storage.Bucket{}
+	for _, b := range list.Buckets {
+		ref := cephcmd.BucketRef{Tenant: b.Tenant, Bucket: b.Name}
+		d, err := r.Bucket(ctx, ref)
+		if err != nil {
+			t.Fatalf("%s: %v", b.ID, err)
+		}
+		got[b.ID] = d.Bucket
+	}
+	for id, want := range map[storage.BucketID]string{
+		"sbx-public-acl": "acl", "sbx-public-policy": "policy", "sbx-auth": "authenticated", "sbx-condition": "unknown",
+		"sbx-pab": "unknown", "sbx-private": "no", "sbt/sbx-photos": "no",
+	} {
+		if got[id].Public != want {
+			t.Errorf("%s: public %q, want %q", id, got[id].Public, want)
+		}
+	}
+	if b := got["sbt/sbx-photos"]; b.Owner != "sbt$sbx-bob" || b.Objects != 5 || b.Bytes != 5120 {
+		t.Errorf("tenant bucket %+v", b)
+	}
+	if b := got["sbx-indexless"]; b.FillStatus != "indexless" || b.Shards != 0 {
+		t.Errorf("indexless %+v", b)
+	}
+	if b := got["sbx-quota"]; !b.Quota.Enabled || b.Quota.MaxObjects != 10 || b.Quota.Fill != 1.2 {
+		t.Errorf("quota %+v", b.Quota)
+	}
+	if got["sbx-suspended"].Versioning != "suspended" || got["sbx-versioned"].Versioning != "enabled" || !got["sbx-lock"].ObjectLock {
+		t.Errorf("versioning or lock %+v %+v %+v", got["sbx-suspended"], got["sbx-versioned"], got["sbx-lock"])
+	}
+	for _, b := range r.Buckets(ctx).Buckets {
+		if (b.ID == "sbx-many") != (b.Reshard == "queued") {
+			t.Errorf("%s: reshard %q", b.ID, b.Reshard)
+		}
+	}
+	users := r.Users(ctx)
+	if users.Part.State != storage.StateOK || len(users.Users) != 2 {
+		t.Fatalf("%+v", users)
+	}
+	if n := r.UserStats(ctx, []string{"sbx-alice", "sbt$sbx-bob"}, 2); n != 2 {
+		t.Fatalf("user stats read %d", n)
+	}
+	users = r.Users(ctx)
+	for _, u := range users.Users {
+		if !u.StatsRead || (u.ID == "sbx-alice" && (u.Bytes != 224256 || u.Objects != 219)) || (u.ID == "sbx-bob" && u.Bytes != 5120) {
+			t.Errorf("stats %+v", u)
+		}
+		// limit check skips the indexless bucket: alice has 12, 11 are counted.
+		if (u.ID == "sbx-alice" && u.Buckets != 11) || (u.ID == "sbx-bob" && (u.Tenant != "sbt" || u.Buckets != 1)) {
+			t.Errorf("%+v", u)
+		}
 	}
 }

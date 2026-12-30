@@ -91,9 +91,14 @@ func (rd *Reader) Image(ctx context.Context, ref cephcmd.ImageRef, sensitive boo
 
 	if cmd, err := cephcmd.RBDChildren(ref); err == nil {
 		kids, _, err := read(ctx, rd, rn, ckey{cmd: cephcmd.CmdRBDChildren, pool: ref.Pool, ns: ref.Namespace, image: ref.Image}, cmd)
-		if err != nil {
+		switch {
+		case err != nil && cephcmd.KindOf(err) == cephcmd.KindDenied:
+			// Measured on 20.2: rbd looks for clones in every pool of the cluster, so a user with the rbd profile on
+			// some pools only is refused for every image that has a snapshot.
+			out.Children = storage.Part{State: storage.StateDenied, Reason: "cephx refused the clones: rbd looks for them in every pool of the cluster, and the rbd user has the read-only rbd profile on some pools only. `profile rbd-read-only` without a pool shows them."}
+		case err != nil:
 			out.Children = part(err, "clones")
-		} else {
+		default:
 			out.Children = storage.Part{State: storage.StateOK}
 			out.Image.ChildrenRead = true
 			unnamed := 0

@@ -223,8 +223,9 @@ func spec(n Name) *Spec {
 type AnyCommand interface {
 	Name() Name
 	Spec() Spec
-	// Argv is the argument vector given to the Runner.
+	// Argv is the argument vector given to the Runner; ArgvFor that vector for a cluster of a release.
 	Argv() []string
+	ArgvFor(r Release) []string
 	// DecodeAny decodes the output; the error is an *Error of KindMalformed.
 	DecodeAny(stdout []byte) (any, error)
 }
@@ -248,8 +249,11 @@ func (c Command[T]) Spec() Spec { return c.spec.clone() }
 
 // Argv returns the head of the entry (Spec.Head: --connect-timeout for ceph, the program and its time bounds for a
 // tool), its typed parameters and "--format json".
-func (c Command[T]) Argv() []string {
-	head := c.spec.Head()
+func (c Command[T]) Argv() []string { return c.ArgvFor(0) }
+
+// ArgvFor is Argv for a cluster of release r (0 when not known).
+func (c Command[T]) ArgvFor(r Release) []string {
+	head := c.spec.HeadFor(r)
 	out := make([]string, 0, len(head)+len(c.args)+2)
 	out = append(out, head...)
 	out = append(out, c.args...)
@@ -318,7 +322,7 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 	if s.Change {
 		return Output{}, &Error{Command: s.Name, Kind: KindFailed, Detail: "a change goes only through the change gate", cause: ErrNotAllowed}
 	}
-	return Call(ctx, s, release, func(ctx context.Context, l Limits) (Output, error) { return r.Run(ctx, c.Argv(), l) })
+	return Call(ctx, s, release, func(ctx context.Context, l Limits) (Output, error) { return r.Run(ctx, c.ArgvFor(release), l) })
 }
 
 // Call runs one call of the entry s under its release, time and size limits, and maps its failure to an *Error as Exec
