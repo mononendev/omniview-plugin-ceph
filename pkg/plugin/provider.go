@@ -269,7 +269,7 @@ func (p *provider) onStart(ctx context.Context, conn types.Connection, s *sessio
 			return &resource.ResourceOperationError{
 				Code: "CONFLICT", Title: "Already connected",
 				Message:     "This cluster (fsid " + fsid + ") is already connected as " + id + ". Reading one cluster through two connections doubles the load on it, so this one does not start.",
-				Suggestions: []string{"Keep one of the two entries: remove the other from the Proxmox VE cluster file or from the Ceph cluster file."},
+				Suggestions: []string{"If one entry is in the Proxmox VE cluster file and the other in the Ceph cluster file, give the one in the Ceph cluster file the id of the other: it then replaces it, and the cluster is listed once. Otherwise remove one of the two."},
 			}
 		}
 	}

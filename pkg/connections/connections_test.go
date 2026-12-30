@@ -225,11 +225,56 @@ func TestCephFileRefusals(t *testing.T) {
 	}
 }
 
-func TestSourcesDoNotShareIDs(t *testing.T) {
+// The opt-in to changes is only in the plugin's own file, so a Proxmox VE cluster can need an entry in both files. It
+// is one connection then, the own entry, and the other clusters of the Proxmox VE file stay.
+func TestOwnEntryReplacesTheProxmoxEntryOfTheSameID(t *testing.T) {
 	pve := write(t, "pve.yaml", pveFileText)
-	ceph := write(t, "ceph.yaml", "clusters:\n  - {id: home, hosts: [h]}\n")
-	if _, err := Load(context.Background(), Files{Ceph: []string{ceph}, Proxmox: []string{pve}}); err == nil || !strings.Contains(err.Error(), `"home"`) {
-		t.Fatalf("an id in both sources must be refused: %v", err)
+	ceph := write(t, "ceph.yaml", "clusters:\n  - {id: home, name: Own, hosts: [h], changes: true}\n")
+	both := Files{Ceph: []string{ceph}, Proxmox: []string{pve}}
+	connections, err := Load(context.Background(), both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(connections) != 2 || connections[0].ID != "home" || connections[0].Name != "Own" || connections[0].Labels["source"] != "Ceph cluster file" || connections[1].ID != "plain" {
+		t.Fatalf("connections: %+v", connections)
+	}
+	spec, err := Resolve(both, connections[0])
+	if err != nil || !spec.Changes || len(spec.Hosts) != 1 || spec.Hosts[0] != "h" || spec.SSH != nil {
+		t.Fatalf("the own entry must come alone, with nothing of the other: %v %+v", err, spec)
+	}
+
+	// A connection that the host remembers from the Proxmox VE file.
+	before, err := Load(context.Background(), Files{Proxmox: []string{pve}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec, err = Resolve(both, before[0]); err != nil || spec.Name != "Own" || !spec.Changes {
+		t.Fatalf("a remembered connection must get the own entry: %v %+v", err, spec)
+	}
+	if spec, err = Resolve(both, before[1]); err != nil || spec.ID != "plain" || spec.Changes {
+		t.Fatalf("a cluster without an own entry stays as it was: %v %+v", err, spec)
+	}
+	// Without the own entry the opt-in is gone.
+	if err := os.WriteFile(ceph, []byte("clusters: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if spec, err = Resolve(both, before[0]); err != nil || spec.Changes || spec.Name != "Home lab" {
+		t.Fatalf("the Proxmox VE entry must be back, read-only: %v %+v", err, spec)
+	}
+	if _, err = Resolve(both, connections[0]); err == nil {
+		t.Fatal("a connection of the own file must be refused once its entry is gone")
+	}
+}
+
+func TestTwoFilesOfOneKindDoNotShareIDs(t *testing.T) {
+	own := "clusters:\n  - {id: home, hosts: [h]}\n"
+	for name, files := range map[string]Files{
+		"own files":        {Ceph: []string{write(t, "a.yaml", own), write(t, "b.yaml", own)}},
+		"Proxmox VE files": {Proxmox: []string{write(t, "a.yaml", pveFileText), write(t, "b.yaml", pveFileText)}},
+	} {
+		if _, err := Load(context.Background(), files); err == nil || !strings.Contains(err.Error(), `"home"`) {
+			t.Errorf("%s: an id in two of them must be refused: %v", name, err)
+		}
 	}
 }
 
