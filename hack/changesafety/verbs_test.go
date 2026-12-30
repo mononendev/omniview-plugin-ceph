@@ -168,10 +168,13 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 		}
 	}
 	for _, caps := range caps {
-		for _, bad := range []string{"allow *", "allow rw", "allow w", "auth", "config-key", "osd purge", "osd destroy", "osd crush rm", "osd lost", `"osd set" with key="pause"`, "injectargs"} {
+		for _, bad := range []string{"allow *", "auth", "config-key", "osd purge", "osd destroy", "osd crush rm", "osd lost", `"osd set" with key="pause"`, "injectargs"} {
 			if strings.Contains(caps, bad) {
 				t.Errorf("capabilities hold %q: %s", bad, caps)
 			}
+		}
+		if writeRight.MatchString(caps) {
+			t.Errorf("capabilities hold a write, an exec or a class write: %s", caps)
 		}
 	}
 	if slices.ContainsFunc(cephcmd.ChangeFlags, func(f cephcmd.Flag) bool { return denied.MatchString(string(f)) }) {
@@ -179,11 +182,15 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 	}
 }
 
+// writeRight finds a right that writes or runs a class method that may write: w, x (any class method), class-write
+// or *, in any order of the letters.
+var writeRight = regexp.MustCompile(`allow\s+(\*|[rwx]*[wx][rwx]*\b|[^,]*\bclass-write\b)`)
+
 // theStartRights are the only write-mode rights of all capabilities: what radosgw-admin of each release needs only to
 // start, measured on 19.2 and 20.2 (cephcmd.RGWWriteRights); Ceph 18 runs no radosgw-admin at all. They are spelled here a second time, apart from
 // cephcmd, so that a change of a constant there is a change of this test too.
 var theStartRights = map[cephcmd.Release]string{
-	cephcmd.Tentacle: "allow rw pool=%s.rgw.log object_prefix data_loggenerations_metadata",
+	cephcmd.Tentacle: `allow rw pool=%s.rgw.log namespace="" object_prefix data_loggenerations_metadata`,
 }
 
 // withoutTheStartRights takes the start right of release r out of the capabilities of the S3 user, exactly as
@@ -209,7 +216,7 @@ func TestOnlyTheStartRightsAreWrites(t *testing.T) {
 	}
 	writes := func(caps string, r cephcmd.Release) bool {
 		caps = withoutTheStartRights(caps, "default", r)
-		return strings.Contains(caps, "allow rw") || strings.Contains(caps, "allow w") || strings.Contains(caps, "allow *") || strings.Contains(caps, " x")
+		return writeRight.MatchString(caps)
 	}
 	for _, r := range []cephcmd.Release{cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle} {
 		_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"default"}, true, r)
@@ -223,6 +230,11 @@ func TestOnlyTheStartRightsAreWrites(t *testing.T) {
 			"control notify":     "allow rw pool=default.rgw.control object_prefix notify",
 			"another pool":       "allow rw pool=default.rgw.meta object_prefix data_loggenerations_metadata",
 			"a wider right":      "allow rwx pool=default.rgw.log object_prefix data_loggenerations_metadata",
+			"every namespace":    "allow rw pool=default.rgw.log object_prefix data_loggenerations_metadata",
+			"another namespace":  `allow rw pool=default.rgw.log namespace=other object_prefix data_loggenerations_metadata`,
+			"class-write":        "allow r class-write pool=default.rgw.log",
+			"exec":               "allow x pool=default.rgw.log",
+			"read and exec":      "allow rx pool=default.rgw.meta",
 			"another zone":       fmt.Sprintf(theStartRights[cephcmd.Tentacle], "other"),
 		}
 		for other, f := range theStartRights {

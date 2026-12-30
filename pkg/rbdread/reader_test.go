@@ -650,12 +650,13 @@ func TestTrashAndMirroringAreReadOnlyForAPoolThatIsAsked(t *testing.T) {
 	rd := f.reader()
 	pools := []cluster.Pool{rbdPool("vms")}
 	all := rd.Pools(context.Background(), pools, Query{})
-	if f.count("trash ls --all --long") != 0 || f.count("mirror pool status") != 0 || all.Pools[0].Trash != 0 || all.Pools[0].TrashList == nil {
+	// Not read is not zero: the all-pools page says that it did not read the trash or the mirroring.
+	if f.count("trash ls --all --long") != 0 || f.count("mirror pool status") != 0 || all.Pools[0].TrashRead || all.Pools[0].MirroringRead || all.Pools[0].TrashList == nil {
 		t.Errorf("the all-pools page read trash or mirroring: %v", f.calls)
 	}
 	one := rd.Pools(context.Background(), pools, Query{Pool: "vms"})
 	p := one.Pools[0]
-	if p.Trash != 2 || p.TrashList[0].Source != "user" || p.TrashList[0].ExpiresAt != "Wed Dec 30 11:00:00 2026" || p.TrashList[1].ExpiresAt != "" || p.TrashList[1].Source != "user_parent" {
+	if !p.TrashRead || !p.MirroringRead || p.Trash != 2 || p.TrashList[0].Source != "user" || p.TrashList[0].ExpiresAt != "Wed Dec 30 11:00:00 2026" || p.TrashList[1].ExpiresAt != "" || p.TrashList[1].Source != "user_parent" {
 		t.Errorf("trash %+v", p.TrashList)
 	}
 	if p.Mirroring != "WARNING" || f.count("mirror pool status") != 1 {

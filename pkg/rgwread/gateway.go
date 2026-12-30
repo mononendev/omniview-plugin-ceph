@@ -96,3 +96,8 @@ func (r *Reader) Gateway(ctx context.Context, snap *cluster.Snapshot) storage.Ga
 	}
 	return g
 }
+
+// HasGateway says whether a pool of the snapshot belongs to an object gateway; Gateway runs no command without one.
+func HasGateway(snap *cluster.Snapshot) bool {
+	return snap != nil && slices.ContainsFunc(snap.Pools, gatewayPool)
+}

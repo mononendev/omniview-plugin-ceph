@@ -232,8 +232,11 @@ func (rd *Reader) Pools(ctx context.Context, pools []cluster.Pool, q Query) Page
 		}
 		if q.Pool != "" {
 			tr := rd.readTrash(ctx, rn, ps)
-			pi.Trash, pi.TrashList = len(tr.entries), tr.entries
 			pi.Mirroring = rd.readMirroring(ctx, rn, ps, &tr)
+			pi.MirroringRead = tr.mirrored
+			if tr.whole {
+				pi.Trash, pi.TrashList, pi.TrashRead = len(tr.entries), tr.entries, true
+			}
 			all = append(all, tr.problems...)
 			reads += tr.read
 			if len(tr.problems) > 0 && pi.Part.State == storage.StateOK {
@@ -371,6 +374,7 @@ func (rd *Reader) readHeaders(ctx context.Context, rn *round, page []imageRef) h
 		}
 		if err != nil {
 			h.unreadable++
+			img.Name, img.ID = storage.Shown(r.name), storage.ImageID(storage.Shown(r.id))
 			h.images[r.id] = img
 			continue
 		}
@@ -464,11 +468,13 @@ type trash struct {
 	entries  []storage.TrashEntry
 	problems []problem
 	read     int
+	// whole: the trash of every listed namespace was read; mirrored: a mirroring status was read.
+	whole, mirrored bool
 }
 
 // readTrash reads the trash of the namespaces of one pool that were listed.
 func (rd *Reader) readTrash(ctx context.Context, rn *round, ps *poolState) trash {
-	t := trash{entries: []storage.TrashEntry{}}
+	t := trash{entries: []storage.TrashEntry{}, whole: len(ps.lists) > 0 && ps.unread == 0}
 	for _, l := range ps.lists {
 		ref, err := cephcmd.NewPoolRef(ps.pool, l.ns)
 		if err != nil {
@@ -484,11 +490,13 @@ func (rd *Reader) readTrash(ctx context.Context, rn *round, ps *poolState) trash
 			t.read++
 			for _, e := range list {
 				t.entries = append(t.entries, storage.TrashEntry{
-					ID: e.ID, Pool: ps.pool, Namespace: l.ns, Name: e.Name, Source: strings.ToLower(e.Source), DeletedAt: e.DeletedAt, ExpiresAt: e.Deferment(),
+					ID: e.ID, Pool: ps.pool, Namespace: l.ns, Name: storage.Shown(e.Name), Source: strings.ToLower(e.Source), DeletedAt: e.DeletedAt, ExpiresAt: e.Deferment(),
 				})
 			}
 		case isOver(rn, err):
+			t.whole = false
 		default:
+			t.whole = false
 			t.problems = append(t.problems, problemOf("trash of "+scopeOf(ps.pool, l.ns), err))
 		}
 	}
@@ -517,6 +525,7 @@ func (rd *Reader) readMirroring(ctx context.Context, rn *round, ps *poolState, t
 		switch {
 		case err == nil:
 			t.read++
+			t.mirrored = true
 			h := strings.ToUpper(m.Summary.Health)
 			if h == "" {
 				h = "UNKNOWN"

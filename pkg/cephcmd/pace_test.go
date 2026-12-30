@@ -129,3 +129,26 @@ func TestALeavingCallerTakesNothing(t *testing.T) {
 		t.Fatalf("opened %d, busy %v, starts %d", p.opened, p.busy, len(p.starts))
 	}
 }
+
+// A caller with a deadline does not wait for a long command of another caller beyond it: an opened image is told
+// "ask again" instead of waiting for a minute-long S3 list read.
+func TestABlockedCallerKeepsItsDeadline(t *testing.T) {
+	p := NewPace(nil, nil)
+	held, err := p.Take(context.Background(), PaceList, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held()
+	start := time.Now()
+	if _, err := p.Take(context.Background(), PaceOpened, start.Add(50*time.Millisecond)); !errors.Is(err, ErrPaceDeadline) {
+		t.Fatalf("%v", err)
+	}
+	if waited := time.Since(start); waited > 2*time.Second {
+		t.Errorf("waited %s", waited)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.opened != 0 {
+		t.Errorf("a caller that left still waits: %d", p.opened)
+	}
+}

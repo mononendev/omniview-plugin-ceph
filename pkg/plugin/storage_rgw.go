@@ -6,6 +6,7 @@ import (
 	"io"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
@@ -37,8 +38,12 @@ type bucketsOutput struct {
 	// Total is the number of buckets that match, NextCursor the id after which the next page starts ("" at the end).
 	Total      int    `json:"total"`
 	NextCursor string `json:"next_cursor"`
-	// Pending is how many buckets of this page have no stats yet: ask again, a few are read each time.
+	// Pending is how many buckets of this page have no stats yet, and with a search also those whose owner is not
+	// known yet: ask again, a few are read each time.
 	Pending int `json:"pending"`
+	// OwnersUnknown is how many buckets of the gateway have no known owner yet (their stats are not read, and no
+	// `bucket limit check` named it): a search by owner cannot have found them.
+	OwnersUnknown int `json:"owners_unknown"`
 }
 
 // bucketOutput is the answer of storage-bucket.
@@ -95,7 +100,7 @@ func rgwActionDescriptors() []sdkaction.Descriptor {
 
 // rgwReader returns the reader of the session, made on first use.
 func rgwReader(s *session, snap *cluster.Snapshot) (*rgwread.Reader, error) {
-	r, err := s.storage.readerOf(cephcmd.ProgramRGW, func(pace *cephcmd.Pace) io.Closer {
+	r, err := s.storage.readerOf(cephcmd.ProgramRGW, cephcmd.Release(snap.Release.Major), func(pace *cephcmd.Pace) io.Closer {
 		var opts []rgwread.Option
 		if storageClock.now != nil {
 			opts = append(opts, rgwread.WithClock(storageClock.now))
@@ -114,7 +119,31 @@ func rgwReader(s *session, snap *cluster.Snapshot) (*rgwread.Reader, error) {
 
 // rgwRelease says why radosgw-admin is not run on the release of the cluster, "" when it is (cephcmd.RGWRelease).
 func rgwRelease(snap *cluster.Snapshot) string {
+	if snap.Release.Mixed {
+		return "The daemons of the cluster run more than one Ceph release: the S3 part waits for the end of the upgrade, for radosgw-admin is run only with the options of one release."
+	}
 	return cephcmd.RGWRelease(cephcmd.Release(snap.Release.Major))
+}
+
+// rgwBinary proves that the radosgw-admin on the node is of the release of the cluster: its options are those of that
+// release. A program of another release, or one whose release cannot be read, runs no command of the cluster.
+func rgwBinary(ctx context.Context, reader *rgwread.Reader, snap *cluster.Snapshot) (storage.Part, bool) {
+	if !rgwread.HasGateway(snap) {
+		// No gateway: Gateway says so, and no command runs at all.
+		return storage.Part{}, true
+	}
+	b, err := reader.Binary(ctx)
+	if err != nil {
+		p := rgwread.PartOf(err, "The version of radosgw-admin", false)
+		if p.State == storage.StateOK || p.State == storage.StateDenied {
+			p.State = storage.StateFailed
+		}
+		return p, false
+	}
+	if want := cephcmd.Release(snap.Release.Major); b.Major != want {
+		return storage.Part{State: storage.StateUnsupported, Reason: "The gateway tool installed where the commands run is of release " + b.Version + ", the cluster runs release " + strconv.Itoa(int(want)) + " of Ceph. Its commands carry the options of one release, so none is run until the two agree: install the gateway tool of the cluster's release there."}, false
+	}
+	return storage.Part{}, true
 }
 
 func offPart(reason string) storage.Part {
@@ -173,6 +202,11 @@ func (s *session) storageBuckets(ctx context.Context, input resource.Value) (res
 	if err != nil {
 		return resource.Value{}, err
 	}
+	if part, ok := rgwBinary(ctx, reader, snap); !ok {
+		out.Part = part
+		s.storage.putList(typeS3Bucket, nil, out.Part)
+		return answer(out)
+	}
 	out.Gateway = reader.Gateway(ctx, snap)
 	if !out.Gateway.Present {
 		out.Part = out.Gateway.Part
@@ -205,6 +239,14 @@ func (s *session) storageBuckets(ctx context.Context, input resource.Value) (res
 				want = append(want, b.ID)
 			}
 		}
+		if search != "" {
+			// A bucket whose owner is not known yet may be the owner's: its stats are read too, after the page.
+			for _, b := range list.Buckets {
+				if b.Readable && b.Owner == "" && !b.StatsRead {
+					want = append(want, b.ID)
+				}
+			}
+		}
 		if reader.Details(ctx, want, rgwread.Round) > 0 {
 			list = reader.Buckets(ctx)
 			match = matching(list)
@@ -219,6 +261,14 @@ func (s *session) storageBuckets(ctx context.Context, input resource.Value) (res
 	for _, b := range out.Buckets {
 		if b.Readable && !b.StatsRead {
 			out.Pending++
+		}
+	}
+	for _, b := range list.Buckets {
+		if b.Readable && b.Owner == "" {
+			out.OwnersUnknown++
+			if search != "" && !slices.ContainsFunc(out.Buckets, func(x storage.Bucket) bool { return x.ID == b.ID }) {
+				out.Pending++
+			}
 		}
 	}
 	if end < len(match) {
@@ -271,7 +321,10 @@ func (s *session) storageBucket(ctx context.Context, input resource.Value) (reso
 	if err != nil {
 		return resource.Value{}, err
 	}
-	gw := reader.Gateway(ctx, snap)
+	if part, ok := rgwBinary(rgwread.Opened(ctx), reader, snap); !ok {
+		return answer(bucketOutput{Part: part})
+	}
+	gw := reader.Gateway(rgwread.Opened(ctx), snap)
 	if !gw.Present {
 		return answer(bucketOutput{Part: gw.Part})
 	}
@@ -314,6 +367,11 @@ func (s *session) storageUsers(ctx context.Context, input resource.Value) (resou
 	reader, err := rgwReader(s, snap)
 	if err != nil {
 		return resource.Value{}, err
+	}
+	if part, ok := rgwBinary(ctx, reader, snap); !ok {
+		out.Part = part
+		s.storage.putList(typeS3User, nil, out.Part)
+		return answer(out)
 	}
 	if gw := reader.Gateway(ctx, snap); !gw.Present {
 		out.Part = gw.Part

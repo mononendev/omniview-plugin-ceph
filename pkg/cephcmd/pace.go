@@ -115,11 +115,20 @@ func (p *Pace) Take(ctx context.Context, class PaceClass, deadline time.Time) (d
 			}, nil
 		}
 		if blocked {
+			// Another command runs (an S3 list read can take a minute): the caller waits for it only until its deadline.
 			changed := p.changed
 			p.mu.Unlock()
+			var late <-chan time.Time
+			if !deadline.IsZero() {
+				t := time.NewTimer(deadline.Sub(now))
+				defer t.Stop()
+				late = t.C
+			}
 			select {
 			case <-changed:
 				continue
+			case <-late:
+				return nil, ErrPaceDeadline
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}

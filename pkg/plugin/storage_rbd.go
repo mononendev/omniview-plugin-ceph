@@ -89,7 +89,7 @@ func (p *provider) runRBDAction(ctx context.Context, s *session, req resource.Ac
 
 // rbdReader returns the reader of the connection, made on first use for the release the cluster runs.
 func (s *session) rbdReader(snap *cluster.Snapshot) (*rbdread.Reader, error) {
-	c, err := s.storage.readerOf(cephcmd.ProgramRBD, func(pace *cephcmd.Pace) io.Closer {
+	c, err := s.storage.readerOf(cephcmd.ProgramRBD, cephcmd.Release(snap.Release.Major), func(pace *cephcmd.Pace) io.Closer {
 		var opts []rbdread.Option
 		if storageClock.now != nil {
 			opts = append(opts, rbdread.WithClock(storageClock.now))

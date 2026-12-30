@@ -1,11 +1,12 @@
 import { LinkProvider } from '@omniviewdev/kit';
 import type { DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, renderHook, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, expect, test } from 'vitest';
 
-import { markGone, rowsOf, STORAGE_ACTIONS, withoutGone, type BucketPage, type Image, type ImagePage, type OpenedBucket, type OpenedImage, type UserList } from '../../data/useStorage';
+import { markGone, rememberPools, rowsOf, STORAGE_ACTIONS, useKnownPoolImages, withoutGone, type BucketPage, type Image, type ImagePage, type OpenedBucket, type OpenedImage, type UserList } from '../../data/useStorage';
 import { poolImagesSection } from '../../kinds/storage';
+import type { CephConnection } from '../../data/connection';
 import answers from './answers.golden.json';
 import { BucketBody, BucketsBody } from './buckets';
 import { ImageBody, ImagesBody } from './images';
@@ -197,7 +198,7 @@ test('S3 buckets: stats not read yet are not zero, and are counted', () => {
   const data = bucketsOf('pending');
   showBuckets({ ...data, buckets: few(data.buckets, (bucket) => bucket.readable && !bucket.stats_read) });
   expect(screen.getAllByText('Not read yet').length).toBeGreaterThanOrEqual(1);
-  expect(screen.getByText(new RegExp(`stats of ${data.pending} buckets on this page are still being read`))).toBeInTheDocument();
+  expect(screen.getByText(new RegExp(`stats of ${data.pending} buckets are still being read`))).toBeInTheDocument();
 });
 
 test('S3 buckets: public in each form, a reshard in progress and an indexless bucket each have their words', () => {
@@ -237,7 +238,7 @@ test('one bucket: why it is public, or why that is not known, is said', () => {
     ['public-policy', 'This bucket is public'],
     ['authenticated', 'Every user of the gateway: an ACL grants all authenticated users access'],
     ['public-unknown', 'Not known'],
-    ['private', 'No'],
+    ['private', 'No bucket grant'],
   ] as const) {
     const opened = bucketOf(name);
     const { unmount } = inPage(<BucketBody opened={opened} />);
@@ -296,34 +297,72 @@ test('S3 users: each state has its own words, and the list says that keys are ne
   expect(screen.getByText(/never runs the command that prints keys/)).toBeInTheDocument();
 });
 
-test('one S3 user: the buckets it owns are matched by the owner the gateway writes, and why they could not be listed is said', () => {
+test('one S3 user: the buckets it owns are those bucket limit check names, also before their stats are read', () => {
   const users = usersOf('read').users;
   const bob = users.find((candidate) => candidate.id === 'bob' && candidate.tenant === 'acme');
-  const alice = users.find((candidate) => candidate.id === 'alice');
-  if (bob === undefined || alice === undefined) throw new Error('the recorded users changed');
-  const list = bucketsOf('read').buckets;
-  const { unmount } = inPage(<UserBody user={bob} buckets={{ list, why: undefined }} />);
+  const carol = users.find((candidate) => candidate.id === 'carol');
+  if (bob === undefined || carol === undefined) throw new Error('the recorded users changed');
+  expect(bob.bucket_ids).toEqual(['acme/photos']);
+  // No bucket list read yet: the bucket is still named, and its numbers are not read yet.
+  const { unmount } = inPage(<UserBody user={bob} buckets={undefined} />);
   expect(screen.getByRole('link', { name: 'photos' })).toBeInTheDocument();
-  expect(screen.queryByRole('link', { name: 'alpha' })).toBeNull();
+  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
   unmount();
-  const other = inPage(<UserBody user={alice} buckets={{ list, why: undefined }} />);
-  expect(screen.queryByRole('link', { name: 'photos' })).toBeNull();
-  other.unmount();
-  inPage(<UserBody user={bob} buckets={{ list: [], why: 'Ceph refused the user.' }} />);
+  const none = inPage(<UserBody user={carol} buckets={undefined} />);
+  expect(screen.getByText('This user owns no bucket.')).toBeInTheDocument();
+  none.unmount();
+});
+
+test('one S3 user without the count of bucket limit check: owners not known yet are said, never "owns no bucket"', () => {
+  const alice = { ...usersOf('read').users.find((candidate) => candidate.id === 'alice')!, buckets: -1, bucket_ids: [] };
+  const pending = bucketsOf('pending');
+  expect(pending.owners_unknown).toBeGreaterThan(0);
+  const { unmount } = inPage(<UserBody user={alice} buckets={{ list: [], why: undefined, ownersUnknown: pending.owners_unknown }} />);
+  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
+  expect(screen.getByText(new RegExp(`owner of ${pending.owners_unknown} buckets are not known yet`))).toBeInTheDocument();
+  expect(screen.getAllByText('Not known').length).toBeGreaterThanOrEqual(1);
+  unmount();
+  inPage(<UserBody user={alice} buckets={{ list: [], why: 'Ceph refused the user.' }} />);
   expect(screen.getByText('The buckets could not be listed: Ceph refused the user.')).toBeInTheDocument();
 });
 
-test('the pool page reads nothing: it counts the images that a page read, and else links to them', () => {
+test('S3 buckets: a search by owner while owners are not known says so, and is not "no match"', () => {
+  const data = bucketsOf('pending');
+  showBuckets({ ...data, buckets: [], total: 0 }, 'nobody');
+  expect(screen.getByText('No bucket matches so far')).toBeInTheDocument();
+  expect(screen.queryByText('No bucket matches')).toBeNull();
+});
+
+test('the pool page reads nothing: it counts the images that a page read, with when, and else links to them', () => {
   const text = (value: DetailSection) => JSON.stringify(value);
   const unread = text(poolImagesSection('vms', undefined));
   expect(unread).toContain('Block images of this pool');
   expect(unread).not.toContain('"Images"');
-  const pending = imagesOf('pending').pools[0];
+  const page = imagesOf('pending');
+  const pending = page.pools[0];
   if (pending === undefined) throw new Error('the recorded pools changed');
-  const counted = text(poolImagesSection('vms', pending));
+  const counted = text(poolImagesSection('vms', { totals: pending, readAt: page.part.read_at }));
   expect(counted).toContain('"Images"');
   expect(counted).toContain('At least');
-  expect(counted).toContain('Block images of this pool');
+  expect(counted).toContain('"Read"');
+  // The trash of an answer of every pool was not read: "Not read", never 0.
+  expect(pending.trash_read).toBe(false);
+  expect(counted).toContain('Not read');
+  expect(counted).not.toMatch(/"In the trash".{0,80}"0"/);
   const denied = imagesOf('denied').pools[0];
-  if (denied !== undefined) expect(text(poolImagesSection('vms', denied))).toContain('Ceph refused the user of rbd');
+  if (denied !== undefined) expect(text(poolImagesSection('vms', { totals: denied, readAt: '' }))).toContain('Ceph refused the user of rbd');
 });
+
+test('a trash that an answer did not read does not overwrite a count that an earlier answer read', () => {
+  const one = imagesOf('next-page').pools[0];
+  const all = imagesOf('pending').pools[0];
+  if (one === undefined || all === undefined) throw new Error('the recorded pools changed');
+  expect(one.trash_read).toBe(true);
+  rememberPools('keep-test', [one], '2026-12-29T12:00:00Z');
+  rememberPools('keep-test', [all], '2026-12-29T12:01:00Z');
+  const { result } = renderHook(() => useKnownPoolImages({ connection: 'keep-test' } as CephConnection, 'vms'));
+  expect(result.current?.totals.trash_read).toBe(true);
+  expect(result.current?.totals.trash).toBe(one.trash);
+  expect(result.current?.readAt).toBe('2026-12-29T12:01:00Z');
+});
+

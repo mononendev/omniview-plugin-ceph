@@ -55,6 +55,15 @@ type rgwRunner struct {
 	names  []string
 	// fixture names the fixture of the commands that begin with a key, before the usual one.
 	fixture map[string]string
+	// binary is the version `radosgw-admin --version` prints, 20.2.5 when empty.
+	binary string
+}
+
+func (r *rgwRunner) version() string {
+	if r.binary == "" {
+		return "20.2.5"
+	}
+	return r.binary
 }
 
 func (r *rgwRunner) Close() error { return nil }
@@ -62,7 +71,7 @@ func (r *rgwRunner) Close() error { return nil }
 func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
 	// The head: the program, then its option pairs (time bounds and the options of the release).
 	i := 1
-	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") {
+	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") && argv[i] != "--version" {
 		i += 2
 	}
 	w := strings.Join(argv[i:len(argv)-2], " ")
@@ -71,6 +80,9 @@ func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cep
 	r.mu.Unlock()
 	if out, ok := r.answer[w]; ok {
 		return out, nil
+	}
+	if w == "--version" {
+		return cephcmd.Output{Stdout: []byte("ceph version " + r.version() + " (0000000000000000000000000000000000000000) tentacle (stable)\n")}, nil
 	}
 	if w == "bucket list" && r.names != nil {
 		b, _ := json.Marshal(r.names)
@@ -426,5 +438,82 @@ func TestRGWRunsOnlyOnAMeasuredRelease(t *testing.T) {
 		if err := rgwCall(t, s, actionStorageUsers, "", &users); err != nil || users.Part.State != storage.StateUnsupported || len(run.calls) != 0 {
 			t.Errorf("release %d: %+v %v", major, users.Part, err)
 		}
+	}
+	// An upgrade in progress: no command until every daemon runs one release.
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
+	s.latest.Release.Mixed = true
+	var out bucketsOutput
+	if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil || out.Part.State != storage.StateUnsupported || !strings.Contains(out.Part.Reason, "upgrade") || len(run.calls) != 0 {
+		t.Errorf("mixed: %+v %v %v", out.Part, err, run.calls)
+	}
+}
+
+// A search by owner on a fresh session cannot know the owners of buckets whose stats are not read: the answer says how
+// many, reads them in rounds, and finds the bucket once its owner is known. It never says "none" while owners are
+// unknown.
+func TestABucketSearchByOwnerWaitsForTheOwners(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
+	var out bucketsOutput
+	if err := rgwCall(t, s, actionStorageBuckets, `{"search":"bob"}`, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Total == 0 && (out.OwnersUnknown == 0 || out.Pending == 0) {
+		t.Fatalf("nothing found and nothing pending: %+v", out)
+	}
+	for i := 0; i < 5 && out.Pending > 0; i++ {
+		if err := rgwCall(t, s, actionStorageBuckets, `{"search":"bob"}`, &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.Total != 1 || out.Buckets[0].Owner != "acme$bob" || out.Pending != 0 {
+		t.Errorf("%+v", out)
+	}
+}
+
+// The buckets of a user come from `bucket limit check`, which names them, not from a search of the bucket list.
+func TestAUserKnowsItsBuckets(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{}
+	s := rgwSession(run, "ro-rgw", ".rgw.root")
+	var out usersOutput
+	if err := rgwCall(t, s, actionStorageUsers, "", &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range out.Users {
+		if u.Buckets < 0 || len(u.BucketIDs) != u.Buckets {
+			t.Errorf("%+v", u)
+		}
+		if u.ID == "bob" && !slices.Contains(u.BucketIDs, storage.BucketID("acme/photos")) {
+			t.Errorf("bob's buckets %v", u.BucketIDs)
+		}
+	}
+	// Without the count, the buckets are not known, and say so: -1, not zero.
+	run = &rgwRunner{answer: map[string]cephcmd.Output{"bucket limit check": {ExitCode: 1, Stderr: []byte("(13) Permission denied")}}}
+	s = rgwSession(run, "ro-rgw", ".rgw.root")
+	if err := rgwCall(t, s, actionStorageUsers, "", &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range out.Users {
+		if u.Buckets != -1 || len(u.BucketIDs) != 0 {
+			t.Errorf("%+v", u)
+		}
+	}
+}
+
+// The radosgw-admin on the node must be of the cluster's release: its commands carry that release's options. Another
+// one runs no command of the cluster, and the answer says which is which.
+func TestRGWRunsOnlyTheClustersRelease(t *testing.T) {
+	withClock(t)
+	run := &rgwRunner{binary: "19.2.9"}
+	s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
+	var out bucketsOutput
+	if err := rgwCall(t, s, actionStorageBuckets, "", &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Part.State != storage.StateUnsupported || !strings.Contains(out.Part.Reason, "19.2.9") || len(run.calls) != 1 || run.calls[0] != "--version" {
+		t.Errorf("%+v %v", out.Part, run.calls)
 	}
 }

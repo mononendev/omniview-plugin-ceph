@@ -131,12 +131,12 @@ func TestStorageReadersLiveWithTheSession(t *testing.T) {
 	made := 0
 	var paces []*cephcmd.Pace
 	for range 3 {
-		r, err := st.readerOf(cephcmd.ProgramRBD, func(p *cephcmd.Pace) io.Closer { made++; paces = append(paces, p); return rbd })
+		r, err := st.readerOf(cephcmd.ProgramRBD, cephcmd.Squid, func(p *cephcmd.Pace) io.Closer { made++; paces = append(paces, p); return rbd })
 		if err != nil || r != rbd {
 			t.Fatalf("%v %v", r, err)
 		}
 	}
-	if r, _ := st.readerOf(cephcmd.ProgramRGW, func(p *cephcmd.Pace) io.Closer { made++; paces = append(paces, p); return rgw }); r != rgw || made != 2 {
+	if r, _ := st.readerOf(cephcmd.ProgramRGW, cephcmd.Squid, func(p *cephcmd.Pace) io.Closer { made++; paces = append(paces, p); return rgw }); r != rgw || made != 2 {
 		t.Fatalf("readers made %d times", made)
 	}
 	// Both programs take one pace: 30 commands a minute on the connection, not 30 each.
@@ -147,7 +147,7 @@ func TestStorageReadersLiveWithTheSession(t *testing.T) {
 	if rbd.closed != 1 || rgw.closed != 1 {
 		t.Errorf("closed %d and %d times", rbd.closed, rgw.closed)
 	}
-	if _, err := st.readerOf(cephcmd.ProgramRBD, func(*cephcmd.Pace) io.Closer { made++; return rbd }); err == nil || made != 2 {
+	if _, err := st.readerOf(cephcmd.ProgramRBD, cephcmd.Squid, func(*cephcmd.Pace) io.Closer { made++; return rbd }); err == nil || made != 2 {
 		t.Error("a reader was made after the session closed")
 	}
 	st.closeReaders()
@@ -164,4 +164,21 @@ func TestStorageOffWithoutItsUser(t *testing.T) {
 	if off := storageOff(s, cephcmd.ProgramRGW); !strings.Contains(off, "rgw_user") {
 		t.Errorf("rgw: %q", off)
 	}
+}
+
+// A reader is made for the release of the cluster: after an upgrade the old one is closed and a new one made, whose
+// commands carry the options of the new release.
+func TestAStorageReaderFollowsTheRelease(t *testing.T) {
+	var st storageStore
+	first, second := &countCloser{}, &countCloser{}
+	if r, _ := st.readerOf(cephcmd.ProgramRGW, cephcmd.Squid, func(*cephcmd.Pace) io.Closer { return first }); r != first {
+		t.Fatal(r)
+	}
+	if r, _ := st.readerOf(cephcmd.ProgramRGW, cephcmd.Squid, func(*cephcmd.Pace) io.Closer { return second }); r != first {
+		t.Fatal("a reader was made again for the same release")
+	}
+	if r, _ := st.readerOf(cephcmd.ProgramRGW, cephcmd.Tentacle, func(*cephcmd.Pace) io.Closer { return second }); r != second || first.closed != 1 {
+		t.Fatalf("after an upgrade: %v, old closed %d times", r, first.closed)
+	}
+	st.closeReaders()
 }

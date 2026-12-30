@@ -88,7 +88,7 @@
         "reason": "",
         "state": "ok"
       },
-      "public_why": "Neither the ACL nor the bucket policy lets everybody in."
+      "public_why": "No bucket grant: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
     }
   },
   "bucket.no-gateway": {
@@ -163,7 +163,7 @@
         "reason": "",
         "state": "ok"
       },
-      "public_why": "Neither the ACL nor the bucket policy lets everybody in."
+      "public_why": "No bucket grant: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
     }
   },
   "bucket.public-acl": {
@@ -319,7 +319,7 @@
         "reason": "",
         "state": "ok"
       },
-      "public_why": "Neither the ACL nor the bucket policy lets everybody in."
+      "public_why": "No bucket grant: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
     }
   },
   "bucket.resharding": {
@@ -358,7 +358,7 @@
         "reason": "",
         "state": "ok"
       },
-      "public_why": "Neither the ACL nor the bucket policy lets everybody in."
+      "public_why": "No bucket grant: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
     }
   },
   "buckets.denied": {
@@ -384,6 +384,7 @@
         ]
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "",
         "reason": "The bucket list was refused by cephx. The cephx user of the gateway (run.rgw_user) may not read it: see the README for its rights.",
@@ -416,6 +417,7 @@
         ]
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "The gateway has no buckets.",
@@ -444,6 +446,7 @@
         "zones": []
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "",
         "reason": "radosgw-admin is not on the node or in the toolbox container that runs the commands, so The bucket list cannot be read.",
@@ -472,6 +475,7 @@
         "zones": []
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "",
         "reason": "The cluster has no pool of an object gateway (application rgw, names .rgw.*).",
@@ -500,6 +504,7 @@
         "zones": []
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "",
         "reason": "The cluster file names no cephx user for radosgw-admin (run.rgw_user), so this part is off. The README shows the user to create, with read-only rights.",
@@ -5533,6 +5538,7 @@
         ]
       },
       "next_cursor": "b199",
+      "owners_unknown": 197,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "",
@@ -5816,6 +5822,7 @@
         ]
       },
       "next_cursor": "",
+      "owners_unknown": 5,
       "part": {
         "read_at": "2026-12-29T12:00:00Z",
         "reason": "1 name is not readable by the plugin: listed without details.",
@@ -6099,6 +6106,7 @@
         ]
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "1 name is not readable by the plugin: listed without details.",
@@ -6159,6 +6167,7 @@
         ]
       },
       "next_cursor": "",
+      "owners_unknown": 0,
       "part": {
         "read_at": "2026-12-29T12:01:00Z",
         "reason": "1 name is not readable by the plugin: listed without details.",
@@ -6418,6 +6427,7 @@
           "headers_read": 0,
           "images": 0,
           "mirroring": "",
+          "mirroring_read": false,
           "namespaces": 0,
           "part": {
             "read_at": "",
@@ -6427,7 +6437,8 @@
           "pool": "vms",
           "provisioned": 0,
           "trash": 0,
-          "trash_list": []
+          "trash_list": [],
+          "trash_read": false
         }
       ],
       "total": 0
@@ -6453,6 +6464,7 @@
           "headers_read": 0,
           "images": 0,
           "mirroring": "",
+          "mirroring_read": false,
           "namespaces": 0,
           "part": {
             "read_at": "",
@@ -6462,7 +6474,8 @@
           "pool": "vms",
           "provisioned": 0,
           "trash": 0,
-          "trash_list": []
+          "trash_list": [],
+          "trash_read": false
         }
       ],
       "total": 0
@@ -6563,6 +6576,7 @@
           "headers_read": 2,
           "images": 30,
           "mirroring": "",
+          "mirroring_read": false,
           "namespaces": 0,
           "part": {
             "read_at": "",
@@ -6572,7 +6586,8 @@
           "pool": "vms",
           "provisioned": 2147483648,
           "trash": 0,
-          "trash_list": []
+          "trash_list": [],
+          "trash_read": true
         }
       ],
       "total": 30
@@ -6698,6 +6713,7 @@
           "headers_read": 1,
           "images": 2,
           "mirroring": "",
+          "mirroring_read": false,
           "namespaces": 0,
           "part": {
             "read_at": "",
@@ -6707,7 +6723,8 @@
           "pool": "vms",
           "provisioned": 1073741824,
           "trash": 0,
-          "trash_list": []
+          "trash_list": [],
+          "trash_read": false
         }
       ],
       "total": 2
@@ -7754,6 +7771,7 @@
           "headers_read": 18,
           "images": 30,
           "mirroring": "",
+          "mirroring_read": false,
           "namespaces": 0,
           "part": {
             "read_at": "",
@@ -7763,7 +7781,8 @@
           "pool": "vms",
           "provisioned": 19327352832,
           "trash": 0,
-          "trash_list": []
+          "trash_list": [],
+          "trash_read": false
         }
       ],
       "total": 30
@@ -7841,6 +7860,9 @@
       "total": 6,
       "users": [
         {
+          "bucket_ids": [
+            "acme/photos"
+          ],
           "buckets": 1,
           "bytes": 5120,
           "id": "bob",
@@ -7850,7 +7872,8 @@
           "tenant": "acme"
         },
         {
-          "buckets": -1,
+          "bucket_ids": [],
+          "buckets": 0,
           "bytes": 5120,
           "id": "frank",
           "last_sync": "2026-12-29T09:00:00.000000Z",
@@ -7859,6 +7882,10 @@
           "tenant": "acme"
         },
         {
+          "bucket_ids": [
+            "alpha",
+            "resharding"
+          ],
           "buckets": 2,
           "bytes": 5120,
           "id": "alice",
@@ -7868,6 +7895,7 @@
           "tenant": ""
         },
         {
+          "bucket_ids": [],
           "buckets": 0,
           "bytes": 5120,
           "id": "carol",
@@ -7877,7 +7905,8 @@
           "tenant": ""
         },
         {
-          "buckets": -1,
+          "bucket_ids": [],
+          "buckets": 0,
           "bytes": 0,
           "id": "dave",
           "last_sync": "",
@@ -7886,7 +7915,8 @@
           "tenant": ""
         },
         {
-          "buckets": -1,
+          "bucket_ids": [],
+          "buckets": 0,
           "bytes": 0,
           "id": "erin",
           "last_sync": "",
@@ -7910,6 +7940,9 @@
       "total": 3,
       "users": [
         {
+          "bucket_ids": [
+            "acme/photos"
+          ],
           "buckets": 1,
           "bytes": 5120,
           "id": "bob",
@@ -7919,6 +7952,10 @@
           "tenant": "acme"
         },
         {
+          "bucket_ids": [
+            "alpha",
+            "resharding"
+          ],
           "buckets": 2,
           "bytes": 5120,
           "id": "alice",
@@ -7928,6 +7965,7 @@
           "tenant": ""
         },
         {
+          "bucket_ids": [],
           "buckets": 0,
           "bytes": 5120,
           "id": "carol",

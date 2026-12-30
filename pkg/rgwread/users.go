@@ -63,7 +63,7 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 		notes = append(notes, fmt.Sprintf("The gateway has %d users; the first %d by name are listed.", len(names), MaxUsers))
 		names = names[:MaxUsers]
 	}
-	counts, cerr := r.bucketCounts(ctx)
+	own, cerr := r.bucketOwners(ctx)
 	if cerr != nil {
 		notes = append(notes, PartOf(cerr, "The count of buckets", true).Reason)
 	}
@@ -74,12 +74,13 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 			bad++
 			h := fnv.New32a()
 			h.Write([]byte(raw))
-			out.Users = append(out.Users, storage.S3User{ID: fmt.Sprintf("unreadable:%08x", h.Sum32()), Buckets: -1})
+			out.Users = append(out.Users, storage.S3User{ID: fmt.Sprintf("unreadable:%08x", h.Sum32()), Buckets: -1, BucketIDs: []storage.BucketID{}})
 			continue
 		}
-		u := storage.S3User{ID: ref.ID, Tenant: ref.Tenant, Buckets: -1}
-		if n, ok := counts[raw]; ok {
-			u.Buckets = n
+		u := storage.S3User{ID: ref.ID, Tenant: ref.Tenant, Buckets: -1, BucketIDs: []storage.BucketID{}}
+		if cerr == nil {
+			u.BucketIDs = append(u.BucketIDs, own.buckets[raw]...)
+			u.Buckets = len(u.BucketIDs)
 		}
 		if s, k, serr := r.knownUserStats(raw); k != unknown && serr == nil && s != nil {
 			u.StatsRead, u.Bytes, u.Objects, u.LastSync = true, s.Stats.Size, s.Stats.NumObjects, s.LastSync
@@ -101,21 +102,44 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 	return out
 }
 
-// bucketCounts counts the buckets of each user by `bucket limit check`, which skips a bucket without an index and one
-// that cannot be loaded.
-func (r *Reader) bucketCounts(ctx context.Context) (map[string]int, error) {
-	v, _, err := cached(ctx, r, "limit", func(ctx context.Context) (map[string]int, error) {
+// owners is what `bucket limit check` says of the owners: the buckets of each user (as `user list` names it) and the
+// owner of each bucket. It skips a bucket without an index and one that cannot be loaded.
+type owners struct {
+	buckets map[string][]storage.BucketID
+	owner   map[storage.BucketID]string
+}
+
+// bucketOwners reads `bucket limit check`, which needs the right to read the user records.
+func (r *Reader) bucketOwners(ctx context.Context) (*owners, error) {
+	v, _, err := cached(ctx, r, "limit", func(ctx context.Context) (*owners, error) {
 		list, err := run(ctx, r, cephcmd.RGWBucketLimitCheck())
 		if err != nil {
 			return nil, err
 		}
-		counts := make(map[string]int, len(list))
+		o := &owners{buckets: make(map[string][]storage.BucketID, len(list)), owner: map[storage.BucketID]string{}}
 		for _, u := range list {
-			counts[u.UserID] += len(u.Buckets)
+			ids := o.buckets[u.UserID]
+			for _, b := range u.Buckets {
+				id := bucketID(b.Tenant, b.Bucket)
+				ids = append(ids, id)
+				o.owner[id] = storage.Shown(u.UserID)
+			}
+			slices.Sort(ids)
+			o.buckets[u.UserID] = ids
 		}
-		return counts, nil
+		return o, nil
 	})
 	return v, err
+}
+
+// knownOwners returns what an earlier `bucket limit check` said, without reading; nil when nothing is held.
+func (r *Reader) knownOwners() *owners {
+	v, k, err := r.knownEntry("limit")
+	o, _ := v.(*owners)
+	if k == unknown || err != nil {
+		return nil
+	}
+	return o
 }
 
 func (r *Reader) knownUserStats(raw string) (*cephcmd.RGWUserStats, known, error) {

@@ -1,8 +1,8 @@
 import type { Cell, IconName, PageLinkTarget } from '@omniviewdev/kit';
 import type { DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
 
-import { formatBytes, formatCount } from '../ceph';
-import type { BucketRef, ImageRef, PoolImages } from '../data/useStorage';
+import { formatBytes, formatCount, timeWords } from '../ceph';
+import type { BucketRef, ImageRef, KnownPool } from '../data/useStorage';
 import { IMAGES, told } from '../pages/storage/words';
 import { pairs, text } from './cells';
 
@@ -45,9 +45,11 @@ export const poolImagesLink = (pool: string, namespace?: string): PageLinkTarget
 /**
  * What the pool page says of the block images of a pool. Opening a pool page reads nothing of rbd: it counts the images only when a page of this window read them, and otherwise links to the images of the pool.
  */
-export function poolImagesSection(pool: string, totals: PoolImages | undefined): DetailSection {
+export function poolImagesSection(pool: string, known: KnownPool | undefined): DetailSection {
   const link: Cell = { kind: 'ref', text: 'Block images of this pool', to: poolImagesLink(pool) };
-  if (totals === undefined) return pairs('images', 'Block images', [['Block images', link]]);
+  if (known === undefined) return pairs('images', 'Block images', [['Block images', link]]);
+  const { totals, readAt } = known;
+  const read: Cell = { kind: 'text', text: timeWords(readAt) ?? 'Not known', tip: 'When the block images page read these totals. Opening the pool reads nothing.' };
   const words = told(totals.part, IMAGES);
   if (words !== undefined && words.state !== 'partial') {
     return pairs('images', 'Block images', [['Block images', { kind: 'text', text: words.state === 'reading' || words.state === 'not-read' ? 'Not read yet' : words.title, tip: words.hint }], ['List', link]]);
@@ -57,8 +59,9 @@ export function poolImagesSection(pool: string, totals: PoolImages | undefined):
     ['Images', text(formatCount(totals.images))],
     ['Namespaces', text(formatCount(totals.namespaces))],
     ['Provisioned', whole ? text(formatBytes(totals.provisioned)) : { kind: 'text', text: `At least ${formatBytes(totals.provisioned)}`, tip: `Counted from the headers of ${formatCount(totals.headers_read)} of ${formatCount(totals.images)} images read so far.` }],
-    ['In the trash', text(formatCount(totals.trash))],
-    ['Mirroring', totals.mirroring === '' ? undefined : text(totals.mirroring)],
+    ['In the trash', totals.trash_read ? text(formatCount(totals.trash)) : { kind: 'text', text: 'Not read', tip: 'The trash is read when the block images of this pool alone are listed.' }],
+    ['Mirroring', !totals.mirroring_read ? { kind: 'text', text: 'Not read', tip: 'Mirroring is read when the block images of this pool alone are listed and one of them is mirrored.' } : text(totals.mirroring)],
+    ['Read', read],
     ['Partly read', words === undefined ? undefined : { kind: 'text', text: words.title, tip: words.hint }],
     ['List', link],
   ]);

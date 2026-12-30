@@ -2,7 +2,7 @@ import { CellView, DataTable, EmptyState, KeyValue, Link, Notice, SearchField, S
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
 
-import { formatBytes, formatCount, timeWords } from '../../ceph';
+import { counted, formatBytes, formatCount, timeWords } from '../../ceph';
 import { useBucketPage, useS3Users, type Bucket, type S3User, type UserList } from '../../data/useStorage';
 import { useCluster } from '../../data/useCluster';
 import { text } from '../../kinds/cells';
@@ -20,10 +20,14 @@ const cell = (view: Cell): ReactNode => <CellView cell={view} />;
 const NOT_READ: Cell = { kind: 'text', text: 'Not read yet', tip: 'The stats of the users are read in rounds. This page asks again.' };
 
 
+/** How many buckets a user owns; "Not known" when `bucket limit check` could not be read, never -1. */
+const bucketCount = (user: S3User): Cell =>
+  user.buckets < 0 ? { kind: 'text', text: 'Not known', tip: 'bucket limit check, which counts the buckets of each user, could not be read.' } : text(formatCount(user.buckets));
+
 export const USER_COLUMNS: ReadonlyArray<DataTableColumn<S3User>> = [
   { id: 'id', header: 'User', fit: 'id', required: true, sortKey: (user) => user.id, text: userKey, cell: (user) => <Link to={s3UserLink(user)}>{user.id}</Link> },
   { id: 'tenant', header: 'Tenant', fit: 'fixed', width: 120, cell: (user) => cell(text(user.tenant)), sortKey: (user) => user.tenant },
-  { id: 'buckets', header: 'Buckets', fit: 'fixed', width: 88, align: 'end', cell: (user) => formatCount(user.buckets), sortKey: (user) => user.buckets, sortKind: 'number' },
+  { id: 'buckets', header: 'Buckets', fit: 'fixed', width: 88, align: 'end', cell: (user) => cell(bucketCount(user)), sortKey: (user) => (user.buckets < 0 ? undefined : user.buckets), sortKind: 'number' },
   { id: 'bytes', header: 'Used', fit: 'fixed', width: 96, align: 'end', cell: (user) => cell(user.stats_read ? text(formatBytes(user.bytes)) : NOT_READ), sortKey: (user) => (user.stats_read ? user.bytes : undefined), sortKind: 'number' },
   { id: 'objects', header: 'Objects', fit: 'fixed', width: 96, align: 'end', cell: (user) => cell(user.stats_read ? text(formatCount(user.objects)) : NOT_READ), sortKey: (user) => (user.stats_read ? user.objects : undefined), sortKind: 'number' },
   { id: 'sync', header: 'Last stats sync', fit: 'flex', cell: (user) => cell(user.stats_read ? text(timeWords(user.last_sync), 'The gateway has not summed the stats of this user yet') : NOT_READ) },
@@ -83,12 +87,32 @@ function UsersPage({ context }: { readonly context: CustomPageContextV1 }) {
 /** The users of the object gateway, read when the page opens. */
 export const usersPage = { kind: 'custom', scope: 'connection', title: TITLE, icon: 'users', layout: 'frame', Body: UsersPage } satisfies CustomPageV1;
 
-/** The buckets that a user owns: the gateway writes the owner of a bucket as it writes the user (`owner.ts`). */
+/** The buckets that a user owns, by the owner the gateway writes (`owner.ts`): for a user whose buckets `bucket limit check` did not name. */
 export const ownedBy = (user: S3User, buckets: readonly Bucket[]): readonly Bucket[] => buckets.filter((bucket) => bucket.owner === userKey(user));
 
-/** What one user shows, with the buckets it owns when the buckets could be read. `more` says that the search found more buckets than one answer holds. Exported for its test. */
-export function UserBody({ user, buckets }: { readonly user: S3User; readonly buckets: { readonly list: readonly Bucket[]; readonly why: string | undefined; readonly more?: boolean } | undefined }) {
-  const owned = buckets === undefined ? [] : ownedBy(user, buckets.list);
+/** A bucket that `bucket limit check` names but whose stats are not read: its name, and "not read yet" for the rest. */
+const namedOnly = (id: string): Bucket => {
+  const slash = id.indexOf('/');
+  const [tenant, name] = slash < 0 ? ['', id] : [id.slice(0, slash), id.slice(slash + 1)];
+  return {
+    id, name, tenant, owner: '', readable: true, stats_read: false, bytes: 0, objects: 0, quota: { enabled: false, max_bytes: -1, max_objects: -1, fill: -1 }, created: '', placement: '', zonegroup: '',
+    shards: 0, fill_status: '', reshard: '', versioning: '', object_lock: false, public: 'unknown',
+  };
+};
+
+/** What the page knows of the buckets: a list (a search by the user's name), why it could not be read, whether it holds more, and how many buckets have no known owner yet. */
+export type UserBuckets = { readonly list: readonly Bucket[]; readonly why: string | undefined; readonly more?: boolean; readonly ownersUnknown?: number };
+
+/**
+ * What one user shows, with the buckets it owns. `bucket limit check` names them when it could be read (the users right); otherwise the buckets whose known owner is the user are shown, and the count of buckets whose
+ * owner is not known yet is said: "owns no bucket" only when every owner is known. Exported for its test.
+ */
+export function UserBody({ user, buckets }: { readonly user: S3User; readonly buckets: UserBuckets | undefined }) {
+  const named = user.buckets >= 0;
+  const byId = new Map((buckets?.list ?? []).map((bucket) => [bucket.id, bucket] as const));
+  const owned = named ? user.bucket_ids.map((id) => byId.get(id) ?? namedOnly(id)) : buckets === undefined ? [] : ownedBy(user, buckets.list);
+  const unknown = named ? 0 : (buckets?.ownersUnknown ?? 0);
+  const listed = named || (buckets !== undefined && buckets.why === undefined);
   return (
     <div className={local.detail}>
       <SectionCard title="User" pad>
@@ -97,21 +121,21 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
           rows={[
             { label: 'User', value: user.id },
             ...(user.tenant === '' ? [] : [{ label: 'Tenant', value: user.tenant }]),
-            { label: 'Buckets', value: formatCount(user.buckets) },
+            { label: 'Buckets', value: <CellView cell={bucketCount(user)} /> },
             { label: 'Used', value: user.stats_read ? formatBytes(user.bytes) : 'Not read yet' },
             { label: 'Objects', value: user.stats_read ? formatCount(user.objects) : 'Not read yet' },
             { label: 'Last stats sync', value: user.stats_read ? (timeWords(user.last_sync) ?? 'Not synced yet') : 'Not read yet' },
           ]}
         />
       </SectionCard>
-      <SectionCard title="Buckets" count={buckets === undefined || buckets.why !== undefined ? undefined : owned.length} pad={owned.length === 0}>
-        {buckets === undefined ? (
+      <SectionCard title="Buckets" count={listed && unknown === 0 ? owned.length : undefined} pad={owned.length === 0}>
+        {!named && buckets === undefined ? (
           <p className={local.muted}>Not read yet.</p>
-        ) : buckets.why !== undefined ? (
+        ) : !named && buckets?.why !== undefined ? (
           <p className={local.muted}>{`The buckets could not be listed: ${buckets.why}`}</p>
-        ) : owned.length === 0 ? (
+        ) : owned.length === 0 && unknown === 0 ? (
           <p className={local.muted}>This user owns no bucket.</p>
-        ) : (
+        ) : owned.length === 0 ? null : (
           <DataTable
             label={`Buckets of ${userKey(user)}`} rows={owned} getRowKey={(bucket) => bucket.id} rowsAreImmutable
             columns={[
@@ -121,7 +145,9 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
             ]}
           />
         )}
-        {buckets?.more === true ? <p className={local.muted}>More buckets match this user than one answer holds: the S3 buckets page lists them all.</p> : null}
+        {unknown > 0 ? <p className={local.muted}>{`The owner of ${counted(unknown, 'bucket is', 'buckets are')} not known yet: their stats are read now, and this page asks again.`}</p> : null}
+        {named ? <p className={local.muted}>Named by bucket limit check, which leaves out buckets without an index.</p> : null}
+        {!named && buckets?.more === true ? <p className={local.muted}>More buckets match this user than one answer holds: the S3 buckets page lists them all.</p> : null}
       </SectionCard>
     </div>
   );
@@ -138,7 +164,7 @@ function UserPage({ context }: { readonly context: CustomPageContextV1 }) {
   const bucketList =
     buckets.data === undefined
       ? undefined
-      : { list: buckets.data.buckets, more: buckets.data.next_cursor !== '', why: blocks(buckets.data.part) ? told(buckets.data.part, { ...S3_USERS, noun: 'S3 buckets' })?.hint : noGateway(buckets.data.gateway) ? 'There is no object gateway.' : undefined };
+      : { list: buckets.data.buckets, more: buckets.data.next_cursor !== '', ownersUnknown: buckets.data.owners_unknown, why: blocks(buckets.data.part) ? told(buckets.data.part, { ...S3_USERS, noun: 'S3 buckets' })?.hint : noGateway(buckets.data.gateway) ? 'There is no object gateway.' : undefined };
   const body =
     id === undefined ? (
       <EmptyState compact icon="users" title="No user is named" hint="Open a user from the list of S3 users." action={{ label: 'S3 users', onSelect: () => openPage?.({ page: S3_USERS_PAGE }) }} />

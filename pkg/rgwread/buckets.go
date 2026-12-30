@@ -90,6 +90,8 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 		notes = append(notes, PartOf(rerr, "The reshard queue", false).Reason+" Buckets that wait for a reshard are not marked.")
 	}
 	var bad, failed, deleted int
+	// The owners that an earlier `bucket limit check` named, for the buckets whose stats are not read yet.
+	own := r.knownOwners()
 	for _, raw := range names {
 		ref, ok := splitBucket(raw)
 		if !ok {
@@ -110,6 +112,9 @@ func (r *Reader) Buckets(ctx context.Context) storage.BucketList {
 			default:
 				b = d.Bucket
 			}
+		}
+		if b.Owner == "" && own != nil {
+			b.Owner = own.owner[b.ID]
 		}
 		if queued[b.ID] && b.Reshard == "" {
 			b.Reshard = "queued"
@@ -232,7 +237,7 @@ func (r *Reader) Details(ctx context.Context, ids []storage.BucketID, max int) (
 // Bucket reads one bucket: bucket stats, then its ACL and its bucket instance. A failure of stats is the error; a
 // failure of the other two leaves Public unknown and says why.
 func (r *Reader) Bucket(ctx context.Context, ref cephcmd.BucketRef) (Detail, error) {
-	return r.bucket(opened(ctx), ref)
+	return r.bucket(Opened(ctx), ref)
 }
 
 // bucket reads one bucket at the pace class of ctx: Bucket for an opened one, Details for the rows of a list.
@@ -254,7 +259,7 @@ func (r *Reader) readBucket(ctx context.Context, ref cephcmd.BucketRef) (Detail,
 		return Detail{}, err
 	}
 	b := storage.Bucket{
-		ID: bucketID(ref.Tenant, ref.Bucket), Name: ref.Bucket, Tenant: ref.Tenant, Owner: st.Owner, Readable: true, StatsRead: true,
+		ID: bucketID(ref.Tenant, ref.Bucket), Name: ref.Bucket, Tenant: ref.Tenant, Owner: storage.Shown(st.Owner), Readable: true, StatsRead: true,
 		Created: created(st.Created), Placement: st.PlacementRule, Zonegroup: st.Zonegroup, Versioning: st.Versioning, ObjectLock: st.ObjectLock,
 	}
 	bytes, objects, indexed := st.Objects()
@@ -361,8 +366,15 @@ func (r *Reader) public(ctx context.Context, ref cephcmd.BucketRef, instanceID s
 		why = append(why, "the bucket policy could not be read: "+kindWords(instErr))
 	}
 	uncertain := false
-	aclPublic := aclErr == nil && cephcmd.ReadsOrWrites(acl.Grant(cephcmd.ACLGroupAllUsers))
-	aclAuth := aclErr == nil && cephcmd.ReadsOrWrites(acl.Grant(cephcmd.ACLGroupAuthenticatedUsers))
+	way := func(group int) (in, rewrite bool) {
+		if aclErr != nil {
+			return false, false
+		}
+		bits := acl.Grant(group)
+		return cephcmd.ReadsOrWrites(bits) || cephcmd.RewritesACL(bits), !cephcmd.ReadsOrWrites(bits) && cephcmd.RewritesACL(bits)
+	}
+	aclPublic, publicRewrite := way(cephcmd.ACLGroupAllUsers)
+	aclAuth, authRewrite := way(cephcmd.ACLGroupAuthenticatedUsers)
 	polPublic := instErr == nil && verdict == cephcmd.PolicyPublic
 	if hasPAB && aclPublic && pab.IgnorePublicAcls {
 		why = append(why, "the ACL grants everybody access, but the public access block says to ignore public ACLs")
@@ -374,6 +386,8 @@ func (r *Reader) public(ctx context.Context, ref cephcmd.BucketRef, instanceID s
 		polPublic, verdict = false, cephcmd.PolicyUnknown
 	}
 	switch {
+	case aclPublic && publicRewrite:
+		return "acl", "The ACL lets everybody rewrite the ACL (WRITE_ACP): anyone can grant itself access."
 	case aclPublic:
 		return "acl", "The ACL grants all users access."
 	case polPublic:
@@ -385,10 +399,13 @@ func (r *Reader) public(ctx context.Context, ref cephcmd.BucketRef, instanceID s
 	if aclErr != nil || instErr != nil || verdict == cephcmd.PolicyUnknown || uncertain {
 		return "unknown", "Not known: " + strings.Join(why, "; ") + "."
 	}
+	if aclAuth && authRewrite {
+		return "authenticated", "The ACL lets every authenticated user of the gateway rewrite the ACL (WRITE_ACP): any of them can grant itself, or the world, access."
+	}
 	if aclAuth {
 		return "authenticated", "The ACL grants every authenticated user of the gateway access; the world is not granted it."
 	}
-	return "no", "Neither the ACL nor the bucket policy lets everybody in."
+	return "no", "No bucket grant: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
 }
 
 func kindWords(err error) string {

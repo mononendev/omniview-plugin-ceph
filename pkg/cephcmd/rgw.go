@@ -1,11 +1,14 @@
 package cephcmd
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 )
 
 // The radosgw-admin part of the tool table: constructors and the reports they decode. No entry prints a key: `user
@@ -438,6 +441,7 @@ const (
 	ACLGroupAuthenticatedUsers = 2
 	aclRead                    = 0x1
 	aclWrite                   = 0x2
+	aclWriteACP                = 0x8
 )
 
 // RGWGrant is a grant of a bucket ACL to a group: Group 1 is everybody (anonymous too), 2 any authenticated user.
@@ -467,6 +471,9 @@ func (p *RGWPolicy) Grant(group int) int {
 
 // ReadsOrWrites says whether the grant lets its group read or write objects.
 func ReadsOrWrites(bits int) bool { return bits&(aclRead|aclWrite) != 0 }
+
+// RewritesACL says whether the grant lets its group rewrite the ACL (WRITE_ACP): it can then grant itself anything.
+func RewritesACL(bits int) bool { return bits&aclWriteACP != 0 }
 
 func decodePolicy(b []byte) (*RGWPolicy, error) {
 	var raw struct {
@@ -525,6 +532,8 @@ func aclWords(bits int) string {
 		return "write"
 	case bits&aclRead != 0:
 		return "read"
+	case bits&aclWriteACP != 0:
+		return "write-acp"
 	}
 	return "acl"
 }
@@ -536,4 +545,28 @@ func RGWBucketPolicyOf(b BucketRef) (Command[*RGWPolicy], error) {
 		return Command[*RGWPolicy]{}, err
 	}
 	return newToolCmd(CmdRGWBucketPolicy, decodePolicy, args...), nil
+}
+
+// RGWBinary is the release of the radosgw-admin on the node, from `radosgw-admin --version`.
+type RGWBinary struct {
+	// Version is the version, such as "19.2.9"; Major its release.
+	Version string
+	Major   Release
+}
+
+var versionLine = regexp.MustCompile(`^ceph version ((\d+)\.\d+\.\d+)\S* `)
+
+// RGWVersion builds `radosgw-admin --version`, which prints one line of text whatever the format.
+func RGWVersion() Command[*RGWBinary] {
+	return newToolCmd(CmdRGWVersion, func(b []byte) (*RGWBinary, error) {
+		m := versionLine.FindSubmatch(bytes.TrimSpace(b))
+		if m == nil {
+			return nil, perr("", "not a version line")
+		}
+		major, err := strconv.Atoi(string(m[2]))
+		if err != nil {
+			return nil, perr("", "not a version line")
+		}
+		return &RGWBinary{Version: string(m[1]), Major: Release(major)}, nil
+	})
 }

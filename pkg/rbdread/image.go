@@ -107,7 +107,7 @@ func (rd *Reader) Image(ctx context.Context, ref cephcmd.ImageRef, sensitive boo
 					unnamed++
 					continue
 				}
-				out.Image.Children = append(out.Image.Children, storage.ImageLink{ID: ID(k.Pool, k.Namespace, k.Image), Pool: k.Pool, Namespace: k.Namespace, Name: k.Image, Trash: k.Trash})
+				out.Image.Children = append(out.Image.Children, storage.ImageLink{ID: storage.ImageID(storage.Shown(string(ID(k.Pool, k.Namespace, k.Image)))), Pool: storage.Shown(k.Pool), Namespace: storage.Shown(k.Namespace), Name: storage.Shown(k.Image), Trash: k.Trash})
 			}
 			if unnamed > 0 {
 				out.Children = storage.Part{State: storage.StatePartial, Reason: count(unnamed, "clone is", "clones are") + " in a pool that no longer exists or has no name, and " + plural(unnamed, "is", "are") + " left out."}

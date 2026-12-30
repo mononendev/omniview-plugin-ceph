@@ -63,7 +63,7 @@ func newFake(t testing.TB, rel string) *fake {
 // options of the release).
 func words(argv []string) string {
 	i := 1
-	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") {
+	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") && argv[i] != "--version" {
 		i += 2
 	}
 	return strings.Join(argv[i:len(argv)-2], " ")
@@ -825,6 +825,27 @@ func realGateway(t *testing.T, version string) {
 		// limit check skips the indexless bucket: alice has 12, 11 are counted.
 		if (u.ID == "sbx-alice" && u.Buckets != 11) || (u.ID == "sbx-bob" && (u.Tenant != "sbt" || u.Buckets != 1)) {
 			t.Errorf("%+v", u)
+		}
+	}
+}
+
+// A grant that lets everybody, or every user of the gateway, rewrite the ACL (WRITE_ACP) is a way in: whoever has it
+// can grant itself read. It counts like a read or write grant, with its own reason.
+func TestWriteACPIsAWayIn(t *testing.T) {
+	acl := func(group int) func() (cephcmd.Output, error) {
+		return func() (cephcmd.Output, error) {
+			return cephcmd.Output{Stdout: []byte(fmt.Sprintf(`{"acl":{"acl_user_map":[],"acl_group_map":[{"group":%d,"acl":8}],"grant_map":[]},"owner":{"id":"alice","display_name":"Alice"}}`, group))}, nil
+		}
+	}
+	for group, want := range map[int]string{cephcmd.ACLGroupAllUsers: "acl", cephcmd.ACLGroupAuthenticatedUsers: "authenticated"} {
+		f := newFake(t, "tentacle")
+		f.answer["policy --bucket alpha"] = acl(group)
+		d, err := newReader(f, newClock()).Bucket(context.Background(), cephcmd.BucketRef{Bucket: "alpha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Bucket.Public != want || !strings.Contains(d.PublicWhy, "rewrite the ACL") {
+			t.Errorf("group %d: %q, %q", group, d.Bucket.Public, d.PublicWhy)
 		}
 	}
 }

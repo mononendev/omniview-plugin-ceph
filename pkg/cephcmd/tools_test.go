@@ -29,6 +29,7 @@ var toolAllowlist = []string{
 	"radosgw-admin user stats",
 	"radosgw-admin metadata get",
 	"radosgw-admin policy",
+	"radosgw-admin --version",
 }
 
 // toolForbidden are words no tool entry holds: writes, and every command that prints or changes a key.
@@ -94,7 +95,7 @@ func allToolCommands(t *testing.T) []AnyCommand {
 	add(RBDTrashLs(pool))
 	add(RBDDuOf(img, &RBDInfo{Features: []string{"layering", "exclusive-lock", "object-map", "fast-diff"}}))
 	add(RBDMirrorPoolStatus(pool))
-	out = append(out, RGWRealmList(), RGWZonegroupList(), RGWZoneList(), RGWBucketList(), RGWBucketLimitCheck(), RGWReshardList(), RGWUserList())
+	out = append(out, RGWRealmList(), RGWZonegroupList(), RGWZoneList(), RGWBucketList(), RGWBucketLimitCheck(), RGWReshardList(), RGWUserList(), RGWVersion())
 	add(RGWBucketStatsOf(b))
 	add(RGWUserStatsOf(u))
 	add(RGWBucketInstanceOf(b, "8c3e2a.4127.1"))
@@ -317,5 +318,24 @@ func TestRGWVectorOfEachRelease(t *testing.T) {
 	ls, _ := RBDLs(PoolRef{Pool: "rbd"})
 	if strings.Contains(strings.Join(ls.ArgvFor(Tentacle), " "), "--rgw") {
 		t.Error("rbd gets gateway options")
+	}
+}
+
+// The version line of each release, as the real programs print it.
+func TestRGWVersionDecodes(t *testing.T) {
+	for line, want := range map[string]Release{
+		"ceph version 20.2.6 (93037348b1a1afd7601232d52dd4748e7f9c75f5) tentacle (stable - RelWithDebInfo)\n": Tentacle,
+		"ceph version 19.2.9 (65b567d2453d803b0dbbb0dd3cfff03e273721b2) squid (stable)":                       Squid,
+		"ceph version 18.2.8 (efac5a54607c13fa50d4822e50242b86e6e446df) reef (stable)":                        Reef,
+	} {
+		v, err := RGWVersion().Decode([]byte(line))
+		if err != nil || v.Major != want {
+			t.Errorf("%q: %+v %v", line, v, err)
+		}
+	}
+	for _, bad := range []string{"", "radosgw-admin: command not found", "{}", "ceph version x.y"} {
+		if _, err := RGWVersion().Decode([]byte(bad)); err == nil {
+			t.Errorf("%q decoded", bad)
+		}
 	}
 }

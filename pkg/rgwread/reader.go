@@ -112,8 +112,8 @@ func New(r cephcmd.Runner, release cephcmd.Release, pace *cephcmd.Pace, opts ...
 
 type classKey struct{}
 
-// opened marks ctx as the read of an object that a person or an agent opened: its commands go before those of a list.
-func opened(ctx context.Context) context.Context {
+// Opened marks ctx as the read of an object that a person or an agent opened: its commands go before those of a list.
+func Opened(ctx context.Context) context.Context {
 	return context.WithValue(ctx, classKey{}, cephcmd.PaceOpened)
 }
 
@@ -296,4 +296,13 @@ func pick(n int, one, many string) string {
 		return one
 	}
 	return many
+}
+
+// Binary is the release of the radosgw-admin that the commands run, from `radosgw-admin --version`, which reads
+// nothing of the cluster. It is kept like every answer.
+func (r *Reader) Binary(ctx context.Context) (*cephcmd.RGWBinary, error) {
+	v, _, err := cached(ctx, r, "version", func(ctx context.Context) (*cephcmd.RGWBinary, error) {
+		return run(ctx, r, cephcmd.RGWVersion())
+	})
+	return v, err
 }

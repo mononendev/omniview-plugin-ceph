@@ -108,6 +108,7 @@ const (
 	CmdRGWUserStats        Name = "radosgw-admin user stats"
 	CmdRGWBucketInstance   Name = "radosgw-admin metadata get"
 	CmdRGWBucketPolicy     Name = "radosgw-admin policy"
+	CmdRGWVersion          Name = "radosgw-admin --version"
 )
 
 var (
@@ -146,13 +147,17 @@ var toolTable = []Spec{
 	{Name: CmdRGWBucketList, Program: ProgramRGW, Prefix: []string{"bucket", "list"}, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWBucketStats, Program: ProgramRGW, Prefix: []string{"bucket", "stats"}, Options: []Option{optBucketKey}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
 	// Without --uid it lists the users (the users.uid namespace): it needs the users right, and serves the users page.
-	{Name: CmdRGWBucketLimitCheck, Program: ProgramRGW, Prefix: []string{"bucket", "limit", "check"}, MaxBytes: 16 * mib, Timeout: 120 * time.Second},
+	// 60 s like the others: the lane is one for rbd and radosgw-admin, and an opened image waits behind it.
+	{Name: CmdRGWBucketLimitCheck, Program: ProgramRGW, Prefix: []string{"bucket", "limit", "check"}, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWReshardList, Program: ProgramRGW, Prefix: []string{"reshard", "list"}, MaxBytes: 4 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWUserList, Program: ProgramRGW, Prefix: []string{"user", "list"}, MaxBytes: 16 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWUserStats, Program: ProgramRGW, Prefix: []string{"user", "stats"}, Options: []Option{optUID, optTenant}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
 	// Only the key of a bucket instance: `metadata get user:…` prints the S3 keys, and the runners refuse it.
 	{Name: CmdRGWBucketInstance, Program: ProgramRGW, Prefix: []string{"metadata", "get"}, Options: []Option{optInstance}, MaxBytes: 4 * mib, Timeout: 60 * time.Second},
 	{Name: CmdRGWBucketPolicy, Program: ProgramRGW, Prefix: []string{"policy"}, Options: []Option{optBucketKey}, MaxBytes: 1 * mib, Timeout: 60 * time.Second},
+	// The release of the program on the node: printed before any key is loaded or a monitor asked (measured on 20.2,
+	// with no keyring and no reachable monitor), so it reads nothing of the cluster.
+	{Name: CmdRGWVersion, Program: ProgramRGW, Prefix: []string{"--version"}, MaxBytes: 64 * 1024, Timeout: 30 * time.Second},
 }
 
 func init() {
@@ -222,8 +227,11 @@ func (s Spec) ToolArgs() []string {
 
 // RGWDataLogWatch is the write-mode right that radosgw-admin of Ceph 20 needs to start: the watch on the data log's
 // generation record of the zone (see RGWWriteRights).
+//
+// cephx has no grant of one object: object_prefix also lets the holder create and write any object whose name begins
+// so, of any size; namespace="" (measured on 20.2) keeps that to the default namespace of the log pool.
 func RGWDataLogWatch(zone string) string {
-	return "allow rw pool=" + zone + ".rgw.log object_prefix data_loggenerations_metadata"
+	return "allow rw pool=" + zone + `.rgw.log namespace="" object_prefix data_loggenerations_metadata`
 }
 
 // RGWWriteRights are the write-mode rights that radosgw-admin of release r needs only to start, measured on 19.2 and

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { CephConnection } from './connection';
 import { useAnswer, type Answer } from './useAnswer';
@@ -65,8 +65,12 @@ export type PoolImages = {
   readonly images: number;
   readonly provisioned: number;
   readonly headers_read: number;
+  /** Counted only when `trash_read`: the trash of every namespace was read. */
   readonly trash: number;
+  readonly trash_read: boolean;
+  /** Only when `mirroring_read`. */
   readonly mirroring: string;
+  readonly mirroring_read: boolean;
   readonly trash_list: readonly TrashEntry[];
   readonly part: StoragePart;
 };
@@ -128,8 +132,8 @@ export type Bucket = {
   readonly public: Public;
 };
 
-/** The answer of `storage_buckets`. */
-export type BucketPage = Paged & { readonly part: StoragePart; readonly gateway: Gateway; readonly buckets: readonly Bucket[] };
+/** The answer of `storage_buckets`. `owners_unknown` counts the buckets whose owner is not known yet: a search by owner has not seen them. */
+export type BucketPage = Paged & { readonly part: StoragePart; readonly gateway: Gateway; readonly buckets: readonly Bucket[]; readonly owners_unknown: number };
 
 /** The answer of `storage_bucket`: no bucket when the part is not whole (off, no gateway, denied ...). */
 export type OpenedBucket = { readonly part: StoragePart; readonly bucket?: Bucket; readonly public_why: string };
@@ -137,7 +141,9 @@ export type OpenedBucket = { readonly part: StoragePart; readonly bucket?: Bucke
 export type S3User = {
   readonly id: string;
   readonly tenant: string;
+  /** -1 when not known; `bucket_ids` are the buckets, from `bucket limit check`, which leaves out a bucket without an index. */
   readonly buckets: number;
+  readonly bucket_ids: readonly string[];
   readonly stats_read: boolean;
   readonly bytes: number;
   readonly objects: number;
@@ -155,6 +161,8 @@ export type BucketRef = { readonly tenant?: string; readonly bucket: string };
 const AGAIN = 4000;
 /** An answer that brings nothing new this many times in a row is not asked for again: the reader has given up on the rest, and the answer says why. */
 const STALLED = 3;
+/** Never more asks than this for one question while its page is open, whatever the answers do: ten minutes. */
+const MOST_ASKS = 150;
 
 /**
  * Asks the same question again while the reader is still filling what it was asked about, and stops when it fills nothing more. `left` is how many records still wait; undefined is nothing to wait for.
@@ -163,25 +171,34 @@ function useFilling(retry: () => void, left: number | undefined): void {
   // The count at which it gave up: a new count is progress, and asks again.
   const [gaveUp, setGaveUp] = useState<number>();
   const waiting = left !== undefined && left > 0 && gaveUp !== left;
+  // The asks without progress live beside the timer, so that a new identity of `retry` does not start the count again.
+  const still = useRef<{ left: number | undefined; asks: number; all: number }>({ left: undefined, asks: 0, all: 0 });
+  const ask = useRef(retry);
+  useEffect(() => {
+    ask.current = retry;
+  }, [retry]);
   useEffect(() => {
     if (!waiting) return undefined;
-    let still = 0;
+    if (still.current.left !== left) still.current = { left, asks: 0, all: still.current.all };
     const timer = setInterval(() => {
-      still += 1;
-      if (still >= STALLED) {
+      still.current.asks += 1;
+      still.current.all += 1;
+      if (still.current.asks >= STALLED || still.current.all >= MOST_ASKS) {
         clearInterval(timer);
         setGaveUp(left);
         return;
       }
-      retry();
+      ask.current();
     }, AGAIN);
     return () => clearInterval(timer);
-  }, [waiting, left, retry]);
+  }, [waiting, left]);
 }
 
 // What this window learnt of the storage of a connection, beyond one page: the totals of the pools whose images were read, and the images and buckets that a page found gone. A page that is opened later uses it
 // without reading anything.
-type Memory = { readonly pools: Map<string, PoolImages>; readonly gone: Map<string, number> };
+/** The totals of a pool over all its namespaces, and when the answer that holds them was read. */
+export type KnownPool = { readonly totals: PoolImages; readonly readAt: string };
+type Memory = { readonly pools: Map<string, KnownPool>; readonly gone: Map<string, number> };
 const memory: Memory = { pools: new Map(), gone: new Map() };
 let memoryVersion = 0;
 const listeners = new Set<() => void>();
@@ -218,8 +235,24 @@ export function withoutGone<T extends { readonly id: string }>(connection: strin
   return kept.length === rows.length ? rows : kept;
 }
 
-/** The totals of the images of a pool, when a page of this window read them; undefined when none did. Reads nothing. */
-export function useKnownPoolImages(connection: CephConnection, pool: string | undefined): PoolImages | undefined {
+/**
+ * Keeps the totals of the pools of an answer that covers every namespace (asked without a namespace): an answer of one namespace counts only that one. A trash or mirroring that this answer did not read leaves what an
+ * earlier answer read, with that answer's values.
+ */
+export function rememberPools(connection: string, pools: readonly PoolImages[], readAt: string): void {
+  for (const pool of pools) {
+    const key = keyOf(connection, pool.pool);
+    const before = memory.pools.get(key)?.totals;
+    let totals = pool;
+    if (before !== undefined && !pool.trash_read && before.trash_read) totals = { ...totals, trash: before.trash, trash_read: true, trash_list: before.trash_list };
+    if (before !== undefined && !pool.mirroring_read && before.mirroring_read) totals = { ...totals, mirroring: before.mirroring, mirroring_read: true };
+    memory.pools.set(key, { totals, readAt });
+  }
+  if (pools.length > 0) changed();
+}
+
+/** The totals of the images of a pool over all its namespaces, when a page of this window read them; undefined when none did. Reads nothing. */
+export function useKnownPoolImages(connection: CephConnection, pool: string | undefined): KnownPool | undefined {
   useMemoryVersion();
   return connection.connection === undefined || pool === undefined ? undefined : memory.pools.get(keyOf(connection.connection, pool));
 }
@@ -236,13 +269,14 @@ function useGoneOnNotFound(connection: CephConnection, kind: 'image' | 'bucket',
 export function useStoragePage<T extends Paged>(connection: CephConnection, action: typeof STORAGE_ACTIONS.images | typeof STORAGE_ACTIONS.buckets, params: Readonly<Record<string, unknown>> | undefined): Answer<T> {
   const answer = useAnswer<T>(connection, action, params);
   useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.pending);
-  const pools = action === STORAGE_ACTIONS.images ? (answer.data as ImagePage | undefined)?.pools : undefined;
+  // Only an answer of every namespace counts a pool's images; one of a single namespace would set the pool's totals to that namespace.
+  const everyNamespace = params !== undefined && params['namespace'] === undefined;
+  const page = action === STORAGE_ACTIONS.images && everyNamespace ? (answer.data as ImagePage | undefined) : undefined;
   const at = connection.connection;
   useEffect(() => {
-    if (at === undefined || pools === undefined) return;
-    for (const pool of pools) memory.pools.set(keyOf(at, pool.pool), pool);
-    if (pools.length > 0) changed();
-  }, [at, pools]);
+    if (at === undefined || page === undefined) return;
+    rememberPools(at, page.pools, page.part.read_at);
+  }, [at, page]);
   // A gone mark hides rows of this page: its rows are drawn again when one is set.
   useMemoryVersion();
   return answer;

@@ -40,7 +40,7 @@ function publicCell(bucket: Bucket): Cell {
     case 'authenticated':
       return status('Any gateway user', 'info', 'An ACL grants every authenticated user of the gateway access; the world is not granted it.');
     case 'no':
-      return text('No');
+      return { kind: 'text', text: 'No bucket grant', tip: 'Neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read.' };
     default:
       return bucket.stats_read ? { kind: 'text', text: 'Not known', tip: 'The ACL or the policy could not be judged: the page of the bucket says why.' } : NOT_READ;
   }
@@ -94,16 +94,21 @@ export function BucketsBody({ data, buckets, draft, onDraft, onSearch, searching
     <div className={local.page}>
       {words === undefined ? null : words.state === 'reading' || words.state === 'not-read' ? <Notice tone="info">{words.title}</Notice> : <NoteView words={words} />}
       {gateway === undefined || gateway.state === 'none' || gateway.state === 'reading' || gateway.state === 'not-read' ? null : <NoteView words={{ ...gateway, title: 'Which zone is read is not known' }} />}
-      {data.pending > 0 ? <Notice tone="info">{`The stats of ${counted(data.pending, 'bucket', 'buckets')} on this page are still being read. This page asks again by itself.`}</Notice> : null}
+      {data.pending > 0 ? <Notice tone="info">{`The stats of ${counted(data.pending, 'bucket', 'buckets')} are still being read. This page asks again by itself.`}</Notice> : null}
+      {searching !== '' && data.owners_unknown > 0 ? <Notice tone="info">{`The owner of ${counted(data.owners_unknown, 'bucket is', 'buckets are')} not known yet, so a search by owner may not have found ${data.owners_unknown === 1 ? 'it' : 'them'}: their stats are read now.`}</Notice> : null}
       <div className={local.toolbar}>
         <div className={local.search}>
-          <SearchField label="Search S3 buckets" placeholder="Search by name, tenant or owner" value={draft} onValueChange={onDraft} onSubmit={onSearch} count={searching === '' ? '' : `${formatCount(total)} found`} />
+          <SearchField label="Search S3 buckets" placeholder="Search by name, tenant or owner" value={draft} onValueChange={onDraft} onSubmit={onSearch} count={searching === '' ? '' : `${formatCount(total)} found${data.owners_unknown > 0 ? ' so far' : ''}`} />
         </div>
       </div>
       {buckets.length === 0 && searching === '' ? (
         <EmptyState compact icon="package" title={BUCKETS.empty.title} hint={BUCKETS.empty.hint} />
       ) : buckets.length === 0 ? (
-        <EmptyState compact icon="search" title="No bucket matches" hint={`No bucket, tenant or owner matches "${searching}".`} />
+        data.owners_unknown > 0 ? (
+          <EmptyState compact icon="loader" title="No bucket matches so far" hint={`No bucket or tenant matches "${searching}", and the owner of ${counted(data.owners_unknown, 'bucket is', 'buckets are')} not known yet.`} />
+        ) : (
+          <EmptyState compact icon="search" title="No bucket matches" hint={`No bucket, tenant or owner matches "${searching}".`} />
+        )
       ) : (
         <div className={local.table}>
           <DataTable label="S3 buckets" rows={buckets} getRowKey={(bucket) => bucket.id} columns={BUCKET_COLUMNS} rowsAreImmutable />
@@ -166,7 +171,7 @@ const PUBLIC_WORDS: Readonly<Record<Bucket['public'], string>> = {
   acl: 'Yes: an ACL grants access to all users',
   policy: 'Yes: a policy names every principal',
   authenticated: 'Every user of the gateway: an ACL grants all authenticated users access',
-  no: 'No',
+  no: 'No bucket grant',
   unknown: 'Not known',
 };
 
@@ -224,6 +229,7 @@ export function BucketBody({ opened }: { readonly opened: OpenedBucket }) {
       </SectionCard>
       <SectionCard title="Quota and access" pad>
         <KeyValue labelWidth={130} rows={limits} />
+        <p className={local.muted}>Public is judged from the bucket ACL and the bucket policy. The ACLs of single objects are not read: an object can be public in a bucket that is not.</p>
       </SectionCard>
     </div>
   );

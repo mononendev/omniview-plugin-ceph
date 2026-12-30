@@ -5,6 +5,13 @@
 // A record never holds a key. A watcher's address is filled only when the connection has `sensitive: true`.
 package storage
 
+import (
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
 // State says how a part of the explorer stands: each of rbd and radosgw-admin, and each list.
 type State string
 
@@ -157,11 +164,15 @@ type PoolImages struct {
 	Images      int    `json:"images"`
 	Provisioned uint64 `json:"provisioned"`
 	// HeadersRead is how many images of Images the totals count.
-	HeadersRead int          `json:"headers_read"`
-	Trash       int          `json:"trash"`
-	Mirroring   string       `json:"mirroring"`
-	TrashList   []TrashEntry `json:"trash_list"`
-	Part        Part         `json:"part"`
+	HeadersRead int `json:"headers_read"`
+	// Trash counts the images in the trash, only when TrashRead: the trash of every namespace was read. Mirroring is
+	// the worst health of the mirroring, only when MirroringRead.
+	Trash         int          `json:"trash"`
+	TrashRead     bool         `json:"trash_read"`
+	Mirroring     string       `json:"mirroring"`
+	MirroringRead bool         `json:"mirroring_read"`
+	TrashList     []TrashEntry `json:"trash_list"`
+	Part          Part         `json:"part"`
 }
 
 // ImageList is a page of images.
@@ -237,9 +248,12 @@ type BucketList struct {
 // S3User is one user of the object gateway, without anything that only `user info` gives (display name, suspended,
 // quota, keys): that command prints the keys and is never run.
 type S3User struct {
-	ID      string `json:"id"`
-	Tenant  string `json:"tenant"`
-	Buckets int    `json:"buckets"`
+	ID     string `json:"id"`
+	Tenant string `json:"tenant"`
+	// Buckets is the number of buckets the user owns, -1 when it is not known; BucketIDs are those buckets, from `bucket
+	// limit check`, which leaves out a bucket without an index.
+	Buckets   int        `json:"buckets"`
+	BucketIDs []BucketID `json:"bucket_ids"`
 	// StatsRead is false until user stats was read.
 	StatsRead bool   `json:"stats_read"`
 	Bytes     uint64 `json:"bytes"`
@@ -251,4 +265,39 @@ type S3User struct {
 type UserList struct {
 	Part  Part     `json:"part"`
 	Users []S3User `json:"users"`
+}
+
+// Shown makes a name that the cluster gave safe to show: a control character or a character that changes the
+// direction of text (which can make "gpj.exe" look like "exe.jpg") is written as \u{XXXX}. Names that the plugin puts in
+// commands pass a strict check and need it not; owners and names that failed that check do.
+func Shown(s string) string {
+	clean := true
+	for _, r := range s {
+		if unsafeRune(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unsafeRune(r) {
+			fmt.Fprintf(&b, `\u{%04X}`, r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func unsafeRune(r rune) bool {
+	switch {
+	case unicode.IsControl(r), r == utf8.RuneError:
+		return true
+	case r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069, r == 0x200E, r == 0x200F, r == 0x061C:
+		return true
+	}
+	return unicode.Is(unicode.Cf, r)
 }

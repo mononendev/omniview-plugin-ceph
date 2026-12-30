@@ -102,7 +102,9 @@ type storageStore struct {
 	pace    *cephcmd.Pace
 	rbd     io.Closer
 	rgw     io.Closer
-	closed  bool
+	// rbdRelease and rgwRelease are the releases the readers were made for: a reader is made again when it changes.
+	rbdRelease, rgwRelease cephcmd.Release
+	closed                 bool
 }
 
 // storageClock is the clock of the explorer's pace and caches, the real one when nil; tests set one that a wait moves.
@@ -114,7 +116,10 @@ var storageClock struct {
 // readerOf returns the reader of a program, made with build on first use; build gets the pace of the connection,
 // which both readers share. After the session closed it returns errSessionClosed and makes none. A backend asserts
 // the type of its own reader.
-func (st *storageStore) readerOf(p cephcmd.Program, build func(pace *cephcmd.Pace) io.Closer) (io.Closer, error) {
+//
+// A reader is made for the release r of the cluster: its commands carry options of the release. When the release
+// changes (an upgrade), the old reader is closed and a new one made.
+func (st *storageStore) readerOf(p cephcmd.Program, r cephcmd.Release, build func(pace *cephcmd.Pace) io.Closer) (io.Closer, error) {
 	st.readers.Lock()
 	defer st.readers.Unlock()
 	if st.closed {
@@ -123,12 +128,16 @@ func (st *storageStore) readerOf(p cephcmd.Program, build func(pace *cephcmd.Pac
 	if st.pace == nil {
 		st.pace = cephcmd.NewPace(storageClock.now, storageClock.wait)
 	}
-	slot := &st.rbd
+	slot, rel := &st.rbd, &st.rbdRelease
 	if p == cephcmd.ProgramRGW {
-		slot = &st.rgw
+		slot, rel = &st.rgw, &st.rgwRelease
+	}
+	if *slot != nil && *rel != r {
+		_ = (*slot).Close()
+		*slot = nil
 	}
 	if *slot == nil {
-		*slot = build(st.pace)
+		*slot, *rel = build(st.pace), r
 	}
 	return *slot, nil
 }
