@@ -132,7 +132,7 @@ func (e *wrongClusterError) Error() string {
 }
 
 func (e *wrongClusterError) public() *resource.ResourceOperationError {
-	advice := "Check the hosts of the connection, or the context and namespace of a Rook cluster. If the cluster was rebuilt on purpose, restart the plugin so that the connection learns the new fsid."
+	advice := "Check the hosts of the connection, or the context and namespace of a Rook cluster. If the cluster was rebuilt on purpose, or its id now names another cluster in the cluster files, restart the plugin so that the connection learns the new fsid."
 	if e.pinned {
 		advice = "Check the hosts of the connection, or the context and namespace of a Rook cluster. If the cluster was rebuilt on purpose, change the fsid of the connection in its file, then start it again."
 	}

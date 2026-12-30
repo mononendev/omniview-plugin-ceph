@@ -43,15 +43,17 @@ type loaded struct {
 	file   string
 }
 
-// readAll reads every listed file. A file that does not exist is skipped, as the Proxmox VE plugin skips it.
+// readAll reads every listed file. A file that does not exist is skipped, as the Proxmox VE plugin skips it. An entry
+// of the plugin's own files replaces the entry of the same id in a Proxmox VE file, whole: nothing of the two is mixed.
 func readAll(files Files) ([]loaded, error) {
 	var all []loaded
-	owner := map[string]string{}
+	own := map[string]string{} // the ids of the plugin's own files
 	for _, source := range []struct {
 		kind  Source
 		paths []string
 		parse func([]byte, string) ([]Spec, error)
 	}{{SourceCeph, files.Ceph, parseClusterFile}, {SourcePVE, files.Proxmox, parsePVEFile}} {
+		owner := map[string]string{}
 		for _, path := range source.paths {
 			raw, err := readFile(path)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -73,8 +75,14 @@ func readAll(files Files) ([]loaded, error) {
 					return nil, fmt.Errorf("cluster id %q is defined in both %s and %s", spec.ID, prev, path)
 				}
 				owner[spec.ID] = path
+				if _, replaced := own[spec.ID]; replaced {
+					continue
+				}
 				all = append(all, loaded{spec: spec, source: source.kind, file: expanded})
 			}
+		}
+		if source.kind == SourceCeph {
+			own = owner
 		}
 	}
 	return all, nil
@@ -161,10 +169,22 @@ func connectionOf(l loaded) (*types.Connection, error) {
 
 // Resolve finds the cluster of a connection in its file, again, and returns it with what the file holds only for a
 // start (the path of an identity file). The file must be one that the settings list: data that a host or a person
-// changed does not make the plugin read another file.
+// changed does not make the plugin read another file. A connection made from a Proxmox VE file gets the entry of the
+// plugin's own files once one has its id, as readAll lists it.
 func Resolve(files Files, connection types.Connection) (Spec, error) {
 	source, _ := connection.Data[dataSource].(string)
 	file, _ := connection.Data[dataFile].(string)
+	if Source(source) == SourcePVE {
+		own, err := readAll(Files{Ceph: files.Ceph})
+		if err != nil {
+			return Spec{}, err
+		}
+		for _, l := range own {
+			if l.spec.ID == connection.ID {
+				return l.spec, nil
+			}
+		}
+	}
 	var paths []string
 	switch Source(source) {
 	case SourceCeph:

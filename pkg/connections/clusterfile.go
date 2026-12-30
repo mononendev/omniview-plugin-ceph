@@ -208,7 +208,7 @@ func (e ClusterEntry) spec(path string, index int) (Spec, error) {
 		}
 		spec.FSID = fsid
 	}
-	spec.File = filepath.Base(path)
+	spec.File, spec.Source = filepath.Base(path), SourceCeph
 	spec.SSH, spec.SSHProblem = decodeSSH(&e.SSH, path, index)
 	if e.Run != nil {
 		run, err := e.Run.run()
