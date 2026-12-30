@@ -765,7 +765,7 @@ func (j *PullJudge) Judge(ctx context.Context, osds []int32, complete bool) Pull
 	var lostObjects int64
 	chunks := false // objects of erasure coding are lost: too few chunks are left, not one copy
 	var unreadWhy []string
-	var others []int32 // the OSDs that Ceph says miss no object of a PG whose objects it also counts only on the drive
+	var others []int32        // the OSDs that Ceph says miss no object of a PG whose objects it also counts only on the drive
 	var unplaced []unplacedPG // the drive's groups that miss copies or recover and that waiting does not give them back
 	for i := range held {
 		pg := j.pgs[i]

@@ -3,6 +3,8 @@ package rbdread
 import (
 	"context"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"slices"
 	"sort"
 	"strconv"
@@ -374,7 +376,8 @@ func (rd *Reader) readHeaders(ctx context.Context, rn *round, page []imageRef) h
 		}
 		if err != nil {
 			h.unreadable++
-			img.Name, img.ID = storage.Shown(r.name), storage.ImageID(storage.Shown(r.id))
+			// Listed by its shown name, under an id of its own made from the raw name: never a key or a link.
+			img.Name, img.ID = storage.Shown(r.name), UnreadableID(r.id)
 			h.images[r.id] = img
 			continue
 		}
@@ -449,7 +452,8 @@ func fillHeader(img storage.Image, info *cephcmd.RBDInfo) storage.Image {
 	img.Created, img.Modified = info.Created, info.Modified
 	img.Snapshots = info.SnapshotCount
 	if p := info.Parent; p != nil {
-		img.Parent = &storage.ImageLink{ID: ID(p.Pool, p.Namespace, p.Image), Pool: p.Pool, Namespace: p.Namespace, Name: p.Image, Snapshot: p.Snapshot, Trash: p.Trash}
+		parent := linkOf(p.Pool, p.Namespace, p.Image, p.Snapshot, p.Trash)
+		img.Parent = &parent
 	}
 	if m := info.Mirroring; m != nil {
 		img.Mirroring = &storage.Mirroring{Mode: m.Mode, State: m.State, Primary: m.Primary}
@@ -554,4 +558,12 @@ func (rd *Reader) anyMirrored(pool, ns string) bool {
 		}
 	}
 	return false
+}
+
+// UnreadableID is the id of an image whose name the plugin does not put in a command: a hash of its raw id, so that two
+// such names never share a record, as the buckets do.
+func UnreadableID(rawID string) storage.ImageID {
+	h := fnv.New64a()
+	h.Write([]byte(rawID))
+	return storage.ImageID(fmt.Sprintf("unreadable:%016x", h.Sum64()))
 }

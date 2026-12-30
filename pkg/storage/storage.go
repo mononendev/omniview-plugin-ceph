@@ -114,6 +114,8 @@ type ImageLink struct {
 	Namespace string  `json:"namespace"`
 	Name      string  `json:"name"`
 	Snapshot  string  `json:"snapshot"`
+	// Readable: its names pass the checks of the plugin, so a page can open it.
+	Readable bool `json:"readable"`
 	// Trash: the linked image is in the trash.
 	Trash bool `json:"trash"`
 }
@@ -268,12 +270,13 @@ type UserList struct {
 }
 
 // Shown makes a name that the cluster gave safe to show: a control character or a character that changes the
-// direction of text (which can make "gpj.exe" look like "exe.jpg") is written as \u{XXXX}. Names that the plugin puts in
+// direction of text (which can make "gpj.exe" look like "exe.jpg") is written as \u{XXXX}, and a backslash as \\, so
+// that two names are never shown alike. Names that the plugin puts in
 // commands pass a strict check and need it not; owners and names that failed that check do.
 func Shown(s string) string {
 	clean := true
 	for _, r := range s {
-		if unsafeRune(r) {
+		if unsafeRune(r) || r == '\\' {
 			clean = false
 			break
 		}
@@ -283,7 +286,12 @@ func Shown(s string) string {
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if unsafeRune(r) {
+		switch {
+		case r == '\\':
+			// The escape character itself: so that the shown form of each name is its own.
+			b.WriteString(`\\`)
+			continue
+		case unsafeRune(r):
 			fmt.Fprintf(&b, `\u{%04X}`, r)
 			continue
 		}

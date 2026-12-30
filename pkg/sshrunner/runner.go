@@ -699,6 +699,14 @@ func alive(lease *sshaccess.Lease) bool {
 	}
 }
 
+// Node is the node the commands run on now ("" before the first connection): a reader that proved something of the
+// node's programs proves it again when this changes.
+func (r *Runner) Node() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info.Node
+}
+
 // currentNode is the node a failure belongs to: the one being checked, else the used one.
 func (r *Runner) currentNode() string {
 	r.mu.Lock()

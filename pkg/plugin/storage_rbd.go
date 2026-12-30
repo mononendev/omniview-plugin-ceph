@@ -221,6 +221,11 @@ func (s *session) pruneImages(snap *cluster.Snapshot, rd *rbdread.Reader) {
 	keep := make([]storage.ImageID, 0, len(ids))
 	for _, id := range ids {
 		pool, _, _ := strings.Cut(id, "/")
+		if strings.HasPrefix(id, "unreadable:") {
+			// The id of a name the plugin does not read holds no pool; a newer list replaces it.
+			keep = append(keep, storage.ImageID(id))
+			continue
+		}
 		if hasData(snap, cluster.PartOSDMap) && !rbdPool(snap, pool) {
 			gone = append(gone, id)
 		} else {
@@ -261,6 +266,9 @@ func rbdFailure(ref cephcmd.ImageRef, err error) error {
 		return &resource.ResourceOperationError{Err: err, Code: "UNSUPPORTED", Title: "Not offered by this cluster", Message: "This release of Ceph does not know the rbd command that this answer needs."}
 	case cephcmd.KindUnavailable, cephcmd.KindTransport:
 		var ce *cephcmd.Error
+		if errors.As(err, &ce) && ce.Kind == cephcmd.KindUnavailable && ce.Detail == rbdread.PaceBusy {
+			return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Another command runs", Message: "Another storage command of this connection is still running (a read of the object gateway can take up to a minute), and the commands run one at a time. Ask again in a few seconds."}
+		}
 		if errors.As(err, &ce) && ce.Kind == cephcmd.KindUnavailable && ce.Detail == rbdread.PaceUsedUp {
 			return &resource.ResourceOperationError{Err: err, Code: "UNAVAILABLE", Title: "Too many commands", Message: "The plugin runs at most 30 rbd and radosgw-admin commands a minute on a connection, and they are in use. Ask again in a few seconds."}
 		}

@@ -9,7 +9,7 @@ import { IMAGES_PAGE, imageLink, poolImagesLink } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
 import { text } from '../../kinds/cells';
 import local from './storage.module.css';
-import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView } from './parts';
+import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import { IMAGES, leftOut, measureText, measureWhy, partLine, told } from './words';
 
 const TITLE = 'Block images';
@@ -70,7 +70,9 @@ function LeftOut({ pools }: { readonly pools: readonly PoolImages[] }) {
 }
 
 /** What the list of images shows of an answer. Exported for its test. */
-export function ImagesBody({ data, images, total, draft, onDraft, onSearch, searching, pool, onAllPools, more, loadingMore, below }: {
+export function ImagesBody({ data, images, total, draft, onDraft, onSearch, searching, pool, onAllPools, more, loadingMore, below, stopped }: {
+  /** Set when the page gave up asking again: reads again. */
+  readonly stopped?: (() => void) | undefined;
   readonly data: ImagePage;
   /** Every image of the pages that were read, one after another. */
   readonly images: readonly Image[];
@@ -95,7 +97,7 @@ export function ImagesBody({ data, images, total, draft, onDraft, onSearch, sear
   return (
     <div className={local.page}>
       {words === undefined ? null : words.state === 'none' || words.state === 'reading' || words.state === 'not-read' ? <Notice tone="info">{words.title}</Notice> : <NoteView words={words} />}
-      {data.pending > 0 ? <Notice tone="info">{`The headers of ${counted(data.pending, 'image', 'images')} on this page are still being read. This page asks again by itself.`}</Notice> : null}
+      {data.pending > 0 ? <StillReading text={`The headers of ${counted(data.pending, 'image', 'images')} on this page are still being read.`} stopped={stopped} /> : null}
       <LeftOut pools={data.pools} />
       <div className={local.toolbar}>
         <div className={local.search}>
@@ -185,7 +187,7 @@ function PartNote({ part }: { readonly part: StoragePart }) {
 }
 
 /** What one opened image shows: each part as it was read, and why one is missing. Exported for its test. */
-export function ImageBody({ opened }: { readonly opened: OpenedImage }) {
+export function ImageBody({ opened, stopped }: { readonly opened: OpenedImage; readonly stopped?: (() => void) | undefined }) {
   const { image } = opened;
   const why = measureWhy(image.used);
   const usedLine = partLine(opened.used);
@@ -205,7 +207,7 @@ export function ImageBody({ opened }: { readonly opened: OpenedImage }) {
   ];
   return (
     <div className={local.detail}>
-      {image.header_read ? null : <Notice tone="info">The header of this image is still being read. This page updates by itself.</Notice>}
+      {image.header_read ? null : <StillReading text="The header of this image is still being read." stopped={stopped} />}
       {image.flags.length === 0 ? null : <Notice tone="warning" title="Ceph marks this image">{image.flags.join(', ')}</Notice>}
       <SectionCard title="Image" pad>
         <KeyValue labelWidth={130} rows={facts} />
@@ -271,7 +273,7 @@ function ImagePage({ context }: { readonly context: CustomPageContextV1 }) {
       <NotOpen connection={connection} openPage={openPage} />
     ) : (
       <StorageAnswered answer={answer} what="The image" notFound="This image does not exist any more. It may have been removed, renamed or moved to the trash.">
-        {(data) => <ImageBody opened={data} />}
+        {(data) => <ImageBody opened={data} stopped={answer.stopped ? answer.retry : undefined} />}
       </StorageAnswered>
     );
   return (

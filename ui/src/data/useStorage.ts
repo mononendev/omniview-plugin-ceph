@@ -167,31 +167,50 @@ const MOST_ASKS = 150;
 /**
  * Asks the same question again while the reader is still filling what it was asked about, and stops when it fills nothing more. `left` is how many records still wait; undefined is nothing to wait for.
  */
-function useFilling(retry: () => void, left: number | undefined): void {
-  // The count at which it gave up: a new count is progress, and asks again.
-  const [gaveUp, setGaveUp] = useState<number>();
-  const waiting = left !== undefined && left > 0 && gaveUp !== left;
-  // The asks without progress live beside the timer, so that a new identity of `retry` does not start the count again.
-  const still = useRef<{ left: number | undefined; asks: number; all: number }>({ left: undefined, asks: 0, all: 0 });
+function useFilling(question: string, retry: () => void, left: number | undefined): { readonly stopped: boolean; readonly again: () => void } {
+  // Where it gave up, for this question and this count: a new count is progress, and a new question starts over.
+  const [gaveUp, setGaveUp] = useState<{ readonly question: string; readonly left: number }>();
+  const stopped = left !== undefined && left > 0 && gaveUp !== undefined && gaveUp.question === question && gaveUp.left === left;
+  const waiting = left !== undefined && left > 0 && !stopped;
+  // The asks of the question live beside the timer, so that a new identity of `retry` does not start the count again.
+  const still = useRef<{ question: string; left: number | undefined; asks: number; all: number }>({ question, left: undefined, asks: 0, all: 0 });
   const ask = useRef(retry);
   useEffect(() => {
     ask.current = retry;
   }, [retry]);
   useEffect(() => {
     if (!waiting) return undefined;
-    if (still.current.left !== left) still.current = { left, asks: 0, all: still.current.all };
+    if (still.current.question !== question) still.current = { question, left, asks: 0, all: 0 };
+    else if (still.current.left !== left) still.current = { ...still.current, left, asks: 0 };
     const timer = setInterval(() => {
       still.current.asks += 1;
       still.current.all += 1;
       if (still.current.asks >= STALLED || still.current.all >= MOST_ASKS) {
         clearInterval(timer);
-        setGaveUp(left);
+        setGaveUp({ question, left: left ?? 0 });
         return;
       }
       ask.current();
     }, AGAIN);
     return () => clearInterval(timer);
-  }, [waiting, left]);
+  }, [waiting, left, question]);
+  // "Read again" starts the asks of the question over.
+  const again = useCallback(() => {
+    still.current = { question, left: undefined, asks: 0, all: 0 };
+    setGaveUp(undefined);
+    ask.current();
+  }, [question]);
+  return { stopped, again };
+}
+
+/** An answer whose parts that wait are asked again by themselves; `stopped` when the page gave up asking, and `retry` starts the asks over. */
+export type FillingAnswer<T> = Answer<T> & { readonly stopped: boolean };
+
+function useFilled<T>(connection: CephConnection, action: string, params: Readonly<Record<string, unknown>> | undefined, left: (data: T) => number): FillingAnswer<T> {
+  const answer = useAnswer<T>(connection, action, params);
+  const question = useMemo(() => JSON.stringify([connection.connection ?? '', action, params ?? null]), [connection.connection, action, params]);
+  const { stopped, again } = useFilling(question, answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : left(answer.data));
+  return useMemo(() => ({ ...answer, retry: again, stopped }), [answer, again, stopped]);
 }
 
 // What this window learnt of the storage of a connection, beyond one page: the totals of the pools whose images were read, and the images and buckets that a page found gone. A page that is opened later uses it
@@ -266,9 +285,8 @@ function useGoneOnNotFound(connection: CephConnection, kind: 'image' | 'bucket',
 }
 
 /** One page of a list action. Its rows are asked again while some wait for their details. */
-export function useStoragePage<T extends Paged>(connection: CephConnection, action: typeof STORAGE_ACTIONS.images | typeof STORAGE_ACTIONS.buckets, params: Readonly<Record<string, unknown>> | undefined): Answer<T> {
-  const answer = useAnswer<T>(connection, action, params);
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.pending);
+export function useStoragePage<T extends Paged>(connection: CephConnection, action: typeof STORAGE_ACTIONS.images | typeof STORAGE_ACTIONS.buckets, params: Readonly<Record<string, unknown>> | undefined): FillingAnswer<T> {
+  const answer = useFilled<T>(connection, action, params, pendingOf);
   // Only an answer of every namespace counts a pool's images; one of a single namespace would set the pool's totals to that namespace.
   const everyNamespace = params !== undefined && params['namespace'] === undefined;
   const page = action === STORAGE_ACTIONS.images && everyNamespace ? (answer.data as ImagePage | undefined) : undefined;
@@ -282,11 +300,11 @@ export function useStoragePage<T extends Paged>(connection: CephConnection, acti
   return answer;
 }
 
-export function useImagePage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): Answer<ImagePage> {
+export function useImagePage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): FillingAnswer<ImagePage> {
   return useStoragePage<ImagePage>(connection, STORAGE_ACTIONS.images, params);
 }
 
-export function useBucketPage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): Answer<BucketPage> {
+export function useBucketPage(connection: CephConnection, params: Readonly<Record<string, unknown>> | undefined): FillingAnswer<BucketPage> {
   return useStoragePage<BucketPage>(connection, STORAGE_ACTIONS.buckets, params);
 }
 
@@ -296,13 +314,18 @@ export const imageIdOf = (ref: ImageRef): string => [ref.pool, ref.namespace ?? 
 /** The id of a bucket record, as the backend names it. */
 export const bucketIdOf = (ref: BucketRef): string => ((ref.tenant ?? '') === '' ? ref.bucket : `${ref.tenant}/${ref.bucket}`);
 
+const pendingOf = (data: { readonly pending: number }): number => data.pending;
+
 /** The parts of an opened image that the pace of the connection left for the next ask. */
 const waitingParts = (opened: OpenedImage): number =>
   [opened.snapshots, opened.children, opened.watchers, opened.used].filter((part) => part.state === 'partial' || part.state === 'reading' || part.state === 'not-read').length + (opened.image.header_read ? 0 : 1);
 
-export function useImage(connection: CephConnection, ref: ImageRef | undefined): Answer<OpenedImage> {
-  const answer = useAnswer<OpenedImage>(connection, STORAGE_ACTIONS.image, ref === undefined ? undefined : { pool: ref.pool, namespace: ref.namespace ?? '', image: ref.image });
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : waitingParts(answer.data));
+export function useImage(connection: CephConnection, ref: ImageRef | undefined): FillingAnswer<OpenedImage> {
+  const pool = ref?.pool;
+  const namespace = ref?.namespace ?? '';
+  const name = ref?.image;
+  const params = useMemo(() => (pool === undefined || name === undefined ? undefined : { pool, namespace, image: name }), [pool, namespace, name]);
+  const answer = useFilled<OpenedImage>(connection, STORAGE_ACTIONS.image, params, waitingParts);
   useGoneOnNotFound(connection, 'image', ref === undefined ? undefined : imageIdOf(ref), answer.state === 'failed' ? answer.code : undefined);
   return answer;
 }
@@ -313,9 +336,10 @@ export function useBucket(connection: CephConnection, ref: BucketRef | undefined
   return answer;
 }
 
-export function useS3Users(connection: CephConnection, asked = true): Answer<UserList> {
-  const answer = useAnswer<UserList>(connection, STORAGE_ACTIONS.users, asked ? {} : undefined);
-  useFilling(answer.retry, answer.state === 'failed' || answer.data === undefined ? undefined : answer.data.pending);
+const NO_PARAMS = {};
+
+export function useS3Users(connection: CephConnection, asked = true): FillingAnswer<UserList> {
+  const answer = useFilled<UserList>(connection, STORAGE_ACTIONS.users, asked ? NO_PARAMS : undefined, pendingOf);
   return answer;
 }
 

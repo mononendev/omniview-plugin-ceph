@@ -152,6 +152,20 @@ func storageAnswersNow(t *testing.T) map[string]recorded {
 	deniedUsers := map[string]cephcmd.Output{"user list": {ExitCode: 1, Stderr: []byte("(13) Permission denied")}}
 	out["users.denied"] = record(t, rgwSession(&rgwRunner{answer: deniedUsers}, "ro-rgw", gateway...), actionStorageUsers, all)
 	out["users.off"] = record(t, rgwSession(&rgwRunner{}, "", gateway...), actionStorageUsers, all)
+	// The real output of Ceph 19.2.9: sbx-alice owns 12 buckets, one of them without an index, which bucket limit
+	// check leaves out; the stats of that one name its owner.
+	real19 := func() *session {
+		s := rgwSession(&rgwRunner{real: "../cephcmd/testdata/real/19.2.9/rgw", binary: "19.2.9"}, "ro-rgw", gateway...)
+		s.latest.Release.Major = 19
+		return s
+	}
+	r19 := real19()
+	out["users.real-19.2.9"] = record(t, r19, actionStorageUsers, all)
+	aliceSearch := map[string]any{"search": "sbx-alice"}
+	for range 6 {
+		record(t, r19, actionStorageBuckets, aliceSearch)
+	}
+	out["buckets.real-19.2.9-alice"] = record(t, r19, actionStorageBuckets, aliceSearch)
 	out["users.no-gateway"] = record(t, rgwSession(&rgwRunner{}, "ro-rgw", "rbd"), actionStorageUsers, all)
 	return out
 }

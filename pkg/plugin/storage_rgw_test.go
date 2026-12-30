@@ -57,6 +57,8 @@ type rgwRunner struct {
 	fixture map[string]string
 	// binary is the version `radosgw-admin --version` prints, 20.2.5 when empty.
 	binary string
+	// real, when set, is a directory of real output (testdata/real/<version>/rgw), named by bucket and user.
+	real string
 }
 
 func (r *rgwRunner) version() string {
@@ -88,6 +90,9 @@ func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cep
 		b, _ := json.Marshal(r.names)
 		return cephcmd.Output{Stdout: b}, nil
 	}
+	if r.real != "" {
+		return r.realOutput(w)
+	}
 	name := strings.ReplaceAll(w, " ", "_")
 	switch {
 	case strings.HasPrefix(w, "bucket stats --bucket "):
@@ -113,6 +118,32 @@ func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cep
 	}
 	s := strings.NewReplacer("@ACCESS@", rgwFakeAccess, "@SECRET@", rgwFakeSecret, "@SECRET_B64@", base64.StdEncoding.EncodeToString([]byte(rgwFakeSecret))).Replace(string(b))
 	return cephcmd.Output{Stdout: []byte(s)}, nil
+}
+
+// realOutput serves the real output of a release, named as the harness wrote it.
+func (r *rgwRunner) realOutput(w string) (cephcmd.Output, error) {
+	flat := func(s string) string { return strings.NewReplacer("/", "_", "$", "_").Replace(s) }
+	name := strings.ReplaceAll(w, " ", "_")
+	switch {
+	case strings.HasPrefix(w, "bucket stats --bucket "):
+		name = "bucket_stats." + flat(strings.TrimPrefix(w, "bucket stats --bucket "))
+	case strings.HasPrefix(w, "policy --bucket "):
+		name = "policy." + flat(strings.TrimPrefix(w, "policy --bucket "))
+	case strings.HasPrefix(w, "metadata get bucket.instance:"):
+		key := strings.TrimPrefix(w, "metadata get bucket.instance:")
+		name = "instance." + flat(key[:strings.LastIndex(key, ":")])
+	case strings.HasPrefix(w, "user stats --uid "):
+		f := strings.Fields(strings.TrimPrefix(w, "user stats --uid "))
+		name = "user_stats." + f[0]
+		if len(f) == 3 {
+			name = "user_stats." + f[2] + "_" + f[0]
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(r.real, name+".json"))
+	if err != nil {
+		return cephcmd.Output{ExitCode: 2, Stderr: []byte("(2) No such file or directory")}, nil
+	}
+	return cephcmd.Output{Stdout: b}, nil
 }
 
 func (r *rgwRunner) count(prefix string) int {

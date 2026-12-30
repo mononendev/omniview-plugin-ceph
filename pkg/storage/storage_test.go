@@ -20,3 +20,14 @@ func TestShownEscapesWhatChangesHowTextReads(t *testing.T) {
 		}
 	}
 }
+
+// The shown form is one-to-one: a backslash of the name is escaped too, so that a name that holds the text of an
+// escape is not shown as the name whose character it escapes.
+func TestShownIsOneToOne(t *testing.T) {
+	if a, b := Shown("vm\x07"), Shown(`vm\u{0007}`); a == b {
+		t.Fatalf("%q and %q are shown alike", a, b)
+	}
+	if got := Shown(`a\b`); got != `a\\b` {
+		t.Errorf("%q", got)
+	}
+}

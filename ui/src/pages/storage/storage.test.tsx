@@ -2,7 +2,7 @@ import { LinkProvider } from '@omniviewdev/kit';
 import type { DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
 import { cleanup, render, renderHook, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 
 import { markGone, rememberPools, rowsOf, STORAGE_ACTIONS, useKnownPoolImages, withoutGone, type BucketPage, type Image, type ImagePage, type OpenedBucket, type OpenedImage, type UserList } from '../../data/useStorage';
 import { poolImagesSection } from '../../kinds/storage';
@@ -11,7 +11,7 @@ import answers from './answers.golden.json';
 import { BucketBody, BucketsBody } from './buckets';
 import { ImageBody, ImagesBody } from './images';
 import { ownerRef } from './owner';
-import { storageFailureWords } from './parts';
+import { StillReading, storageFailureWords } from './parts';
 import { UserBody, UsersBody } from './users';
 
 // Every answer here was made by the read actions of the backend (`pkg/plugin/storage_golden_test.go`): when a shape or a state changes there, these tests read the new answers. They name no real host, address or key.
@@ -238,7 +238,7 @@ test('one bucket: why it is public, or why that is not known, is said', () => {
     ['public-policy', 'This bucket is public'],
     ['authenticated', 'Every user of the gateway: an ACL grants all authenticated users access'],
     ['public-unknown', 'Not known'],
-    ['private', 'No bucket grant'],
+    ['private', 'Not public by the bucket ACL or policy'],
   ] as const) {
     const opened = bucketOf(name);
     const { unmount } = inPage(<BucketBody opened={opened} />);
@@ -297,33 +297,54 @@ test('S3 users: each state has its own words, and the list says that keys are ne
   expect(screen.getByText(/never runs the command that prints keys/)).toBeInTheDocument();
 });
 
-test('one S3 user: the buckets it owns are those bucket limit check names, also before their stats are read', () => {
-  const users = usersOf('read').users;
-  const bob = users.find((candidate) => candidate.id === 'bob' && candidate.tenant === 'acme');
-  const carol = users.find((candidate) => candidate.id === 'carol');
-  if (bob === undefined || carol === undefined) throw new Error('the recorded users changed');
-  expect(bob.bucket_ids).toEqual(['acme/photos']);
-  // No bucket list read yet: the bucket is still named, and its numbers are not read yet.
-  const { unmount } = inPage(<UserBody user={bob} buckets={undefined} />);
-  expect(screen.getByRole('link', { name: 'photos' })).toBeInTheDocument();
-  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
+test('one S3 user, real Ceph 19.2.9: its buckets are those of bucket limit check and those whose stats name it, the bucket without an index too', () => {
+  const alice = usersOf('real-19.2.9').users.find((candidate) => candidate.id === 'sbx-alice');
+  const list = bucketsOf('real-19.2.9-alice');
+  if (alice === undefined) throw new Error('the recorded users changed');
+  // bucket limit check leaves out the bucket without an index; its stats name the owner.
+  expect(alice.bucket_ids).not.toContain('sbx-indexless');
+  expect(list.buckets.find((bucket) => bucket.id === 'sbx-indexless')?.owner).toBe('sbx-alice');
+  const owned = new Set([...alice.bucket_ids, ...list.buckets.filter((bucket) => bucket.owner === 'sbx-alice').map((bucket) => bucket.id)]);
+  expect(owned.size).toBe(12);
+  const { unmount } = inPage(<UserBody user={alice} buckets={{ list: list.buckets, why: undefined, ownersUnknown: list.owners_unknown, more: list.next_cursor !== '' }} />);
+  // The table draws its rows lazily; the count of the user and the card count the union.
+  expect(screen.getAllByText('12')).toHaveLength(2);
   unmount();
-  const none = inPage(<UserBody user={carol} buckets={undefined} />);
-  expect(screen.getByText('This user owns no bucket.')).toBeInTheDocument();
-  none.unmount();
+  // Before the bucket list is read, the count is a lower bound.
+  inPage(<UserBody user={alice} buckets={undefined} />);
+  expect(screen.getByText(`At least ${alice.bucket_ids.length}`)).toBeInTheDocument();
+  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
 });
 
-test('one S3 user without the count of bucket limit check: owners not known yet are said, never "owns no bucket"', () => {
-  const alice = { ...usersOf('read').users.find((candidate) => candidate.id === 'alice')!, buckets: -1, bucket_ids: [] };
+test('one S3 user that owns only a bucket without an index: never "owns no bucket", and owners not known yet stay said', () => {
+  const alice = usersOf('real-19.2.9').users.find((candidate) => candidate.id === 'sbx-alice')!;
+  const lone = { ...alice, buckets: 0, bucket_ids: [] };
+  const indexless = bucketsOf('real-19.2.9-alice').buckets.filter((bucket) => bucket.id === 'sbx-indexless');
+  const shown = inPage(<UserBody user={lone} buckets={{ list: indexless, why: undefined, ownersUnknown: 0 }} />);
+  expect(screen.getByRole('link', { name: 'sbx-indexless' })).toBeInTheDocument();
+  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
+  shown.unmount();
   const pending = bucketsOf('pending');
   expect(pending.owners_unknown).toBeGreaterThan(0);
-  const { unmount } = inPage(<UserBody user={alice} buckets={{ list: [], why: undefined, ownersUnknown: pending.owners_unknown }} />);
+  const waiting = inPage(<UserBody user={alice} buckets={{ list: [], why: undefined, ownersUnknown: pending.owners_unknown }} />);
   expect(screen.queryByText('This user owns no bucket.')).toBeNull();
   expect(screen.getByText(new RegExp(`owner of ${pending.owners_unknown} buckets are not known yet`))).toBeInTheDocument();
-  expect(screen.getAllByText('Not known').length).toBeGreaterThanOrEqual(1);
-  unmount();
+  expect(screen.getByText(`At least ${alice.bucket_ids.length}`)).toBeInTheDocument();
+  waiting.unmount();
+  const empty = inPage(<UserBody user={lone} buckets={{ list: [], why: undefined, ownersUnknown: 0 }} />);
+  expect(screen.getByText('This user owns no bucket.')).toBeInTheDocument();
+  empty.unmount();
   inPage(<UserBody user={alice} buckets={{ list: [], why: 'Ceph refused the user.' }} />);
-  expect(screen.getByText('The buckets could not be listed: Ceph refused the user.')).toBeInTheDocument();
+  expect(screen.getByText(/The bucket list could not be read: Ceph refused the user\./)).toBeInTheDocument();
+  expect(screen.queryByText('This user owns no bucket.')).toBeNull();
+});
+
+test('a page that stopped asking says so and reads again on demand', async () => {
+  const again = vi.fn();
+  inPage(<StillReading text="The stats of 3 buckets are still being read." stopped={again} />);
+  expect(screen.getByText(/stopped asking/)).toBeInTheDocument();
+  screen.getByRole('button', { name: 'Read again' }).click();
+  expect(again).toHaveBeenCalledTimes(1);
 });
 
 test('S3 buckets: a search by owner while owners are not known says so, and is not "no match"', () => {

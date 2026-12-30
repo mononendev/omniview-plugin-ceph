@@ -180,5 +180,11 @@ func TestAStorageReaderFollowsTheRelease(t *testing.T) {
 	if r, _ := st.readerOf(cephcmd.ProgramRGW, cephcmd.Tentacle, func(*cephcmd.Pace) io.Closer { return second }); r != second || first.closed != 1 {
 		t.Fatalf("after an upgrade: %v, old closed %d times", r, first.closed)
 	}
+	// The rbd reader carries no option of a release: an upgrade keeps it, its caches and its running reads.
+	rbdFirst := &countCloser{}
+	_, _ = st.readerOf(cephcmd.ProgramRBD, cephcmd.Squid, func(*cephcmd.Pace) io.Closer { return rbdFirst })
+	if r, _ := st.readerOf(cephcmd.ProgramRBD, cephcmd.Tentacle, func(*cephcmd.Pace) io.Closer { return &countCloser{} }); r != rbdFirst || rbdFirst.closed != 0 {
+		t.Fatalf("the rbd reader was made again: %v, closed %d times", r, rbdFirst.closed)
+	}
 	st.closeReaders()
 }

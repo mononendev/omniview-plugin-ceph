@@ -132,7 +132,8 @@ func (st *storageStore) readerOf(p cephcmd.Program, r cephcmd.Release, build fun
 	if p == cephcmd.ProgramRGW {
 		slot, rel = &st.rgw, &st.rgwRelease
 	}
-	if *slot != nil && *rel != r {
+	// Only the S3 reader carries options of the release; the rbd reader keeps its caches and its running reads.
+	if *slot != nil && *rel != r && p == cephcmd.ProgramRGW {
 		_ = (*slot).Close()
 		*slot = nil
 	}
@@ -422,7 +423,10 @@ type imageBody struct {
 // empty when the SDK refuses the name (a space at an end).
 func imageEntry(fsid string, img storage.Image) (entry, error) {
 	b := imageBody{Image: img}
-	b.Keys.RBDImage = keyValue(link.KindCephRBDImage, fsid, string(imageID(img.Pool, img.Namespace, img.Name)))
+	if img.Readable {
+		// A name that fails the checks has no link key: its shown form is no name of the cluster.
+		b.Keys.RBDImage = keyValue(link.KindCephRBDImage, fsid, string(imageID(img.Pool, img.Namespace, img.Name)))
+	}
 	return jsonEntry(string(b.ID), img.Name, b)
 }
 

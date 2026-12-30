@@ -300,8 +300,15 @@ func pick(n int, one, many string) string {
 
 // Binary is the release of the radosgw-admin that the commands run, from `radosgw-admin --version`, which reads
 // nothing of the cluster. It is kept like every answer.
+//
+// The answer belongs to the node of the runner, when the runner names it (a runner over SSH moves to another node when
+// one fails): another node is asked again.
 func (r *Reader) Binary(ctx context.Context) (*cephcmd.RGWBinary, error) {
-	v, _, err := cached(ctx, r, "version", func(ctx context.Context) (*cephcmd.RGWBinary, error) {
+	key := "version"
+	if n, ok := r.runner.(interface{ Node() string }); ok {
+		key += "/" + n.Node()
+	}
+	v, _, err := cached(ctx, r, key, func(ctx context.Context) (*cephcmd.RGWBinary, error) {
 		return run(ctx, r, cephcmd.RGWVersion())
 	})
 	return v, err

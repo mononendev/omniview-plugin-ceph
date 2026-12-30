@@ -849,3 +849,60 @@ func TestWriteACPIsAWayIn(t *testing.T) {
 		}
 	}
 }
+
+// A grant to read the ACL itself is a grant, but no way in: the bucket is not public by it, and the reason says it.
+func TestReadACPIsAGrantButNoWayIn(t *testing.T) {
+	f := newFake(t, "tentacle")
+	f.answer["policy --bucket alpha"] = func() (cephcmd.Output, error) {
+		return cephcmd.Output{Stdout: []byte(`{"acl":{"acl_user_map":[],"acl_group_map":[{"group":1,"acl":4}],"grant_map":[]},"owner":{"id":"alice","display_name":"Alice"}}`)}, nil
+	}
+	d, err := newReader(f, newClock()).Bucket(context.Background(), cephcmd.BucketRef{Bucket: "alpha"})
+	if err != nil || d.Bucket.Public != "no" || !strings.Contains(d.PublicWhy, "READ_ACP") {
+		t.Errorf("%q %q %v", d.Bucket.Public, d.PublicWhy, err)
+	}
+}
+
+// A user that bucket limit check does not print is not a user without buckets: its count is not known.
+func TestAUserMissingFromLimitCheckIsNotKnown(t *testing.T) {
+	f := newFake(t, "tentacle")
+	f.answer["bucket limit check"] = func() (cephcmd.Output, error) {
+		return cephcmd.Output{Stdout: []byte(`[{"user_id":"alice","buckets":[]}]`)}, nil
+	}
+	for _, u := range newReader(f, newClock()).Users(context.Background()).Users {
+		switch {
+		case u.ID == "alice" && (u.Buckets != 0 || len(u.BucketIDs) != 0):
+			t.Errorf("alice, printed with no bucket: %+v", u)
+		case u.ID != "alice" && u.Buckets != -1:
+			t.Errorf("%s, not printed: %+v", u.ID, u)
+		}
+	}
+}
+
+type nodeRunner struct {
+	*fake
+	node string
+}
+
+func (n *nodeRunner) Node() string { return n.node }
+
+// The release of radosgw-admin belongs to the node: a runner that moved to another node is asked again.
+func TestTheBinaryIsProvenPerNode(t *testing.T) {
+	f := newFake(t, "tentacle")
+	f.answer["--version"] = func() (cephcmd.Output, error) {
+		return cephcmd.Output{Stdout: []byte("ceph version 20.2.5 (0000000000000000000000000000000000000000) tentacle (stable)\n")}, nil
+	}
+	n := &nodeRunner{fake: f, node: "a"}
+	r := newReader(n, newClock())
+	for range 2 {
+		if _, err := r.Binary(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n.node = "b"
+	if _, err := r.Binary(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count("--version"); got != 2 {
+		t.Errorf("asked %d times for two nodes", got)
+	}
+}

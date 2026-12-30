@@ -3,6 +3,7 @@ package cephcmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -28,8 +29,13 @@ const (
 	PaceOpened
 )
 
-// ErrPaceDeadline says that the right to run a command would come after the caller's deadline. Nothing was run.
+// ErrPaceDeadline says that the right to run a command would come after the caller's deadline: the commands of the
+// minute are used up. Nothing was run.
 var ErrPaceDeadline = errors.New("cephcmd: the pace of tool commands gives no command before the deadline")
+
+// ErrPaceBusy says that another command held the lane until the caller's deadline (an S3 list read can take a minute).
+// It is an ErrPaceDeadline. Nothing was run.
+var ErrPaceBusy = fmt.Errorf("cephcmd: another tool command runs until the deadline: %w", ErrPaceDeadline)
 
 // Pace lets the tool commands of one connection run one at a time and at most PaceRate a minute; a command of an
 // opened object goes before the waiting commands of a list, and lists leave PaceReserve a minute to opened objects. It
@@ -128,7 +134,7 @@ func (p *Pace) Take(ctx context.Context, class PaceClass, deadline time.Time) (d
 			case <-changed:
 				continue
 			case <-late:
-				return nil, ErrPaceDeadline
+				return nil, ErrPaceBusy
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}

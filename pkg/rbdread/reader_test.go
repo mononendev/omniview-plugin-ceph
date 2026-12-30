@@ -946,3 +946,24 @@ func TestCloseEndsAHangingCommand(t *testing.T) {
 		t.Error("a closed reader read an image")
 	}
 }
+
+// Two names that the plugin does not put in a command stay two images: each has an id of its own, made from its raw
+// name, whatever their shown forms look like.
+func TestUnreadableNamesStayApart(t *testing.T) {
+	f := newFake(t)
+	f.images["vms"] = map[string]map[string]*cephcmd.RBDInfo{"": {"vm\x07": nil, `vm\u{0007}`: nil, "ok": info("ok", 1<<30)}}
+	page := f.reader().Pools(context.Background(), []cluster.Pool{rbdPool("vms")}, Query{})
+	seen := map[storage.ImageID]bool{}
+	for _, img := range page.Images {
+		if seen[img.ID] {
+			t.Errorf("two images share the id %q", img.ID)
+		}
+		seen[img.ID] = true
+		if !img.Readable && !strings.HasPrefix(string(img.ID), "unreadable:") {
+			t.Errorf("an unreadable name has the id %q", img.ID)
+		}
+	}
+	if len(page.Images) != 3 || page.Total != 3 {
+		t.Fatalf("%d images of %d", len(page.Images), page.Total)
+	}
+}

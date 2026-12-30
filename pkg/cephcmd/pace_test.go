@@ -140,7 +140,7 @@ func TestABlockedCallerKeepsItsDeadline(t *testing.T) {
 	}
 	defer held()
 	start := time.Now()
-	if _, err := p.Take(context.Background(), PaceOpened, start.Add(50*time.Millisecond)); !errors.Is(err, ErrPaceDeadline) {
+	if _, err := p.Take(context.Background(), PaceOpened, start.Add(50*time.Millisecond)); !errors.Is(err, ErrPaceBusy) || !errors.Is(err, ErrPaceDeadline) {
 		t.Fatalf("%v", err)
 	}
 	if waited := time.Since(start); waited > 2*time.Second {

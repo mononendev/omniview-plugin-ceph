@@ -173,8 +173,8 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 				t.Errorf("capabilities hold %q: %s", bad, caps)
 			}
 		}
-		if writeRight.MatchString(caps) {
-			t.Errorf("capabilities hold a write, an exec or a class write: %s", caps)
+		if writeRight.MatchString(caps) || wideProfile(caps) {
+			t.Errorf("capabilities hold a write, an exec, a class write or a profile other than rbd-read-only: %s", caps)
 		}
 	}
 	if slices.ContainsFunc(cephcmd.ChangeFlags, func(f cephcmd.Flag) bool { return denied.MatchString(string(f)) }) {
@@ -185,6 +185,18 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 // writeRight finds a right that writes or runs a class method that may write: w, x (any class method), class-write
 // or *, in any order of the letters.
 var writeRight = regexp.MustCompile(`allow\s+(\*|[rwx]*[wx][rwx]*\b|[^,]*\bclass-write\b)`)
+
+var profileRight = regexp.MustCompile(`(?:^|,)\s*profile\s+(\S+?)(?:\s|,|$)`)
+
+// wideProfile finds a profile other than rbd-read-only: every other profile of cephx (rbd, osd, mgr, admin ...) writes.
+func wideProfile(caps string) bool {
+	for _, m := range profileRight.FindAllStringSubmatch(caps, -1) {
+		if m[1] != "rbd-read-only" {
+			return true
+		}
+	}
+	return false
+}
 
 // theStartRights are the only write-mode rights of all capabilities: what radosgw-admin of each release needs only to
 // start, measured on 19.2 and 20.2 (cephcmd.RGWWriteRights); Ceph 18 runs no radosgw-admin at all. They are spelled here a second time, apart from
@@ -216,7 +228,7 @@ func TestOnlyTheStartRightsAreWrites(t *testing.T) {
 	}
 	writes := func(caps string, r cephcmd.Release) bool {
 		caps = withoutTheStartRights(caps, "default", r)
-		return writeRight.MatchString(caps)
+		return writeRight.MatchString(caps) || wideProfile(caps)
 	}
 	for _, r := range []cephcmd.Release{cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle} {
 		_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"default"}, true, r)
@@ -224,18 +236,20 @@ func TestOnlyTheStartRightsAreWrites(t *testing.T) {
 			t.Fatalf("%s: the S3 user writes more than its start right: %s", r, osd)
 		}
 		wider := map[string]string{
-			"another prefix":     "allow rw pool=default.rgw.log object_prefix data_log",
-			"no prefix":          "allow rw pool=default.rgw.log",
-			"control, no prefix": "allow rw pool=default.rgw.control",
-			"control notify":     "allow rw pool=default.rgw.control object_prefix notify",
-			"another pool":       "allow rw pool=default.rgw.meta object_prefix data_loggenerations_metadata",
-			"a wider right":      "allow rwx pool=default.rgw.log object_prefix data_loggenerations_metadata",
-			"every namespace":    "allow rw pool=default.rgw.log object_prefix data_loggenerations_metadata",
-			"another namespace":  `allow rw pool=default.rgw.log namespace=other object_prefix data_loggenerations_metadata`,
-			"class-write":        "allow r class-write pool=default.rgw.log",
-			"exec":               "allow x pool=default.rgw.log",
-			"read and exec":      "allow rx pool=default.rgw.meta",
-			"another zone":       fmt.Sprintf(theStartRights[cephcmd.Tentacle], "other"),
+			"another prefix":            "allow rw pool=default.rgw.log object_prefix data_log",
+			"no prefix":                 "allow rw pool=default.rgw.log",
+			"control, no prefix":        "allow rw pool=default.rgw.control",
+			"control notify":            "allow rw pool=default.rgw.control object_prefix notify",
+			"another pool":              "allow rw pool=default.rgw.meta object_prefix data_loggenerations_metadata",
+			"a wider right":             "allow rwx pool=default.rgw.log object_prefix data_loggenerations_metadata",
+			"every namespace":           "allow rw pool=default.rgw.log object_prefix data_loggenerations_metadata",
+			"another namespace":         `allow rw pool=default.rgw.log namespace=other object_prefix data_loggenerations_metadata`,
+			"class-write":               "allow r class-write pool=default.rgw.log",
+			"exec":                      "allow x pool=default.rgw.log",
+			"read and exec":             "allow rx pool=default.rgw.meta",
+			"profile rbd":               "profile rbd pool=default.rgw.log",
+			"profile rbd-read-only-ish": "profile rbd-read-onlyx",
+			"another zone":              fmt.Sprintf(theStartRights[cephcmd.Tentacle], "other"),
 		}
 		for other, f := range theStartRights {
 			if other != r {
@@ -253,6 +267,21 @@ func TestOnlyTheStartRightsAreWrites(t *testing.T) {
 			if _, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRBD, []string{"default"}, users, r); strings.Contains(osd, "rgw") || writes(osd, cephcmd.Squid) {
 				t.Errorf("the RBD user writes: %s", osd)
 			}
+		}
+	}
+}
+
+// The RBD user's rights are the read-only profile only: profile rbd (which writes) or any other profile is found.
+func TestTheRBDProfileIsReadOnly(t *testing.T) {
+	for _, users := range []bool{false, true} {
+		_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRBD, []string{"vms"}, users, cephcmd.Squid)
+		if wideProfile(osd) {
+			t.Fatalf("%s", osd)
+		}
+	}
+	for _, bad := range []string{"profile rbd pool=vms", "profile rbd-read-only pool=vms, profile rbd", "profile osd", "profile rbd-read-only pool=a, profile rbd pool=b"} {
+		if !wideProfile(bad) {
+			t.Errorf("%q passes", bad)
 		}
 	}
 }

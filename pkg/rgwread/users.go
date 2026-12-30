@@ -78,9 +78,13 @@ func (r *Reader) Users(ctx context.Context) storage.UserList {
 			continue
 		}
 		u := storage.S3User{ID: ref.ID, Tenant: ref.Tenant, Buckets: -1, BucketIDs: []storage.BucketID{}}
+		// bucket limit check prints every user of `metadata list user`, also with no bucket (rgw_bucket.cc, 19 and 20);
+		// a user it does not print is not known, not one without buckets.
 		if cerr == nil {
-			u.BucketIDs = append(u.BucketIDs, own.buckets[raw]...)
-			u.Buckets = len(u.BucketIDs)
+			if ids, listed := own.buckets[raw]; listed {
+				u.BucketIDs = append(u.BucketIDs, ids...)
+				u.Buckets = len(u.BucketIDs)
+			}
 		}
 		if s, k, serr := r.knownUserStats(raw); k != unknown && serr == nil && s != nil {
 			u.StatsRead, u.Bytes, u.Objects, u.LastSync = true, s.Stats.Size, s.Stats.NumObjects, s.LastSync
@@ -118,7 +122,7 @@ func (r *Reader) bucketOwners(ctx context.Context) (*owners, error) {
 		}
 		o := &owners{buckets: make(map[string][]storage.BucketID, len(list)), owner: map[storage.BucketID]string{}}
 		for _, u := range list {
-			ids := o.buckets[u.UserID]
+			ids := append([]storage.BucketID{}, o.buckets[u.UserID]...)
 			for _, b := range u.Buckets {
 				id := bucketID(b.Tenant, b.Bucket)
 				ids = append(ids, id)

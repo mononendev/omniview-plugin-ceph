@@ -21,6 +21,9 @@ type Opened struct {
 // PaceUsedUp is the detail of the failure of an opened image that got no command from the pace of the connection.
 const PaceUsedUp = "the tool command pace of the connection is used up"
 
+// PaceBusy is the detail of the failure of an opened image whose round ended while another command held the lane.
+const PaceBusy = "another tool command of the connection ran until the end of the round"
+
 // notRead is the part of a command that the round had no turn for.
 var notRead = storage.Part{State: storage.StatePartial, Reason: "Not read yet: the plugin runs at most " + strconv.Itoa(cephcmd.PaceRate) + " rbd and radosgw-admin commands a minute, one at a time. Ask again."}
 
@@ -46,7 +49,11 @@ func (rd *Reader) Image(ctx context.Context, ref cephcmd.ImageRef, sensitive boo
 			rd.forget(id)
 		}
 		if isOver(rn, err) && rn.stopped == nil {
-			return Opened{}, &cephcmd.Error{Command: cephcmd.CmdRBDInfo, Kind: cephcmd.KindUnavailable, Detail: PaceUsedUp}
+			detail := PaceUsedUp
+			if rn.busy {
+				detail = PaceBusy
+			}
+			return Opened{}, &cephcmd.Error{Command: cephcmd.CmdRBDInfo, Kind: cephcmd.KindUnavailable, Detail: detail}
 		}
 		return Opened{}, err
 	}
@@ -107,7 +114,7 @@ func (rd *Reader) Image(ctx context.Context, ref cephcmd.ImageRef, sensitive boo
 					unnamed++
 					continue
 				}
-				out.Image.Children = append(out.Image.Children, storage.ImageLink{ID: storage.ImageID(storage.Shown(string(ID(k.Pool, k.Namespace, k.Image)))), Pool: storage.Shown(k.Pool), Namespace: storage.Shown(k.Namespace), Name: storage.Shown(k.Image), Trash: k.Trash})
+				out.Image.Children = append(out.Image.Children, linkOf(k.Pool, k.Namespace, k.Image, "", k.Trash))
 			}
 			if unnamed > 0 {
 				out.Children = storage.Part{State: storage.StatePartial, Reason: count(unnamed, "clone is", "clones are") + " in a pool that no longer exists or has no name, and " + plural(unnamed, "is", "are") + " left out."}
@@ -199,4 +206,18 @@ func whyNoFastDiff(info *cephcmd.RBDInfo) string {
 		return "The object map or the fast-diff map of this image is flagged invalid: measuring would read every object. Rebuilding the map is a change this plugin does not make."
 	}
 	return "fast-diff is off for this image: measuring would read every object."
+}
+
+// linkOf is the link to a parent or a clone. A link whose names fail the checks of the plugin is shown, under an id of
+// its own, and is not opened by a page.
+func linkOf(pool, ns, image, snapshot string, trash bool) storage.ImageLink {
+	l := storage.ImageLink{ID: ID(pool, ns, image), Pool: pool, Namespace: ns, Name: image, Snapshot: snapshot, Trash: trash}
+	if pref, err := cephcmd.NewPoolRef(pool, ns); err == nil {
+		_, err = cephcmd.NewImageRef(pref, image)
+		l.Readable = err == nil
+	}
+	if !l.Readable {
+		l.ID, l.Pool, l.Namespace, l.Name, l.Snapshot = UnreadableID(string(l.ID)), storage.Shown(pool), storage.Shown(ns), storage.Shown(image), storage.Shown(snapshot)
+	}
+	return l
 }

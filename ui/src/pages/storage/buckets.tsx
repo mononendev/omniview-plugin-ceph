@@ -8,7 +8,7 @@ import { useCluster } from '../../data/useCluster';
 import { status, text } from '../../kinds/cells';
 import { bucketLink, s3UserLink, S3_BUCKETS_PAGE } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
-import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView } from './parts';
+import { MorePage, NoteView, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import local from './storage.module.css';
 import { BUCKETS, told } from './words';
 import { ownerRef } from './owner';
@@ -38,9 +38,9 @@ function publicCell(bucket: Bucket): Cell {
     case 'policy':
       return status('Public by policy', 'attention', 'A bucket policy names every principal.');
     case 'authenticated':
-      return status('Any gateway user', 'info', 'An ACL grants every authenticated user of the gateway access; the world is not granted it.');
+      return status('Any gateway user', 'info', 'An ACL grants every authenticated user of the gateway a right on this bucket; the page of the bucket says which, and whether they can open it to the world.');
     case 'no':
-      return { kind: 'text', text: 'No bucket grant', tip: 'Neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read.' };
+      return { kind: 'text', text: 'Not by the bucket', tip: 'Neither the bucket ACL nor the bucket policy lets everybody in; the page of the bucket says what they grant. The ACLs of single objects are not read.' };
     default:
       return bucket.stats_read ? { kind: 'text', text: 'Not known', tip: 'The ACL or the policy could not be judged: the page of the bucket says why.' } : NOT_READ;
   }
@@ -74,8 +74,10 @@ export const BUCKET_COLUMNS: ReadonlyArray<DataTableColumn<Bucket>> = [
 export const noGateway = (gateway: Gateway): boolean => gateway.part.state === 'none' || (!gateway.present && gateway.part.state === 'ok');
 
 /** What the list of buckets shows of an answer: the first page says how the part stands, the rows come from every page asked so far. Exported for its test. */
-export function BucketsBody({ data, buckets, draft, onDraft, onSearch, searching, more, loadingMore, below }: {
+export function BucketsBody({ data, buckets, draft, onDraft, onSearch, searching, more, loadingMore, below, stopped }: {
   readonly data: BucketPage;
+  /** Set when the page gave up asking again: reads again. */
+  readonly stopped?: (() => void) | undefined;
   readonly buckets: readonly Bucket[];
   readonly draft: string;
   readonly onDraft: (value: string) => void;
@@ -94,7 +96,7 @@ export function BucketsBody({ data, buckets, draft, onDraft, onSearch, searching
     <div className={local.page}>
       {words === undefined ? null : words.state === 'reading' || words.state === 'not-read' ? <Notice tone="info">{words.title}</Notice> : <NoteView words={words} />}
       {gateway === undefined || gateway.state === 'none' || gateway.state === 'reading' || gateway.state === 'not-read' ? null : <NoteView words={{ ...gateway, title: 'Which zone is read is not known' }} />}
-      {data.pending > 0 ? <Notice tone="info">{`The stats of ${counted(data.pending, 'bucket', 'buckets')} are still being read. This page asks again by itself.`}</Notice> : null}
+      {data.pending > 0 ? <StillReading text={`The stats of ${counted(data.pending, 'bucket', 'buckets')} are still being read.`} stopped={stopped} /> : null}
       {searching !== '' && data.owners_unknown > 0 ? <Notice tone="info">{`The owner of ${counted(data.owners_unknown, 'bucket is', 'buckets are')} not known yet, so a search by owner may not have found ${data.owners_unknown === 1 ? 'it' : 'them'}: their stats are read now.`}</Notice> : null}
       <div className={local.toolbar}>
         <div className={local.search}>
@@ -147,7 +149,7 @@ function BucketsPage({ context }: { readonly context: CustomPageContextV1 }) {
         {(data) => (
           <BucketsBody
             data={data} buckets={buckets} draft={draft} onDraft={setDraft} onSearch={() => setSearch(draft.trim())} searching={search}
-            more={pages.more} loadingMore={pages.loadingMore}
+            more={pages.more} loadingMore={pages.loadingMore} stopped={answer.stopped ? answer.retry : undefined}
             below={pages.cursors.map((cursor) => (
               <MorePage<BucketPage> key={`${key}\u0000${cursor}`} connection={connection} action={STORAGE_ACTIONS.buckets} params={params} cursor={cursor} onPage={pages.onPage} what="buckets" />
             ))}
@@ -171,7 +173,7 @@ const PUBLIC_WORDS: Readonly<Record<Bucket['public'], string>> = {
   acl: 'Yes: an ACL grants access to all users',
   policy: 'Yes: a policy names every principal',
   authenticated: 'Every user of the gateway: an ACL grants all authenticated users access',
-  no: 'No bucket grant',
+  no: 'Not public by the bucket ACL or policy',
   unknown: 'Not known',
 };
 

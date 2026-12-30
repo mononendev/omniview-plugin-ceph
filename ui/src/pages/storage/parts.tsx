@@ -1,4 +1,4 @@
-import { EmptyState, Notice, PageHeader, ViewFrame, type IconName, type PageHeaderFact } from '@omniviewdev/kit';
+import { Button, EmptyState, Notice, PageHeader, ViewFrame, type IconName, type PageHeaderFact } from '@omniviewdev/kit';
 import { useEffect, type ReactNode } from 'react';
 
 import type { CephConnection } from '../../data/connection';
@@ -122,4 +122,17 @@ export function MorePage<T extends Paged>({ connection, action, params, cursor, 
   }, [data, cursor, onPage]);
   if (answer.state !== 'failed') return null;
   return <Notice tone="warning" title={`The next ${what} could not be read`}>{storageFailureWords(answer, 'They do not exist any more.')}</Notice>;
+}
+
+/**
+ * Says that a part of the page is still being read: the page asks again by itself, or, when `stopped` is set, it gave up
+ * asking (nothing new came in, or it asked for long), and offers to read again, which starts the asks over.
+ */
+export function StillReading({ text, stopped }: { readonly text: string; readonly stopped: (() => void) | undefined }) {
+  if (stopped === undefined) return <Notice tone="info">{`${text} This page asks again by itself.`}</Notice>;
+  return (
+    <Notice tone="warning" actions={<Button size="row" onClick={stopped}>Read again</Button>}>
+      {`${text} This page stopped asking: nothing new came in after several asks, or it asked for ten minutes.`}
+    </Notice>
+  );
 }

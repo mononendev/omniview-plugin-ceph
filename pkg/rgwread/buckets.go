@@ -405,7 +405,10 @@ func (r *Reader) public(ctx context.Context, ref cephcmd.BucketRef, instanceID s
 	if aclAuth {
 		return "authenticated", "The ACL grants every authenticated user of the gateway access; the world is not granted it."
 	}
-	return "no", "No bucket grant: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
+	if aclErr == nil && (cephcmd.ReadsACL(acl.Grant(cephcmd.ACLGroupAllUsers)) || cephcmd.ReadsACL(acl.Grant(cephcmd.ACLGroupAuthenticatedUsers))) {
+		return "no", "Not public by the bucket: the ACL lets everybody, or every user of the gateway, read the ACL itself (READ_ACP), but not the objects or the bucket. The ACLs of single objects are not read."
+	}
+	return "no", "Not public by the bucket: neither the bucket ACL nor the bucket policy lets everybody in. The ACLs of single objects are not read."
 }
 
 func kindWords(err error) string {

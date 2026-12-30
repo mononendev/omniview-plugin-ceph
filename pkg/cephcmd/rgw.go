@@ -441,6 +441,7 @@ const (
 	ACLGroupAuthenticatedUsers = 2
 	aclRead                    = 0x1
 	aclWrite                   = 0x2
+	aclReadACP                 = 0x4
 	aclWriteACP                = 0x8
 )
 
@@ -471,6 +472,9 @@ func (p *RGWPolicy) Grant(group int) int {
 
 // ReadsOrWrites says whether the grant lets its group read or write objects.
 func ReadsOrWrites(bits int) bool { return bits&(aclRead|aclWrite) != 0 }
+
+// ReadsACL says whether the grant lets its group read the ACL itself (READ_ACP): not a way in, but a grant.
+func ReadsACL(bits int) bool { return bits&aclReadACP != 0 }
 
 // RewritesACL says whether the grant lets its group rewrite the ACL (WRITE_ACP): it can then grant itself anything.
 func RewritesACL(bits int) bool { return bits&aclWriteACP != 0 }

@@ -116,6 +116,8 @@ type round struct {
 	// when a caller took it as a failure of its own, which is said once.
 	stopped error
 	told    bool
+	// busy: a command of another caller held the lane until the deadline (not the minute used up).
+	busy bool
 }
 
 func (rd *Reader) newRound(commands int, class cephcmd.PaceClass) *round {
@@ -133,6 +135,7 @@ func (rd *Reader) take(ctx context.Context, rn *round) (func(), error) {
 	}
 	done, err := rd.pace.Take(ctx, rn.class, rn.deadline)
 	if errors.Is(err, cephcmd.ErrPaceDeadline) {
+		rn.busy = rn.busy || errors.Is(err, cephcmd.ErrPaceBusy)
 		return nil, errRoundOver
 	}
 	if err != nil {

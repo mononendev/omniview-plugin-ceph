@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/rbdread"
 )
 
 // rbdFake is an rbd tool with a few images in the pool "vms".
@@ -171,7 +173,7 @@ func TestStorageImagesListsAPageAndTellsWhatItCannotRead(t *testing.T) {
 		t.Fatalf("%v", m)
 	}
 	first := images[0].(map[string]any)
-	if first["id"] != "vms/stray name" && first["id"] != "vms/vm-100-disk-0" {
+	if !strings.HasPrefix(first["id"].(string), "unreadable:") && first["id"] != "vms/vm-100-disk-0" {
 		t.Errorf("%v", first)
 	}
 	var disk map[string]any
@@ -405,5 +407,14 @@ func TestADeletedImageLeavesTheStore(t *testing.T) {
 	}
 	if got := storedIDs(s, typeRBDImage); slices.Contains(got, "vms/vm-100-disk-0") {
 		t.Fatalf("a deleted image stays: %v", got)
+	}
+}
+
+// An image opened while another storage command holds the lane says so, not that the minute's commands are used up.
+func TestAnOpenedImageBehindABusyLaneSaysSo(t *testing.T) {
+	err := rbdFailure(cephcmd.ImageRef{PoolRef: cephcmd.PoolRef{Pool: "vms"}, Image: "a"}, &cephcmd.Error{Command: cephcmd.CmdRBDInfo, Kind: cephcmd.KindUnavailable, Detail: rbdread.PaceBusy})
+	var op *resource.ResourceOperationError
+	if !errors.As(err, &op) || !strings.Contains(op.Message, "still running") || strings.Contains(op.Message, "30") {
+		t.Errorf("%v", err)
 	}
 }
