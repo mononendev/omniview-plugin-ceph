@@ -337,7 +337,7 @@ func TestAnOSDOfWeightZeroIsNoPlace(t *testing.T) {
 func TestAnOutWaitsForUncleanDataWithNoOSDOut(t *testing.T) {
 	m := gatetest.Hosts(1, 4, 2)
 	m.Degraded = 5000
-	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "No OSD is out, and the cluster has not finished")
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "The cluster has not finished moving or repairing data")
 	m = gatetest.Hosts(1, 4, 2)
 	m.Inconsistent = 1
 	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "inconsistent")
@@ -434,11 +434,11 @@ func TestAnOutOfDownOSDsOnUncleanDataKeepsEveryOtherLimit(t *testing.T) {
 	m.Lock()
 	m.InSince = time.Now().Add(-time.Hour)
 	m.Unlock()
-	refused(t, send(t, m, must(t)(cephgate.Out([]int32{2}))), "osd.0, osd.1 are out, and the cluster has not finished")
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{2}))), "and osd.0, osd.1 are out")
 	// An up OSD with the down one: refused.
 	m = gatetest.Hosts(1, 8, 2)
 	down(m, 0)
-	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0, 1}))), "No OSD is out, and the cluster has not finished")
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0, 1}))), "The cluster has not finished moving or repairing data")
 	// The failure domain: down OSDs of two hosts are lost together.
 	m = gatetest.Hosts(1, 8, 2)
 	down(m, 0, 2)
@@ -471,7 +471,7 @@ func TestCheckGivesTheNewRefusalsAsSendDoes(t *testing.T) {
 		},
 			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "places its min_size needs"},
 		"unclean data": {func(m *gatetest.Model) { m.Degraded = 5000 },
-			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "No OSD is out, and the cluster has not finished"},
+			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "The cluster has not finished moving or repairing data"},
 		"inconsistent": {func(m *gatetest.Model) { m.Inconsistent = 1 },
 			func(t *testing.T) cephgate.Write { return must(t)(cephgate.Out([]int32{0})) }, "active+clean+inconsistent"},
 		"noout with 5 down": {func(m *gatetest.Model) {
@@ -645,4 +645,25 @@ func TestWeightSetsAppearingBetweenTwoOSDsStopTheRest(t *testing.T) {
 		t.Fatalf("%v, %v", err, m.Writes)
 	}
 	refused(t, stopped.Err, "weight sets")
+}
+
+// With more protections off than the limit (several processes set flags at once), every set and out is refused, and
+// clearing a flag stays possible.
+func TestFlagsOverTheLimitRefuseSetsAndOuts(t *testing.T) {
+	m := gatetest.Hosts(1, 4, 2)
+	m.Flags = []string{"nobackfill", "noout", "norebalance"}
+	refused(t, send(t, m, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub))), "at most 2")
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "Clear one first")
+	if err := send(t, m, must(t)(cephgate.UnsetFlag(cephcmd.FlagNoBackfill))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An OSD of CRUSH weight 0 holds no data: it does not keep its class in. With the other OSD of the class at weight 0,
+// the out of the last weighted one is refused.
+func TestAnOSDOfWeightZeroDoesNotKeepItsClass(t *testing.T) {
+	m := gatetest.Hosts(1, 8, 2)
+	m.OSDs[6].Class, m.OSDs[7].Class = "ssd", "ssd"
+	m.OSDs[7].Weightless = true
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{6}))), "class ssd")
 }

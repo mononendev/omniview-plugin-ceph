@@ -23,7 +23,7 @@ func TestTheGateHasTheLastWord(t *testing.T) {
 	// noout is set on the fixture: nobackfill with it would leave a failed OSD in and its data not rebuilt. The dry run
 	// that a person sees says so, in the gate's words, and offers no run.
 	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "nobackfill"})
-	const why = "noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first."
+	const why = "Setting noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first."
 	if len(p.Blockers) != 1 || p.Blockers[0] != why || p.Revision != "" {
 		t.Fatalf("the dry run does not say what the gate refuses: %+v", p)
 	}
@@ -129,7 +129,7 @@ func TestThePreviewSaysWhatTheGateRefuses(t *testing.T) {
 	h, w, s := startWrites(t, changesFile)
 	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
 	if !slices.ContainsFunc(p.Blockers, func(b string) bool {
-		return strings.HasPrefix(b, "osd.8 is out, and the cluster has not finished moving or repairing data")
+		return strings.HasPrefix(b, "The cluster has not finished moving or repairing data") && strings.Contains(b, "and osd.8 is out.")
 	}) || p.Revision != "" {
 		t.Fatalf("%+v", p.Blockers)
 	}
@@ -165,7 +165,9 @@ func TestThePreviewSaysTheNewRefusalsOfTheGate(t *testing.T) {
 	// No OSD is out, and the recorded placement groups are degraded.
 	h, _, s := startWrites(t, changesFile, func(w *cephWrites) { setOSD(w, []int{8}, new(true), nil, "") })
 	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
-	if !slices.ContainsFunc(p.Blockers, func(b string) bool { return strings.HasPrefix(b, "No OSD is out, and the cluster has not finished") }) || p.Revision != "" {
+	if !slices.ContainsFunc(p.Blockers, func(b string) bool {
+		return strings.HasPrefix(b, "The cluster has not finished") && strings.Contains(b, "and no OSD is out.")
+	}) || p.Revision != "" {
 		t.Fatalf("unclean data: %+v", p.Blockers)
 	}
 	// noout is set, and osd.3 and osd.14 are down and in as recorded: three more make five.

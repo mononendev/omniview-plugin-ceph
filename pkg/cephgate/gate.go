@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 )
@@ -39,6 +41,8 @@ type Ticket struct {
 	argv  []string
 	until time.Time
 	used  atomic.Bool
+	// still are the checks of the caller of Send, asked again when the vector is taken.
+	still func() error
 }
 
 // ErrNoTicket is the error of a ticket that the gate did not give, that was used, or that ran out. It wraps
@@ -71,6 +75,12 @@ func (t *Ticket) Argv() ([]string, error) {
 	if Off() {
 		// The kill switch was set after the gate judged: the ticket is spent, and nothing is sent.
 		return nil, errors.Join(ErrNoTicket, cephcmd.ErrNotAllowed)
+	}
+	if t.still != nil {
+		// The caller's checks (the plugin's opt-in) right before the vector leaves: the ticket is spent.
+		if err := t.still(); err != nil {
+			return nil, errors.Join(refuse(sentence(err.Error())), ErrNoTicket, cephcmd.ErrNotAllowed)
+		}
 	}
 	if time.Now().After(t.until) {
 		return nil, errors.Join(ErrTicketOld, ErrNoTicket, cephcmd.ErrNotAllowed)
@@ -108,7 +118,7 @@ func approve(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws 
 	}
 	for _, check := range still {
 		if err := check(ctx); err != nil {
-			return nil, refuse(err.Error())
+			return nil, refuse(sentence(err.Error()))
 		}
 	}
 	if len(ws) == 0 {
@@ -121,7 +131,7 @@ func approve(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws 
 	}
 	v, err := read(ctx, r, release, ws[0])
 	if err != nil {
-		return nil, refuse(err.Error() + ", so it was not made.")
+		return nil, refuse(sentence(err.Error()) + ", so it was not made.")
 	}
 	if seq != nil {
 		// Since the first OSD, only this change's own OSDs may have changed in the OSD map: anything else is a change by
@@ -284,8 +294,21 @@ func sendOne(ctx context.Context, t Target, release cephcmd.Release, judged, w W
 		// The state that was judged is too old to write on: nothing is sent.
 		return cephcmd.Output{}, refuse("Reading the cluster took longer than " + ticketLife.String() + ", so what was read is too old to write on.")
 	}
-	ticket := &Ticket{argv: argv, until: until}
+	ticket := &Ticket{argv: argv, until: until, still: func() error {
+		for _, check := range still {
+			if err := check(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
 	return cephcmd.Call(ctx, spec, release, func(ctx context.Context, l cephcmd.Limits) (cephcmd.Output, error) {
 		return t.Write(ctx, ticket, l)
 	})
+}
+
+// sentence is text with a capital first letter, for a reason that begins with a text built elsewhere.
+func sentence(text string) string {
+	r, size := utf8.DecodeRuneInString(text)
+	return string(unicode.ToUpper(r)) + text[size:]
 }

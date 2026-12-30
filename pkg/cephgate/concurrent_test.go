@@ -75,6 +75,35 @@ func (p *paced) Write(ctx context.Context, t *cephgate.Ticket, l cephcmd.Limits)
 
 func (p *paced) Close() error { return nil }
 
+// schedule is what the gates of one test send, one write each: prep makes the model before, count is what is measured
+// after each step, with the model locked.
+type schedule struct {
+	writes []cephgate.Write
+	prep   func(m *gatetest.Model)
+	count  func(m *gatetest.Model) int
+}
+
+// outs is a schedule of outs: it counts the OSDs out that were in at the start (the operator's out not counted).
+func outs(t *testing.T, requests [][]int32) schedule {
+	sc := schedule{count: func(m *gatetest.Model) int {
+		k := 0
+		for _, o := range m.OSDs {
+			if !o.In && o.ID != 22 && o.ID != 23 {
+				k++
+			}
+		}
+		return k
+	}}
+	for _, ids := range requests {
+		w, err := cephgate.Out(ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.writes = append(sc.writes, w)
+	}
+	return sc
+}
+
 // event is one step of a schedule: which gate went on, and whether it was a write.
 type event struct {
 	gate  int
@@ -93,14 +122,17 @@ type outcome struct {
 // runSchedule lets the gates send their outs on a fresh model in the order of prefix, then always the first gate it
 // may take. With foreignAt > 0, osd.23 is out at the start, and the operator marks osd.22 out and osd.23 in right
 // before the read or write numbered foreignAt.
-func runSchedule(t *testing.T, requests [][]int32, prefix []int, foreignAt int) outcome {
+func runSchedule(t *testing.T, sc schedule, prefix []int, foreignAt int) outcome {
 	t.Helper()
 	m := gatetest.Hosts(1, 6, 4)
 	if foreignAt > 0 {
 		m.OSDs[23].In = false
 		m.Settle()
 	}
-	n := len(requests)
+	if sc.prep != nil {
+		sc.prep(m)
+	}
+	n := len(sc.writes)
 	w := &world{m: m, foreignAt: foreignAt, lastRead: make([]int, n)}
 	runners := make([]*paced, n)
 	finished := make(chan int, n)
@@ -119,11 +151,7 @@ func runSchedule(t *testing.T, requests [][]int32, prefix []int, foreignAt int) 
 			state[i] = at{done: true}
 		}
 	}
-	for i, ids := range requests {
-		wr, err := cephgate.Out(ids)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for i, wr := range sc.writes {
 		go func() {
 			_, err := cephgate.Send(context.Background(), runners[i], cephcmd.Tentacle, wr)
 			var no *cephgate.Refusal
@@ -138,13 +166,7 @@ func runSchedule(t *testing.T, requests [][]int32, prefix []int, foreignAt int) 
 	outNow := func() int {
 		m.Lock()
 		defer m.Unlock()
-		k := 0
-		for _, o := range m.OSDs {
-			if !o.In && o.ID != 22 && o.ID != 23 {
-				k++
-			}
-		}
-		return k
+		return sc.count(m)
 	}
 	var o outcome
 	var last *event
@@ -176,10 +198,10 @@ func runSchedule(t *testing.T, requests [][]int32, prefix []int, foreignAt int) 
 }
 
 // everyOrder runs every order of the gates' events, with the operator at foreignAt (0: none), and calls see on each.
-func everyOrder(t *testing.T, requests [][]int32, foreignAt int, see func(outcome)) {
+func everyOrder(t *testing.T, sc schedule, foreignAt int, see func(outcome)) {
 	var prefix []int
 	for {
-		o := runSchedule(t, requests, prefix, foreignAt)
+		o := runSchedule(t, sc, prefix, foreignAt)
 		see(o)
 		// The next order: the last choice with one left untried, one further.
 		k := len(o.choices) - 1
@@ -213,7 +235,7 @@ func TestSeveralGatesPassTheLimitByAtMostNMinusOne(t *testing.T) {
 			n := len(requests)
 			bound := cephcmd.MaxChangeOSDs + n - 1
 			runs, most := 0, 0
-			everyOrder(t, requests, 0, func(o outcome) {
+			everyOrder(t, outs(t, requests), 0, func(o outcome) {
 				runs++
 				most = max(most, o.most)
 				if o.most > bound {
@@ -239,7 +261,7 @@ func TestAnOperatorAtAnyMomentStopsTheGates(t *testing.T) {
 			runs := 0
 			for at := 1; ; at++ {
 				fired := false
-				everyOrder(t, requests, at, func(o outcome) {
+				everyOrder(t, outs(t, requests), at, func(o outcome) {
 					runs++
 					fired = fired || o.fired
 					if o.broken != "" || o.most > bound {
@@ -251,6 +273,40 @@ func TestAnOperatorAtAnyMomentStopsTheGates(t *testing.T) {
 				}
 			}
 			t.Logf("%d runs", runs)
+		})
+	}
+}
+
+// Several processes set flags at the same moment: each judges the flags it read, so N processes together can leave
+// at most MaxProtectionsOff + N - 1 of the four protections off, also noout with norecover or nobackfill. Every order is
+// tried, and the bound is reached. The plugin says so after the write (pkg/plugin), and every later set or out is
+// refused until a flag is cleared (TestFlagsOverTheLimitRefuseSetsAndOuts).
+func TestSeveralGatesSetFlagsPastTheLimitByAtMostNMinusOne(t *testing.T) {
+	for _, flags := range [][]cephcmd.Flag{{cephcmd.FlagNoOut, cephcmd.FlagNoRecover}, {cephcmd.FlagNoOut, cephcmd.FlagNoBackfill, cephcmd.FlagNoRecover}} {
+		t.Run(fmt.Sprint(flags), func(t *testing.T) {
+			sc := schedule{prep: func(m *gatetest.Model) { m.Flags = []string{"norebalance"} }, count: func(m *gatetest.Model) int {
+				k := 0
+				for _, f := range m.Flags {
+					if f == "noout" || f == "norebalance" || f == "nobackfill" || f == "norecover" {
+						k++
+					}
+				}
+				return k
+			}}
+			for _, f := range flags {
+				sc.writes = append(sc.writes, must(t)(cephgate.SetFlag(f)))
+			}
+			bound := cephgate.MaxProtectionsOff + len(flags) - 1
+			most := 0
+			everyOrder(t, sc, 0, func(o outcome) {
+				most = max(most, o.most)
+				if o.most > bound {
+					t.Fatalf("order %v: %d protections off, more than %d", o.choices, o.most, bound)
+				}
+			})
+			if most != bound {
+				t.Fatalf("at most %d protections off, not %d: the test proves little", most, bound)
+			}
 		})
 	}
 }

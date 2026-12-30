@@ -175,7 +175,7 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	// Only mon_osd_min_in_ratio is kept; the rest of the configuration is dropped here.
 	ratio, ok := minInRatio(config)
 	if !ok {
-		return nil, &unread{what: "mon_osd_min_in_ratio", why: "its stored value is not a number from 0 to 1"}
+		return nil, &unread{what: "the setting mon_osd_min_in_ratio", why: "its stored value is not a number from 0 to 1"}
 	}
 	v.minIn = ratio
 	// The time of the cluster, read last: its stamp is at least as new as the counts of the status.
@@ -239,15 +239,15 @@ func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.
 		// same OSDs is of the moment of that map; one that says the same as the status judged makes that one of it too.
 		var err error
 		if status, _, err = cephcmd.Run(ctx, r, release, cephcmd.Status()); err != nil {
-			return refuse(failedRead("the status", err).Error() + ", so it was not made.")
+			return refuse(sentence(failedRead("the status", err).Error()) + ", so it was not made.")
 		}
 		if momentOf(status) != v.moment {
-			return refuse("An OSD went in or out while the change was judged (the status read before and after the OSD map differs): somebody else changed the cluster at the same moment. Nothing was sent; look at the dry run again.")
+			return refuse("An OSD went in or out while the change was judged (the status read before and after the OSD map differs): somebody else changed the cluster at the same moment. Look at the dry run again.")
 		}
 	}
 	dump, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
 	if err != nil {
-		return refuse(failedRead("the OSD map", err).Error() + ", so it was not made.")
+		return refuse(sentence(failedRead("the OSD map", err).Error()) + ", so it was not made.")
 	}
 	var upmaps dumpUpmaps
 	if v.tables {
@@ -256,12 +256,12 @@ func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.
 		}
 	}
 	if mapFacts(dump, upmaps, nil) != v.facts {
-		return refuse(fmt.Sprintf("The OSD map changed while the change was judged (epoch %d, now %d): somebody else changed the cluster at the same moment. Nothing was sent; look at the dry run again.",
+		return refuse(fmt.Sprintf("The OSD map changed while the change was judged (epoch %d, now %d): somebody else changed the cluster at the same moment. Look at the dry run again.",
 			v.epoch, dump.Epoch))
 	}
 	if status != nil && !countsAgree(status, dump) {
 		// Both reads of the status said the same, but not what the map says: the status is behind the map.
-		return refuse("The status counts other OSDs up or in than the OSD map, so one of them is old. Nothing was sent; try again in a minute.")
+		return refuse("The status counts other OSDs up or in than the OSD map, so one of them is old. Try again in a minute.")
 	}
 	return nil
 }
