@@ -415,7 +415,7 @@ var mutants = []mutant{
 		old: "return slices.Equal(others(m[1]), others(m[2]))", new: "return slices.Equal(others(m[1]), others(m[1]))",
 		pkgs: []string{"./pkg/plugin/"}, run: "PastTheLimitAreToldFirst"},
 	{name: "an out passes while the flags are over the limit", file: "pkg/cephgate/limits.go",
-		old: "if err := JudgeFlags(v.flags); err != nil {", new: "if err := JudgeFlags(v.flags); false {",
+		old: "\tif err := overLimit(v); err != nil {\n\t\treturn err\n\t}\n\tif len(v.crush.ChooseArgs) > 0 {", new: "\tif len(v.crush.ChooseArgs) > 0 {",
 		pkgs: []string{"./pkg/cephgate/"}, run: "OverTheLimitRefuse"},
 	{name: "the ticket does not ask the opt-in", file: "pkg/cephgate/gate.go",
 		old: "\tif t.still != nil {\n", new: "\tif false {\n",
