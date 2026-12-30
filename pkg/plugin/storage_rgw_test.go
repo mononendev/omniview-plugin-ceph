@@ -410,7 +410,7 @@ func TestADeletedBucketLeavesTheStoreAndTheList(t *testing.T) {
 // radosgw-admin runs only on a release whose start options were measured; a newer or unknown one runs nothing.
 func TestRGWRunsOnlyOnAMeasuredRelease(t *testing.T) {
 	withClock(t)
-	for _, major := range []int{0, 17, 21} {
+	for _, major := range []int{0, 17, 18, 21} {
 		run := &rgwRunner{}
 		s := rgwSession(run, "ro-rgw", ".rgw.root", "default.rgw.meta")
 		s.latest.Release.Major = major

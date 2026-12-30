@@ -1,0 +1,15 @@
+[
+    "sbx-condition",
+    "sbx-pab",
+    "sbx-versioned",
+    "sbx-suspended",
+    "sbx-many",
+    "sbx-private",
+    "sbx-public-policy",
+    "sbx-public-acl",
+    "sbx-lock",
+    "sbt/sbx-photos",
+    "sbx-quota",
+    "sbx-auth",
+    "sbx-indexless"
+]

@@ -220,14 +220,46 @@ func (s Spec) ToolArgs() []string {
 	}
 }
 
-// RGWDataLogWatch is the one write-mode right of radosgw-admin: the watch on the data log's generation record of the
-// zone, which every start of radosgw-admin sets (see ToolCapabilities).
+// RGWDataLogWatch is the write-mode right that radosgw-admin of Ceph 20 needs to start: the watch on the data log's
+// generation record of the zone (see RGWWriteRights).
 func RGWDataLogWatch(zone string) string {
 	return "allow rw pool=" + zone + ".rgw.log object_prefix data_loggenerations_metadata"
 }
 
-// RGWServiceArgs are the options that keep radosgw-admin from writing at its start, measured on 20.2: without its
-// cache it makes no notify objects in the control pool, and without restore shards (Ceph 20 and later, which other
+// RGWWriteRights are the write-mode rights that radosgw-admin of release r needs only to start, measured on 19.2 and
+// 20.2 with the options of RGWServiceArgs:
+//
+//   - Ceph 19 needs none: its start tries the data log watch, logs the refusal and goes on.
+//   - Ceph 20 fails without the data log watch (exit 5).
+//
+// A watch is a write-mode operation, and the right lets its holder write that object; the README says what that can
+// break. A full read round was compared object by object before and after: nothing is created or rewritten; only the
+// modification time of the watched object changes. Ceph 18 is not run at all (RGWRelease): its start re-creates the
+// notify objects of the control pool, which changes their version.
+func RGWWriteRights(zone string, r Release) []string {
+	if r == Tentacle {
+		return []string{RGWDataLogWatch(zone)}
+	}
+	return nil
+}
+
+// RGWRelease says why radosgw-admin of release r is not run, "" when it is. Its start was measured to change nothing
+// with the vector and the rights of the plugin on Ceph 19.2 and 20.2 only.
+func RGWRelease(r Release) string {
+	switch {
+	case r == 0:
+		return "The Ceph release of the cluster is not known yet, and radosgw-admin is run only on a release where it was measured."
+	case r == Reef:
+		return "The S3 part is not supported on Ceph 18: every start of its radosgw-admin re-creates the notify objects of the gateway's control pool, which is a write, so the plugin does not run it."
+	case r < Squid || r > Tentacle:
+		return "This Ceph release (" + strconv.Itoa(int(r)) + ") is not supported for the S3 part yet: radosgw-admin is run only on Ceph 19 and 20, where its start was measured to change nothing."
+	}
+	return ""
+}
+
+// RGWServiceArgs are the options that keep radosgw-admin from writing at its start, measured on 19.2 and 20.2: without
+// its cache it makes no notify objects in the control pool (Ceph 18 makes them anyway, so it is not run), and without
+// restore shards (Ceph 20 and later, which other
 // releases refuse as an unknown flag) it makes no restore queue in the log pool. Neither changes what a read shows.
 func RGWServiceArgs(r Release) []string {
 	out := []string{"--rgw_cache_enabled", "false"}
@@ -309,12 +341,9 @@ func optionArgs(n Name, values ...string) ([]string, error) {
 // holder of that key can read every S3 key with `rados`. Without users the buckets are read and the users are not:
 // `user list`, `user stats` and `bucket limit check` (which lists the users) need it.
 //
-// radosgw-admin needs one write-mode right even to read, measured on 20.2: every start sets a watch on the data log's
-// generation record (RGWDataChangesLog::start, which fails the command without it), and a watch is a write-mode op.
-// The right is held to that one object (RGWDataLogWatch). Its holder could overwrite the record, which breaks the data
-// log of the zone (multisite sync) until it is repaired; the README says so. The other writes of its start are turned
-// off in the vector (RGWServiceArgs), not granted.
-func ToolCapabilities(p Program, pools []string, users bool) (mon, osd string) {
+// radosgw-admin of release r also gets RGWWriteRights(zone, r): what it needs only to start. The other writes of its
+// start are turned off in the vector (RGWServiceArgs), not granted.
+func ToolCapabilities(p Program, pools []string, users bool, r Release) (mon, osd string) {
 	switch p {
 	case ProgramRBD:
 		mon = "allow service mon r, allow service osd r, allow service pg r"
@@ -338,8 +367,8 @@ func ToolCapabilities(p Program, pools []string, users bool) (mon, osd string) {
 			"allow r class-read pool=" + zone + ".rgw.meta namespace=root",
 			"allow r class-read pool=" + zone + ".rgw.buckets.index",
 			"allow r class-read pool=" + zone + ".rgw.log",
-			RGWDataLogWatch(zone),
 		}
+		parts = append(parts, RGWWriteRights(zone, r)...)
 		if users {
 			parts = append(parts, "allow r class-read pool="+zone+".rgw.meta namespace=users.uid")
 		}

@@ -43,17 +43,19 @@ func verbs() string {
 		}
 		fmt.Fprintf(&b, "%s\n", strings.Join(words, " "))
 	}
-	for _, p := range cephcmd.Programs {
-		place := "<pool>"
-		if p == cephcmd.ProgramRGW {
-			place = "<zone>"
-		}
-		mon, osd := cephcmd.ToolCapabilities(p, []string{place}, false)
-		fmt.Fprintf(&b, "caps %s mon: %s\ncaps %s osd: %s\n", p, mon, p, osd)
-	}
-	_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"<zone>"}, true)
-	fmt.Fprintf(&b, "caps %s osd with users (reads S3 keys): %s\n", cephcmd.ProgramRGW, osd)
+	mon, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRBD, []string{"<pool>"}, false, cephcmd.Squid)
+	fmt.Fprintf(&b, "caps rbd mon: %s\ncaps rbd osd: %s\n", mon, osd)
+	mon, _ = cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"<zone>"}, false, cephcmd.Squid)
+	fmt.Fprintf(&b, "caps %s mon: %s\n", cephcmd.ProgramRGW, mon)
 	for _, r := range []cephcmd.Release{cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle} {
+		if why := cephcmd.RGWRelease(r); why != "" {
+			fmt.Fprintf(&b, "%s on %s: not run\n", cephcmd.ProgramRGW, r)
+			continue
+		}
+		_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"<zone>"}, false, r)
+		fmt.Fprintf(&b, "caps %s osd on %s: %s\n", cephcmd.ProgramRGW, r, osd)
+		_, osd = cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"<zone>"}, true, r)
+		fmt.Fprintf(&b, "caps %s osd on %s with users (reads S3 keys): %s\n", cephcmd.ProgramRGW, r, osd)
 		fmt.Fprintf(&b, "start options of %s on %s: %s\n", cephcmd.ProgramRGW, r, strings.Join(cephcmd.RGWServiceArgs(r), " "))
 	}
 	b.WriteString("\n## Writes (the change user, only through the change gate)\n")
@@ -156,11 +158,13 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 	caps := []string{mon, mgr, cephcmd.ChangeCapabilities()}
 	for _, p := range cephcmd.Programs {
 		for _, users := range []bool{false, true} {
-			tm, to := cephcmd.ToolCapabilities(p, []string{"rbd"}, users)
-			if p == cephcmd.ProgramRGW {
-				to = withoutTheWatch(to, "rbd")
+			for _, r := range []cephcmd.Release{cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle, cephcmd.Tentacle + 1} {
+				tm, to := cephcmd.ToolCapabilities(p, []string{"rbd"}, users, r)
+				if p == cephcmd.ProgramRGW {
+					to = withoutTheStartRights(to, "rbd", r)
+				}
+				caps = append(caps, tm, to)
 			}
-			caps = append(caps, tm, to)
 		}
 	}
 	for _, caps := range caps {
@@ -175,46 +179,68 @@ func TestNoCommandHoldsADeniedWord(t *testing.T) {
 	}
 }
 
-// theWatch is the one write-mode right of all capabilities: the watch that every start of radosgw-admin sets on the
-// data log's generation record of the zone, measured on 20.2 (cephcmd.ToolCapabilities). It is spelled here a second
-// time, apart from cephcmd, so that a change of the constant there is a change of this test too.
-const theWatch = "allow rw pool=%s.rgw.log object_prefix data_loggenerations_metadata"
-
-// withoutTheWatch takes the watch out of the capabilities of the S3 user, exactly as spelled; anything else with a
-// write stays in and is found.
-func withoutTheWatch(caps, zone string) string {
-	return strings.Replace(caps, fmt.Sprintf(theWatch, zone), "", 1)
+// theStartRights are the only write-mode rights of all capabilities: what radosgw-admin of each release needs only to
+// start, measured on 19.2 and 20.2 (cephcmd.RGWWriteRights); Ceph 18 runs no radosgw-admin at all. They are spelled here a second time, apart from
+// cephcmd, so that a change of a constant there is a change of this test too.
+var theStartRights = map[cephcmd.Release]string{
+	cephcmd.Tentacle: "allow rw pool=%s.rgw.log object_prefix data_loggenerations_metadata",
 }
 
-// The exception is the watch exactly: another prefix, no prefix, another pool or a wider right is a write that the
-// check of the capabilities finds, and the RBD user never has it.
-func TestOnlyTheDataLogWatchIsAWrite(t *testing.T) {
-	if got := cephcmd.RGWDataLogWatch("default"); got != fmt.Sprintf(theWatch, "default") {
-		t.Fatalf("the watch of radosgw-admin changed: %q", got)
+// withoutTheStartRights takes the start right of release r out of the capabilities of the S3 user, exactly as
+// spelled; anything else with a write stays in and is found.
+func withoutTheStartRights(caps, zone string, r cephcmd.Release) string {
+	if f, ok := theStartRights[r]; ok {
+		return strings.Replace(caps, fmt.Sprintf(f, zone), "", 1)
 	}
-	writes := func(caps string) bool {
-		caps = withoutTheWatch(caps, "default")
-		return strings.Contains(caps, "allow rw") || strings.Contains(caps, "allow w") || strings.Contains(caps, "allow *") || strings.Contains(caps, " x")
-	}
-	_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"default"}, true)
-	if writes(osd) {
-		t.Fatalf("the S3 user writes more than the watch: %s", osd)
-	}
-	for name, wider := range map[string]string{
-		"another prefix": "allow rw pool=default.rgw.log object_prefix data_log",
-		"no prefix":      "allow rw pool=default.rgw.log",
-		"another pool":   "allow rw pool=default.rgw.meta object_prefix data_loggenerations_metadata",
-		"a wider right":  "allow rwx pool=default.rgw.log object_prefix data_loggenerations_metadata",
-		"twice":          fmt.Sprintf(theWatch, "default") + ", " + fmt.Sprintf(theWatch, "default"),
-		"another zone":   fmt.Sprintf(theWatch, "other"),
-	} {
-		if !writes(osd + ", " + wider) {
-			t.Errorf("%s passes the check: %s", name, wider)
+	return caps
+}
+
+// The exception is each start right exactly, for its release only: another prefix, no prefix, another pool, a wider
+// right, the right of another release or a second copy is a write that the check of the capabilities finds, and the
+// RBD user never has one.
+func TestOnlyTheStartRightsAreWrites(t *testing.T) {
+	for r, f := range theStartRights {
+		if got := cephcmd.RGWWriteRights("default", r); len(got) != 1 || got[0] != fmt.Sprintf(f, "default") {
+			t.Fatalf("%s: the start rights of radosgw-admin changed: %q", r, got)
 		}
 	}
-	for _, users := range []bool{false, true} {
-		if _, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRBD, []string{"default"}, users); strings.Contains(osd, "data_loggenerations") || writes(osd) {
-			t.Errorf("the RBD user writes: %s", osd)
+	if got := cephcmd.RGWWriteRights("default", cephcmd.Squid); len(got) != 0 {
+		t.Fatalf("squid needs no write right: %q", got)
+	}
+	writes := func(caps string, r cephcmd.Release) bool {
+		caps = withoutTheStartRights(caps, "default", r)
+		return strings.Contains(caps, "allow rw") || strings.Contains(caps, "allow w") || strings.Contains(caps, "allow *") || strings.Contains(caps, " x")
+	}
+	for _, r := range []cephcmd.Release{cephcmd.Reef, cephcmd.Squid, cephcmd.Tentacle} {
+		_, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRGW, []string{"default"}, true, r)
+		if writes(osd, r) {
+			t.Fatalf("%s: the S3 user writes more than its start right: %s", r, osd)
+		}
+		wider := map[string]string{
+			"another prefix":     "allow rw pool=default.rgw.log object_prefix data_log",
+			"no prefix":          "allow rw pool=default.rgw.log",
+			"control, no prefix": "allow rw pool=default.rgw.control",
+			"control notify":     "allow rw pool=default.rgw.control object_prefix notify",
+			"another pool":       "allow rw pool=default.rgw.meta object_prefix data_loggenerations_metadata",
+			"a wider right":      "allow rwx pool=default.rgw.log object_prefix data_loggenerations_metadata",
+			"another zone":       fmt.Sprintf(theStartRights[cephcmd.Tentacle], "other"),
+		}
+		for other, f := range theStartRights {
+			if other != r {
+				wider["the right of "+other.String()] = fmt.Sprintf(f, "default")
+			} else {
+				wider["twice"] = fmt.Sprintf(f, "default")
+			}
+		}
+		for name, w := range wider {
+			if !writes(osd+", "+w, r) {
+				t.Errorf("%s: %s passes the check: %s", r, name, w)
+			}
+		}
+		for _, users := range []bool{false, true} {
+			if _, osd := cephcmd.ToolCapabilities(cephcmd.ProgramRBD, []string{"default"}, users, r); strings.Contains(osd, "rgw") || writes(osd, cephcmd.Squid) {
+				t.Errorf("the RBD user writes: %s", osd)
+			}
 		}
 	}
 }

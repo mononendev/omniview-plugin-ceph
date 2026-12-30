@@ -740,10 +740,17 @@ func TestOldDetailsAreShownAndRefreshedLast(t *testing.T) {
 	}
 }
 
-// The output of the real radosgw-admin 20.2.5 of the sandbox, sanitized (testdata/real/20.2.5/rgw): one bucket of each
-// kind, made with S3 calls. What the reader makes of it is what the gateway was told.
+// The output of the real radosgw-admin of Ceph 19.2.9 and 20.2.5, sanitized (testdata/real/<version>/rgw): one bucket
+// of each kind, made with S3 calls. What the reader makes of it is what the gateway was told. Ceph 18 runs no
+// radosgw-admin (cephcmd.RGWRelease); its output is only decoded (pkg/cephcmd).
 func TestRealGatewayOutput(t *testing.T) {
-	f := newFake(t, "../real/20.2.5/rgw")
+	for _, version := range []string{"19.2.9", "20.2.5"} {
+		t.Run(version, func(t *testing.T) { realGateway(t, version) })
+	}
+}
+
+func realGateway(t *testing.T, version string) {
+	f := newFake(t, "../real/"+version+"/rgw")
 	f.file["user stats --uid sbx-alice"] = "user_stats.sbx-alice"
 	f.file["user stats --uid sbx-bob --tenant sbt"] = "user_stats.sbt_sbx-bob"
 	for _, b := range []string{"sbt/sbx-photos", "sbx-auth", "sbx-condition", "sbx-indexless", "sbx-lock", "sbx-many", "sbx-pab", "sbx-private", "sbx-public-acl", "sbx-public-policy", "sbx-quota", "sbx-suspended", "sbx-versioned"} {

@@ -1,5 +1,0 @@
-Output of the real rbd and radosgw-admin of Ceph 20.2.5 (tentacle), recorded on a throwaway single-node sandbox on
-2026-12-30 with the plugin's own vectors and read-only users, then sanitized: addresses are 192.0.2.11, every uuid is
-one fixed value, the host is node1, keys would be @ACCESS@/@SECRET@ (none of these commands printed one). Bucket and
-image names are those the test plan made (sbx-*). TestRealRBDOutput (pkg/cephcmd) and TestRealGatewayOutput
-(pkg/rgwread) read them. rgw/tentacle/user_stats.json follows this output: 20.2.5 prints no size_utilized there.

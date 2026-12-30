@@ -1,0 +1,52 @@
+{
+    "key": "bucket.instance:sbx-auth:6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f.14216.3",
+    "ver": {
+        "tag": "_Vp_RTnyZlEd2y-MrfPIqvQL",
+        "ver": 2
+    },
+    "mtime": "2026-12-30T02:09:55.090661Z",
+    "data": {
+        "bucket_info": {
+            "bucket": {
+                "name": "sbx-auth",
+                "marker": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f.14216.3",
+                "bucket_id": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f.14216.3",
+                "tenant": "",
+                "explicit_placement": {
+                    "data_pool": "",
+                    "data_extra_pool": "",
+                    "index_pool": ""
+                }
+            },
+            "creation_time": "2026-12-30T02:09:55.073065Z",
+            "owner": "sbx-alice",
+            "flags": 0,
+            "zonegroup": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
+            "placement_rule": "default-placement",
+            "has_instance_obj": false,
+            "quota": {
+                "enabled": false,
+                "check_on_raw": false,
+                "max_size": -1,
+                "max_size_kb": 0,
+                "max_objects": -1
+            },
+            "num_shards": 11,
+            "bi_shard_hash_type": 0,
+            "requester_pays": false,
+            "has_website": false,
+            "swift_versioning": false,
+            "swift_ver_location": "",
+            "index_type": 0,
+            "mdsearch_config": [],
+            "reshard_status": 0,
+            "new_bucket_instance_id": ""
+        },
+        "attrs": [
+            {
+                "key": "user.rgw.acl",
+                "val": "AgLXAAAAAwIaAAAACQAAAHNieC1hbGljZQkAAABzYnggYWxpY2UEA7EAAAABAQAAAAkAAABzYngtYWxpY2UPAAAAAgAAAAAAAAAFAywAAAACAgQAAAACAAAAAAAAAAAAAAAAAAAAAgIEAAAAAQAAAAAAAAACAAAAAAAAAAkAAABzYngtYWxpY2UFAz4AAAACAgQAAAAAAAAACQAAAHNieC1hbGljZQAAAAAAAAAAAgIEAAAADwAAAAkAAABzYnggYWxpY2UAAAAAAAAAAAEAAAACAAAAAQAAAAAAAAA="
+            }
+        ]
+    }
+}

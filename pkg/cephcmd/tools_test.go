@@ -213,33 +213,37 @@ func TestDuOnlyWithFastDiff(t *testing.T) {
 func TestToolCapabilities(t *testing.T) {
 	for _, p := range Programs {
 		for _, users := range []bool{false, true} {
-			mon, osd := ToolCapabilities(p, []string{"rbd", "vms"}, users)
-			if p == ProgramRGW {
-				// The one write-mode right, exactly: the watch of radosgw-admin's start on one object.
-				if strings.Count(osd, RGWDataLogWatch("rbd")) != 1 {
-					t.Errorf("rgw caps without the data log watch: %s", osd)
+			for _, r := range []Release{Reef, Squid, Tentacle, 21} {
+				mon, osd := ToolCapabilities(p, []string{"rbd", "vms"}, users, r)
+				// The write-mode rights of radosgw-admin's start, exactly, and only those of its release.
+				want := map[Release]string{Tentacle: RGWDataLogWatch("rbd")}[r]
+				if p == ProgramRGW && want != "" {
+					if strings.Count(osd, want) != 1 {
+						t.Errorf("%s: rgw caps without %q: %s", r, want, osd)
+					}
+					osd = strings.Replace(osd, want, "", 1)
 				}
-				osd = strings.Replace(osd, RGWDataLogWatch("rbd"), "", 1)
-			} else if strings.Contains(osd, "data_loggenerations") {
-				t.Errorf("%s caps hold the data log watch: %s", p, osd)
-			}
-			for _, caps := range []string{mon, osd} {
-				for _, bad := range []string{"allow *", "allow rw", "allow w", " w ", "x ", "auth", "config-key", "allow r,", "blocklist", "profile rbd ", "profile rbd,"} {
-					if strings.Contains(caps+",", bad) {
-						t.Errorf("%s caps hold %q: %s", p, bad, caps)
+				if strings.Contains(osd, "data_loggenerations") || strings.Contains(osd, "rgw.control") {
+					t.Errorf("%s %s caps hold a right of another release: %s", p, r, osd)
+				}
+				for _, caps := range []string{mon, osd} {
+					for _, bad := range []string{"allow *", "allow rw", "allow w", " w ", "x ", "auth", "config-key", "allow r,", "blocklist", "profile rbd ", "profile rbd,"} {
+						if strings.Contains(caps+",", bad) {
+							t.Errorf("%s caps hold %q: %s", p, bad, caps)
+						}
 					}
 				}
-			}
-			if mon == "allow r" || !strings.HasPrefix(mon, "allow service mon r") {
-				t.Errorf("%s mon caps %s", p, mon)
+				if mon == "allow r" || !strings.HasPrefix(mon, "allow service mon r") {
+					t.Errorf("%s mon caps %s", p, mon)
+				}
 			}
 		}
 	}
-	_, osd := ToolCapabilities(ProgramRGW, []string{"default"}, false)
+	_, osd := ToolCapabilities(ProgramRGW, []string{"default"}, false, Squid)
 	if strings.Contains(osd, "users.uid") || !strings.Contains(osd, "rgw.meta namespace=root") {
 		t.Errorf("rgw osd caps without users read the user records: %s", osd)
 	}
-	_, osd = ToolCapabilities(ProgramRGW, []string{"default"}, true)
+	_, osd = ToolCapabilities(ProgramRGW, []string{"default"}, true, Squid)
 	if !strings.Contains(osd, "namespace=users.uid") || strings.Contains(osd, "users.keys") {
 		t.Errorf("rgw osd caps with users %s", osd)
 	}

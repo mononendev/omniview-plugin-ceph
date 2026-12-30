@@ -7,17 +7,27 @@ import (
 	"testing"
 )
 
-// The output of the real rbd 20.2.5 of the sandbox, sanitized (testdata/real/20.2.5/rbd): every file decodes with the
-// decoder of its command, and the values are those the images were made with.
+// The output of the real rbd of Ceph 18.2.8, 19.2.9 and 20.2.5, sanitized (testdata/real/<version>/rbd): every file
+// decodes with the decoder of its command, and the values are those the images were made with.
 func TestRealRBDOutput(t *testing.T) {
-	files, err := filepath.Glob("testdata/real/20.2.5/rbd/*.json")
+	for _, tc := range []struct {
+		version string
+		images  int
+		used    uint64
+	}{{"18.2.8", 4, 32 << 20}, {"19.2.9", 4, 32 << 20}, {"20.2.5", 5, 64 << 20}} {
+		t.Run(tc.version, func(t *testing.T) { realRBD(t, tc.version, tc.images, tc.used) })
+	}
+}
+
+func realRBD(t *testing.T, version string, images int, wantUsed uint64) {
+	files, err := filepath.Glob("testdata/real/" + version + "/rbd/*.json")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("%v %d", err, len(files))
 	}
-	img := ImageRef{PoolRef: PoolRef{Pool: "sbpool"}, Image: "x"}
-	pool := PoolRef{Pool: "sbpool"}
+	img := ImageRef{PoolRef: PoolRef{Pool: "rbd"}, Image: "x"}
+	pool := PoolRef{Pool: "rbd"}
 	decode := map[string]func([]byte) (any, error){
-		"namespace_ls":       built(RBDNamespaceLs("sbpool")).DecodeAny,
+		"namespace_ls":       built(RBDNamespaceLs("rbd")).DecodeAny,
 		"ls":                 built(RBDLs(pool)).DecodeAny,
 		"info":               built(RBDInfoOf(img)).DecodeAny,
 		"snap_ls_all":        built(RBDSnapLs(img)).DecodeAny,
@@ -73,10 +83,10 @@ func TestRealRBDOutput(t *testing.T) {
 	for _, row := range got["du_image.default.sbx-fast"].(*RBDDu).Images {
 		used += row.Used
 	}
-	if used != 64<<20 {
+	if used != wantUsed {
 		t.Errorf("du of sbx-fast %d", used)
 	}
-	if names := got["ls.default"].([]string); len(names) != 5 {
+	if names := got["ls.default"].([]string); len(names) != images {
 		t.Errorf("ls %v", names)
 	}
 }
@@ -86,4 +96,36 @@ func built[T any](c Command[T], err error) Command[T] {
 		panic(err)
 	}
 	return c
+}
+
+// The output of the real radosgw-admin of Ceph 18.2.8, 19.2.9 and 20.2.5, sanitized (testdata/real/<version>/rgw):
+// every file decodes with the decoder of its command.
+func TestRealRGWOutputDecodes(t *testing.T) {
+	ref := BucketRef{Bucket: "b"}
+	decode := map[string]func([]byte) (any, error){
+		"realm_list": RGWRealmList().DecodeAny, "zonegroup_list": RGWZonegroupList().DecodeAny, "zone_list": RGWZoneList().DecodeAny,
+		"bucket_list": RGWBucketList().DecodeAny, "bucket_limit_check": RGWBucketLimitCheck().DecodeAny, "reshard_list": RGWReshardList().DecodeAny,
+		"user_list": RGWUserList().DecodeAny, "user_stats": built(RGWUserStatsOf(UserRef{ID: "u"})).DecodeAny,
+		"bucket_stats": built(RGWBucketStatsOf(ref)).DecodeAny, "policy": built(RGWBucketPolicyOf(ref)).DecodeAny,
+		"instance": built(RGWBucketInstanceOf(ref, "id")).DecodeAny,
+	}
+	files, err := filepath.Glob("testdata/real/*/rgw/*.json")
+	if err != nil || len(files) < 3*30 {
+		t.Fatalf("%v %d", err, len(files))
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kind, _, _ := strings.Cut(filepath.Base(f), ".")
+		fn, ok := decode[strings.TrimSuffix(kind, ".json")]
+		if !ok {
+			t.Errorf("%s: no decoder", f)
+			continue
+		}
+		if _, err := fn(b); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
 }

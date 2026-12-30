@@ -19,10 +19,10 @@ func CreateUserCommand(id string) string {
 
 // CreateToolUserCommand is the command, run on a node as root, that creates the read-only cephx user of rbd or
 // radosgw-admin with the capabilities of cephcmd.ToolCapabilities for the pools (rbd; none: all pools) or the zone
-// (radosgw-admin), and writes its keyring readable by root only. users adds the user records of the gateway, whose
+// (radosgw-admin) on Ceph release r, and writes its keyring readable by root only. users adds the user records of the gateway, whose
 // holder can read every S3 key: see the README.
-func CreateToolUserCommand(p cephcmd.Program, id string, pools []string, users bool) string {
-	mon, osd := cephcmd.ToolCapabilities(p, pools, users)
+func CreateToolUserCommand(p cephcmd.Program, id string, pools []string, users bool, r cephcmd.Release) string {
+	mon, osd := cephcmd.ToolCapabilities(p, pools, users, r)
 	return keyringCommand(id, "mon '"+mon+"' osd '"+osd+"'")
 }
 
