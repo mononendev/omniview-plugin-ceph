@@ -271,6 +271,10 @@ func TestTwoFilesOfOneKindDoNotShareIDs(t *testing.T) {
 	for name, files := range map[string]Files{
 		"own files":        {Ceph: []string{write(t, "a.yaml", own), write(t, "b.yaml", own)}},
 		"Proxmox VE files": {Proxmox: []string{write(t, "a.yaml", pveFileText), write(t, "b.yaml", pveFileText)}},
+		"Proxmox VE files with an own entry": {
+			Ceph:    []string{write(t, "own.yaml", own)},
+			Proxmox: []string{write(t, "a.yaml", pveFileText), write(t, "b.yaml", pveFileText)},
+		},
 	} {
 		if _, err := Load(context.Background(), files); err == nil || !strings.Contains(err.Error(), `"home"`) {
 			t.Errorf("%s: an id in two of them must be refused: %v", name, err)

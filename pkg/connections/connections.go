@@ -47,16 +47,13 @@ type loaded struct {
 // of the plugin's own files replaces the entry of the same id in a Proxmox VE file, whole: nothing of the two is mixed.
 func readAll(files Files) ([]loaded, error) {
 	var all []loaded
-	type origin struct {
-		path string
-		kind Source
-	}
-	owner := map[string]origin{}
+	own := map[string]string{} // the ids of the plugin's own files
 	for _, source := range []struct {
 		kind  Source
 		paths []string
 		parse func([]byte, string) ([]Spec, error)
 	}{{SourceCeph, files.Ceph, parseClusterFile}, {SourcePVE, files.Proxmox, parsePVEFile}} {
+		owner := map[string]string{}
 		for _, path := range source.paths {
 			raw, err := readFile(path)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -75,14 +72,17 @@ func readAll(files Files) ([]loaded, error) {
 			}
 			for _, spec := range specs {
 				if prev, dup := owner[spec.ID]; dup {
-					if prev.kind == SourceCeph && source.kind == SourcePVE {
-						continue
-					}
-					return nil, fmt.Errorf("cluster id %q is defined in both %s and %s", spec.ID, prev.path, path)
+					return nil, fmt.Errorf("cluster id %q is defined in both %s and %s", spec.ID, prev, path)
 				}
-				owner[spec.ID] = origin{path: path, kind: source.kind}
+				owner[spec.ID] = path
+				if _, replaced := own[spec.ID]; replaced {
+					continue
+				}
 				all = append(all, loaded{spec: spec, source: source.kind, file: expanded})
 			}
+		}
+		if source.kind == SourceCeph {
+			own = owner
 		}
 	}
 	return all, nil

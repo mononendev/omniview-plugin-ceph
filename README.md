@@ -84,7 +84,7 @@ clusters:
         pve2: {address: 192.0.2.12}    # tried after pve1 when pve1 does not answer
 ```
 
-**A cluster in both files.** Changes, block images and S3 need an entry in the plugin's own file, also for a Proxmox VE cluster. Give that entry the `id` it has in the Proxmox VE file: it then replaces that one in this plugin, whole, and the cluster is listed once. Nothing is taken over from the Proxmox VE entry, so the own entry needs its own `hosts` and `ssh` section. The Proxmox VE plugin keeps reading its file as before. The same `id` in two files of one kind is an error.
+**A cluster in both files.** Changes, block images and S3 need an entry in the plugin's own file, also for a Proxmox VE cluster. Give that entry the `id` it has in the Proxmox VE file: it then replaces that one in this plugin, whole, and the cluster is listed once. Nothing is taken over from the Proxmox VE entry, so the own entry needs its own `hosts` and `ssh` section. The Proxmox VE plugin keeps reading its file as before. An `id` of the own file holds only lower-case letters, digits, `-`, `.` and `_` (at most 63): a Proxmox VE id with other characters must first be changed in the Proxmox VE file. The same `id` in two files of one kind is an error. While the own file cannot be read or has an error, no cluster of either file starts, because the plugin cannot know which entries it replaces.
 
 With two different ids the cluster is listed twice, and the connection that starts second finds the fsid already connected and does not start (`CONFLICT`, naming the other connection): one cluster is not read twice.
 

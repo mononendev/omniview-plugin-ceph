@@ -106,8 +106,10 @@ type Spec struct {
 	HostsFrom string
 	// NoNode is why the file names no node to run ceph on, though the cluster has an ssh section; then Hosts is empty.
 	NoNode string
-	// File is the base name of the file the cluster was read from, for messages.
-	File string
+	// File is the base name of the file the cluster was read from, for messages. Source is its kind: the default files
+	// of both kinds have the same base name.
+	File   string
+	Source Source
 	// SSH is the cluster's ssh section, decoded strictly by the shared package. Nil: the cluster has none, and the plugin
 	// contacts nothing.
 	SSH *sshsection.Section

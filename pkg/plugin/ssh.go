@@ -41,7 +41,7 @@ func newAccesses() *accesses {
 
 // same says whether an access was built from the same description of the cluster.
 func same(a, b connections.Spec) bool {
-	return a.ID == b.ID && a.File == b.File && slices.Equal(a.Hosts, b.Hosts) && reflect.DeepEqual(a.SSH, b.SSH)
+	return a.ID == b.ID && a.File == b.File && a.Source == b.Source && slices.Equal(a.Hosts, b.Hosts) && reflect.DeepEqual(a.SSH, b.SSH)
 }
 
 // get returns the access of the spec's connection for a start, building it when there is none or the file changed.

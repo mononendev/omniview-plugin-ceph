@@ -78,7 +78,7 @@ func (c pveCluster) spec(path string, index int) (Spec, error) {
 	if spec.Name == "" {
 		spec.Name = spec.ID
 	}
-	spec.File = filepath.Base(path)
+	spec.File, spec.Source = filepath.Base(path), SourcePVE
 	spec.SSH, spec.SSHProblem = decodeSSH(&c.SSH, path, index)
 	spec.nodesOf(host)
 	return spec, nil
