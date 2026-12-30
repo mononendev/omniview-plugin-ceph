@@ -538,6 +538,27 @@ export type Shelf = {
   /** With the answer's `anywhere`, the other OSDs that may have a device in the shelf: losing it may lose them. */
   readonly unplaced: readonly number[];
   readonly notes: readonly string[];
+  /** Set when the enclosure lists no slot and its drives are concluded from the RAID controller they share with it. */
+  readonly controller?: ShelfController;
+};
+/** The drives that are counted as part of a shelf only because they sit behind the same RAID controller: the RAID driver gives no slot. */
+export type ShelfController = {
+  readonly host: string;
+  readonly driver: string;
+  /** How the membership was concluded, and that no slot is known. */
+  readonly note: string;
+  readonly drive_count: number;
+  /** Absent in the overview. */
+  readonly drives?: readonly BehindDrive[];
+};
+export type BehindDrive = {
+  /** A `ref` in the answer's `drives`. */
+  readonly drive: string;
+  readonly device?: string;
+  readonly use: 'osd' | 'none' | 'unknown';
+  readonly use_reason?: string;
+  readonly osds: readonly SlotOSD[];
+  readonly pull?: Pull;
 };
 export type ShelfHost = {
   readonly name: string;

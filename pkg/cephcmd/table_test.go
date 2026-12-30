@@ -105,7 +105,7 @@ func TestArgvShape(t *testing.T) {
 	covered := map[Name]bool{}
 	for _, c := range allCommands(t) {
 		covered[c.Name()] = true
-		argv := c.Argv()
+		argv := c.Argv().Words()
 		s := c.Spec()
 		fixed := append(append(s.ConnectArgs(), s.Prefix...), s.Args...)
 		if !slices.Equal(argv[:len(fixed)], fixed) {
@@ -167,7 +167,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 			t.Errorf("%s: prefix %q service %s, want %q %s", s.Name, s.CapabilityPrefix(), s.Service, w.prefix, w.service)
 		}
 	}
-	if got := strings.Join(DFDetail().Argv(), " "); got != "--connect-timeout 15 df detail --format json" {
+	if got := strings.Join(DFDetail().Argv().Words(), " "); got != "--connect-timeout 15 df detail --format json" {
 		t.Errorf("df detail argv %q", got)
 	}
 	mon, mgr := Capabilities()
@@ -188,7 +188,7 @@ func TestCapabilityPrefixes(t *testing.T) {
 // answers with Ceph's own words before the limit ends the command.
 func TestArgvBoundsTheMonitorWait(t *testing.T) {
 	for _, c := range allCommands(t) {
-		argv := c.Argv()
+		argv := c.Argv().Words()
 		spec, _ := Lookup(c.Name())
 		if len(argv) < 2 || argv[0] != "--connect-timeout" {
 			t.Errorf("%s: argv %q", c.Name(), argv)

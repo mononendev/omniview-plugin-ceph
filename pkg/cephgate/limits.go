@@ -2,6 +2,7 @@ package cephgate
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -58,7 +59,7 @@ func judgeNoOutRelease(v *view) error {
 		}
 	}
 	slices.Sort(downIn)
-	if len(downIn) > cephcmd.MaxChangeOSDs {
+	if ClearRefused(cephcmd.FlagNoOut, len(downIn)) {
 		return refuse(fmt.Sprintf("%d OSDs are down and in (%s): with noout cleared Ceph marks them all out, more than the %d one out may take. Bring OSDs up, or mark them out in steps, first.",
 			len(downIn), firstNames(downIn), cephcmd.MaxChangeOSDs))
 	}
@@ -66,6 +67,9 @@ func judgeNoOutRelease(v *view) error {
 }
 
 func judgeSet(v *view, f cephcmd.Flag) error {
+	if err := overLimit(v); err != nil {
+		return err
+	}
 	after := slices.Clone(v.flags)
 	if !slices.Contains(after, string(f)) {
 		after = append(after, string(f))
@@ -81,7 +85,92 @@ func judgeSet(v *view, f cephcmd.Flag) error {
 			strings.Join(off, ", "), MaxProtectionsOff))
 	}
 	if slices.Contains(after, "noout") && (slices.Contains(after, "norecover") || slices.Contains(after, "nobackfill")) {
-		return refuse("noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first.")
+		return refuse("Setting noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first.")
+	}
+	return nil
+}
+
+// overLimit refuses when the flags that are set now already break the limits (several processes set flags at once):
+// it names them, and the flags to clear first.
+func overLimit(v *view) error {
+	err := JudgeFlags(v.flags)
+	if err == nil {
+		return nil
+	}
+	downIn := 0
+	for _, o := range v.osds {
+		if !o.up && o.in && !o.destroyed {
+			downIn++
+		}
+	}
+	clear := "one of them"
+	if way := WayOut(v.flags, downIn, ""); len(way) > 0 {
+		names := make([]string, len(way))
+		for i, f := range way {
+			names[i] = string(f)
+		}
+		clear = strings.Join(names, ", then ")
+	}
+	return refuse("The flags set now break the limits: " + err.Error() + ". Clear " + clear + " first.")
+}
+
+// clearOrder is the order in which WayOut tries the flags: the ones whose clearing lets data be rebuilt first, noout
+// last, since clearing it lets Ceph mark down OSDs out.
+var clearOrder = []cephcmd.Flag{cephcmd.FlagNoRecover, cephcmd.FlagNoBackfill, cephcmd.FlagNoRebalance, cephcmd.FlagNoOut}
+
+// WayOut is the shortest list of the set flags whose clearing, in order, brings flags within the limits, each one a
+// clearing that the gate allows while downAndIn OSDs are down and in; own first when it is one of them. nil when
+// none of one or two flags is found.
+func WayOut(flags []string, downAndIn int, own cephcmd.Flag) []cephcmd.Flag {
+	var set []cephcmd.Flag
+	for _, f := range clearOrder {
+		if slices.Contains(flags, string(f)) && !ClearRefused(f, downAndIn) {
+			set = append(set, f)
+		}
+	}
+	if i := slices.Index(set, own); i > 0 {
+		set = append([]cephcmd.Flag{own}, slices.Delete(set, i, i+1)...)
+	}
+	without := func(clear ...cephcmd.Flag) []string {
+		return slices.DeleteFunc(slices.Clone(flags), func(f string) bool { return slices.Contains(clear, cephcmd.Flag(f)) })
+	}
+	for _, f := range set {
+		if JudgeFlags(without(f)) == nil {
+			return []cephcmd.Flag{f}
+		}
+	}
+	for i, f := range set {
+		for _, g := range set[i+1:] {
+			if JudgeFlags(without(f, g)) == nil {
+				return []cephcmd.Flag{f, g}
+			}
+		}
+	}
+	return nil
+}
+
+// ClearRefused says whether the gate refuses to clear the flag f while downAndIn OSDs are down and in: noout, when Ceph
+// would then mark more OSDs out than one out may take.
+func ClearRefused(f cephcmd.Flag, downAndIn int) bool {
+	return f == cephcmd.FlagNoOut && downAndIn > cephcmd.MaxChangeOSDs
+}
+
+// JudgeFlags says what is wrong with the flags of a cluster as the limits of a set judge them, or nil: more than
+// MaxProtectionsOff of the four protections off, or noout with norecover or nobackfill. Several processes that set flags
+// at the same moment can leave such a state; the plugin says so after its write, and the gate refuses every set and
+// out until one is cleared.
+func JudgeFlags(flags []string) error {
+	var off []string
+	for _, p := range protections {
+		if slices.Contains(flags, p) {
+			off = append(off, p)
+		}
+	}
+	switch {
+	case len(off) > MaxProtectionsOff:
+		return fmt.Errorf("%d of noout, norebalance, nobackfill and norecover are set at once (%s), and at most %d may be", len(off), strings.Join(off, ", "), MaxProtectionsOff)
+	case slices.Contains(flags, "noout") && (slices.Contains(flags, "norecover") || slices.Contains(flags, "nobackfill")):
+		return errors.New("noout is set together with norecover or nobackfill, so a failed OSD stays in and its data is not rebuilt")
 	}
 	return nil
 }
@@ -91,9 +180,9 @@ func judgeExist(v *view, ids []int32) error {
 		o, ok := v.osds[id]
 		switch {
 		case !ok:
-			return refuse(fmt.Sprintf("osd.%d does not exist in the OSD map.", id))
+			return refuse(fmt.Sprintf("OSD %d does not exist in the OSD map.", id))
 		case o.destroyed:
-			return refuse(fmt.Sprintf("osd.%d is destroyed.", id))
+			return refuse(fmt.Sprintf("OSD %d is destroyed.", id))
 		}
 	}
 	return nil
@@ -114,6 +203,12 @@ func judgeOut(v *view, ids []int32) error {
 	if v.stretch {
 		return refuse("The cluster or a pool is in stretch mode: the gate does not compute an out there.")
 	}
+	if err := overLimit(v); err != nil {
+		return err
+	}
+	if len(v.crush.ChooseArgs) > 0 {
+		return refuse("The CRUSH map has weight sets (choose_args, as the crush-compat balancer writes them): the gate does not read them, so it does not compute an out there.")
+	}
 	var take []int32
 	for _, id := range ids {
 		if v.osds[id].in {
@@ -124,8 +219,10 @@ func judgeOut(v *view, ids []int32) error {
 		// All of them are out already: nothing changes.
 		return nil
 	}
-	// Both times are the cluster's: the monitors' for the in or out, the manager's for the statistics.
+	// Both times are the cluster's: the monitors' for the in or out, the manager's for the statistics. After the first
+	// OSD of this change the last in or out is its own (anything else stops the rest before the judgement).
 	switch age := v.now.Sub(v.changed); {
+	case len(v.own) > 0:
 	case age < 0:
 		return refuse("The managers' placement-group statistics are from before the last in or out of an OSD, so the counts of moving data do not show it yet. Try again in a minute.")
 	case age < Settle:
@@ -135,10 +232,14 @@ func judgeOut(v *view, ids []int32) error {
 	if v.unfound > 0 {
 		return refuse(fmt.Sprintf("%d objects are unfound: an out can take away the last copy that is looked for.", v.unfound))
 	}
-	unfinished := v.degraded > 0 || v.misplaced > 0 || v.notClean > 0
+	// The data this change's own earlier OSDs move does not count: whether data moved is as its first OSD found it.
+	unfinished := v.unfinished()
+	if len(v.own) > 0 {
+		unfinished = v.wasUnfinished
+	}
 	var out, down []int32
 	for id, o := range v.osds {
-		if !o.in {
+		if !o.in && !slices.Contains(v.own, id) {
 			out = append(out, id)
 		}
 		if !o.up {
@@ -150,12 +251,12 @@ func judgeOut(v *view, ids []int32) error {
 	// An out of OSDs that are all down starts the rebuild of what they held; it takes no copy that serves.
 	allDown := !slices.ContainsFunc(take, func(id int32) bool { return v.osds[id].up })
 	if unfinished && (len(out) > 0 || !allDown) {
-		who := "No OSD is out, and"
+		who := "no OSD is out"
 		if len(out) > 0 {
-			who = firstNames(out) + " " + isAre(out) + " out, and"
+			who = firstNames(out) + " " + isAre(out) + " out"
 		}
-		return refuse(fmt.Sprintf("%s the cluster has not finished moving or repairing data (%d degraded and %d misplaced objects, %d placement groups not active+clean: %s). A new out waits until every placement group is active+clean.",
-			who, v.degraded, v.misplaced, v.notClean, strings.Join(firstStates(v.notCleanStates), ", ")))
+		return refuse(fmt.Sprintf("The cluster has not finished moving or repairing data (%d degraded and %d misplaced objects, %d placement groups not active+clean: %s), and %s. A new out waits until every placement group is active+clean.",
+			v.degraded, v.misplaced, v.notClean, strings.Join(firstStates(v.notCleanStates), ", "), who))
 	}
 	exists, in := 0, 0
 	for _, o := range v.osds {
@@ -178,7 +279,8 @@ func judgeOut(v *view, ids []int32) error {
 	if err := t.keepsClassesAndRoots(gone); err != nil {
 		return err
 	}
-	affected := slices.Clone(take)
+	// This change's own earlier OSDs are out with it: all of them lie in one failure domain.
+	affected := slices.Concat(take, v.own)
 	if unfinished {
 		// Data is missing already: what is down counts as lost with the out.
 		for _, id := range down {
@@ -287,7 +389,7 @@ func judgeUpmap(v *view, w Write) error {
 	}
 	switch {
 	case !found:
-		return refuse(fmt.Sprintf("%s has no entry for %s.", w.Table(), pg))
+		return refuse(fmt.Sprintf("The table %s has no entry for %s.", w.Table(), pg))
 	case !ignored:
 		return refuse(fmt.Sprintf("The %s entry of %s names OSDs that exist: removing it would move data.", w.Table(), pg))
 	}
@@ -373,7 +475,8 @@ func (t *tree) keepsClassesAndRoots(gone func(int32) bool) error {
 		}
 	}
 	for id, o := range t.v.osds {
-		if !o.in {
+		if !o.in || !t.weighted(id) {
+			// An OSD of CRUSH weight 0 holds no data: it keeps no class or root in.
 			continue
 		}
 		keys := []string{"class " + cmp.Or(t.class[id], "(none)")}

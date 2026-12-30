@@ -167,7 +167,7 @@ func TestRGWBucketCommandsNameATenantBucketByPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, argv := range [][]string{s.Argv(), p.Argv()} {
+		for _, argv := range [][]string{s.Argv().Words(), p.Argv().Words()} {
 			i := slices.Index(argv, "--bucket")
 			if i < 0 || argv[i+1] != tc.want || slices.Contains(argv, "--tenant") {
 				t.Errorf("%v: radosgw-admin refuses --tenant without --uid, and takes tenant/bucket", argv)

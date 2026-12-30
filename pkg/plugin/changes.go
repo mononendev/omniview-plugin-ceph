@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -267,30 +268,36 @@ func (p *provider) optIn(ctx context.Context, s *session) error {
 	if !s.spec.Changes {
 		return changesOff(s)
 	}
-	off := func(message string) error {
-		return resource.WriteRefused(&resource.ResourceOperationError{Code: "FORBIDDEN", Title: "Changes are off", Message: message + " Nothing was changed."})
+	if why := p.optedOut(ctx, s); why != "" {
+		return resource.WriteRefused(&resource.ResourceOperationError{Code: "FORBIDDEN", Title: "Changes are off", Message: why + " Nothing was changed."})
 	}
+	return nil
+}
+
+// optedOut is why a connection that started with changes: true takes no change now, or "": the kill switch, or its
+// entry in the file as it is now. The gate asks it again right before each write.
+func (p *provider) optedOut(ctx context.Context, s *session) string {
 	if cephgate.Off() {
-		return off("Changes are turned off on this computer: " + cephgate.OffVariable + " is set.")
+		return "Changes are turned off on this computer: " + cephgate.OffVariable + " is set."
 	}
 	conn, err := p.GetConnection(ctx, s.spec.ID)
 	if err != nil {
-		return off("The connection could not be found again, so its opt-in to changes is not known.")
+		return "The connection could not be found again, so its opt-in to changes is not known."
 	}
 	f, err := p.files()
 	if err != nil {
-		return off("The settings of the plugin could not be read, so the opt-in to changes is not known.")
+		return "The settings of the plugin could not be read, so the opt-in to changes is not known."
 	}
 	now, err := connections.Resolve(f, conn)
 	switch {
 	case err != nil:
-		return off("The entry of this connection in " + s.spec.File + " could not be read now (" + err.Error() + "), so the opt-in to changes is not known.")
+		return "The entry of this connection in " + s.spec.File + " could not be read now (" + err.Error() + "), so the opt-in to changes is not known."
 	case !now.Changes:
-		return off("The entry of this connection in " + s.spec.File + " no longer says changes: true.")
+		return "The entry of this connection in " + s.spec.File + " no longer says changes: true."
 	case now.Run.Mode != s.spec.Run.Mode || changeUser(now) != changeUser(s.spec):
-		return off("The entry of this connection in " + s.spec.File + " now runs changes as " + changeUser(now) + ", and the connection started with " + changeUser(s.spec) + ": reconnect it.")
+		return "The entry of this connection in " + s.spec.File + " now runs changes as " + changeUser(now) + ", and the connection started with " + changeUser(s.spec) + ": reconnect it."
 	}
-	return nil
+	return ""
 }
 
 // changeUser is the cephx user that runs the changes of a connection.
@@ -1000,21 +1007,60 @@ func (s *session) fresh(ctx context.Context) (*cluster.Snapshot, error) {
 		return nil, err
 	}
 	want := s.wrote.Load()
-	if snap.Epoch >= want {
-		return snap, nil
-	}
-	wctx, cancel := context.WithTimeout(ctx, freshWait)
-	defer cancel()
-	_, v := s.current()
-	for snap.Epoch < want {
-		if _, v, err = s.next(wctx, v); err != nil {
-			break
+	if snap.Epoch < want {
+		wctx, cancel := context.WithTimeout(ctx, freshWait)
+		defer cancel()
+		_, v := s.current()
+		for snap.Epoch < want {
+			if _, v, err = s.next(wctx, v); err != nil {
+				break
+			}
+			if snap, err = s.newest(); err != nil {
+				return nil, err
+			}
 		}
+		if ctx.Err() != nil {
+			return snap, ctx.Err()
+		}
+	}
+	// The status announces a newer OSD map or placement groups than the snapshot holds (somebody changed a flag or a
+	// pool a moment ago): wait a short while for their read, so that the dry run and the run judge equally fresh data.
+	// What is still not current then is refused as before.
+	if announced(snap) {
+		wctx, cancel := context.WithTimeout(ctx, announcedWait)
+		defer cancel()
+		// Ask for the read now: a part that was read a moment ago is otherwise held back for some seconds.
+		_, _ = s.cluster.ReadAnnounced(wctx, changeParts...)
 		if snap, err = s.newest(); err != nil {
 			return nil, err
 		}
+		_, v := s.current()
+		for announced(snap) {
+			if _, v, err = s.next(wctx, v); err != nil {
+				break
+			}
+			if snap, err = s.newest(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return snap, ctx.Err()
+}
+
+// announcedWait is how long a change waits for the parts that the status announces newer.
+const announcedWait = 10 * time.Second
+
+// changeParts are the parts that the dry run of a change judges.
+var changeParts = []cluster.Part{cluster.PartOSDMap, cluster.PartPGs, cluster.PartUsage, cluster.PartPoolUsage}
+
+// announced says that a part a change judges is not current only because the status reports a newer version of it.
+func announced(snap *cluster.Snapshot) bool {
+	for _, p := range changeParts {
+		if st := snap.Part(p); st.State == cluster.StateStale && st.Cause == cluster.CauseChanged {
+			return true
+		}
+	}
+	return false
 }
 
 // planChange computes the dry run of a change on the newest snapshot.
@@ -1263,8 +1309,21 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	var failure error
 	done := 0
 	for _, w := range pl.writes {
-		out, err := cephgate.Send(ctx, target, release, w)
+		// The opt-in is read again before each command, also between the OSDs of one change.
+		out, err := cephgate.Send(ctx, target, release, w, func(ctx context.Context) error {
+			if why := p.optedOut(ctx, s); why != "" {
+				return errors.New(why)
+			}
+			return nil
+		})
 		var no *cephgate.Refusal
+		var stopped *cephgate.Stopped
+		if errors.As(err, &stopped) {
+			// An out or an in went one OSD at a time and stopped after its first: the read after tells what is out.
+			said = appendSaid(said, out)
+			failure = err
+			break
+		}
 		if done == 0 && errors.As(err, &no) {
 			// The gate sent nothing: the cluster is as before.
 			return resource.Value{}, refused("CONFLICT", "Refused by the change limits", no.Error())
@@ -1277,9 +1336,7 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 			// The runner refused the approval before anything left this computer.
 			return resource.Value{}, refused("FORBIDDEN", "Not sent", "The runner of this connection refused the change before it left this computer. Nothing was changed.")
 		}
-		if w := strings.TrimSpace(string(out.Stderr)); w != "" {
-			said = append(said, previewText(w))
-		}
+		said = appendSaid(said, out)
 		if err != nil {
 			failure = err
 			break
@@ -1294,6 +1351,85 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 		s.wrote.Store(after.Epoch)
 	}
 	return judgeOutcome(actx, pl, now, failure, done, said, after, rawAfter, aerr)
+}
+
+// stoppedWords says how an out or an in of several OSDs that was sent one OSD at a time stopped: what went, what was
+// sent without an answer (and what the read afterwards shows of it, when after is not nil), and what was not sent.
+func stoppedWords(st *cephgate.Stopped, after *cephcmd.OSDDumpReport, out bool) string {
+	var parts []string
+	if len(st.Sent) > 0 {
+		parts = append(parts, analysisIDs(st.Sent)+" went")
+	}
+	for _, id := range st.Unknown {
+		text := "osd." + strconv.Itoa(int(id)) + " was sent, but its answer was lost: "
+		i := -1
+		if after != nil {
+			i = slices.IndexFunc(after.OSDs, func(o cephcmd.OSDState) bool { return o.ID == id })
+		}
+		if i >= 0 {
+			text += "the read afterwards shows it " + map[bool]string{true: "in", false: "out"}[after.OSDs[i].In]
+		} else {
+			text += "it may be " + map[bool]string{true: "out", false: "in"}[out]
+		}
+		parts = append(parts, text)
+	}
+	text := strings.Join(parts, "; ")
+	if len(st.Sent)+len(st.Unknown)+len(st.Rest) > 1 {
+		text = "It was sent one OSD at a time: " + text
+	}
+	if len(st.Rest) == 0 {
+		return text + "."
+	}
+	why := commandWords(st.Err)
+	if len(st.Unknown) > 0 {
+		why = "the answer of " + analysisIDs(st.Unknown) + " was lost (" + why + ")"
+	}
+	return text + ", and " + analysisIDs(st.Rest) + " not, because " + why + "."
+}
+
+// appendSaid adds what Ceph said on its error stream to said.
+func appendSaid(said []string, out cephcmd.Output) []string {
+	if w := strings.TrimSpace(string(out.Stderr)); w != "" {
+		said = append(said, previewText(w))
+	}
+	return said
+}
+
+// flagsBreach says that the flags read after a change are over the limits of the gate, which they are, what this
+// change did to a flag, and the way out: the flags to clear, in order, that end it and that the gate lets clear (the
+// change's own flag first when that is enough). "" when they are within the limits.
+func flagsBreach(pl *plan, after *cephcmd.OSDDumpReport) string {
+	err := cephgate.JudgeFlags(after.Flags)
+	if err == nil {
+		return ""
+	}
+	text := "The flags are now over the change limits: " + err.Error() + "."
+	switch pl.req.action {
+	case actionSetFlag:
+		text += " This change set " + string(pl.req.flag) + "."
+	case actionUnsetFlag:
+		text += " This change cleared " + string(pl.req.flag) + "."
+	}
+	if way := breachWay(pl, after); len(way) > 0 {
+		var names, cmds []string
+		for _, f := range way {
+			w, _ := cephgate.UnsetFlag(f)
+			names, cmds = append(names, string(f)), append(cmds, w.Words())
+		}
+		text += " Clear " + strings.Join(names, ", then ") + " (" + strings.Join(cmds, "; ") + ")."
+	}
+	return text + " Until then the plugin refuses every set and out."
+}
+
+// breachWay is the way out of a breach of the flag limits that flagsBreach names: the flags to clear, in order.
+func breachWay(pl *plan, after *cephcmd.OSDDumpReport) []cephcmd.Flag {
+	downIn := 0
+	for _, o := range after.OSDs {
+		if !o.Up && o.In && slices.Contains(o.State, "exists") && !slices.Contains(o.State, "destroyed") {
+			downIn++
+		}
+	}
+	return cephgate.WayOut(after.Flags, downIn, pl.req.flag)
 }
 
 // togetherWith are the blockers of an out together with the OSDs that somebody else marked out between the read
@@ -1359,9 +1495,32 @@ func cephRefused(err error) bool {
 
 // judgeOutcome reads the outcome of a change from the read after it.
 func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
+	v, err := outcomeOf(ctx, pl, before, failure, done, said, after, raw, aerr)
+	var e *resource.ResourceOperationError
+	if err == nil || !errors.As(err, &e) {
+		return v, err
+	}
+	// The flags afterwards, whatever the outcome; a done change tells a breach in its own answer.
+	switch {
+	case aerr != nil && (pl.req.action == actionSetFlag || pl.req.action == actionUnsetFlag):
+		e.Message += " The flags could not be checked afterwards."
+	case aerr == nil:
+		if breach := flagsBreach(pl, after); breach != "" {
+			e.Message = breach + " " + e.Message
+		}
+	}
+	return v, err
+}
+
+// outcomeOf is the outcome of a change as the read after it shows it; judgeOutcome adds the state of the flags.
+func outcomeOf(ctx context.Context, pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
 	if aerr != nil {
 		what := "The change was sent"
-		if failure != nil {
+		var stopped *cephgate.Stopped
+		switch {
+		case errors.As(failure, &stopped):
+			what = strings.TrimSuffix(stoppedWords(stopped, nil, pl.req.out()), ".")
+		case failure != nil:
 			what = "The change failed (" + commandWords(failure) + ")"
 		}
 		if len(said) > 0 {
@@ -1374,12 +1533,25 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 		return resource.Value{}, notKnown("The change was sent, and the OSD map read afterwards could not be understood: whether it was made is not known.")
 	}
 	state.Request = before.Request
+	var stopped *cephgate.Stopped
 	items, all, none := stateOf(pl, after, raw)
 	window := differences(before, state)
 	window = slices.DeleteFunc(window, func(w string) bool { return mentionsTarget(pl, w) })
 	switch {
 	case all:
 		out := changeOutcome{Outcome: "done", Message: doneMessage(pl, after.Flags), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window), Meanwhile: []string{}}
+		if breach := flagsBreach(pl, after); breach != "" {
+			// Several processes set flags at the same moment: each was within the limits, together they are not. This is
+			// told first; nothing is cleared on its own. The way back is the clearing the message names, when it is one
+			// command; otherwise the text alone leads, and no undo would leave the limits broken.
+			out.Message = breach + " " + out.Message
+			out.Meanwhile = append(out.Meanwhile, breach)
+			out.Undo = nil
+			if way := breachWay(pl, after); len(way) == 1 {
+				w, _ := cephgate.UnsetFlag(way[0])
+				out.Undo = &undoRef{Action: actionUnsetFlag, Input: map[string]any{"flag": string(way[0])}, Text: w.Words()}
+			}
+		}
 		if len(window) > 0 {
 			// Two computers are not serialised: what somebody else did meanwhile is judged with this change.
 			out.Meanwhile = append(out.Meanwhile, togetherWith(ctx, pl, after)...)
@@ -1396,19 +1568,30 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 		return answer(out)
 	case none && failure != nil && cephRefused(failure) && done == 0 && state.revision() == before.revision():
 		// Ceph refused it, and the read after proves that nothing changed.
+		hint := ""
+		if ce := (*cephcmd.Error)(nil); errors.As(failure, &ce) && ce.Kind == cephcmd.KindDenied {
+			hint = " Check the capabilities of the change user (README)."
+		}
 		return resource.Value{}, refused("PERMISSION_DENIED", "Ceph refused the change",
-			"Not changed: Ceph refused it ("+commandWords(failure)+"), and a read afterwards shows the cluster as before. Check the capabilities of the change user (README).")
+			"Not changed: Ceph refused it ("+commandWords(failure)+"), and a read afterwards shows the cluster as before."+hint)
 	case none && failure == nil:
 		return resource.Value{}, notKnown("Ceph accepted the change, but the OSD map read afterwards does not show it: " + strings.Join(items, "; ") + ". Look at the cluster before you try again.")
 	case none && cephRefused(failure):
 		return resource.Value{}, notKnown("Ceph refused the change (" + commandWords(failure) + ") and the read afterwards does not show it, but the cluster changed meanwhile, so it is not proven that nothing was made: " +
 			strings.Join(window, "; ") + ".")
+	case none && errors.As(failure, &stopped) && len(stopped.Unknown) > 0:
+		// Only the command whose answer was lost can still arrive; the rest was never sent.
+		return resource.Value{}, notKnown(stoppedWords(stopped, after, pl.req.out()) + " The command of " + analysisIDs(stopped.Unknown) +
+			" can still arrive, so whether it will be made is not known. Look at the cluster before you try again.")
 	case none:
 		return resource.Value{}, notKnown("The change was sent and " + commandWords(failure) + " before Ceph answered. The read afterwards does not show it: " + strings.Join(items, "; ") +
 			". A command that was sent can still arrive, so it is not known whether it will be made. Look at the cluster before you try again.")
 	}
 	what := "Only part of the change shows: " + strings.Join(items, "; ") + "."
-	if failure != nil {
+	switch {
+	case errors.As(failure, &stopped):
+		what += " " + stoppedWords(stopped, after, pl.req.out())
+	case failure != nil:
 		what += " The rest failed: " + commandWords(failure) + "."
 	}
 	return resource.Value{}, &resource.ResourceOperationError{Code: "PARTIAL_RESULT", Title: "Part of the change was made", Message: what}
@@ -1448,11 +1631,22 @@ func stateOf(pl *plan, after *cephcmd.OSDDumpReport, raw []byte) (items []string
 	return items, all, none
 }
 
+// flagsDiff is the difference of the flags in the window.
+var flagsDiff = regexp.MustCompile(`^the flags were \[(.*)\], now \[(.*)\]$`)
+
 // mentionsTarget says that a difference of the window is the change itself.
 func mentionsTarget(pl *plan, w string) bool {
 	switch pl.req.action {
 	case actionSetFlag, actionUnsetFlag:
-		return strings.HasPrefix(w, "the flags were")
+		// The flags of the change only: a flag that somebody else set or cleared meanwhile stays in the window.
+		m := flagsDiff.FindStringSubmatch(w)
+		if m == nil {
+			return false
+		}
+		others := func(list string) []string {
+			return slices.DeleteFunc(strings.Split(list, ","), func(f string) bool { return f == string(pl.req.flag) || f == "" })
+		}
+		return slices.Equal(others(m[1]), others(m[2]))
 	case actionOutOSDs, actionInOSDs:
 		for _, id := range pl.req.osds {
 			if strings.Contains(w, fmt.Sprintf("osd.%d ", id)) {
@@ -1488,11 +1682,14 @@ func doneMessage(pl *plan, flags []string) string {
 	case actionSetFlag:
 		return string(pl.req.flag) + " is set. Clear it when the maintenance is over (Clear a flag); the check flag-left-set tells after two hours."
 	case actionUnsetFlag:
+		if pl.req.flag == cephcmd.FlagNoOut {
+			return "noout is cleared. Setting it again does not bring back in an OSD that Ceph marked out meanwhile: mark it in."
+		}
 		return string(pl.req.flag) + " is cleared."
 	case actionOutOSDs:
 		return analysisIDs(pl.req.osds) + " out. Ceph moves their data now; mark them in to move it back."
 	case actionInOSDs:
-		return analysisIDs(pl.req.osds) + " in. Ceph moves data to them now."
+		return analysisIDs(pl.req.osds) + " in. Ceph moves data to them now. An out of them again waits a minute after this in, as after every in or out."
 	}
 	return fmt.Sprintf("Removed %d upmap entries.", len(pl.entries))
 }

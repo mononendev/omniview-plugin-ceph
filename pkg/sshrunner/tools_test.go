@@ -27,7 +27,7 @@ func toolArgv(t *testing.T) (rbdInfo, rgwStats []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return info.Argv(), stats.Argv()
+	return info.Argv().Words(), stats.Argv().Words()
 }
 
 func TestToolVectorsRunAsTheirOwnUser(t *testing.T) {
@@ -168,7 +168,7 @@ func TestToolLaneLeavesTheHealthReads(t *testing.T) {
 	if _, err := toolLane(ctx, lane, stats); err == nil {
 		t.Error("a second tool command ran beside the first")
 	}
-	if rel, err := toolLane(context.Background(), lane, statusArgv); err != nil {
+	if rel, err := toolLane(context.Background(), lane, statusArgv.Words()); err != nil {
 		t.Errorf("a ceph read waited for the tool lane: %v", err)
 	} else {
 		rel()

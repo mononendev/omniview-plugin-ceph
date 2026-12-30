@@ -74,6 +74,7 @@ func verbs() string {
 	fmt.Fprintf(&b, "caps mon: %s\n", cephcmd.ChangeCapabilities())
 	b.WriteString("\n## Limits of the gate\n")
 	fmt.Fprintf(&b, "OSDs per out or in: %d\n", cephcmd.MaxChangeOSDs)
+	fmt.Fprintf(&b, "OSDs per command, each judged on a read of its own: %d\n", cephgate.OSDsPerCommand)
 	fmt.Fprintf(&b, "protections off at once: %d\n", cephgate.MaxProtectionsOff)
 	fmt.Fprintf(&b, "wait after an OSD went in or out: %s\n", cephgate.Settle)
 	fmt.Fprintf(&b, "share of OSDs that stays in: %g\n", cephgate.MinInFloor)
@@ -282,6 +283,72 @@ func TestTheRBDProfileIsReadOnly(t *testing.T) {
 	for _, bad := range []string{"profile rbd pool=vms", "profile rbd-read-only pool=vms, profile rbd", "profile osd", "profile rbd-read-only pool=a, profile rbd pool=b"} {
 		if !wideProfile(bad) {
 			t.Errorf("%q passes", bad)
+		}
+	}
+}
+
+// toolReads are the only commands of rbd and radosgw-admin, spelled here a second time, apart from cephcmd: as the
+// table of ceph, the table of the storage tools is closed. A new entry is a change of this list too, for a reviewer to
+// see.
+var toolReads = map[string]bool{
+	"rbd namespace ls":                 true,
+	"rbd ls":                           true,
+	"rbd info":                         true,
+	"rbd snap ls --all":                true,
+	"rbd children --all":               true,
+	"rbd status":                       true,
+	"rbd trash ls --all --long":        true,
+	"rbd du":                           true,
+	"rbd mirror pool status":           true,
+	"radosgw-admin realm list":         true,
+	"radosgw-admin zonegroup list":     true,
+	"radosgw-admin zone list":          true,
+	"radosgw-admin bucket list":        true,
+	"radosgw-admin bucket stats":       true,
+	"radosgw-admin bucket limit check": true,
+	"radosgw-admin reshard list":       true,
+	"radosgw-admin user list":          true,
+	"radosgw-admin user stats":         true,
+	"radosgw-admin metadata get":       true,
+	"radosgw-admin policy":             true,
+	"radosgw-admin --version":          true,
+}
+
+// toolWrite finds a word of rbd or radosgw-admin that writes, and toolKey one that prints or makes a key: neither is
+// in any entry, whatever the list above says.
+var (
+	toolWrite = regexp.MustCompile(`^(create|rm|remove|delete|purge|resize|rollback|protect|unprotect|flatten|import|import-diff|export|export-diff|mv|rename|restore|map|unmap|device|enable|disable|add|modify|set|put|link|unlink|chown|commit|update|process|suspend|sync|trim|fix|check-fix|lock|feature|config|migration|deep-copy|copy|cp|clone|bench|reshard)$`)
+	toolKey   = regexp.MustCompile(`^(key|keys|caps|secret|access-key|secret-key|gen-secret|gen-access-key|info|auth)$`)
+)
+
+// The tool table is closed: only the listed reads, no word of a write, and no command of radosgw-admin that prints a
+// key (user info, key ...). `rbd info` is the one info: rbd keeps no key.
+func TestTheToolTableIsClosed(t *testing.T) {
+	seen := map[string]bool{}
+	for _, s := range cephcmd.ToolTable() {
+		words := append(append([]string{string(s.Program)}, s.Prefix...), s.Args...)
+		line := strings.Join(words, " ")
+		seen[line] = true
+		if !toolReads[line] {
+			t.Errorf("%q is not a listed read of the storage tools", line)
+		}
+		for i, w := range words[1:] {
+			if toolWrite.MatchString(w) && line != "radosgw-admin reshard list" {
+				t.Errorf("%q holds the write word %q", line, w)
+			}
+			if toolKey.MatchString(w) && (s.Program != cephcmd.ProgramRBD || w != "info" || i != 0) {
+				t.Errorf("%q holds the key word %q", line, w)
+			}
+		}
+		for _, o := range s.Options {
+			if o.Flag != "" && !slices.Contains([]string{"--pool", "--namespace", "--image", "--bucket", "--tenant", "--uid"}, o.Flag) {
+				t.Errorf("%q takes the option %q", line, o.Flag)
+			}
+		}
+	}
+	for line := range toolReads {
+		if !seen[line] {
+			t.Errorf("%q is listed but not in the table", line)
 		}
 	}
 }

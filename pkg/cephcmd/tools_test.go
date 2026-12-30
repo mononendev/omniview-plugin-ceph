@@ -114,7 +114,7 @@ func TestToolArgvShape(t *testing.T) {
 	covered := map[Name]bool{}
 	for _, c := range allToolCommands(t) {
 		covered[c.Name()] = true
-		argv, s := c.Argv(), c.Spec()
+		argv, s := c.Argv().Words(), c.Spec()
 		if !slices.Equal(argv[:len(s.Head())], s.Head()) || argv[0] != string(s.Program) {
 			t.Errorf("%s: argv %v does not start with the program and the head", c.Name(), argv)
 		}
@@ -135,11 +135,11 @@ func TestToolArgvShape(t *testing.T) {
 	img, _ := NewImageRef(PoolRef{Pool: "rbd", Namespace: "k8s"}, "csi-vol-1")
 	c, _ := RBDInfoOf(img)
 	want := "rbd --client_mount_timeout 15 --rados_mon_op_timeout 15 --rados_osd_op_timeout 25 info --pool rbd --namespace k8s --image csi-vol-1 --format json"
-	if got := strings.Join(c.Argv(), " "); got != want {
+	if got := strings.Join(c.Argv().Words(), " "); got != want {
 		t.Errorf("rbd info argv\n got %s\nwant %s", got, want)
 	}
 	ls, _ := RBDLs(PoolRef{Pool: "rbd"})
-	if got := strings.Join(ls.Argv(), " "); strings.Contains(got, "--namespace") || strings.Contains(got, " -l") {
+	if got := strings.Join(ls.Argv().Words(), " "); strings.Contains(got, "--namespace") || strings.Contains(got, " -l") {
 		t.Errorf("rbd ls argv %s", got)
 	}
 	for _, b := range []BucketRef{{Tenant: "acme", Bucket: "photos"}, {Bucket: "photos"}} {
@@ -147,13 +147,13 @@ func TestToolArgvShape(t *testing.T) {
 		st, _ := RGWBucketStatsOf(b)
 		pol, _ := RGWBucketPolicyOf(b)
 		for _, c := range []AnyCommand{st, pol} {
-			if got := strings.Join(c.Argv(), " "); !strings.HasSuffix(got, want) || strings.Contains(got, "--tenant") {
+			if got := strings.Join(c.Argv().Words(), " "); !strings.HasSuffix(got, want) || strings.Contains(got, "--tenant") {
 				t.Errorf("%s argv %s: radosgw-admin refuses --tenant without --uid", c.Name(), got)
 			}
 		}
 	}
 	inst, _ := RGWBucketInstanceOf(BucketRef{Tenant: "acme", Bucket: "photos"}, "abc.1")
-	if a := inst.Argv(); a[len(a)-3] != "bucket.instance:acme/photos:abc.1" || a[len(a)-4] != "get" {
+	if a := inst.Argv().Words(); a[len(a)-3] != "bucket.instance:acme/photos:abc.1" || a[len(a)-4] != "get" {
 		t.Errorf("metadata get argv %v", a)
 	}
 }
@@ -303,7 +303,7 @@ func TestRGWVectorOfEachRelease(t *testing.T) {
 		r       Release
 		restore bool
 	}{{Reef, false}, {Squid, false}, {Tentacle, true}} {
-		argv := RGWBucketList().ArgvFor(tc.r)
+		argv := RGWBucketList().ArgvFor(tc.r).Words()
 		joined := strings.Join(argv, " ")
 		if !strings.Contains(joined, " --rgw_cache_enabled false ") {
 			t.Errorf("%s: %s", tc.r, joined)
@@ -316,7 +316,7 @@ func TestRGWVectorOfEachRelease(t *testing.T) {
 		}
 	}
 	ls, _ := RBDLs(PoolRef{Pool: "rbd"})
-	if strings.Contains(strings.Join(ls.ArgvFor(Tentacle), " "), "--rgw") {
+	if strings.Contains(strings.Join(ls.ArgvFor(Tentacle).Words(), " "), "--rgw") {
 		t.Error("rbd gets gateway options")
 	}
 }

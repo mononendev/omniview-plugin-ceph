@@ -99,7 +99,8 @@ func (f *fakeRBD) add(pool, ns, name string, i *cephcmd.RBDInfo) {
 
 func (f *fakeRBD) Close() error { return nil }
 
-func (f *fakeRBD) Run(ctx context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
+func (f *fakeRBD) Run(ctx context.Context, v cephcmd.Vector, _ cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	f.mu.Lock()
 	f.argvs = append(f.argvs, slices.Clone(argv))
 	f.starts = append(f.starts, f.clock.now())
@@ -909,7 +910,7 @@ type guard struct {
 	running, overlap *int
 }
 
-func (g guard) Run(ctx context.Context, argv []string, l cephcmd.Limits) (cephcmd.Output, error) {
+func (g guard) Run(ctx context.Context, v cephcmd.Vector, l cephcmd.Limits) (cephcmd.Output, error) {
 	g.mu.Lock()
 	*g.running++
 	if *g.running > 1 {
@@ -917,7 +918,7 @@ func (g guard) Run(ctx context.Context, argv []string, l cephcmd.Limits) (cephcm
 	}
 	g.mu.Unlock()
 	defer func() { g.mu.Lock(); *g.running--; g.mu.Unlock() }()
-	return g.Runner.Run(ctx, argv, l)
+	return g.Runner.Run(ctx, v, l)
 }
 
 // Close ends a command that hangs, so that a connection that stops does not wait for the time limit of rbd.

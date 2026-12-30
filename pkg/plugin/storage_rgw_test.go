@@ -70,7 +70,8 @@ func (r *rgwRunner) version() string {
 
 func (r *rgwRunner) Close() error { return nil }
 
-func (r *rgwRunner) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
+func (r *rgwRunner) Run(_ context.Context, v cephcmd.Vector, _ cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	// The head: the program, then its option pairs (time bounds and the options of the release).
 	i := 1
 	for i+1 < len(argv) && strings.HasPrefix(argv[i], "--") && argv[i] != "--version" {

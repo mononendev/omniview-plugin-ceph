@@ -8,11 +8,20 @@ cd "$(dirname "$0")/.."
 export GOWORK=off
 part="${1:-all}"
 case "$part" in all | checks | mutants) ;; *) echo "usage: hack/change-safety.sh [checks|mutants]" >&2; exit 2 ;; esac
-fuzztime="${FUZZTIME:-20s}"
+fuzztime=20s
 step() { printf '\n== %s\n' "$1"; }
 if [ "$part" != mutants ]; then
 	step "Static analysis of the source, the reviewed list of commands, the denylist, the warnings of the documents"
-	go test ./hack/changesafety/
+	out="$(go test -v ./hack/changesafety/)" || { printf '%s\n' "$out"; exit 1; }
+	# Each static test ran and passed: none is left out by a build constraint or a rename.
+	for t in TestOnlyTheListedFunctionsStartAProcessOrSession TestOnlyTheListedSitesGiveARunnerItsVector TestNoRawVectorReachesARunner \
+		TestOnlyTheGateSendsAWrite TestNoCommandIsBuiltFromStrings TestNoUnsafeReflectWritesOrLinkname TestTheGateReadsBackBeforeItSends \
+		TestNoPackageOfThePluginImportsATestHelper TestTheCommandsAreTheGoldenOnes TestNoCommandHoldsADeniedWord \
+		TestEveryHarmfulCommandHasAWarningBeforeIt TestCIIsTheGoldenOne TestCIRunsTheChangeSafetyChecks TestNothingSkipsTheChecks \
+		TestTheBuildConstraintsOfTheChecks; do
+		grep -q "^--- PASS: $t " <<<"$out" || { echo "the static test $t did not run" >&2; exit 1; }
+	done
+	echo "ok  static tests: all ran"
 	# Without -race: the job "Go" runs every test with it.
 	step "The gate, the runners and the plugin against the model cluster and its independent judge (exhaustive and random)"
 	go test ./pkg/cephgate/... ./pkg/cephcmd/
@@ -24,7 +33,10 @@ if [ "$part" != mutants ]; then
 fi
 if [ "$part" != checks ]; then
 	step "Known bad changes must each fail the tests"
-	# One build of what the mutants share, before four of them build at once; -trimpath as the mutants build.
-	go test -trimpath -run '^$' ./pkg/cephgate/ ./pkg/sshrunner/ ./pkg/plugin/ ./hack/changesafety/
+	# One build of what the mutants share, before four of them build at once: -trimpath as the mutants build, also for
+	# the loads of the static tests on every platform of the release, so that each copy of the source finds them built.
+	export GOFLAGS=-trimpath
+	go test -run 'TestOnlyTheListedFunctionsStart' ./hack/changesafety/
+	go test -run '^$' ./pkg/cephgate/ ./pkg/sshrunner/ ./pkg/plugin/
 	go run ./hack/mutants
 fi

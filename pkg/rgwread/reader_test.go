@@ -71,7 +71,8 @@ func words(argv []string) string {
 
 func (f *fake) Close() error { return nil }
 
-func (f *fake) Run(ctx context.Context, argv []string, l cephcmd.Limits) (cephcmd.Output, error) {
+func (f *fake) Run(ctx context.Context, v cephcmd.Vector, l cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	if argv[0] != "radosgw-admin" {
 		f.t.Errorf("program %q", argv[0])
 	}

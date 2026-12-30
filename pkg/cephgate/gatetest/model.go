@@ -62,6 +62,14 @@ type Model struct {
 	Misplaced uint64
 	Degraded  uint64
 	Unfound   uint64
+	// CrushVersion is the version of the CRUSH map; 0 is 10.
+	CrushVersion uint64
+	// WeightlessHosts are hosts whose CRUSH item weight in their rack is 0: their OSDs take no data.
+	WeightlessHosts []string
+	// StatusInLag is added to the count of OSDs that are in in the status: a status behind the OSD map.
+	StatusInLag int
+	// WeightSets: the CRUSH map has choose_args (weight sets, as the crush-compat balancer writes them).
+	WeightSets bool
 	// Stretch: the cluster is in stretch mode.
 	Stretch bool
 	// Inconsistent placement groups: active+clean+inconsistent, with no object degraded or misplaced.
@@ -153,7 +161,8 @@ func (m *Model) now() time.Time {
 }
 
 // Run answers the reads of the gate. A change never comes here: the runners take changes only through Write.
-func (m *Model) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (m *Model) Run(ctx context.Context, vec cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := vec.Words()
 	spec, _, err := cephcmdtest.Resolve(argv)
 	if err != nil {
 		return cephcmd.Output{}, fmt.Errorf("model: %w: %v", cephcmd.ErrNotAllowed, err)
@@ -267,7 +276,7 @@ func (m *Model) status() any {
 		"fsid": FSID, "election_epoch": 7, "quorum": []int{0}, "quorum_names": []string{"a"},
 		"health":          map[string]any{"status": "HEALTH_OK", "checks": map[string]any{}, "mutes": []any{}},
 		"monmap":          map[string]any{"epoch": 1, "num_mons": 1, "min_mon_release_name": "tentacle"},
-		"osdmap":          map[string]any{"epoch": m.Epoch, "num_osds": len(m.OSDs), "num_up_osds": up, "num_in_osds": in, "num_remapped_pgs": 0, "osd_in_since": m.InSince.Unix(), "osd_up_since": m.InSince.Unix()},
+		"osdmap":          map[string]any{"epoch": m.Epoch, "num_osds": len(m.OSDs), "num_up_osds": up, "num_in_osds": in + m.StatusInLag, "num_remapped_pgs": 0, "osd_in_since": m.InSince.Unix(), "osd_up_since": m.InSince.Unix()},
 		"pgmap":           pg,
 		"mgrmap":          map[string]any{"available": !m.NoMgr, "num_standbys": 0, "modules": []string{}, "services": map[string]any{}},
 		"fsmap":           map[string]any{"epoch": 1, "by_rank": []any{}, "up:standby": 0},
@@ -318,7 +327,7 @@ func (m *Model) osdDump() any {
 		primaries = append(primaries, map[string]any{"pgid": pg, "primary_osd": p})
 	}
 	return map[string]any{"fsid": FSID, "epoch": m.Epoch, "modified": m.InSince.UTC().Format("2006-01-02T15:04:05.000000-0700"),
-		"crush_version": 10, "flags_set": nonNil(m.Flags), "flags": strings.Join(m.Flags, ","), "full_ratio": 0.95, "backfillfull_ratio": 0.9, "nearfull_ratio": 0.85,
+		"crush_version": max(m.CrushVersion, 10), "flags_set": nonNil(m.Flags), "flags": strings.Join(m.Flags, ","), "full_ratio": 0.95, "backfillfull_ratio": 0.9, "nearfull_ratio": 0.85,
 		"require_osd_release": "tentacle", "require_min_compat_client": "luminous", "max_osd": m.MaxOSD, "pool_max": 10,
 		"pools": nonNil(pools), "osds": nonNil(osds), "osd_xinfo": []any{}, "pg_upmap": nonNil(upmap), "pg_upmap_items": nonNil(items),
 		"pg_upmap_primaries": nonNil(primaries), "pg_temp": []any{}, "primary_temp": []any{}, "erasure_code_profiles": map[string]any{},
@@ -396,6 +405,9 @@ func (m *Model) crushDump() any {
 			if it >= 0 && slices.ContainsFunc(m.OSDs, func(o OSD) bool { return o.ID == it && o.Weightless }) {
 				w = 0
 			}
+			if it < 0 && slices.ContainsFunc(bs, func(o *bucket) bool { return o.id == it && slices.Contains(m.WeightlessHosts, o.name) }) {
+				w = 0
+			}
 			items = append(items, map[string]any{"id": it, "weight": w, "pos": i})
 		}
 		buckets = append(buckets, map[string]any{"id": b.id, "name": b.name, "type_id": typeID[b.typ], "type_name": b.typ, "weight": 65536 * len(b.items),
@@ -420,8 +432,12 @@ func (m *Model) crushDump() any {
 		rule(RuleEC, "ec", 3, map[string]any{"op": "set_chooseleaf_tries", "num": 5}, take("default"),
 			map[string]any{"op": "choose_indep", "num": 0, "type": "rack"}, map[string]any{"op": "chooseleaf_indep", "num": 2, "type": "host"}, emit),
 	}
+	chooseArgs := map[string]any{}
+	if m.WeightSets {
+		chooseArgs["-1"] = []map[string]any{{"bucket_id": -1, "weight_set": [][]float64{{1}}}}
+	}
 	return map[string]any{"devices": nonNil(devices), "types": []map[string]any{{"type_id": 0, "name": "osd"}, {"type_id": 1, "name": "host"}, {"type_id": 3, "name": "rack"}, {"type_id": 10, "name": "root"}},
-		"buckets": nonNil(buckets), "rules": rules, "tunables": map[string]any{"profile": "jewel"}, "choose_args": map[string]any{}}
+		"buckets": nonNil(buckets), "rules": rules, "tunables": map[string]any{"profile": "jewel"}, "choose_args": chooseArgs}
 }
 
 func (m *Model) configDump() any {

@@ -34,7 +34,9 @@ import (
 // Implementations must not log argv together with output, and must never
 // log output.
 type Runner interface {
-	Run(ctx context.Context, argv []string, limits Limits) (Output, error)
+	// Run runs a read of the table: the vector comes only from Command.Argv. A runner refuses the zero Vector and any
+	// vector that is not a read of the table with ErrNotAllowed.
+	Run(ctx context.Context, v Vector, limits Limits) (Output, error)
 	Close() error
 }
 

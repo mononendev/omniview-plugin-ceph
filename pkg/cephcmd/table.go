@@ -224,8 +224,8 @@ type AnyCommand interface {
 	Name() Name
 	Spec() Spec
 	// Argv is the argument vector given to the Runner; ArgvFor that vector for a cluster of a release.
-	Argv() []string
-	ArgvFor(r Release) []string
+	Argv() Vector
+	ArgvFor(r Release) Vector
 	// DecodeAny decodes the output; the error is an *Error of KindMalformed.
 	DecodeAny(stdout []byte) (any, error)
 }
@@ -249,16 +249,24 @@ func (c Command[T]) Spec() Spec { return c.spec.clone() }
 
 // Argv returns the head of the entry (Spec.Head: --connect-timeout for ceph, the program and its time bounds for a
 // tool), its typed parameters and "--format json".
-func (c Command[T]) Argv() []string { return c.ArgvFor(0) }
+func (c Command[T]) Argv() Vector { return c.ArgvFor(0) }
 
 // ArgvFor is Argv for a cluster of release r (0 when not known).
-func (c Command[T]) ArgvFor(r Release) []string {
+func (c Command[T]) ArgvFor(r Release) Vector {
 	head := c.spec.HeadFor(r)
 	out := make([]string, 0, len(head)+len(c.args)+2)
 	out = append(out, head...)
 	out = append(out, c.args...)
-	return append(out, "--format", "json")
+	return Vector{words: append(out, "--format", "json")}
 }
+
+// Vector is the argument vector of a built command of the read table. Only this package makes one (Command.Argv), so a
+// runner cannot be given a vector built of strings; a write reaches a runner only as a ticket of the change gate. The
+// zero Vector is no command, and every runner refuses it.
+type Vector struct{ words []string }
+
+// Words are the words of the vector, a copy. Empty for the zero Vector.
+func (v Vector) Words() []string { return slices.Clone(v.words) }
 
 // Decode decodes standard output. The error is an *Error of KindMalformed
 // whose Path names the bad location.

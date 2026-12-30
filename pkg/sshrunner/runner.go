@@ -178,14 +178,15 @@ var ErrClosed = errors.New("sshrunner: closed")
 // A vector of the tool table (rbd, radosgw-admin) runs that program as its own cephx user from the cluster file, and
 // is refused when the file names none: it never runs as the read user of ceph or as client.admin.
 func (r *Runner) command(argv []string) ([]string, error) {
-	if validVector(argv) {
-		return r.remote(argv, false)
+	if !validVector(argv) {
+		// Not a read of ceph: a read of the tool table, or refused (toolCommand says why).
+		program, user, err := toolCommand(r.run, argv)
+		if err != nil {
+			return nil, err
+		}
+		return r.remoteAs(string(program), user, argv[1:])
 	}
-	program, user, err := toolCommand(r.run, argv)
-	if err != nil {
-		return nil, err
-	}
-	return r.remoteAs(string(program), user, argv[1:])
+	return r.remote(argv, false)
 }
 
 // toolCommand checks a vector of the tool table and names the program and its cephx user.
@@ -308,7 +309,8 @@ func changeUser(run connections.Run, change bool) string {
 }
 
 // Run runs one command of the read table. See cephcmd.Runner. A change is refused here: see Write.
-func (r *Runner) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err
@@ -579,7 +581,8 @@ type onLease struct {
 
 func (o onLease) Close() error { return nil }
 
-func (o onLease) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (o onLease) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	remote, err := o.r.command(argv)
 	if err != nil {
 		return cephcmd.Output{}, err

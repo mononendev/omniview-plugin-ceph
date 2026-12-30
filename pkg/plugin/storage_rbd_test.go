@@ -34,7 +34,8 @@ type rbdFake struct {
 
 func (f *rbdFake) Close() error { return nil }
 
-func (f *rbdFake) Run(_ context.Context, argv []string, _ cephcmd.Limits) (cephcmd.Output, error) {
+func (f *rbdFake) Run(_ context.Context, v cephcmd.Vector, _ cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	rest := argv[7 : len(argv)-2]
 	var words []string
 	opts := map[string]string{}

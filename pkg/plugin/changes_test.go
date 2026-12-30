@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
@@ -31,7 +33,8 @@ type cephWrites struct {
 	writes [][]string
 	// sent are those that were sent, also when the connection was lost before they reached it.
 	sent    int
-	refuse  bool // Ceph answers EACCES
+	refuse  bool // Ceph answers EACCES, or einval when it is set
+	einval  bool
 	cutPre  bool // the connection is lost before the command reaches the monitors
 	cutPost bool // the command is applied, and the connection is lost before the answer
 	deaf    bool // after a write, nothing answers any more
@@ -40,6 +43,8 @@ type cephWrites struct {
 	only []int
 	// before runs right before a write is applied: another person changes the cluster.
 	before func(r *cephWrites)
+	// beforeArgv runs right before the runner takes the vector of the ticket, once it is connected.
+	beforeArgv func()
 }
 
 func newCephWrites(t *testing.T) *cephWrites {
@@ -70,10 +75,19 @@ func (r *cephWrites) edit(change func(dump map[string]any)) {
 	dump["epoch"] = dump["epoch"].(float64) + 1
 	raw, _ := json.Marshal(dump)
 	r.Set("osd_dump.json", raw)
-	// status says the new epoch, so that the connection reads the map again.
+	// status says the new epoch, so that the connection reads the map again, and counts the OSDs of the map.
 	var status map[string]any
 	_ = json.Unmarshal(r.File("status.json"), &status)
-	status["osdmap"].(map[string]any)["epoch"] = dump["epoch"]
+	var counts struct {
+		OSDs []struct{ Up, In int } `json:"osds"`
+	}
+	_ = json.Unmarshal(raw, &counts)
+	up, in := 0, 0
+	for _, o := range counts.OSDs {
+		up, in = up+o.Up, in+o.In
+	}
+	osdmap := status["osdmap"].(map[string]any)
+	osdmap["epoch"], osdmap["num_up_osds"], osdmap["num_in_osds"] = dump["epoch"], up, in
 	raw, _ = json.Marshal(status)
 	r.Set("status.json", raw)
 }
@@ -120,7 +134,8 @@ func (r *cephWrites) apply(spec cephcmd.Spec, args []string) {
 }
 
 // Run answers the reads; a change is refused here, as the runners of the plugin refuse it.
-func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+func (r *cephWrites) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limits) (cephcmd.Output, error) {
+	argv := v.Words()
 	if _, _, change := isChange(argv); change {
 		return cephcmd.Output{}, cephcmd.ErrNotAllowed
 	}
@@ -130,11 +145,14 @@ func (r *cephWrites) Run(ctx context.Context, argv []string, limits cephcmd.Limi
 	if gone {
 		return cephcmd.Output{}, fmt.Errorf("the host is gone: %w", cephcmd.ErrTransport)
 	}
-	return r.Runner.Run(ctx, argv, limits)
+	return r.Runner.Run(ctx, v, limits)
 }
 
 // Write takes a change only as an approval of the change gate.
 func (r *cephWrites) Write(ctx context.Context, t *cephgate.Ticket, limits cephcmd.Limits) (cephcmd.Output, error) {
+	if r.beforeArgv != nil {
+		r.beforeArgv()
+	}
 	argv, err := t.Argv()
 	if err != nil {
 		return cephcmd.Output{}, err
@@ -156,6 +174,8 @@ func (r *cephWrites) Write(ctx context.Context, t *cephgate.Ticket, limits cephc
 	switch {
 	case r.cutPre:
 		return cephcmd.Output{}, fmt.Errorf("connection lost: %w", cephcmd.ErrTransport)
+	case r.refuse && r.einval:
+		return cephcmd.Output{ExitCode: 22, Stderr: []byte("Error EINVAL: invalid command")}, nil
 	case r.refuse:
 		return cephcmd.Output{ExitCode: 13, Stderr: []byte("Error EACCES: access denied")}, nil
 	}
@@ -357,9 +377,17 @@ func TestCephsRefusalIsNotChangedOnlyAfterTheRead(t *testing.T) {
 		t.Fatalf("%+v", p)
 	}
 	_, err := run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"}, p.Revision)
-	if !resource.IsWriteRefused(err) || codeOf(err) != "PERMISSION_DENIED" || !strings.Contains(fmt.Sprint(err), "EACCES") {
+	if !resource.IsWriteRefused(err) || codeOf(err) != "PERMISSION_DENIED" || !strings.Contains(fmt.Sprint(err), "EACCES") || !strings.Contains(fmt.Sprint(err), "capabilities of the change user") {
 		t.Fatalf("%v", err)
 	}
+	// A refusal that is not of the capabilities does not send the person to them.
+	w.einval = true
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"})
+	_, err = run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noout"}, p.Revision)
+	if codeOf(err) != "PERMISSION_DENIED" || !strings.Contains(fmt.Sprint(err), "EINVAL") || strings.Contains(fmt.Sprint(err), "capabilities") {
+		t.Fatalf("%v", err)
+	}
+	w.einval = false
 	// Ceph refuses, and somebody else changed the cluster meanwhile: nothing proves that nothing was made.
 	w.before = func(r *cephWrites) {
 		r.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "nodeep-scrub"} })
@@ -646,6 +674,28 @@ func TestAPartialChangeNamesEachOSD(t *testing.T) {
 	}
 }
 
+// An in or an out of several OSDs goes one OSD at a time. A change by somebody else after the first stops the rest, and
+// the outcome says which OSDs went and which did not, and why.
+func TestAChangeOfSeveralOSDsStopsAtAChangeBySomebodyElse(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.before = func(r *cephWrites) {
+		if r.sent == 1 {
+			r.edit(func(dump map[string]any) { dump["flags_set"] = append(dump["flags_set"].([]any), "noscrub") })
+		}
+	}
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	noNothing(t, err)
+	for _, words := range []string{"osd.8 is in", "osd.9 is out", "It was sent one OSD at a time: osd.8 went, and osd.9 not, because the change gate refused it (The OSD map changed after osd.8 went in, besides this change"} {
+		if !strings.Contains(fmt.Sprint(err), words) {
+			t.Errorf("%q does not say %q", err, words)
+		}
+	}
+	if codeOf(err) != "PARTIAL_RESULT" || resource.IsWriteRefused(err) || w.sent != 1 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
 // Texts of a person's review: norecover stops backfill too; an in waits while a flag holds data back, and an OSD that is
 // down takes nothing; a device that Ceph predicts to fail is named.
 func TestTheWordsOfFlagsAndIns(t *testing.T) {
@@ -821,5 +871,255 @@ func TestAnOutSaysTheFlagsThatHoldItsDataBack(t *testing.T) {
 	p := previewOf(t, h, s, actionOutOSDs, map[string]any{"osds": osdIDs(11)})
 	if !slices.Contains(p.Warnings, "norebalance is set: norebalance holds back data that is only misplaced until it is cleared.") {
 		t.Fatalf("%q", p.Warnings)
+	}
+}
+
+// The opt-in is read again before each change: a cluster file that no longer says changes: true, and is otherwise the
+// same (the change user is the user), stops the next change before anything is sent.
+func TestAChangeStopsWhenTheFileNoLongerOptsIn(t *testing.T) {
+	file := strings.Replace(changesFile, ", change_user: rw", "", 1)
+	h, w, s := startWrites(t, file)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	if err := os.WriteFile(h.ceph, []byte(strings.Replace(file, "changes: true, ", "", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision)
+	if codeOf(err) != "FORBIDDEN" || !strings.Contains(fmt.Sprint(err), "no longer says changes: true") || w.sent != 0 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// The outcome says what its way back does not do: noout set again leaves out what Ceph marked out, and an out right
+// after an in waits a minute.
+func TestTheOutcomeSaysWhatTheWayBackDoesNot(t *testing.T) {
+	if m := doneMessage(&plan{req: changeRequest{action: actionUnsetFlag, flag: cephcmd.FlagNoOut}}, nil); !strings.Contains(m, "does not bring back in an OSD that Ceph marked out") {
+		t.Errorf("noout: %s", m)
+	}
+	if m := doneMessage(&plan{req: changeRequest{action: actionInOSDs, osds: []int32{3}}}, nil); !strings.Contains(m, "waits a minute after this in") {
+		t.Errorf("in: %s", m)
+	}
+}
+
+// A command of an in of several OSDs whose answer was lost is not called not sent: the outcome says it was sent and
+// what the read afterwards shows of it, and names the rest that was not sent.
+func TestALostAnswerInTheMiddleSaysWhatTheReadShows(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut, func(w *cephWrites) { setOSD(w, []int{10}, new(false), nil, "") })
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9, 10)})
+	w.before = func(r *cephWrites) { r.cutPost = r.sent == 2 }
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9, 10)}, p.Revision)
+	noNothing(t, err)
+	msg := fmt.Sprint(err)
+	for _, words := range []string{"osd.8 went", "osd.9 was sent, but its answer was lost: the read afterwards shows it in", "osd.10 not, because the answer of osd.9 was lost"} {
+		if !strings.Contains(msg, words) {
+			t.Errorf("%q does not say %q", msg, words)
+		}
+	}
+	if codeOf(err) != "PARTIAL_RESULT" || strings.Contains(msg, "osd.9 not") || w.sent != 2 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// The opt-in is read again before each OSD of a change of several, as the kill switch is: removed after the first,
+// the rest is not sent.
+func TestTheOptInIsReadBeforeEachOSD(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.before = func(r *cephWrites) {
+		if r.sent == 1 {
+			_ = os.WriteFile(h.ceph, []byte(strings.NewReplacer("changes: true, ", "", ", change_user: rw", "").Replace(changesFile)), 0o600)
+		}
+	}
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	noNothing(t, err)
+	if codeOf(err) != "PARTIAL_RESULT" || !strings.Contains(fmt.Sprint(err), "osd.9 not, because the change gate refused it (") ||
+		!strings.Contains(fmt.Sprint(err), "no longer says changes: true") || w.sent != 1 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// The answer of the first OSD is lost and the command did not arrive: the outcome is not known for that OSD only, and
+// says that the rest was not sent, not that it can still arrive.
+func TestALostAnswerOnTheFirstOSDSaysWhatCanStillArrive(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, twoOut)
+	p := previewOf(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)})
+	w.cutPre = true
+	_, err := run(t, h, s, actionInOSDs, map[string]any{"osds": osdIDs(8, 9)}, p.Revision)
+	noNothing(t, err)
+	msg := fmt.Sprint(err)
+	for _, words := range []string{"osd.8 was sent, but its answer was lost: the read afterwards shows it out", "osd.9 not, because the answer of osd.8 was lost", "The command of osd.8 can still arrive"} {
+		if !strings.Contains(msg, words) {
+			t.Errorf("%q does not say %q", msg, words)
+		}
+	}
+	if codeOf(err) != "UNAVAILABLE" || strings.Contains(msg, "osd.9 can") || strings.Contains(msg, "A command that was sent can still arrive") || w.sent != 1 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// noNothing fails when an answer of a change that went in part, or whose outcome is not known, says that nothing was
+// changed or sent: also not inside a reason of the gate that it quotes.
+func noNothing(t *testing.T, err error) {
+	t.Helper()
+	if msg := fmt.Sprint(err); strings.Contains(msg, "Nothing was changed") || strings.Contains(msg, "Nothing was sent") {
+		t.Errorf("an answer of a change that went in part says nothing went: %s", msg)
+	}
+}
+
+// Several processes set flags at the same moment, and together leave more protections off than the limits allow: the
+// answer says so first, names the flags, the one this change set, and how to clear it. Nothing is cleared on its own,
+// and the other flags are in the window.
+func TestFlagsSetTogetherPastTheLimitAreToldFirst(t *testing.T) {
+	h, w, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"})
+	w.before = func(r *cephWrites) {
+		r.edit(func(d map[string]any) { d["flags_set"] = []any{"nobackfill", "noout"} })
+	}
+	out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"}, p.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := fmt.Sprint(out["message"])
+	for _, words := range []string{"The flags are now over the change limits: 3 of noout, norebalance, nobackfill and norecover are set at once (noout, norebalance, nobackfill)",
+		"This change set norebalance", "Clear nobackfill (ceph osd unset nobackfill)", "the flags were [noout], now [nobackfill,noout,norebalance]"} {
+		if !strings.Contains(msg, words) {
+			t.Errorf("%q does not say %q", msg, words)
+		}
+	}
+	if !strings.HasPrefix(msg, "The flags are now over the change limits") || len(out["meanwhile"].([]any)) == 0 || len(w.writes) != 1 {
+		t.Fatalf("%v, %d writes", out, len(w.writes))
+	}
+	// The way back is the clearing that the message names, not the clear of this change's own flag.
+	if u, _ := out["undo"].(map[string]any); u == nil || u["action"] != actionUnsetFlag || u["input"].(map[string]any)["flag"] != "nobackfill" || u["text"] != "ceph osd unset nobackfill" {
+		t.Fatalf("undo %v", out["undo"])
+	}
+	// Two flags to clear: the way back is the text alone, and no undo is offered.
+	h, w, s = startWrites(t, changesFile)
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"})
+	w.before = func(r *cephWrites) {
+		r.edit(func(d map[string]any) { d["flags_set"] = []any{"nobackfill", "noout", "norecover"} })
+	}
+	out, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"}, p.Revision)
+	if err != nil || !strings.Contains(fmt.Sprint(out["message"]), "Clear norebalance, then noout") {
+		t.Fatalf("%v %v", out, err)
+	}
+	if _, ok := out["undo"]; ok && out["undo"] != nil {
+		t.Fatalf("an undo of one command for a way back of two: %v", out["undo"])
+	}
+}
+
+// The opt-in is read once more right before the runner takes the vector of the ticket, for every write.
+func TestTheOptInIsReadRightBeforeTheVectorIsTaken(t *testing.T) {
+	h, w, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	w.beforeArgv = func() {
+		_ = os.WriteFile(h.ceph, []byte(strings.NewReplacer("changes: true, ", "", ", change_user: rw", "").Replace(changesFile)), 0o600)
+	}
+	_, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision)
+	if !resource.IsWriteRefused(err) || !strings.Contains(fmt.Sprint(err), "no longer says changes: true") || w.sent != 0 {
+		t.Fatalf("%v, %d sent", err, w.sent)
+	}
+}
+
+// Right after somebody else changed the OSD map, the status says a newer map than the snapshot holds: the dry run and
+// the run wait for the read of the new map (a short while), and both judge the same fresh data, instead of a dry run
+// on the old map and a run refused as not current.
+func TestADryRunAndARunWaitForTheMapThatTheStatusAnnounces(t *testing.T) {
+	h, w, s := startWrites(t, changesFile, settled)
+	var slow atomic.Bool
+	w.SetHook(func(ctx context.Context, spec cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		if spec.Name == cephcmd.CmdOSDDump && slow.Load() {
+			// The new map comes a moment after the status says it.
+			time.Sleep(1500 * time.Millisecond)
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	slow.Store(true)
+	w.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "noscrub"} })
+	waitFor(t, s, func(snap *cluster.Snapshot) bool {
+		st := snap.Part(cluster.PartOSDMap)
+		return st.State == cluster.StateStale && st.Cause == cluster.CauseChanged
+	})
+	slow.Store(false)
+	start := time.Now()
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "nodeep-scrub"})
+	if len(p.Blockers) != 0 || p.Revision == "" {
+		t.Fatalf("%+v", p.Blockers)
+	}
+	// It asked for the read: the refresh of its own would come only after its gap of at least 10 s.
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the dry run waited %s for the map", took)
+	}
+	if out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "nodeep-scrub"}, p.Revision); err != nil || out["outcome"] != "done" {
+		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// dumpOf is an OSD map with the flags given and the OSDs 0 to 7, of which the first down are down and in.
+func dumpOf(flags []string, down int) *cephcmd.OSDDumpReport {
+	d := &cephcmd.OSDDumpReport{Flags: flags}
+	for id := range int32(8) {
+		d.OSDs = append(d.OSDs, cephcmd.OSDState{ID: id, Up: int(id) >= down, In: true, State: []string{"exists"}})
+	}
+	return d
+}
+
+// After a change the flags may be over the limits (several processes, or flags set long before). The answer names
+// only a way out that ends it and that the gate allows: the change's own flag when clearing it is enough, otherwise
+// another, or two in order; never noout while too many OSDs are down and in.
+func TestTheWayOutOfAFlagBreachEndsIt(t *testing.T) {
+	set := func(f cephcmd.Flag) *plan { return &plan{req: changeRequest{action: actionSetFlag, flag: f}} }
+	for name, c := range map[string]struct {
+		pl          *plan
+		flags       []string
+		down        int
+		want, wrong string
+	}{
+		"own flag does not count":    {set(cephcmd.FlagNoScrub), []string{"nobackfill", "noout", "norebalance", "noscrub"}, 0, "Clear nobackfill (ceph osd unset nobackfill)", "unset noscrub"},
+		"own flag does not end it":   {set(cephcmd.FlagNoRebalance), []string{"nobackfill", "noout", "norebalance"}, 0, "Clear nobackfill (ceph osd unset nobackfill)", "unset norebalance"},
+		"own flag ends it":           {set(cephcmd.FlagNoBackfill), []string{"nobackfill", "noout", "norebalance"}, 0, "Clear nobackfill (ceph osd unset nobackfill)", "unset noout"},
+		"all four":                   {set(cephcmd.FlagNoRecover), []string{"nobackfill", "noout", "norebalance", "norecover"}, 0, "Clear norecover, then nobackfill (ceph osd unset norecover; ceph osd unset nobackfill)", "unset noout"},
+		"only noout alone":           {set(cephcmd.FlagNoRecover), []string{"nobackfill", "noout", "norecover"}, 0, "Clear noout (ceph osd unset noout)", ", then"},
+		"noout refused by the gate":  {set(cephcmd.FlagNoRecover), []string{"nobackfill", "noout", "norecover"}, 5, "Clear norecover, then nobackfill (ceph osd unset norecover; ceph osd unset nobackfill)", "unset noout"},
+		"after an unset of somebody": {&plan{req: changeRequest{action: actionUnsetFlag, flag: cephcmd.FlagNoScrub}}, []string{"nobackfill", "noout", "norebalance"}, 0, "This change cleared noscrub.", "unset norebalance"},
+	} {
+		got := flagsBreach(c.pl, dumpOf(c.flags, c.down))
+		if !strings.HasPrefix(got, "The flags are now over the change limits: ") || !strings.Contains(got, c.want) || strings.Contains(got, c.wrong) || strings.Contains(got, "somebody else") {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+	if got := flagsBreach(&plan{req: changeRequest{action: actionOutOSDs}}, dumpOf([]string{"noout", "norebalance"}, 0)); got != "" {
+		t.Errorf("within the limits: %s", got)
+	}
+}
+
+// The breach is told also when the outcome is not known, and after an unset; when the read afterwards fails, the answer
+// says that the flags could not be checked.
+func TestAFlagBreachIsToldWhateverTheOutcome(t *testing.T) {
+	others := func(r *cephWrites) {
+		r.edit(func(d map[string]any) { d["flags_set"] = append(d["flags_set"].([]any), "nobackfill", "norebalance") })
+	}
+	// Not known: the command did not arrive, and the answer was lost.
+	h, w, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	w.cutPre, w.before = true, others
+	_, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision)
+	if codeOf(err) != "UNAVAILABLE" || !strings.Contains(fmt.Sprint(err), "The flags are now over the change limits") {
+		t.Errorf("not known: %v", err)
+	}
+	// An unset.
+	h, w, s = startWrites(t, changesFile, func(w *cephWrites) {
+		w.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "noscrub"} })
+	})
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noscrub"})
+	w.before = others
+	if out, err := run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noscrub"}, p.Revision); err != nil || !strings.HasPrefix(fmt.Sprint(out["message"]), "The flags are now over the change limits") {
+		t.Errorf("unset: %v %v", out, err)
+	}
+	// The read afterwards fails.
+	h, w, s = startWrites(t, changesFile)
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	w.deaf = true
+	if _, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); !strings.Contains(fmt.Sprint(err), "The flags could not be checked afterwards") {
+		t.Errorf("no read: %v", err)
 	}
 }

@@ -33,6 +33,11 @@ func (r *Report) Overview() *Report {
 	v.Shelves = make([]Shelf, len(r.Shelves))
 	for i, s := range r.Shelves {
 		s.Slots = nil
+		if s.Controller != nil {
+			c := *s.Controller
+			c.Drives = nil
+			s.Controller = &c
+		}
 		v.Shelves[i] = s
 	}
 	for _, o := range r.OSDs {
@@ -65,6 +70,11 @@ func (r *Report) ShelfView(id string) (*Report, bool) {
 	refs := map[string]bool{}
 	for _, s := range shelf.Slots {
 		refs[s.Drive] = true
+	}
+	if shelf.Controller != nil {
+		for _, d := range shelf.Controller.Drives {
+			refs[d.Drive] = true
+		}
 	}
 	for _, o := range r.OSDs {
 		maybe := slices.Contains(shelf.Unplaced, o.ID) || slices.Contains(r.Anywhere, o.ID)
@@ -114,6 +124,16 @@ func (r *Report) OSDView(id int32) (*Report, bool) {
 		shelf.Slots = filter(shelf.Slots, func(s Slot) bool {
 			return slices.ContainsFunc(s.OSDs, func(u SlotOSD) bool { return u.ID == id })
 		})
+		if c := shelf.Controller; c != nil {
+			own := *c
+			own.Drives = filter(c.Drives, func(d BehindDrive) bool {
+				return slices.ContainsFunc(d.OSDs, func(u SlotOSD) bool { return u.ID == id })
+			})
+			for _, d := range own.Drives {
+				refs[d.Drive] = true
+			}
+			shelf.Controller = &own
+		}
 		v.Shelves = append(v.Shelves, r.withPulls(shelf))
 	}
 	v.Drives = filter(r.Drives, func(d Drive) bool { return refs[d.Ref] })
@@ -135,6 +155,7 @@ func filter[T any](list []T, keep func(T) bool) []T {
 
 // withPulls gives the slots of a shelf what pulling their drive does.
 func (r *Report) withPulls(s Shelf) Shelf {
+	s.Controller = r.behindPulls(s.Controller)
 	if r.slotPull == nil {
 		return s
 	}

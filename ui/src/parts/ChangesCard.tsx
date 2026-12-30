@@ -27,7 +27,7 @@ export type ChangePlan = {
 };
 
 /** What came of a run, in the words a person reads. */
-export type ChangeResult = { readonly tone: 'success' | 'warning' | 'error' | 'info'; readonly title: string; readonly text: string; readonly undo?: { readonly action: ChangeAction; readonly input: ChangeInput } };
+export type ChangeResult = { readonly tone: 'success' | 'warning' | 'error' | 'info'; readonly title: string; readonly text: string; readonly undo?: { readonly action: ChangeAction; readonly input: ChangeInput; readonly text?: string } };
 
 const words = (value: unknown): readonly string[] => (Array.isArray(value) ? value.filter((line): line is string => typeof line === 'string') : []);
 
@@ -62,7 +62,7 @@ export function resultOf(outcome: ActionOutcome): ChangeResult {
       const text = typeof answer?.message === 'string' ? answer.message : 'Done.';
       return {
         tone: changed ? 'warning' : 'success', title: changed ? 'Done, and the cluster changed meanwhile' : 'Done', text,
-        ...(undo?.action === undefined ? {} : { undo: { action: undo.action as ChangeAction, input: undo.input ?? {} } }),
+        ...(undo?.action === undefined ? {} : { undo: { action: undo.action as ChangeAction, input: undo.input ?? {}, ...(undo.text === undefined ? {} : { text: undo.text }) } }),
       };
     }
     case 'error':
@@ -132,7 +132,7 @@ export function ChangesCard({ connection, cluster, reference }: Props) {
           {pending === undefined ? null : <Review plan={dry} failed={answer.state === 'failed' ? (answer.message ?? 'The dry run failed.') : undefined} running={running} onRun={run} onCancel={() => setPending(undefined)} />}
           {result === undefined ? null : (
             <Notice tone={result.tone} title={result.title} live="status"
-              actions={result.undo === undefined ? undefined : <Button onClick={() => result.undo !== undefined && plan(result.undo.action, result.undo.input)}>Undo…</Button>}>
+              actions={result.undo === undefined ? undefined : <Button onClick={() => result.undo !== undefined && plan(result.undo.action, result.undo.input)}>{result.undo.text === undefined ? 'Undo…' : `Way back: ${result.undo.text}…`}</Button>}>
               {result.text}
             </Notice>
           )}
