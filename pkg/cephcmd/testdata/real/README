@@ -1,0 +1,10 @@
+Output of the real rbd and radosgw-admin, recorded with the plugin's own vectors and read-only users, then sanitized:
+addresses are 192.0.2.11, every uuid is one fixed value, the host is node1, keys would be @ACCESS@/@SECRET@ (none of
+these commands printed one). Bucket and image names are those the test plan made (sbx-*).
+
+  20.2.5  Ceph 20.2.5 (tentacle) on a throwaway Proxmox VE node, three OSDs, 2026-12-30
+  19.2.9  Ceph 19.2.9 (squid), quay.io/ceph/ceph:v19 in a throwaway local container, one memstore OSD, 2026-12-30
+  18.2.8  Ceph 18.2.8 (reef), quay.io/ceph/ceph:v18 in the same way; its radosgw-admin is not run by the plugin
+
+TestRealRBDOutput and TestRealRGWOutputDecodes (pkg/cephcmd) and TestRealGatewayOutput (pkg/rgwread) read them.
+rgw/*/user_stats.json follow this output: none of the three prints size_utilized there.

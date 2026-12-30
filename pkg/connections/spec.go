@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"github.com/omniviewdev/systems-broker/pkg/sshsection"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 )
 
 // RunMode is how the ceph command runs on a host.
@@ -64,10 +66,26 @@ type Run struct {
 	User string
 	// ChangeUser is the cephx user of the changes of a connection with Spec.Changes; empty runs them as User.
 	ChangeUser string
+	// RBDUser and RGWUser are the cephx users of rbd and radosgw-admin, each with its own read-only capabilities
+	// (cephcmd.ToolCapabilities). Empty turns the block images or the object gateway off: those programs never run as
+	// User.
+	RBDUser string
+	RGWUser string
 	// Cluster is the name of the cluster (`--cluster`) of a plain run. Empty is "ceph".
 	Cluster string
 	// Rook is set when, and only when, Mode is RunRook. The cephx user (User) is then the one ceph uses in the pod.
 	Rook *Rook
+}
+
+// ToolUser is the cephx user of a program of the tool table, or "" when the file names none.
+func (r Run) ToolUser(p cephcmd.Program) string {
+	switch p {
+	case cephcmd.ProgramRBD:
+		return r.RBDUser
+	case cephcmd.ProgramRGW:
+		return r.RGWUser
+	}
+	return ""
 }
 
 // Spec is one cluster, fully resolved from its file.

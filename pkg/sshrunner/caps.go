@@ -17,6 +17,15 @@ func CreateUserCommand(id string) string {
 	return keyringCommand(id, "mon '"+mon+"' mgr '"+mgr+"'")
 }
 
+// CreateToolUserCommand is the command, run on a node as root, that creates the read-only cephx user of rbd or
+// radosgw-admin with the capabilities of cephcmd.ToolCapabilities for the pools (rbd; none: all pools) or the zone
+// (radosgw-admin) on Ceph release r, and writes its keyring readable by root only. users adds the user records of the gateway, whose
+// holder can read every S3 key: see the README.
+func CreateToolUserCommand(p cephcmd.Program, id string, pools []string, users bool, r cephcmd.Release) string {
+	mon, osd := cephcmd.ToolCapabilities(p, pools, users, r)
+	return keyringCommand(id, "mon '"+mon+"' osd '"+osd+"'")
+}
+
 // ChangeUserWarning is what the key of the change user permits: more than the plugin sends, because a capability
 // cannot limit the arguments of `osd out` and `osd in`, nor which upmap entries are removed.
 const ChangeUserWarning = "The key of the change user can stop all I/O of the cluster: `ceph osd out any` marks every OSD out at once, " +

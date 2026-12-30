@@ -79,6 +79,10 @@ type Spec struct {
 	Sensitive bool
 	// Change: the entry is of the change table (changes.go), never of the read table.
 	Change bool
+	// Program is set on an entry of the tool table (tools.go): rbd or radosgw-admin, never ceph. Service is then empty.
+	Program Program
+	// Options are the typed options of a tool entry, in the order of the vector.
+	Options []Option
 }
 
 // Capabilities returns the cephx capability strings of a user that may run
@@ -219,8 +223,9 @@ func spec(n Name) *Spec {
 type AnyCommand interface {
 	Name() Name
 	Spec() Spec
-	// Argv is the argument vector given to the Runner.
+	// Argv is the argument vector given to the Runner; ArgvFor that vector for a cluster of a release.
 	Argv() Vector
+	ArgvFor(r Release) Vector
 	// DecodeAny decodes the output; the error is an *Error of KindMalformed.
 	DecodeAny(stdout []byte) (any, error)
 }
@@ -240,18 +245,17 @@ func newCmd[T any](n Name, decode func([]byte) (T, error), args ...string) Comma
 func (c Command[T]) Name() Name { return c.spec.Name }
 
 // Spec returns the table entry.
-func (c Command[T]) Spec() Spec {
-	s := *c.spec
-	s.Prefix, s.Args, s.Params = slices.Clone(s.Prefix), slices.Clone(s.Args), slices.Clone(s.Params)
-	return s
-}
+func (c Command[T]) Spec() Spec { return c.spec.clone() }
 
-// Argv returns --connect-timeout, prefix, typed parameters and "--format json".
-func (c Command[T]) Argv() Vector {
-	out := make([]string, 0, len(c.spec.Prefix)+len(c.spec.Args)+len(c.args)+4)
-	out = append(out, c.spec.ConnectArgs()...)
-	out = append(out, c.spec.Prefix...)
-	out = append(out, c.spec.Args...)
+// Argv returns the head of the entry (Spec.Head: --connect-timeout for ceph, the program and its time bounds for a
+// tool), its typed parameters and "--format json".
+func (c Command[T]) Argv() Vector { return c.ArgvFor(0) }
+
+// ArgvFor is Argv for a cluster of release r (0 when not known).
+func (c Command[T]) ArgvFor(r Release) Vector {
+	head := c.spec.HeadFor(r)
+	out := make([]string, 0, len(head)+len(c.args)+2)
+	out = append(out, head...)
 	out = append(out, c.args...)
 	return Vector{words: append(out, "--format", "json")}
 }
@@ -326,7 +330,7 @@ func Exec(ctx context.Context, r Runner, release Release, c AnyCommand) (Output,
 	if s.Change {
 		return Output{}, &Error{Command: s.Name, Kind: KindFailed, Detail: "a change goes only through the change gate", cause: ErrNotAllowed}
 	}
-	return Call(ctx, s, release, func(ctx context.Context, l Limits) (Output, error) { return r.Run(ctx, c.Argv(), l) })
+	return Call(ctx, s, release, func(ctx context.Context, l Limits) (Output, error) { return r.Run(ctx, c.ArgvFor(release), l) })
 }
 
 // Call runs one call of the entry s under its release, time and size limits, and maps its failure to an *Error as Exec
@@ -373,7 +377,11 @@ func Call(ctx context.Context, s Spec, release Release, call func(context.Contex
 		return Output{}, &Error{Command: s.Name, Kind: KindTooLarge, Detail: "limit " + strconv.FormatInt(s.MaxBytes, 10) + " bytes"}
 	}
 	if out.ExitCode != 0 {
-		return Output{}, &Error{Command: s.Name, Kind: classify(out.ExitCode, out.Stderr), ExitCode: out.ExitCode, Detail: sanitize(out.Stderr)}
+		kind := classify(out.ExitCode, out.Stderr)
+		if s.Program != "" {
+			kind = classifyTool(out.ExitCode, out.Stderr)
+		}
+		return Output{}, &Error{Command: s.Name, Kind: kind, ExitCode: out.ExitCode, Detail: sanitize(out.Stderr)}
 	}
 	return out, nil
 }

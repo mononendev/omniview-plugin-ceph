@@ -1,0 +1,40 @@
+[
+ {
+  "user_id": "alice",
+  "buckets": [
+   {
+    "bucket": "alpha",
+    "tenant": "",
+    "num_objects": 3,
+    "num_shards": 11,
+    "objects_per_shard": 0,
+    "fill_status": "OK"
+   },
+   {
+    "bucket": "resharding",
+    "tenant": "",
+    "num_objects": 300000,
+    "num_shards": 1,
+    "objects_per_shard": 300000,
+    "fill_status": "OVER 292%"
+   }
+  ]
+ },
+ {
+  "user_id": "acme$bob",
+  "buckets": [
+   {
+    "bucket": "photos",
+    "tenant": "acme",
+    "num_objects": 7000000,
+    "num_shards": 101,
+    "objects_per_shard": 69306,
+    "fill_status": "OK"
+   }
+  ]
+ },
+ {
+  "user_id": "carol",
+  "buckets": []
+ }
+]

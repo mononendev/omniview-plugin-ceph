@@ -369,7 +369,9 @@ func offersDomain(snap *cluster.Snapshot, r Risk) bool {
 }
 
 // acceptable says that the risk is a choice of the design at all, whatever a file holds.
-func acceptable(snap *cluster.Snapshot, r Risk) bool { return r.Kind != RiskHostLoss || offersDomain(snap, r) }
+func acceptable(snap *cluster.Snapshot, r Risk) bool {
+	return r.Kind != RiskHostLoss || offersDomain(snap, r)
+}
 
 // ErrNoRisk: the risk is not in the newest analysis of the cluster.
 var ErrNoRisk = errors.New("this risk is not in the newest analysis of the cluster")

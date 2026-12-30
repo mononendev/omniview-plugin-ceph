@@ -1,0 +1,108 @@
+[
+    {
+        "user_id": "sbx-alice",
+        "buckets": [
+            {
+                "bucket": "sbx-auth",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-condition",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-lock",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-many",
+                "tenant": "",
+                "num_objects": 200,
+                "num_shards": 11,
+                "objects_per_shard": 18,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-pab",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-private",
+                "tenant": "",
+                "num_objects": 3,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-public-acl",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-public-policy",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-quota",
+                "tenant": "",
+                "num_objects": 12,
+                "num_shards": 11,
+                "objects_per_shard": 1,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-suspended",
+                "tenant": "",
+                "num_objects": 0,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            },
+            {
+                "bucket": "sbx-versioned",
+                "tenant": "",
+                "num_objects": 4,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            }
+        ]
+    },
+    {
+        "user_id": "sbt$sbx-bob",
+        "buckets": [
+            {
+                "bucket": "sbx-photos",
+                "tenant": "sbt",
+                "num_objects": 5,
+                "num_shards": 11,
+                "objects_per_shard": 0,
+                "fill_status": "OK"
+            }
+        ]
+    }
+]

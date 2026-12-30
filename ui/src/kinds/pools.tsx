@@ -1,9 +1,12 @@
+import type { DetailSection } from '@omniviewdev/runtime/ui/pages/v1';
 import { useMemo } from 'react';
 
 import { counted, formatBytes, formatCount, formatPercent, rateWords, type ClusterBody, type PoolBody, type PoolSurvival, type Ratios, type RuleBody, type Survival } from '../ceph';
 import { useAnswer, type Answer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
 import { useRecords } from '../data/useRecords';
+import { useKnownPoolImages } from '../data/useStorage';
+import { poolImagesSection } from './storage';
 import type { CephConnection } from '../data/connection';
 import { ACTIONS, POOL_PAGE, POOL_TYPE, RULE_TYPE } from '../ids';
 import { crushLink, poolLink } from '../links';
@@ -80,7 +83,7 @@ const quotaWords = ({ quota_max_bytes: size = 0, quota_max_objects: objects = 0 
 const ioWords = (size: number | undefined, ops: number | undefined): string | undefined =>
   size === undefined && ops === undefined ? undefined : [...(size === undefined ? [] : [rateWords(size, 'bytes')]), ...(ops === undefined ? [] : [rateWords(ops, 'ops')])].join(', ');
 
-export function poolDetail(pool: PoolBody, more: PoolMore): KindDetail {
+export function poolDetail(pool: PoolBody, more: PoolMore, images?: DetailSection): KindDetail {
   const summary = protectionNow(more.survival, more.stopped);
   const { autoscale } = pool;
   return {
@@ -113,6 +116,7 @@ export function poolDetail(pool: PoolBody, more: PoolMore): KindDetail {
         ['Recovery', pool.recovery?.bytes_sec === undefined ? undefined : text(rateWords(pool.recovery.bytes_sec, 'bytes'))],
       ]),
       { kind: 'tags', id: 'flags', title: 'Applications and flags', items: [...pool.applications.map((name) => ({ key: 'application', value: name })), ...pool.flags.map((name) => ({ key: name }))], placement: 'aside' },
+      ...(images === undefined ? [] : [images]),
     ],
     counts: { protection: more.warnings.filter((warning) => warning.severity === 'warning').length },
     tabs: { protection: { kind: 'custom', content: <PoolProtection pool={pool} rule={more.rule} survival={more.survival} answer={more.answer} cluster={more.cluster} warnings={more.warnings} /> } },
@@ -124,5 +128,11 @@ export const POOLS: KindDefinition<PoolBody, PoolMore> = {
   columns, defaultSort: { column: 'protection', direction: 'ascending' },
   useMore: usePoolMore,
   firstTab: { id: 'protection', label: 'Protection', icon: 'shield-check' },
-  useDetail: (_connection, body, more) => useMemo(() => (body === undefined || more === undefined ? undefined : poolDetail(body, more)), [body, more]),
+  useDetail: (connection, body, more) => {
+    // Opening a pool reads nothing of rbd: the images of a pool with the application rbd are counted only when a page of this window read them.
+    const rbd = body?.applications.includes('rbd') === true ? body.name : undefined;
+    const totals = useKnownPoolImages(connection, rbd);
+    const images = useMemo(() => (rbd === undefined ? undefined : poolImagesSection(rbd, totals)), [rbd, totals]);
+    return useMemo(() => (body === undefined || more === undefined ? undefined : poolDetail(body, more, images)), [body, more, images]);
+  },
 };

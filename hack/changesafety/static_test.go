@@ -206,9 +206,9 @@ var allowedWritePath = map[string]string{
 
 // allowedVectors are the places that make a cephcmd.Vector with words.
 var allowedVectors = map[string]string{
-	"pkg/cephcmd Command.Argv: cephcmd.Vector{...}": "the one place a vector is made: from an entry of the read table and its typed parameters",
-	"pkg/cephcmd Command.Argv: field Vector.words":  "the same",
-	"pkg/cephcmd Vector.Words: field Vector.words":  "gives a copy of the words to a runner",
+	"pkg/cephcmd Command.ArgvFor: cephcmd.Vector{...}": "the one place a vector is made: from an entry of the read table (ceph or a storage tool) and its typed parameters",
+	"pkg/cephcmd Command.ArgvFor: field Vector.words":  "the same",
+	"pkg/cephcmd Vector.Words: field Vector.words":     "gives a copy of the words to a runner",
 }
 
 // banned are uses that no file of the plugin (pkg/, cmd/) may have: unsafe, writes through reflect, and go:linkname
@@ -844,6 +844,27 @@ func TestNoPackageOfThePluginImportsATestHelper(t *testing.T) {
 					t.Errorf("%s: %s imports %s", pl, p.PkgPath, path)
 				}
 			}
+		}
+	}
+}
+
+// The runners take a vector of rbd or radosgw-admin only through toolCommand, which checks it against the tool table
+// and against the runner's own list of refused words (keys and writes): dropping either fails here.
+func TestTheRunnersCheckToolVectors(t *testing.T) {
+	for _, fn := range []string{"(*Runner).command", "(*Toolbox).command"} {
+		if !slices.Contains(calls(t, "pkg/sshrunner", fn), "toolCommand") {
+			t.Errorf("%s does not check tool vectors with toolCommand", fn)
+		}
+	}
+	if !slices.Contains(calls(t, "pkg/sshrunner", "toolCommand"), "toolVector") {
+		t.Error("toolCommand does not call toolVector")
+	}
+	if !slices.Contains(calls(t, "pkg/sshrunner", "toolVector"), "refusedToolVector") {
+		t.Error("toolVector does not refuse the words of keys and writes")
+	}
+	for _, fn := range []string{"(*Runner).Run", "(*Toolbox).Run"} {
+		if !slices.Contains(calls(t, "pkg/sshrunner", fn), "toolLane") {
+			t.Errorf("%s does not keep the tools in their lane", fn)
 		}
 	}
 }

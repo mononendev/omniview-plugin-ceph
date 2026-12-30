@@ -1,0 +1,11 @@
+{
+    "stats": {
+        "size": 224256,
+        "size_actual": 897024,
+        "size_kb": 219,
+        "size_kb_actual": 876,
+        "num_objects": 219
+    },
+    "last_stats_sync": "2026-12-30T02:09:58.601194Z",
+    "last_stats_update": "2026-12-30T02:09:58.599636Z"
+}

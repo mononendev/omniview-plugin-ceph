@@ -35,6 +35,8 @@ type session struct {
 	life context.Context
 
 	entries entryCache
+	// storage is what the storage explorer read (storage.go).
+	storage storageStore
 	// problems are the facts that the checks read (facts.go), with the risks that people accepted marked so.
 	problems problemCache
 	accepted *acceptedStore
@@ -154,6 +156,7 @@ func (s *session) close() error {
 	if s.brokers != nil {
 		s.brokers.Close()
 	}
+	s.storage.closeReaders()
 	return errors.Join(s.cluster.Close(), s.runner.Close())
 }
 

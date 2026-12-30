@@ -103,6 +103,8 @@ type Runner struct {
 	sessions chan struct{}
 	// trying is the node whose new connection is being checked, before it is the used one.
 	trying string
+	// tools is the lane of rbd and radosgw-admin: MaxToolSessions of the sessions at most.
+	tools chan struct{}
 }
 
 // MaxSessions is how many commands a runner runs at once on its connection.
@@ -122,7 +124,7 @@ func New(o Options) (*Runner, error) {
 		o.Backoff = DefaultBackoff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions)}, nil
+	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions)}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -172,12 +174,58 @@ var ErrClosed = errors.New("sshrunner: closed")
 // command is the argument vector that runs argv on a node. argv must be the complete vector of a command of the
 // typed table of cephcmd: its prefix, its fixed arguments, its parameters in the form of its constructor, and
 // `--format json`; anything else is refused before a connection is used.
+//
+// A vector of the tool table (rbd, radosgw-admin) runs that program as its own cephx user from the cluster file, and
+// is refused when the file names none: it never runs as the read user of ceph or as client.admin.
 func (r *Runner) command(argv []string) ([]string, error) {
 	if !validVector(argv) {
-		// The plugin built it: its fault, never a reason to doubt the connection.
-		return nil, fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
+		// Not a read of ceph: a read of the tool table, or refused (toolCommand says why).
+		program, user, err := toolCommand(r.run, argv)
+		if err != nil {
+			return nil, err
+		}
+		out, err := r.remoteAs(string(program), user, argv[1:])
+		if err == nil && !identityOnce(out, len(argv)-1, user) {
+			return nil, fmt.Errorf("sshrunner: the vector does not name its one cephx user once: %w", cephcmd.ErrNotAllowed)
+		}
+		return out, err
 	}
 	return r.remote(argv, false)
+}
+
+// toolCommand checks a vector of the tool table and names the program and its cephx user.
+func toolCommand(run connections.Run, argv []string) (cephcmd.Program, string, error) {
+	program, ok := toolVector(argv)
+	if !ok {
+		// The plugin built it: its fault, never a reason to doubt the connection.
+		return "", "", fmt.Errorf("sshrunner: the argument vector is not a command of the table: %w", cephcmd.ErrNotAllowed)
+	}
+	user := run.ToolUser(program)
+	if user == "" {
+		return "", "", fmt.Errorf("sshrunner: the cluster file names no cephx user for %s: %w", program, ErrNoToolUser)
+	}
+	return program, user, nil
+}
+
+// ErrNoToolUser says that the cluster file names no cephx user for rbd or radosgw-admin: that part is off. It wraps
+// cephcmd.ErrNotAllowed: the command did not leave this computer.
+var ErrNoToolUser = fmt.Errorf("no user for the program: %w", cephcmd.ErrNotAllowed)
+
+// MaxToolSessions is how many commands of rbd and radosgw-admin a runner runs at once: one, so that a slow or hanging
+// one never takes the sessions of the health reads.
+const MaxToolSessions = 1
+
+// toolLane takes the one place of the tool commands when argv is one, and returns its release.
+func toolLane(ctx context.Context, lane chan struct{}, argv []string) (func(), error) {
+	if len(argv) == 0 || !slices.Contains(cephcmd.Programs, cephcmd.Program(argv[0])) {
+		return func() {}, nil
+	}
+	select {
+	case lane <- struct{}{}:
+		return func() { <-lane }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // changeCommand is the vector that runs the write of an approval of the change gate on a node: only when the
@@ -225,6 +273,11 @@ func changeVector(changes bool, t *cephgate.Ticket) ([]string, error) {
 }
 
 func (r *Runner) remote(argv []string, change bool) ([]string, error) {
+	return r.remoteAs("ceph", changeUser(r.run, change), argv)
+}
+
+// remoteAs is the vector that runs program as the cephx user on a node, in the mode of the connection.
+func (r *Runner) remoteAs(program, user string, argv []string) ([]string, error) {
 	r.mu.Lock()
 	fsid := r.fsid
 	r.mu.Unlock()
@@ -235,16 +288,16 @@ func (r *Runner) remote(argv []string, change bool) ([]string, error) {
 		if fsid != "" {
 			out = append(out, "--fsid", fsid)
 		}
-		out = append(out, "--", "ceph")
+		out = append(out, "--", program)
 	case connections.RunPlain:
-		out = []string{"ceph"}
+		out = []string{program}
 		if r.run.Cluster != "" {
 			out = append(out, "--cluster", r.run.Cluster)
 		}
 	default:
 		return nil, fmt.Errorf("sshrunner: this mode cannot run on a node: %w", os.ErrInvalid)
 	}
-	if user := changeUser(r.run, change); user != "" {
+	if user != "" {
 		out = append(out, "--id", user)
 	}
 	return append(out, argv...), nil
@@ -266,6 +319,11 @@ func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limit
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
+	release, err := toolLane(ctx, r.tools, argv)
+	if err != nil {
+		return cephcmd.Output{}, err
+	}
+	defer release()
 	return r.send(ctx, remote, limits)
 }
 
@@ -646,6 +704,14 @@ func alive(lease *sshaccess.Lease) bool {
 	case <-time.After(aliveWait):
 		return false
 	}
+}
+
+// Node is the node the commands run on now ("" before the first connection): a reader that proved something of the
+// node's programs proves it again when this changes.
+func (r *Runner) Node() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info.Node
 }
 
 // currentNode is the node a failure belongs to: the one being checked, else the used one.

@@ -3,6 +3,7 @@ package plugin
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,6 +105,15 @@ func schemaDocument(typ string) (json.RawMessage, bool) {
 		return nil, false
 	}
 	schema := schemaOf(t)
+	if lacking := recordMayLack[typ]; len(lacking) > 0 {
+		var required []string
+		for _, name := range schema["required"].([]string) {
+			if !slices.Contains(lacking, name) {
+				required = append(required, name)
+			}
+		}
+		schema["required"] = required
+	}
 	schema["$schema"] = resource.DialectJSONSchema202012
 	schema["title"] = typ
 	raw, err := json.Marshal(schema)

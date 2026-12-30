@@ -1,0 +1,1 @@
+{"acl":{"acl_user_map":[{"user":"sbt$sbx-bob","acl":15}],"acl_group_map":[],"grant_map":[{"id":"sbt$sbx-bob","grant":{"type":{"type":0},"id":"sbt$sbx-bob","name":"sbx bob","permission":{"flags":15}}}]},"owner":{"id":"sbt$sbx-bob","display_name":"sbx bob"}}

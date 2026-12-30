@@ -1,0 +1,44 @@
+{
+    "bucket": "sbx-private",
+    "num_shards": 11,
+    "tenant": "",
+    "versioning": "off",
+    "zonegroup": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f",
+    "placement_rule": "default-placement",
+    "explicit_placement": {
+        "data_pool": "",
+        "data_extra_pool": "",
+        "index_pool": ""
+    },
+    "id": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f.14216.1",
+    "marker": "6d8c3a1e-1f2b-4c3d-8e9f-0a1b2c3d4e5f.14216.1",
+    "index_type": "Normal",
+    "versioned": false,
+    "versioning_enabled": false,
+    "object_lock_enabled": false,
+    "mfa_enabled": false,
+    "owner": "sbx-alice",
+    "ver": "0#1,1#2,2#1,3#2,4#1,5#1,6#1,7#2,8#1,9#1,10#1",
+    "master_ver": "0#0,1#0,2#0,3#0,4#0,5#0,6#0,7#0,8#0,9#0,10#0",
+    "mtime": "2026-12-30T02:09:54.981804Z",
+    "creation_time": "2026-12-30T02:09:54.976792Z",
+    "max_marker": "0#,1#,2#,3#,4#,5#,6#,7#,8#,9#,10#",
+    "usage": {
+        "rgw.main": {
+            "size": 3072,
+            "size_actual": 12288,
+            "size_utilized": 3072,
+            "size_kb": 3,
+            "size_kb_actual": 12,
+            "size_kb_utilized": 3,
+            "num_objects": 3
+        }
+    },
+    "bucket_quota": {
+        "enabled": false,
+        "check_on_raw": false,
+        "max_size": -1,
+        "max_size_kb": 0,
+        "max_objects": -1
+    }
+}

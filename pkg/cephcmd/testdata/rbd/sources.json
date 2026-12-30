@@ -1,0 +1,90 @@
+{
+ "_about": "Where each fixture comes from. No file here is a recording of a live cluster: each was written from the source of the rbd tool in the Ceph branches reef (18), squid (19) and tentacle (20), then checked against the decoder. Names, ids, addresses and times are invented (documentation addresses 192.0.2.0/24). Every kind was compared with real output of Ceph 20.2.5 (testdata/real/20.2.5): the member names and types agree; the members that only some images have (parent, group, data_pool, journal, migration) were not all present there.",
+ "ls.json": {
+  "source": "src/tools/rbd/action/List.cc do_list, no -l: open_array_section(\"images\") + dump_string(\"name\") per image, a JSON array of names",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "ls_empty.json": {
+  "source": "src/tools/rbd/action/List.cc do_list: an empty pool or namespace gives an empty array",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "namespace_ls.json": {
+  "source": "src/tools/rbd/action/Namespace.cc execute_list: array \"namespaces\" of objects {name}, sorted; ENOENT is an empty list",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "info.json": {
+  "source": "src/tools/rbd/action/Info.cc do_show_info (JSON branch): name, id, size, objects, order, object_size, snapshot_count, block_name_prefix, format, features, op_features, flags, timestamps (ctime text)",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "info_clone_mirrored.json": {
+  "source": "src/tools/rbd/action/Info.cc do_show_info: data_pool, group, snapshot_limit, parent{pool,pool_namespace,image,id,snapshot,trash,overlap}, stripe_unit/stripe_count (striping feature), journal, mirroring{mode,state,global_id,primary}",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file",
+  "note": "op feature name clone-child and the flag texts come from the mappings at the top of Info.cc and ArgumentTypes.cc"
+ },
+ "info_format1.json": {
+  "source": "src/tools/rbd/action/Info.cc do_show_info: a format 1 image prints id \"\" and no features, op_features, flags",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "snap_ls_all.json": {
+  "source": "src/tools/rbd/action/Snap.cc do_list_snaps with --all (squid, tentacle): namespace{type} plus original_namespace_type/original_name (trash), state/mirror_peer_uuids/complete (mirror), pool/group/\"group snap\" (group)",
+  "releases": "19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "snap_ls_all_reef.json": {
+  "source": "src/tools/rbd/action/Snap.cc do_list_snaps with --all (reef): the type of an unknown namespace is \"Unknown\"; a trashed snapshot has original_name only",
+  "releases": "18",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "snap_ls_all_empty.json": {
+  "source": "src/tools/rbd/action/Snap.cc do_list_snaps: an image without snapshots gives an empty array",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "children_all.json": {
+  "source": "src/tools/rbd/action/Children.cc do_list_children with --all: pool, pool_namespace, image, id, trash; a child whose pool or image is gone has empty names",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "status.json": {
+  "source": "src/tools/rbd/action/Status.cc do_show_status (JSON branch): watchers[{address,client,cookie}]",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "status_none.json": {
+  "source": "src/tools/rbd/action/Status.cc do_show_status: watchers is an empty array when nobody has the image open",
+  "releases": "18,19,20",
+  "confidence": "high: the member names and types are those of the formatter calls, which are identical in reef, squid and tentacle"
+ },
+ "status_migration.json": {
+  "source": "src/tools/rbd/action/Status.cc do_show_status: migration{source_pool_name,...,state,state_description} and persistent_cache (dirty-cache feature), which the decoder does not read",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "trash_ls_long.json": {
+  "source": "src/tools/rbd/action/Trash.cc do_list with --long: id, name, source (USER, MIRRORING, MIGRATION, REMOVING, USER_PARENT), deleted_at, status (\"protected until <time>\" or \"expired at <time>\", from delete_status), parent. There is no member for the end of the deferment.",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "du_image.json": {
+  "source": "src/tools/rbd/action/DiskUsage.cc do_disk_usage with --image: a section \"stats\" with images[{name,id,snapshot,snapshot_id,provisioned_size,used_size}] and NO totals (they are written only when no image is named)",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "du_pool.json": {
+  "source": "src/tools/rbd/action/DiskUsage.cc do_disk_usage without --image: images plus total_provisioned_size and total_used_size",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file"
+ },
+ "mirror_pool_status.json": {
+  "source": "src/tools/rbd/action/MirrorPool.cc execute_status (JSON branch, no --verbose): summary{health,daemon_health,image_health,states{<state>:<count>}}",
+  "releases": "18,19,20",
+  "confidence": "medium: written from the formatter calls in the Ceph branches reef, squid and tentacle (read 2026-12); the values are invented, no live cluster printed this file",
+  "note": "with --verbose rbd adds daemons and images; the plugin never asks for them"
+ }
+}

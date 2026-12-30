@@ -6,6 +6,7 @@ import (
 	"github.com/omniviewdev/plugin-sdk/pkg/link"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
@@ -52,7 +53,10 @@ type kind struct {
 	// find reads one record that the list may not hold; nil means the list is all there is.
 	find func(*cluster.Snapshot, string) (entry, bool, error)
 	// cut says that the list of the snapshot is cut: the real number of records and why; nil when it never is.
-	cut           func(*cluster.Snapshot) (total int, reason string, cut bool)
+	cut func(*cluster.Snapshot) (total int, reason string, cut bool)
+	// own is set on a kind of the storage explorer (storage.go): the program that reads it. Such a kind is served from
+	// the session's store, not from the snapshot, and is not read when the connection starts.
+	own           cephcmd.Program
 	keys          []link.KeyField
 	relationships []resource.RelationshipDescriptor
 	presentation  *resource.TypePresentation
@@ -286,7 +290,7 @@ func (k *kind) resourceType(fsid string) resource.ResourceType {
 		Representations:       []resource.Representation{nativeRepresentation()},
 		DefaultRepresentation: representationID,
 		Capabilities:          capabilities,
-		AcquireOnConnect:      true,
+		AcquireOnConnect:      k.own == "",
 		// The fsid is a fact about the cluster itself, the same through every connection and credential.
 		Environment:  []resource.EnvironmentIdentity{{Scheme: "ceph.fsid.v1", ID: fsid, Strength: resource.EnvironmentStrong, Exclusive: true}},
 		Keys:         k.keys,
@@ -297,6 +301,11 @@ func (k *kind) resourceType(fsid string) resource.ResourceType {
 
 // registration binds the callbacks of the kind; it matches resourceType.
 func (k *kind) registration() resource.Registration[session] {
+	if k.own != "" {
+		return resource.Registration[session]{
+			Type: k.typ, Get: k.storageGet, Enumerate: k.storageEnumerate, Source: k.storageSource, ErrorClassifier: classifier{},
+		}
+	}
 	return resource.Registration[session]{
 		Type:            k.typ,
 		Get:             k.get,
