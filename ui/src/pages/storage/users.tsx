@@ -5,8 +5,9 @@ import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
 import { counted, formatBytes, formatCount, timeWords } from '../../ceph';
 import { useBucketPage, useS3Users, type Bucket, type S3User, type UserList } from '../../data/useStorage';
 import { useCluster } from '../../data/useCluster';
+import { useListed } from '../../data/useListed';
 import { text } from '../../kinds/cells';
-import { bucketLink, s3UserLink, S3_USERS_PAGE } from '../../kinds/storage';
+import { S3_USER_TYPE, bucketLink, s3UserLink, S3_USERS_PAGE } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
 import { NoteView, readWords, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import { userKey } from './owner';
@@ -69,6 +70,7 @@ export function UsersBody({ data, query, onQuery, stopped }: { readonly data: Us
 function UsersPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
   const { connection, trouble } = useCluster(plugin, route.connection);
+  useListed(connection, S3_USER_TYPE);
   const [query, setQuery] = useState('');
   const answer = useS3Users(connection);
   const body =
@@ -178,6 +180,7 @@ export function UserBody({ user, buckets }: { readonly user: S3User; readonly bu
 function UserPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
   const { connection, trouble } = useCluster(plugin, route.connection);
+  useListed(connection, S3_USER_TYPE);
   const { tenant = '', user: id } = route.params;
   const answer = useS3Users(connection, id !== undefined);
   // The buckets whose name, tenant or owner holds the user, as the gateway writes it; only the owner that is the user stays.

@@ -1,10 +1,15 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/omniviewdev/plugin-sdk/pkg/link"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
@@ -187,4 +192,40 @@ func TestAStorageReaderFollowsTheRelease(t *testing.T) {
 		t.Fatalf("the rbd reader was made again: %v, closed %d times", r, rbdFirst.closed)
 	}
 	st.closeReaders()
+}
+
+// The host records a type that declares a relationship from the lists it makes, and says that the type is incomplete
+// when a list is partial. The lists of the explorer are partial by nature (only what the pages read, and nothing at all
+// before a page was opened), so a recorded relationship would make the host's "Starting graph recording" end as
+// stopped on every start (Omniview 0.37.0, measured). The explorer's kinds hold keys, which the host follows without
+// recording: an image names its pool by a key, not by a relationship.
+func TestStorageKindsDeclareNoRecordedRelationship(t *testing.T) {
+	h := newHarness(t)
+	for _, typ := range []string{typeRBDImage, typeS3Bucket, typeS3User} {
+		rels, err := h.provider.GetRelationships(context.Background(), resource.AccessRoute{}, typ)
+		if err != nil || len(rels) != 0 {
+			t.Errorf("%s declares relationships %v (%v)", typ, rels, err)
+		}
+	}
+	k, _ := kindByType(typeRBDImage)
+	want := link.KeyField{Kind: link.KindCephPool, Path: "keys.pool", Relationship: string(resource.RelUses)}
+	if !slices.Contains(k.resourceType(storageFSID).Keys, want) {
+		t.Errorf("an image does not name its pool by a key: %+v", k.resourceType(storageFSID).Keys)
+	}
+}
+
+// The key of the pool an image names is the key the pool record holds, so that the host joins them.
+func TestImageNamesItsPoolByTheKeyThePoolHolds(t *testing.T) {
+	e, err := imageEntry(storageFSID, storage.Image{ID: "k8s/csi/a", Pool: "k8s", Namespace: "csi", Name: "a", Readable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Keys struct {
+			Pool string `json:"pool"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(e.Raw, &body); err != nil || body.Keys.Pool != keyValue(link.KindCephPool, storageFSID, "k8s") || body.Keys.Pool == "" {
+		t.Errorf("%+v %v", body, err)
+	}
 }

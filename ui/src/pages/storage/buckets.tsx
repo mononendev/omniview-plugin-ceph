@@ -5,8 +5,9 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { counted, formatBytes, formatCount, formatPercent, timeWords } from '../../ceph';
 import { rowsOf, STORAGE_ACTIONS, useBucket, useBucketPage, usePages, type Bucket, type BucketPage, type Gateway, type OpenedBucket } from '../../data/useStorage';
 import { useCluster } from '../../data/useCluster';
+import { useListed } from '../../data/useListed';
 import { status, text } from '../../kinds/cells';
-import { bucketLink, s3UserLink, S3_BUCKETS_PAGE } from '../../kinds/storage';
+import { S3_BUCKET_TYPE, bucketLink, s3UserLink, S3_BUCKETS_PAGE } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
 import { MorePage, NoteView, readWords, StorageAnswered, StorageFrame, ToldView, StillReading } from './parts';
 import local from './storage.module.css';
@@ -141,6 +142,7 @@ export function BucketsBody({ data, buckets, draft, onDraft, onSearch, searching
 function BucketsPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
   const { connection, trouble } = useCluster(plugin, route.connection);
+  useListed(connection, S3_BUCKET_TYPE);
   const [draft, setDraft] = useState('');
   const [search, setSearch] = useState('');
   useEffect(() => {
@@ -251,6 +253,7 @@ export function BucketBody({ opened }: { readonly opened: OpenedBucket }) {
 function BucketPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
   const { connection, trouble } = useCluster(plugin, route.connection);
+  useListed(connection, S3_BUCKET_TYPE);
   const { tenant = '', bucket: name } = route.params;
   const answer = useBucket(connection, name === undefined ? undefined : { tenant, bucket: name });
   const body =

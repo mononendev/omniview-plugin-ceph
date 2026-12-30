@@ -2,6 +2,7 @@ import type { ContributionV1 } from '@omniviewdev/runtime/ui/pages/v1';
 
 import { BUCKET_TYPE, CLUSTER_TYPE, CLUSTERS_PAGE, CRUSH_PAGE, HOST_TYPE, OVERVIEW_PAGE, PROVIDER, SHELVES_PAGE, SIMULATE_PAGE, SSH_PAGE } from './ids';
 import { KIND_ENTRIES } from './kinds';
+import { storageTarget } from './kinds/storage';
 import { crushLink } from './links';
 import { clustersPage } from './pages/clusters';
 import { crushPage } from './pages/crush';
@@ -45,6 +46,8 @@ export const contributionV1 = {
       if (type === CLUSTER_TYPE) return { page: OVERVIEW_PAGE };
       if (type === HOST_TYPE) return crushLink({ select: id });
       if (type === BUCKET_TYPE) return { page: CRUSH_PAGE };
+      const stored = storageTarget(type, id);
+      if (stored !== undefined) return stored;
       const kind = KIND_ENTRIES.find((candidate) => candidate.type === type);
       return kind === undefined ? undefined : { page: kind.detailPage, params: kind.identity === 'name' ? { name: id, id } : { id } };
     },

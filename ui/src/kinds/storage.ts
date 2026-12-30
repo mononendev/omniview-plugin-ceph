@@ -6,7 +6,7 @@ import type { BucketRef, ImageRef, KnownPool } from '../data/useStorage';
 import { IMAGES, told } from '../pages/storage/words';
 import { pairs, text } from './cells';
 
-// The three types of the storage explorer as the sidebar needs them. They are not records of the host's resource lists: the explorer reads only when a page is opened (`data/useStorage.ts`), and its pages are their own.
+// The three types of the storage explorer as the sidebar needs them. The explorer reads only when a page is opened (`data/useStorage.ts`), and its pages are their own; the host lists a kind from the store of what the pages read, while a page of it is open (`data/useListed.ts`), and finds those records by their ids (`storageTarget`).
 
 export const IMAGE_TYPE = 'ceph::v1::RBDImage';
 export const S3_BUCKET_TYPE = 'ceph::v1::S3Bucket';
@@ -38,6 +38,34 @@ export const bucketLink = (ref: BucketRef): PageLinkTarget => ({ page: S3_BUCKET
 
 /** The page of one S3 user, by tenant and id. */
 export const s3UserLink = (user: { readonly tenant: string; readonly id: string }): PageLinkTarget => ({ page: S3_USER_PAGE, params: only({ tenant: user.tenant, user: user.id }) });
+
+/**
+ * The page that shows a record of the explorer which the host found, from the id of the record (the ids of `pkg/plugin/storage.go`): `pool[/namespace]/image`,
+ * `[tenant/]bucket` and `[tenant$]user`. An id that no page is addressed by opens nothing.
+ */
+export function storageTarget(type: string, id: string): PageLinkTarget | undefined {
+  const parts = id.split('/');
+  switch (type) {
+    case IMAGE_TYPE: {
+      const [pool = '', second = '', third] = parts;
+      if (parts.length === 2) return pool === '' || second === '' ? undefined : { page: IMAGE_PAGE, params: { pool, image: second } };
+      return parts.length === 3 && pool !== '' && second !== '' && third !== undefined && third !== '' ? { page: IMAGE_PAGE, params: { pool, namespace: second, image: third } } : undefined;
+    }
+    case S3_BUCKET_TYPE: {
+      const [first = '', second = ''] = parts;
+      if (parts.length === 1) return first === '' ? undefined : { page: S3_BUCKET_PAGE, params: { bucket: first } };
+      return parts.length === 2 && first !== '' && second !== '' ? { page: S3_BUCKET_PAGE, params: { tenant: first, bucket: second } } : undefined;
+    }
+    case S3_USER_TYPE: {
+      // A user in a namespace (`tenant$ns$id`) and a user the plugin cannot read are not addressed by a page.
+      const names = id.split('$');
+      if (id.startsWith('unreadable:') || names.length > 2 || names.some((name) => name === '')) return undefined;
+      return names.length === 1 ? { page: S3_USER_PAGE, params: { user: id } } : { page: S3_USER_PAGE, params: { tenant: names[0] ?? '', user: names[1] ?? '' } };
+    }
+    default:
+      return undefined;
+  }
+}
 
 /** The list of images of one pool. */
 export const poolImagesLink = (pool: string, namespace?: string): PageLinkTarget => ({ page: IMAGES_PAGE, params: only({ pool, namespace }) });

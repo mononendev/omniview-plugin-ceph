@@ -4,8 +4,9 @@ import { useEffect, useState, type ReactNode } from 'react';
 
 import { counted, formatBytes, formatCount, timeWords } from '../../ceph';
 import { useCluster } from '../../data/useCluster';
+import { useListed } from '../../data/useListed';
 import { rowsOf, STORAGE_ACTIONS, useImage, useImagePage, usePages, type Image, type ImageLink, type ImagePage, type OpenedImage, type PoolImages, type StoragePart } from '../../data/useStorage';
-import { IMAGES_PAGE, imageLink, poolImagesLink } from '../../kinds/storage';
+import { IMAGE_TYPE, IMAGES_PAGE, imageLink, poolImagesLink } from '../../kinds/storage';
 import { NotOpen } from '../../parts/NotOpen';
 import { text } from '../../kinds/cells';
 import local from './storage.module.css';
@@ -141,6 +142,7 @@ export function ImagesBody({ data, images, total, draft, onDraft, onSearch, sear
 function ImagesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, setParams, openPage } = context;
   const { connection, trouble } = useCluster(plugin, route.connection);
+  useListed(connection, IMAGE_TYPE);
   const { pool, namespace } = route.params;
   const [draft, setDraft] = useState('');
   const [search, setSearch] = useState('');
@@ -273,6 +275,7 @@ export function ImageBody({ opened, stopped }: { readonly opened: OpenedImage; r
 function ImagePage({ context }: { readonly context: CustomPageContextV1 }) {
   const { plugin, route, openPage } = context;
   const { connection, trouble } = useCluster(plugin, route.connection);
+  useListed(connection, IMAGE_TYPE);
   const { pool, namespace = '', image: name } = route.params;
   const answer = useImage(connection, pool === undefined || name === undefined ? undefined : { pool, namespace, image: name });
   const body =

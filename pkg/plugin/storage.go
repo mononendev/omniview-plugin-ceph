@@ -38,9 +38,13 @@ func init() {
 			typ: typeRBDImage, display: "Block Image", plural: "Block Images", noun: "block image", shortNames: []string{"rbd", "image"},
 			description: "An RBD image: its size, snapshots, clones, who has it open, and the Proxmox VE or Kubernetes disk it looks like.",
 			own:         cephcmd.ProgramRBD,
-			keys:        []link.KeyField{{Kind: link.KindCephRBDImage, Path: "keys.rbd_image"}},
-			relationships: []resource.RelationshipDescriptor{
-				relationship(resource.RelUses, typePool, "stored in", "stores", "many-to-one", "pool"),
+			// An image names its pool by a key and declares no relationship: the host records a type that declares one from
+			// its lists, and says that the type is incomplete while a list is partial, which these lists are by nature (see
+			// the comment at the top of the file). The host then ends "Starting graph recording" as stopped on every start.
+			// A key is followed without recording, and the host joins it with the pool that holds it.
+			keys: []link.KeyField{
+				{Kind: link.KindCephRBDImage, Path: "keys.rbd_image"},
+				{Kind: link.KindCephPool, Path: "keys.pool", Relationship: string(resource.RelUses)},
 			},
 			presentation: &resource.TypePresentation{
 				Columns: []resource.ColumnHint{
@@ -425,6 +429,7 @@ type imageBody struct {
 	storage.Image
 	Keys struct {
 		RBDImage string `json:"rbd_image"`
+		Pool     string `json:"pool"`
 	} `json:"keys"`
 }
 
@@ -435,6 +440,7 @@ func imageEntry(fsid string, img storage.Image) (entry, error) {
 	if img.Readable {
 		// A name that fails the checks has no link key: its shown form is no name of the cluster.
 		b.Keys.RBDImage = keyValue(link.KindCephRBDImage, fsid, string(imageID(img.Pool, img.Namespace, img.Name)))
+		b.Keys.Pool = keyValue(link.KindCephPool, fsid, img.Pool)
 	}
 	return jsonEntry(string(b.ID), img.Name, b)
 }
