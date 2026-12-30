@@ -41,7 +41,7 @@ test('a change runs only from its review, with the revision of its dry run', asy
   vi.mocked(useAnswer).mockImplementation((_c, _a, params) =>
     params === undefined ? idle : { data: { action: 'unset-flag', revision: 'c1:abc', warnings: ['noout is set since …'], blockers: [], changes: ['ceph osd unset noout'] }, state: 'ready', code: undefined, message: undefined, retry: () => {} },
   );
-  vi.mocked(runtime.runAction).mockResolvedValue({ status: 'ok', value: runtime.jsonToValue({ outcome: 'done', message: 'noout is cleared.', undo: { action: 'set-flag', input: { flag: 'noout' } }, window: [] }) });
+  vi.mocked(runtime.runAction).mockResolvedValue({ status: 'ok', value: runtime.jsonToValue({ outcome: 'done', message: 'noout is cleared.', undo: { action: 'set-flag', input: { flag: 'noout' }, text: 'ceph osd set noout' }, window: [] }) });
   render(<ChangesCard connection={connection} cluster={clusterWith(true)} reference={reference} />);
   fireEvent.click(screen.getByRole('button', { name: 'Clear flag…' }));
   expect(runtime.runAction).not.toHaveBeenCalled();
@@ -54,7 +54,21 @@ test('a change runs only from its review, with the revision of its dry run', asy
   expect(request.action).toBe('unset-flag');
   expect(request.reference).toBe(reference);
   expect(runtime.valueToJSON(request.input)).toEqual({ flag: 'noout', revision: 'c1:abc' });
-  expect(screen.getByRole('button', { name: 'Undo…' })).toBeTruthy();
+  // The button names the change it plans, and plans exactly that one.
+  fireEvent.click(screen.getByRole('button', { name: 'Way back: ceph osd set noout…' }));
+  expect(vi.mocked(useAnswer).mock.calls.at(-1)?.[2]).toEqual({ action: 'set-flag', flag: 'noout' });
+});
+
+test('an answer without a way back of one command offers none', async () => {
+  vi.mocked(useAnswer).mockImplementation((_c, _a, params) =>
+    params === undefined ? idle : { data: { action: 'set-flag', revision: 'c1:abc', warnings: [], blockers: [], changes: ['ceph osd set norebalance'] }, state: 'ready', code: undefined, message: undefined, retry: () => {} },
+  );
+  vi.mocked(runtime.runAction).mockResolvedValue({ status: 'ok', value: runtime.jsonToValue({ outcome: 'done', message: 'The flags are now over the change limits. Clear norecover, then nobackfill.', window: [] }) });
+  render(<ChangesCard connection={connection} cluster={clusterWith(true)} reference={reference} />);
+  fireEvent.click(screen.getByRole('button', { name: /^(Set|Clear) flag…$/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Run this change' }));
+  await waitFor(() => expect(drawn(/Clear norecover, then nobackfill/)).toBeTruthy());
+  expect(screen.queryByRole('button', { name: /Way back|Undo/ })).toBeNull();
 });
 
 test('a dry run with a blocker cannot be run', () => {

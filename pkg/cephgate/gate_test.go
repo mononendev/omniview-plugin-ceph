@@ -652,8 +652,16 @@ func TestWeightSetsAppearingBetweenTwoOSDsStopTheRest(t *testing.T) {
 func TestFlagsOverTheLimitRefuseSetsAndOuts(t *testing.T) {
 	m := gatetest.Hosts(1, 4, 2)
 	m.Flags = []string{"nobackfill", "noout", "norebalance"}
-	refused(t, send(t, m, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub))), "at most 2")
-	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "Clear one first")
+	refused(t, send(t, m, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub))), "The flags set now break the limits: 3 of noout, norebalance, nobackfill and norecover are set at once")
+	refused(t, send(t, m, must(t)(cephgate.Out([]int32{0}))), "Clear nobackfill first")
+	// The words are of the flags that are set, not of the flag that a person sets.
+	m.Flags = []string{"nobackfill", "noout"}
+	err := send(t, m, must(t)(cephgate.SetFlag(cephcmd.FlagNoScrub)))
+	refused(t, err, "The flags set now break the limits: noout is set together with norecover or nobackfill")
+	refused(t, err, "Clear nobackfill first")
+	if strings.Contains(err.Error(), "Setting noout") {
+		t.Fatal(err)
+	}
 	if err := send(t, m, must(t)(cephgate.UnsetFlag(cephcmd.FlagNoBackfill))); err != nil {
 		t.Fatal(err)
 	}

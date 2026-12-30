@@ -1410,7 +1410,7 @@ func flagsBreach(pl *plan, after *cephcmd.OSDDumpReport) string {
 	case actionUnsetFlag:
 		text += " This change cleared " + string(pl.req.flag) + "."
 	}
-	if way := wayOut(after, pl.req.flag); len(way) > 0 {
+	if way := breachWay(pl, after); len(way) > 0 {
 		var names, cmds []string
 		for _, f := range way {
 			w, _ := cephgate.UnsetFlag(f)
@@ -1421,45 +1421,15 @@ func flagsBreach(pl *plan, after *cephcmd.OSDDumpReport) string {
 	return text + " Until then the plugin refuses every set and out."
 }
 
-// clearOrder is the order in which wayOut tries the flags: the ones whose clearing lets data be rebuilt first, noout
-// last, since clearing it lets Ceph mark down OSDs out.
-var clearOrder = []cephcmd.Flag{cephcmd.FlagNoRecover, cephcmd.FlagNoBackfill, cephcmd.FlagNoRebalance, cephcmd.FlagNoOut}
-
-// wayOut is the shortest list of set flags whose clearing, in order, brings the flags of after within the limits, each
-// one a clearing that the gate allows; own first when it is one of them. nil when none is found.
-func wayOut(after *cephcmd.OSDDumpReport, own cephcmd.Flag) []cephcmd.Flag {
+// breachWay is the way out of a breach of the flag limits that flagsBreach names: the flags to clear, in order.
+func breachWay(pl *plan, after *cephcmd.OSDDumpReport) []cephcmd.Flag {
 	downIn := 0
 	for _, o := range after.OSDs {
 		if !o.Up && o.In && slices.Contains(o.State, "exists") && !slices.Contains(o.State, "destroyed") {
 			downIn++
 		}
 	}
-	var set []cephcmd.Flag
-	for _, f := range clearOrder {
-		if slices.Contains(after.Flags, string(f)) && !cephgate.ClearRefused(f, downIn) {
-			set = append(set, f)
-		}
-	}
-	// The change's own flag is tried first.
-	if i := slices.Index(set, own); i > 0 {
-		set = append([]cephcmd.Flag{own}, slices.Delete(set, i, i+1)...)
-	}
-	without := func(clear ...cephcmd.Flag) []string {
-		return slices.DeleteFunc(slices.Clone(after.Flags), func(f string) bool { return slices.Contains(clear, cephcmd.Flag(f)) })
-	}
-	for _, f := range set {
-		if cephgate.JudgeFlags(without(f)) == nil {
-			return []cephcmd.Flag{f}
-		}
-	}
-	for i, f := range set {
-		for _, g := range set[i+1:] {
-			if cephgate.JudgeFlags(without(f, g)) == nil {
-				return []cephcmd.Flag{f, g}
-			}
-		}
-	}
-	return nil
+	return cephgate.WayOut(after.Flags, downIn, pl.req.flag)
 }
 
 // togetherWith are the blockers of an out together with the OSDs that somebody else marked out between the read
@@ -1572,9 +1542,15 @@ func outcomeOf(ctx context.Context, pl *plan, before facts, failure error, done 
 		out := changeOutcome{Outcome: "done", Message: doneMessage(pl, after.Flags), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window), Meanwhile: []string{}}
 		if breach := flagsBreach(pl, after); breach != "" {
 			// Several processes set flags at the same moment: each was within the limits, together they are not. This is
-			// told first; nothing is cleared on its own.
+			// told first; nothing is cleared on its own. The way back is the clearing the message names, when it is one
+			// command; otherwise the text alone leads, and no undo would leave the limits broken.
 			out.Message = breach + " " + out.Message
 			out.Meanwhile = append(out.Meanwhile, breach)
+			out.Undo = nil
+			if way := breachWay(pl, after); len(way) == 1 {
+				w, _ := cephgate.UnsetFlag(way[0])
+				out.Undo = &undoRef{Action: actionUnsetFlag, Input: map[string]any{"flag": string(way[0])}, Text: w.Words()}
+			}
 		}
 		if len(window) > 0 {
 			// Two computers are not serialised: what somebody else did meanwhile is judged with this change.

@@ -67,6 +67,9 @@ func judgeNoOutRelease(v *view) error {
 }
 
 func judgeSet(v *view, f cephcmd.Flag) error {
+	if err := overLimit(v); err != nil {
+		return err
+	}
 	after := slices.Clone(v.flags)
 	if !slices.Contains(after, string(f)) {
 		after = append(after, string(f))
@@ -83,6 +86,65 @@ func judgeSet(v *view, f cephcmd.Flag) error {
 	}
 	if slices.Contains(after, "noout") && (slices.Contains(after, "norecover") || slices.Contains(after, "nobackfill")) {
 		return refuse("Setting noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first.")
+	}
+	return nil
+}
+
+// overLimit refuses when the flags that are set now already break the limits (several processes set flags at once):
+// it names them, and the flags to clear first.
+func overLimit(v *view) error {
+	err := JudgeFlags(v.flags)
+	if err == nil {
+		return nil
+	}
+	downIn := 0
+	for _, o := range v.osds {
+		if !o.up && o.in && !o.destroyed {
+			downIn++
+		}
+	}
+	clear := "one of them"
+	if way := WayOut(v.flags, downIn, ""); len(way) > 0 {
+		names := make([]string, len(way))
+		for i, f := range way {
+			names[i] = string(f)
+		}
+		clear = strings.Join(names, ", then ")
+	}
+	return refuse("The flags set now break the limits: " + err.Error() + ". Clear " + clear + " first.")
+}
+
+// clearOrder is the order in which WayOut tries the flags: the ones whose clearing lets data be rebuilt first, noout
+// last, since clearing it lets Ceph mark down OSDs out.
+var clearOrder = []cephcmd.Flag{cephcmd.FlagNoRecover, cephcmd.FlagNoBackfill, cephcmd.FlagNoRebalance, cephcmd.FlagNoOut}
+
+// WayOut is the shortest list of the set flags whose clearing, in order, brings flags within the limits, each one a
+// clearing that the gate allows while downAndIn OSDs are down and in; own first when it is one of them. nil when
+// none of one or two flags is found.
+func WayOut(flags []string, downAndIn int, own cephcmd.Flag) []cephcmd.Flag {
+	var set []cephcmd.Flag
+	for _, f := range clearOrder {
+		if slices.Contains(flags, string(f)) && !ClearRefused(f, downAndIn) {
+			set = append(set, f)
+		}
+	}
+	if i := slices.Index(set, own); i > 0 {
+		set = append([]cephcmd.Flag{own}, slices.Delete(set, i, i+1)...)
+	}
+	without := func(clear ...cephcmd.Flag) []string {
+		return slices.DeleteFunc(slices.Clone(flags), func(f string) bool { return slices.Contains(clear, cephcmd.Flag(f)) })
+	}
+	for _, f := range set {
+		if JudgeFlags(without(f)) == nil {
+			return []cephcmd.Flag{f}
+		}
+	}
+	for i, f := range set {
+		for _, g := range set[i+1:] {
+			if JudgeFlags(without(f, g)) == nil {
+				return []cephcmd.Flag{f, g}
+			}
+		}
 	}
 	return nil
 }
@@ -141,8 +203,8 @@ func judgeOut(v *view, ids []int32) error {
 	if v.stretch {
 		return refuse("The cluster or a pool is in stretch mode: the gate does not compute an out there.")
 	}
-	if err := JudgeFlags(v.flags); err != nil {
-		return refuse(sentence(err.Error()) + ". Clear one first.")
+	if err := overLimit(v); err != nil {
+		return err
 	}
 	if len(v.crush.ChooseArgs) > 0 {
 		return refuse("The CRUSH map has weight sets (choose_args, as the crush-compat balancer writes them): the gate does not read them, so it does not compute an out there.")

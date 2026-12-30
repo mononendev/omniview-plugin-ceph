@@ -988,6 +988,23 @@ func TestFlagsSetTogetherPastTheLimitAreToldFirst(t *testing.T) {
 	if !strings.HasPrefix(msg, "The flags are now over the change limits") || len(out["meanwhile"].([]any)) == 0 || len(w.writes) != 1 {
 		t.Fatalf("%v, %d writes", out, len(w.writes))
 	}
+	// The way back is the clearing that the message names, not the clear of this change's own flag.
+	if u, _ := out["undo"].(map[string]any); u == nil || u["action"] != actionUnsetFlag || u["input"].(map[string]any)["flag"] != "nobackfill" || u["text"] != "ceph osd unset nobackfill" {
+		t.Fatalf("undo %v", out["undo"])
+	}
+	// Two flags to clear: the way back is the text alone, and no undo is offered.
+	h, w, s = startWrites(t, changesFile)
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"})
+	w.before = func(r *cephWrites) {
+		r.edit(func(d map[string]any) { d["flags_set"] = []any{"nobackfill", "noout", "norecover"} })
+	}
+	out, err = run(t, h, s, actionSetFlag, map[string]any{"flag": "norebalance"}, p.Revision)
+	if err != nil || !strings.Contains(fmt.Sprint(out["message"]), "Clear norebalance, then noout") {
+		t.Fatalf("%v %v", out, err)
+	}
+	if _, ok := out["undo"]; ok && out["undo"] != nil {
+		t.Fatalf("an undo of one command for a way back of two: %v", out["undo"])
+	}
 }
 
 // The opt-in is read once more right before the runner takes the vector of the ticket, for every write.
