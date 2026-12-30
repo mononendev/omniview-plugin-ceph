@@ -1395,21 +1395,71 @@ func appendSaid(said []string, out cephcmd.Output) []string {
 	return said
 }
 
-// flagsBreach says, after a set of a flag, that the flags read afterwards are over the limits of the gate, which flags
-// they are, which one this change set and how to clear it; "" when they are within them.
-func flagsBreach(pl *plan, flags []string) string {
-	if pl.req.action != actionSetFlag {
-		return ""
-	}
-	err := cephgate.JudgeFlags(flags)
+// flagsBreach says that the flags read after a change are over the limits of the gate, which they are, what this
+// change did to a flag, and the way out: the flags to clear, in order, that end it and that the gate lets clear (the
+// change's own flag first when that is enough). "" when they are within the limits.
+func flagsBreach(pl *plan, after *cephcmd.OSDDumpReport) string {
+	err := cephgate.JudgeFlags(after.Flags)
 	if err == nil {
 		return ""
 	}
-	text := "The flags are now over the change limits: " + err.Error() + ". This change set " + string(pl.req.flag) + "; somebody else set the others at the same moment. Clear one of them (Clear a flag)"
-	if u := undoOf(pl); u != nil {
-		text += ", for example this one: " + u.Text
+	text := "The flags are now over the change limits: " + err.Error() + "."
+	switch pl.req.action {
+	case actionSetFlag:
+		text += " This change set " + string(pl.req.flag) + "."
+	case actionUnsetFlag:
+		text += " This change cleared " + string(pl.req.flag) + "."
 	}
-	return text + ". Until then the plugin refuses every set and out."
+	if way := wayOut(after, pl.req.flag); len(way) > 0 {
+		var names, cmds []string
+		for _, f := range way {
+			w, _ := cephgate.UnsetFlag(f)
+			names, cmds = append(names, string(f)), append(cmds, w.Words())
+		}
+		text += " Clear " + strings.Join(names, ", then ") + " (" + strings.Join(cmds, "; ") + ")."
+	}
+	return text + " Until then the plugin refuses every set and out."
+}
+
+// clearOrder is the order in which wayOut tries the flags: the ones whose clearing lets data be rebuilt first, noout
+// last, since clearing it lets Ceph mark down OSDs out.
+var clearOrder = []cephcmd.Flag{cephcmd.FlagNoRecover, cephcmd.FlagNoBackfill, cephcmd.FlagNoRebalance, cephcmd.FlagNoOut}
+
+// wayOut is the shortest list of set flags whose clearing, in order, brings the flags of after within the limits, each
+// one a clearing that the gate allows; own first when it is one of them. nil when none is found.
+func wayOut(after *cephcmd.OSDDumpReport, own cephcmd.Flag) []cephcmd.Flag {
+	downIn := 0
+	for _, o := range after.OSDs {
+		if !o.Up && o.In && slices.Contains(o.State, "exists") && !slices.Contains(o.State, "destroyed") {
+			downIn++
+		}
+	}
+	var set []cephcmd.Flag
+	for _, f := range clearOrder {
+		if slices.Contains(after.Flags, string(f)) && !cephgate.ClearRefused(f, downIn) {
+			set = append(set, f)
+		}
+	}
+	// The change's own flag is tried first.
+	if i := slices.Index(set, own); i > 0 {
+		set = append([]cephcmd.Flag{own}, slices.Delete(set, i, i+1)...)
+	}
+	without := func(clear ...cephcmd.Flag) []string {
+		return slices.DeleteFunc(slices.Clone(after.Flags), func(f string) bool { return slices.Contains(clear, cephcmd.Flag(f)) })
+	}
+	for _, f := range set {
+		if cephgate.JudgeFlags(without(f)) == nil {
+			return []cephcmd.Flag{f}
+		}
+	}
+	for i, f := range set {
+		for _, g := range set[i+1:] {
+			if cephgate.JudgeFlags(without(f, g)) == nil {
+				return []cephcmd.Flag{f, g}
+			}
+		}
+	}
+	return nil
 }
 
 // togetherWith are the blockers of an out together with the OSDs that somebody else marked out between the read
@@ -1475,6 +1525,25 @@ func cephRefused(err error) bool {
 
 // judgeOutcome reads the outcome of a change from the read after it.
 func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
+	v, err := outcomeOf(ctx, pl, before, failure, done, said, after, raw, aerr)
+	var e *resource.ResourceOperationError
+	if err == nil || !errors.As(err, &e) {
+		return v, err
+	}
+	// The flags afterwards, whatever the outcome; a done change tells a breach in its own answer.
+	switch {
+	case aerr != nil && (pl.req.action == actionSetFlag || pl.req.action == actionUnsetFlag):
+		e.Message += " The flags could not be checked afterwards."
+	case aerr == nil:
+		if breach := flagsBreach(pl, after); breach != "" {
+			e.Message = breach + " " + e.Message
+		}
+	}
+	return v, err
+}
+
+// outcomeOf is the outcome of a change as the read after it shows it; judgeOutcome adds the state of the flags.
+func outcomeOf(ctx context.Context, pl *plan, before facts, failure error, done int, said []string, after *cephcmd.OSDDumpReport, raw []byte, aerr error) (resource.Value, error) {
 	if aerr != nil {
 		what := "The change was sent"
 		var stopped *cephgate.Stopped
@@ -1501,7 +1570,7 @@ func judgeOutcome(ctx context.Context, pl *plan, before facts, failure error, do
 	switch {
 	case all:
 		out := changeOutcome{Outcome: "done", Message: doneMessage(pl, after.Flags), Said: nonNil(said), Undo: undoOf(pl), Window: nonNil(window), Meanwhile: []string{}}
-		if breach := flagsBreach(pl, after.Flags); breach != "" {
+		if breach := flagsBreach(pl, after); breach != "" {
 			// Several processes set flags at the same moment: each was within the limits, together they are not. This is
 			// told first; nothing is cleared on its own.
 			out.Message = breach + " " + out.Message

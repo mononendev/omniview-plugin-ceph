@@ -90,7 +90,7 @@ func (b *builder) driveMayBeIn(key, shelf string) bool {
 			return true
 		}
 	}
-	return !b.complete(shelf) && !(b.strong(key) && (b.linked(shelf) || d.behind != "" && d.behind != shelf))
+	return !b.complete(shelf) && (!b.strong(key) || !b.linked(shelf) && (d.behind == "" || d.behind == shelf))
 }
 
 // mayBeIn: the OSD may have a device in the shelf, beyond the devices the slot rule places in it.

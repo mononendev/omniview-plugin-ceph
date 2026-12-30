@@ -980,7 +980,7 @@ func TestFlagsSetTogetherPastTheLimitAreToldFirst(t *testing.T) {
 	}
 	msg := fmt.Sprint(out["message"])
 	for _, words := range []string{"The flags are now over the change limits: 3 of noout, norebalance, nobackfill and norecover are set at once (noout, norebalance, nobackfill)",
-		"This change set norebalance", "Clear one of them", "ceph osd unset norebalance", "the flags were [noout], now [nobackfill,noout,norebalance]"} {
+		"This change set norebalance", "Clear nobackfill (ceph osd unset nobackfill)", "the flags were [noout], now [nobackfill,noout,norebalance]"} {
 		if !strings.Contains(msg, words) {
 			t.Errorf("%q does not say %q", msg, words)
 		}
@@ -1034,5 +1034,75 @@ func TestADryRunAndARunWaitForTheMapThatTheStatusAnnounces(t *testing.T) {
 	}
 	if out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "nodeep-scrub"}, p.Revision); err != nil || out["outcome"] != "done" {
 		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// dumpOf is an OSD map with the flags given and the OSDs 0 to 7, of which the first down are down and in.
+func dumpOf(flags []string, down int) *cephcmd.OSDDumpReport {
+	d := &cephcmd.OSDDumpReport{Flags: flags}
+	for id := range int32(8) {
+		d.OSDs = append(d.OSDs, cephcmd.OSDState{ID: id, Up: int(id) >= down, In: true, State: []string{"exists"}})
+	}
+	return d
+}
+
+// After a change the flags may be over the limits (several processes, or flags set long before). The answer names
+// only a way out that ends it and that the gate allows: the change's own flag when clearing it is enough, otherwise
+// another, or two in order; never noout while too many OSDs are down and in.
+func TestTheWayOutOfAFlagBreachEndsIt(t *testing.T) {
+	set := func(f cephcmd.Flag) *plan { return &plan{req: changeRequest{action: actionSetFlag, flag: f}} }
+	for name, c := range map[string]struct {
+		pl          *plan
+		flags       []string
+		down        int
+		want, wrong string
+	}{
+		"own flag does not count":    {set(cephcmd.FlagNoScrub), []string{"nobackfill", "noout", "norebalance", "noscrub"}, 0, "Clear nobackfill (ceph osd unset nobackfill)", "unset noscrub"},
+		"own flag does not end it":   {set(cephcmd.FlagNoRebalance), []string{"nobackfill", "noout", "norebalance"}, 0, "Clear nobackfill (ceph osd unset nobackfill)", "unset norebalance"},
+		"own flag ends it":           {set(cephcmd.FlagNoBackfill), []string{"nobackfill", "noout", "norebalance"}, 0, "Clear nobackfill (ceph osd unset nobackfill)", "unset noout"},
+		"all four":                   {set(cephcmd.FlagNoRecover), []string{"nobackfill", "noout", "norebalance", "norecover"}, 0, "Clear norecover, then nobackfill (ceph osd unset norecover; ceph osd unset nobackfill)", "unset noout"},
+		"only noout alone":           {set(cephcmd.FlagNoRecover), []string{"nobackfill", "noout", "norecover"}, 0, "Clear noout (ceph osd unset noout)", ", then"},
+		"noout refused by the gate":  {set(cephcmd.FlagNoRecover), []string{"nobackfill", "noout", "norecover"}, 5, "Clear norecover, then nobackfill (ceph osd unset norecover; ceph osd unset nobackfill)", "unset noout"},
+		"after an unset of somebody": {&plan{req: changeRequest{action: actionUnsetFlag, flag: cephcmd.FlagNoScrub}}, []string{"nobackfill", "noout", "norebalance"}, 0, "This change cleared noscrub.", "unset norebalance"},
+	} {
+		got := flagsBreach(c.pl, dumpOf(c.flags, c.down))
+		if !strings.HasPrefix(got, "The flags are now over the change limits: ") || !strings.Contains(got, c.want) || strings.Contains(got, c.wrong) || strings.Contains(got, "somebody else") {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+	if got := flagsBreach(&plan{req: changeRequest{action: actionOutOSDs}}, dumpOf([]string{"noout", "norebalance"}, 0)); got != "" {
+		t.Errorf("within the limits: %s", got)
+	}
+}
+
+// The breach is told also when the outcome is not known, and after an unset; when the read afterwards fails, the answer
+// says that the flags could not be checked.
+func TestAFlagBreachIsToldWhateverTheOutcome(t *testing.T) {
+	others := func(r *cephWrites) {
+		r.edit(func(d map[string]any) { d["flags_set"] = append(d["flags_set"].([]any), "nobackfill", "norebalance") })
+	}
+	// Not known: the command did not arrive, and the answer was lost.
+	h, w, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	w.cutPre, w.before = true, others
+	_, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision)
+	if codeOf(err) != "UNAVAILABLE" || !strings.Contains(fmt.Sprint(err), "The flags are now over the change limits") {
+		t.Errorf("not known: %v", err)
+	}
+	// An unset.
+	h, w, s = startWrites(t, changesFile, func(w *cephWrites) {
+		w.edit(func(d map[string]any) { d["flags_set"] = []any{"noout", "noscrub"} })
+	})
+	p = previewOf(t, h, s, actionUnsetFlag, map[string]any{"flag": "noscrub"})
+	w.before = others
+	if out, err := run(t, h, s, actionUnsetFlag, map[string]any{"flag": "noscrub"}, p.Revision); err != nil || !strings.HasPrefix(fmt.Sprint(out["message"]), "The flags are now over the change limits") {
+		t.Errorf("unset: %v %v", out, err)
+	}
+	// The read afterwards fails.
+	h, w, s = startWrites(t, changesFile)
+	p = previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	w.deaf = true
+	if _, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); !strings.Contains(fmt.Sprint(err), "The flags could not be checked afterwards") {
+		t.Errorf("no read: %v", err)
 	}
 }

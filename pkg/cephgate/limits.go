@@ -59,7 +59,7 @@ func judgeNoOutRelease(v *view) error {
 		}
 	}
 	slices.Sort(downIn)
-	if len(downIn) > cephcmd.MaxChangeOSDs {
+	if ClearRefused(cephcmd.FlagNoOut, len(downIn)) {
 		return refuse(fmt.Sprintf("%d OSDs are down and in (%s): with noout cleared Ceph marks them all out, more than the %d one out may take. Bring OSDs up, or mark them out in steps, first.",
 			len(downIn), firstNames(downIn), cephcmd.MaxChangeOSDs))
 	}
@@ -85,6 +85,12 @@ func judgeSet(v *view, f cephcmd.Flag) error {
 		return refuse("Setting noout together with norecover or nobackfill leaves a failed OSD in and its data not rebuilt. Clear one first.")
 	}
 	return nil
+}
+
+// ClearRefused says whether the gate refuses to clear the flag f while downAndIn OSDs are down and in: noout, when Ceph
+// would then mark more OSDs out than one out may take.
+func ClearRefused(f cephcmd.Flag, downAndIn int) bool {
+	return f == cephcmd.FlagNoOut && downAndIn > cephcmd.MaxChangeOSDs
 }
 
 // JudgeFlags says what is wrong with the flags of a cluster as the limits of a set judge them, or nil: more than
