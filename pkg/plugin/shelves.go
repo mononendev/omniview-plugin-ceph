@@ -110,6 +110,27 @@ type drives struct {
 	// person's Try again: a start that a person stopped, or that showed no sign of life, is not begun again by a view.
 	running map[string]context.CancelCauseFunc
 	held    map[string]shelves.Topology
+	// uploadingSince is when a view first saw each host's upload phase, until it sees another.
+	uploadingSince map[string]time.Time
+}
+
+// uploadingFor is how long views have seen host's broker in the uploading phase without a break.
+func (d *drives) uploadingFor(host string, st *nodebroker.Status) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st.State != nodebroker.Starting || st.Phase != nodebroker.PhaseUploading {
+		delete(d.uploadingSince, host)
+		return 0
+	}
+	if d.uploadingSince == nil {
+		d.uploadingSince = map[string]time.Time{}
+	}
+	since, ok := d.uploadingSince[host]
+	if !ok {
+		since = time.Now()
+		d.uploadingSince[host] = since
+	}
+	return time.Since(since)
 }
 
 type drivesRead struct {
@@ -410,7 +431,7 @@ func (s *session) topology(ctx context.Context, host, state string, since time.T
 // reading says how far the start of the broker of a host that is still read has come.
 func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
 	st := s.brokers.Status(host)
-	if up := uploadOf(&st); up != nil {
+	if up := uploadOf(&st, s.drives.uploadingFor(host, &st)); up != nil {
 		t.Upload, t.Reason = up, uploadWords(host, up)
 	}
 	return t

@@ -152,11 +152,19 @@ func TestAHostThatUploadsDoesNotHoldBackTheOnesThatAreRead(t *testing.T) {
 		t.Fatalf("the host that is read is not shown: %+v", out[hosts[1]])
 	}
 	up := out[hosts[0]]
-	if up.State != shelves.HostReading || up.Upload == nil || up.Upload.Sent != 2_400_000 || up.Upload.Total != 6_200_000 || up.Upload.SecondsLeft != 40 {
+	if up.State != shelves.HostReading || up.Upload == nil || up.Upload.Sent != 2_400_000 || up.Upload.Total != 6_200_000 || up.Upload.SecondsLeft != 0 {
 		t.Fatalf("the uploading host: %+v %+v", up, up.Upload)
 	}
-	if want := "Uploading the broker: 2.4 of 6.2 MB, about 40 s left"; up.Reason != want {
+	// A first rate says little: no time left before the upload has gone on for 10 s.
+	if want := "Uploading the broker: 2.4 of 6.2 MB"; up.Reason != want {
 		t.Fatalf("reason %q, want %q", up.Reason, want)
+	}
+	s.drives.mu.Lock()
+	s.drives.uploadingSince[hosts[0]] = time.Now().Add(-11 * time.Second)
+	s.drives.mu.Unlock()
+	late := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if want := "Uploading the broker: 2.4 of 6.2 MB, about 40 s left"; late.Reason != want || late.Upload.SecondsLeft != 40 {
+		t.Fatalf("reason %q, want %q", late.Reason, want)
 	}
 
 	close(release)
@@ -485,5 +493,37 @@ func TestTheBrokerActionsAskNoNodeThatIsNotTheirs(t *testing.T) {
 	}
 	if fake.checks.Load() != 0 || len(fake.removals) != 0 {
 		t.Fatalf("a node was asked: %d checks, %d removals", fake.checks.Load(), len(fake.removals))
+	}
+}
+
+// The time left is rounded and told as the Proxmox VE plugin tells it: seconds below 90, minutes above; and not for an
+// upload that has hardly begun.
+func TestTheTimeLeftIsShownLateAndRounded(t *testing.T) {
+	t.Parallel()
+	at := func(sent int64, rate float64, age time.Duration) *shelves.Upload {
+		st := startingUpload(sent, 6_000_000, rate)
+		return uploadOf(&st, age)
+	}
+	for _, c := range []struct {
+		up   *shelves.Upload
+		left int
+	}{
+		{at(1_000_000, 100_000, 5*time.Second), 0},   // too young
+		{at(200_000, 10_000, 20*time.Second), 0},     // under 5 %
+		{at(1_000_000, 100_000, 20*time.Second), 50}, // 50 s
+		{at(5_000_000-30_000, 1_000, 20*time.Second), 1030},
+		{at(5_500_000, 20_000, 20*time.Second), 25},
+		{at(5_000_000, 22_000, 20*time.Second), 46 + 4},
+		{at(5_900_000, 5_000, 20*time.Second), 20},
+	} {
+		if c.up.SecondsLeft != c.left {
+			t.Errorf("%+v: left %d, want %d", c.up, c.up.SecondsLeft, c.left)
+		}
+	}
+	if got := uploadWords("n1", &shelves.Upload{Phase: "uploading", Sent: 1_000_000, Total: 6_000_000, SecondsLeft: 120}); got != "Uploading the broker: 1.0 of 6.0 MB, about 2 min left" {
+		t.Errorf("%q", got)
+	}
+	if got := uploadWords("n1", &shelves.Upload{Phase: "uploading", Sent: 1_000_000, Total: 6_000_000, SecondsLeft: 80}); got != "Uploading the broker: 1.0 of 6.0 MB, about 80 s left" {
+		t.Errorf("%q", got)
 	}
 }

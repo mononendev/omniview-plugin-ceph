@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/omniviewdev/systems-broker/pkg/bootstrap"
 	"github.com/omniviewdev/systems-broker/pkg/client"
@@ -103,8 +104,25 @@ func notStoredWhy(r bootstrap.KeptReason) string {
 	return ""
 }
 
-// uploadOf is a start of the broker of host, from its status, or nil when no start runs.
-func uploadOf(st *nodebroker.Status) *shelves.Upload {
+// The time left of an upload is told only when it is a fair guess: the upload has gone on for minLeftAge, 5 % of it has
+// arrived, and the library has an estimate. A first rate of a slow link says little.
+const (
+	minLeftAge      = 10 * time.Second
+	minLeftFraction = 20 // one in 20: 5 %
+)
+
+// roundLeft rounds the seconds left: up to whole seconds below 30, to the nearest 10 s above.
+func roundLeft(d time.Duration) int {
+	s := int(math.Ceil(d.Seconds()))
+	if s < 30 {
+		return s
+	}
+	return (s + 5) / 10 * 10
+}
+
+// uploadOf is a start of the broker of host, from its status, or nil when no start runs. uploading is how long the
+// status has said "uploading" without a break.
+func uploadOf(st *nodebroker.Status, uploading time.Duration) *shelves.Upload {
 	if st.State != nodebroker.Starting {
 		return nil
 	}
@@ -113,9 +131,9 @@ func uploadOf(st *nodebroker.Status) *shelves.Upload {
 		phase = nodebroker.PhaseConnecting
 	}
 	up := &shelves.Upload{Phase: string(phase), Sent: st.BytesSent, Total: st.BytesTotal}
-	if phase == nodebroker.PhaseUploading {
+	if phase == nodebroker.PhaseUploading && uploading >= minLeftAge && st.BytesSent*minLeftFraction >= st.BytesTotal {
 		if left := st.Estimate(); left > 0 {
-			up.SecondsLeft = int(math.Ceil(left.Seconds()))
+			up.SecondsLeft = roundLeft(left)
 		}
 	}
 	return up
@@ -131,7 +149,11 @@ func uploadWords(host string, up *shelves.Upload) string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "Uploading the broker: %s of %s MB", megabytes(up.Sent), megabytes(up.Total))
 		if up.SecondsLeft > 0 {
-			fmt.Fprintf(&b, ", about %d s left", up.SecondsLeft)
+			if up.SecondsLeft >= 90 {
+				fmt.Fprintf(&b, ", about %d min left", (up.SecondsLeft+30)/60)
+			} else {
+				fmt.Fprintf(&b, ", about %d s left", up.SecondsLeft)
+			}
 		}
 		return b.String()
 	case nodebroker.PhaseWaiting:
