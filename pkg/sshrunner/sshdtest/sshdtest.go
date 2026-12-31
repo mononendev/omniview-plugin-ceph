@@ -60,6 +60,7 @@ type Node struct {
 	vanished  atomic.Bool
 	muted     atomic.Bool
 	noTTY     atomic.Bool
+	noGzip    atomic.Bool
 	Hangups   atomic.Int64
 	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
 	DropAfter atomic.Int64
@@ -152,6 +153,10 @@ func fakeDir(t *testing.T, fsid string) string {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "ceph"), []byte(fakeCeph), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// `cephadm shell [--fsid F] -- ceph ...` runs the fake ceph
+	if err := os.WriteFile(filepath.Join(bin, "cephadm"), []byte("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(Status(fsid)), 0o644); err != nil {
@@ -255,6 +260,23 @@ func (n *Node) TempFiles() int {
 
 // NoTempSpace makes the temporary directory refuse new files, as a full one does.
 func (n *Node) NoTempSpace() { _ = os.Chmod(n.TmpDir(), 0o500) }
+
+// NoGzip takes gzip away from the commands that start later, as on a node that has none.
+func (n *Node) NoGzip() {
+	dir := filepath.Join(n.dir, "tools")
+	_ = os.MkdirAll(dir, 0o755)
+	for _, from := range []string{"/usr/bin", "/bin"} {
+		ents, _ := os.ReadDir(from)
+		for _, e := range ents {
+			switch e.Name() {
+			case "gzip", "gunzip", "zcat", "pigz":
+				continue
+			}
+			_ = os.Symlink(filepath.Join(from, e.Name()), filepath.Join(dir, e.Name()))
+		}
+	}
+	n.noGzip.Store(true)
+}
 
 // NoTerminal makes the commands that start later run with no terminal at all, as on a node that gave the session no
 // pty: the shell has no job control, and no ^C or hangup exists.
@@ -473,7 +495,11 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 // terminal is closed, which makes the kernel send the hangup to the session leader and nobody else.
 func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
 	cmd := exec.Command("sh", "-c", command)
-	cmd.Env = []string{"PATH=" + filepath.Join(n.dir, "bin") + ":/usr/bin:/bin", "FAKE=" + n.dir, "HOME=" + n.dir, "TMPDIR=" + n.TmpDir()}
+	path := filepath.Join(n.dir, "bin") + ":/usr/bin:/bin"
+	if n.noGzip.Load() {
+		path = filepath.Join(n.dir, "bin") + ":" + filepath.Join(n.dir, "tools")
+	}
+	cmd.Env = []string{"PATH=" + path, "FAKE=" + n.dir, "HOME=" + n.dir, "TMPDIR=" + n.TmpDir()}
 	if n.noTTY.Load() {
 		n.execWithoutTerminal(conn, ch, cmd)
 		return

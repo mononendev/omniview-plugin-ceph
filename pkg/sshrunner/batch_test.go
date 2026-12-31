@@ -120,6 +120,7 @@ func TestBatchHangingCommandHitsItsLimitOnceAndTheRestIsNotRun(t *testing.T) {
 		t.Error("the first answer came after the limit of the second")
 	}
 	waitFor(t, "the hanging command to end", func() bool { return n.Running() == 0 })
+	waitFor(t, "no temporary file left on the node", func() bool { return n.TempFiles() == 0 })
 	// the rest in a new batch
 	res = batch(t, r, context.Background(), lim, cephcmd.MonDump().Argv())
 	if res[0].err != nil {
@@ -149,8 +150,17 @@ func TestBatchHugeAnswerFailsOnlyItself(t *testing.T) {
 }
 
 func TestBatchAnswerWithEveryByteAndFramesInItArrivesUnchanged(t *testing.T) {
+	for _, gz := range []bool{true, false} {
+		t.Run(fmt.Sprintf("gzip=%v", gz), func(t *testing.T) { everyByte(t, gz) })
+	}
+}
+
+func everyByte(t *testing.T, gz bool) {
 	c := sshdtest.NewCluster(t)
 	n := c.Add("n1", fsidA)
+	if !gz {
+		n.NoGzip()
+	}
 	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
 	warm(t, r)
 	var all, octal strings.Builder
@@ -178,7 +188,7 @@ func TestBatchLostConnectionInTheMiddleFailsTheRestAsTransport(t *testing.T) {
 	n := c.Add("n1", fsidA)
 	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
 	warm(t, r)
-	rules(n, "osd dump\trand\t4000000")
+	rules(n, "osd dump\trand\t600000")
 	n.DropAfter.Store(20000)
 	lim := cephcmd.Limits{MaxBytes: 16 << 20, MaxStderrBytes: 4096, Timeout: 20 * time.Second}
 	res := batch(t, r, context.Background(), lim, cephcmd.MonDump().Argv(), cephcmd.OSDDump().Argv(), cephcmd.FSDump().Argv())
@@ -191,6 +201,7 @@ func TestBatchLostConnectionInTheMiddleFailsTheRestAsTransport(t *testing.T) {
 		}
 	}
 	waitFor(t, "the command to end after the hangup", func() bool { return n.Running() == 0 })
+	waitFor(t, "no temporary file left on the node", func() bool { return n.TempFiles() == 0 })
 }
 
 func TestBatchCancelLeavesNoProcessOnTheNode(t *testing.T) {
@@ -216,6 +227,7 @@ func TestBatchCancelLeavesNoProcessOnTheNode(t *testing.T) {
 		}
 	}
 	waitFor(t, "nothing to run on the node", func() bool { return n.Running() == 0 })
+	waitFor(t, "no temporary file left on the node", func() bool { return n.TempFiles() == 0 })
 	if got := strings.Count(strings.Join(n.Calls(), "\n"), "fs dump"); got != 0 {
 		t.Errorf("a command after the cancel started: %d", got)
 	}
@@ -565,5 +577,26 @@ func TestFirstStatusOfAConnectionIsTheCheckOfTheNode(t *testing.T) {
 	// a second status is a read of its own
 	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil || n.Started.Load() != 2 {
 		t.Errorf("%v %d", err, n.Started.Load())
+	}
+}
+
+func TestBatchOnACephadmNode(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunCephadm, fsidA)
+	warm(t, r)
+	before := n.Started.Load()
+	rules(n, "mon dump\tout\tm1")
+	res := batch(t, r, context.Background(), limits, cephcmd.Status().Argv(), cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	for i, g := range res {
+		if g.err != nil {
+			t.Fatalf("%d: %v", i, g.err)
+		}
+	}
+	if n.Started.Load()-before != 1 || string(res[1].out.Stdout) != "m1" {
+		t.Errorf("%d sessions, %q", n.Started.Load()-before, res[1].out.Stdout)
+	}
+	if calls := n.Calls(); !strings.Contains(calls[len(calls)-1], "fs dump") {
+		t.Errorf("%v", calls)
 	}
 }

@@ -499,6 +499,8 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 			case delivered == len(remotes):
 			case res.err != nil && !sink.failed():
 				rest(r.ended(ctx, lease, res.err))
+				// The connection is gone: the node ends the command with the hangup, a moment later.
+				return notRun, true
 			case ctx.Err() != nil:
 				rest(r.ended(ctx, lease, context.Cause(ctx)))
 			default:

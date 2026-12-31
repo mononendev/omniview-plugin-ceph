@@ -170,6 +170,10 @@ type Cluster struct {
 	latest         atomic.Pointer[Snapshot]
 	subs           map[chan *Snapshot]struct{}
 
+	// initial is the status that Open read, for the first round of the status lane; guarded by mu.
+	initial   *cephcmd.StatusReport
+	initialAt time.Time
+
 	// gen counts the changes that were made to the cluster (Invalidate): answers that were read before one are not used.
 	gen atomic.Uint64
 	// passGen is gen when the parts pass began; guarded by mu.
@@ -221,10 +225,8 @@ func Open(ctx context.Context, r cephcmd.Runner, opts Options) (*Cluster, error)
 		return nil, &ReleaseError{Release: p.Release}
 	}
 	c.st.monRelease = p.Release
-	// The status that proved the cluster is its first one: the first snapshot does not wait for another read.
-	c.mu.Lock()
-	c.acceptStatus(c.now(), p.status)
-	c.mu.Unlock()
+	// The status that proved the cluster is its first one: Watch starts from it and does not read another at once.
+	c.initial, c.initialAt = p.status, time.Now()
 	return c, nil
 }
 
@@ -394,15 +396,27 @@ func (c *Cluster) Watch(ctx context.Context) <-chan *Snapshot {
 // probedAge is how old a status that Probe read may be for Open to take it as the first one.
 const probedAge = 30 * time.Second
 
+// takeInitial records the status that Open read as the first status of the lane, when no other status was read since
+// and it is not older than an interval.
+func (c *Cluster) takeInitial() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	in := c.initial
+	c.initial = nil
+	if in == nil || c.st.status != nil || c.st.wrong != nil || time.Since(c.initialAt) > c.opts.Interval {
+		return false
+	}
+	c.acceptStatus(c.now(), in)
+	return true
+}
+
 // statusLoop reads status every Interval and wakes the parts lane. The first read is the one that Open did.
 func (c *Cluster) statusLoop() {
 	for first := true; ; first = false {
 		start := time.Now()
-		if !first {
-			if err := c.readStatus(c.stop); err != nil && c.halted() != nil {
-				return
-			}
-		} else if c.closed() {
+		if first && c.takeInitial() {
+			// the status that Open read is the first one
+		} else if err := c.readStatus(c.stop); err != nil && c.halted() != nil {
 			return
 		}
 		select {
