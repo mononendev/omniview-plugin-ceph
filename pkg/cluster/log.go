@@ -40,18 +40,22 @@ func (c *Cluster) readLog(ctx context.Context, rel cephcmd.Release) error {
 	flags = slices.DeleteFunc(flags, func(f string) bool { return undated["flag:"+f] })
 	downs = slices.DeleteFunc(downs, func(id int32) bool { return undated[DownKey(id)] })
 	start := time.Now()
-	v, raw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.LogLast(cephcmd.LogShort))
+	v, raw, sl, err := run(c, ctx, rel, cephcmd.LogLast(cephcmd.LogShort))
 	size := len(raw)
 	long := false
 	if err == nil && !dates(v, codes, flags, downs) {
-		v, raw, err = cephcmd.Run(ctx, c.r, rel, cephcmd.LogLast(cephcmd.LogLong))
+		v, raw, _, err = run(c, ctx, rel, cephcmd.LogLast(cephcmd.LogLong))
 		size += len(raw)
 		long = true
+		sl = nil
 	}
 	took := time.Since(start)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	if sl != nil {
+		began, after, mark, now, took = sl.began, sl.after, sl.mark, sl.at, sl.took
+	}
 	if err != nil {
 		return c.failed(PartLog, now, err)
 	}

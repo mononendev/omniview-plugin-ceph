@@ -191,6 +191,7 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 			}
 		}
 	}
+	var probed *cluster.ProbeResult
 	if fsid == "" {
 		probe, err := cluster.Probe(ctx, runner)
 		if err != nil {
@@ -198,11 +199,12 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 			return nil, startFailure(spec, runner, err)
 		}
 		fsid = probe.FSID
+		probed = &probe
 		if setter, ok := runner.(interface{ SetFSID(string) }); ok {
 			setter.SetFSID(fsid)
 		}
 	}
-	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Changes: spec.Changes, Interval: refreshInterval})
+	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Changes: spec.Changes, Interval: refreshInterval, Probed: probed})
 	if err != nil {
 		_ = runner.Close()
 		err = startFailure(spec, runner, err)

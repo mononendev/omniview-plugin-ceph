@@ -347,6 +347,12 @@ func Call(ctx context.Context, s Spec, release Release, call func(context.Contex
 	rctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	out, err := call(rctx, Limits{MaxBytes: s.MaxBytes, MaxStderrBytes: maxStderr, Timeout: s.Timeout})
+	return settle(ctx, rctx, s, out, err)
+}
+
+// settle maps the end of one run of the entry s to the result Call returns: the failure of the runner by its kind, the
+// size limit, and the exit status with its standard error. ctx is the caller's, rctx the one bounded by the time limit.
+func settle(ctx, rctx context.Context, s Spec, out Output, err error) (Output, error) {
 	if err != nil {
 		e := &Error{Command: s.Name, cause: err}
 		switch {
@@ -479,3 +485,46 @@ func DeviceLs() Command[[]Device] { return newCmd(CmdDeviceLs, decodeDeviceLs) }
 
 // CrashLs builds `ceph crash ls`.
 func CrashLs() Command[[]Crash] { return newCmd(CmdCrashLs, decodeCrashLs) }
+
+// ExecBatch runs commands of the read table through a BatchRunner as one batch. For each command it does what Exec does
+// (the release check, the limits and the error kinds of its entry) and calls deliver with the result as Exec returns it,
+// as soon as that command has ended. A command that the batch did not run gets ErrNotRun itself. A change is refused
+// here as in Exec.
+func ExecBatch(ctx context.Context, r BatchRunner, release Release, cmds []AnyCommand, deliver func(i int, out Output, err error)) error {
+	items := make([]BatchItem, 0, len(cmds))
+	index := make([]int, 0, len(cmds))
+	for i, c := range cmds {
+		s := c.Spec()
+		if s.Change {
+			deliver(i, Output{}, &Error{Command: s.Name, Kind: KindFailed, Detail: "a change goes only through the change gate", cause: ErrNotAllowed})
+			continue
+		}
+		if release != 0 && release < s.MinRelease {
+			deliver(i, Output{}, &Error{Command: s.Name, Kind: KindUnsupported,
+				Detail: fmt.Sprintf("needs %s (%d) or later, cluster runs %s", s.MinRelease, int(s.MinRelease), release)})
+			continue
+		}
+		items = append(items, BatchItem{Vector: c.ArgvFor(release), Limits: Limits{MaxBytes: s.MaxBytes, MaxStderrBytes: maxStderr, Timeout: s.Timeout}})
+		index = append(index, i)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return r.RunBatch(ctx, items, func(k int, out Output, err error) {
+		i := index[k]
+		s := cmds[i].Spec()
+		if errors.Is(err, ErrNotRun) {
+			deliver(i, Output{}, ErrNotRun)
+			return
+		}
+		// The time limit of an item runs on the node: the context of the item has ended when the node said so.
+		rctx := ctx
+		if errors.Is(err, context.DeadlineExceeded) {
+			var cancel context.CancelFunc
+			rctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+			defer cancel()
+		}
+		out, err = settle(ctx, rctx, s, out, err)
+		deliver(i, out, err)
+	})
+}

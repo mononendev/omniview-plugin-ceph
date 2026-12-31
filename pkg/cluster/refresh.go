@@ -395,7 +395,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	rel := c.st.release()
 	c.mu.Unlock()
 
-	status, _, err := cephcmd.Run(ctx, c.r, rel, cephcmd.Status())
+	status, _, sl, err := run(c, ctx, rel, cephcmd.Status())
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -403,6 +403,9 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		return c.st.wrong
 	}
 	now := c.now()
+	if sl != nil {
+		now = sl.at
+	}
 	st := c.st
 	if err != nil {
 		kind := cephcmd.KindOf(err)
@@ -446,6 +449,13 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		c.publish(now)
 		return wrong
 	}
+	c.acceptStatus(now, status)
+	return nil
+}
+
+// acceptStatus records a status of this cluster that was read at now, and publishes. c.mu must be held.
+func (c *Cluster) acceptStatus(now time.Time, status *cephcmd.StatusReport) {
+	st := c.st
 	hadManager := st.manager()
 	recovered := st.conn.State != ConnOK
 	refused := st.refusal != ""
@@ -481,7 +491,6 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		c.suspectAll(true)
 	}
 	c.publish(now)
-	return nil
 }
 
 // resetWindow is the shortest time between two resets of the gaps that
@@ -532,6 +541,10 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		c.staged, c.stagedPGs = nil, nil
 		c.mu.Unlock()
 	}()
+	var batches *plan
+	c.mu.Lock()
+	c.passGen = c.gen.Load()
+	c.mu.Unlock()
 	// mgrTimedOut: a manager command of this pass timed out; the other
 	// manager parts wait for the next pass.
 	mgrTimedOut := false
@@ -543,9 +556,14 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		return c.st.parts[a].lastAttempt.Compare(c.st.parts[b].lastAttempt)
 	})
 	c.mu.Unlock()
+	// The commands of the pass are read in one or two batches, planned now; the loop below asks for them as before.
+	if batches = c.planBatch(ctx, order); batches != nil {
+		ctx = context.WithValue(ctx, planKey{}, batches)
+		defer batches.close()
+	}
 	for i, p := range order {
 		if i == first {
-			if err := c.commit(ctx); err != nil {
+			if err := c.commit(ctx, "mon"); err != nil {
 				return err
 			}
 		}
@@ -588,7 +606,7 @@ func (c *Cluster) readParts(ctx context.Context) error {
 			c.mu.Unlock()
 		}
 	}
-	if err := c.commit(ctx); err != nil {
+	if err := c.commit(ctx, "mgr"); err != nil {
 		return err
 	}
 	return c.confirmPlacement(ctx)
@@ -599,14 +617,23 @@ func (c *Cluster) readParts(ctx context.Context) error {
 // is published: without that status, an answer that carries no fsid may be
 // another cluster's. A dropped read still waits its gap, so that a link that
 // flaps does not read a part on every pass.
-func (c *Cluster) commit(ctx context.Context) error {
+func (c *Cluster) commit(ctx context.Context, label string) error {
 	c.mu.Lock()
 	n := len(c.staged)
+	if gen := c.gen.Load(); n > 0 && c.passGen != gen {
+		// The cluster was changed after the pass began: what it read describes the cluster before. Nothing of it is kept,
+		// and nothing holds the parts back from being read again.
+		c.staged, c.stagedPGs, c.passGen = nil, nil, gen
+		c.mu.Unlock()
+		// The status of the cluster now says what has changed.
+		return c.readStatus(ctx)
+	}
 	c.mu.Unlock()
 	if n == 0 {
 		return nil
 	}
-	err := c.readStatus(ctx)
+	// The read of `status` that confirms the pass is the one planned after its commands, when there is one.
+	err := c.readStatus(context.WithValue(ctx, labelKey{}, label))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	staged := c.staged
@@ -638,11 +665,15 @@ func readOne[T any](c *Cluster, ctx context.Context, rel cephcmd.Release, p Part
 	began, after, mark := c.now(), c.st.statusReads, c.st.statusMark()
 	c.mu.Unlock()
 	start := time.Now()
-	v, raw, err := cephcmd.Run(ctx, c.r, rel, cmd)
+	v, raw, sl, err := run(c, ctx, rel, cmd)
 	took := time.Since(start)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	if sl != nil {
+		// The command was read earlier, in a batch: its time is the time of its read.
+		began, after, mark, now, took = sl.began, sl.after, sl.mark, sl.at, sl.took
+	}
 	if err != nil {
 		return c.failed(p, now, err)
 	}
@@ -959,9 +990,24 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 	}
 	c.mu.Unlock()
 	commands := 0
+	// Commands that were read in a batch keep the time of their read: the start of the first, the end of the last. A read
+	// that the pass made by itself is as late as it is.
+	var first, last *slot
+	direct := false
+	note := func(sl *slot) {
+		if sl == nil {
+			direct = true
+			return
+		}
+		if first == nil {
+			first = sl
+		}
+		last = sl
+	}
 	for attempt := 1; attempt <= maxMapAttempts; attempt++ {
 		commands++
-		dump, dumpRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDDump())
+		dump, dumpRaw, sl, err := run(c, ctx, rel, cephcmd.OSDDump())
+		note(sl)
 		if err != nil {
 			return fail(err)
 		}
@@ -973,11 +1019,13 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		reuse := crush != nil && dump.CrushVersion != nil && prevVersion != nil && *dump.CrushVersion == *prevVersion
 		if !reuse {
 			commands += 2
-			cd, cdRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDCrushDump())
+			cd, cdRaw, sl, err := run(c, ctx, rel, cephcmd.OSDCrushDump())
+			note(sl)
 			if err != nil {
 				return fail(err)
 			}
-			again, againRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDDump())
+			again, againRaw, sl, err := run(c, ctx, rel, cephcmd.OSDDump())
+			note(sl)
 			if err != nil {
 				return fail(err)
 			}
@@ -1001,7 +1049,8 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 			}
 		}
 		commands++
-		tree, treeRaw, err := cephcmd.Run(ctx, c.r, rel, cephcmd.OSDTree(dump.Epoch))
+		tree, treeRaw, sl, err := run(c, ctx, rel, cephcmd.OSDTree(dump.Epoch))
+		note(sl)
 		if err != nil {
 			return fail(err)
 		}
@@ -1025,12 +1074,19 @@ func (c *Cluster) readOSDMap(ctx context.Context, rel cephcmd.Release) error {
 		st.osd, st.crush, st.crushMap, st.crushErr, st.tree = dump, crush, crushMap, crushErr, tree
 		st.place, st.placeErr = place, placeErr
 		st.noteOSDs(dump)
-		now := c.now()
-		c.ok(p, now, time.Since(start), bytes)
+		now, took := c.now(), time.Since(start)
+		if first != nil && !direct {
+			// Every command of the part came from a batch.
+			began, after, mark, now = first.began, first.after, first.mark, last.at
+			took = last.at.Sub(first.at) + first.took
+		} else if first != nil {
+			began, after, mark = first.began, first.after, first.mark
+		}
+		c.ok(p, now, took, bytes)
 		st.parts[p].readStart, st.parts[p].readAfter, st.parts[p].mark = began, after, mark
 		if attempt > 1 {
 			// A map that changed while it was read waits for each command it ran, within the command bound.
-			st.parts[p].changeAt = now.Add(c.jitter(max(changeGap(time.Since(start), bytes), time.Duration(commands)*mapCommandSpacing)))
+			st.parts[p].changeAt = now.Add(c.jitter(max(changeGap(took, bytes), time.Duration(commands)*mapCommandSpacing)))
 		}
 		c.publish(now)
 		return nil

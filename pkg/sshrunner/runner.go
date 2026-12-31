@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -105,6 +106,13 @@ type Runner struct {
 	trying string
 	// tools is the lane of rbd and radosgw-admin: MaxToolSessions of the sessions at most.
 	tools chan struct{}
+	// procs and bulk bound the processes of ceph, rbd and radosgw-admin that the reads of this runner have on the node
+	// at once (MaxProcesses), of which batches and tool commands at most MaxBulk.
+	procs, bulk chan struct{}
+	// seed: see takeSeed.
+	seed *seed
+	// noBatch: the node cannot run the batch script; the commands run one by one.
+	noBatch atomic.Bool
 }
 
 // MaxSessions is how many commands a runner runs at once on its connection.
@@ -124,7 +132,8 @@ func New(o Options) (*Runner, error) {
 		o.Backoff = DefaultBackoff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions)}, nil
+	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions),
+		procs: make(chan struct{}, MaxProcesses), bulk: make(chan struct{}, MaxBulk)}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -324,7 +333,24 @@ func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limit
 		return cephcmd.Output{}, err
 	}
 	defer release()
+	// The process of the command counts among the MaxProcesses; a tool command is bulk work (see MaxBulk).
+	if isToolVector(argv) {
+		if err := r.bulkLane(ctx); err != nil {
+			return cephcmd.Output{}, err
+		}
+		defer r.bulkRelease()
+	} else {
+		if err := r.procLane(ctx); err != nil {
+			return cephcmd.Output{}, err
+		}
+		defer func() { <-r.procs }()
+	}
 	return r.send(ctx, remote, limits)
+}
+
+// isToolVector says whether argv is a vector of rbd or radosgw-admin.
+func isToolVector(argv []string) bool {
+	return len(argv) > 0 && slices.Contains(cephcmd.Programs, cephcmd.Program(argv[0]))
 }
 
 // Write runs the write that the change gate approved with t, once. See cephgate.Target.
@@ -355,10 +381,37 @@ func (r *Runner) connected(ctx context.Context) (*sshaccess.Lease, error) {
 	return lease, err
 }
 
+// seed is the answer of the check of a new connection, `status`, kept for the next read of `status`.
+type seed struct {
+	lease  *sshaccess.Lease
+	remote []string
+	out    cephcmd.Output
+	at     time.Time
+}
+
+// seedAge is how old the answer of the check of a connection may be when a read of `status` takes it.
+const seedAge = 3 * time.Second
+
+// takeSeed gives the answer of the check of the connection to the read of remote, once, when it is that command on this
+// connection and the answer is a moment old.
+func (r *Runner) takeSeed(lease *sshaccess.Lease, remote []string) (cephcmd.Output, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sd := r.seed
+	r.seed = nil
+	if sd == nil || sd.lease != lease || !slices.Equal(sd.remote, remote) || time.Since(sd.at) > seedAge {
+		return cephcmd.Output{}, false
+	}
+	return sd.out, true
+}
+
 func (r *Runner) send(ctx context.Context, remote []string, limits cephcmd.Limits) (cephcmd.Output, error) {
 	lease, err := r.connected(ctx)
 	if err != nil {
 		return cephcmd.Output{}, err
+	}
+	if out, ok := r.takeSeed(lease, remote); ok {
+		return out, nil
 	}
 	out, err := r.exec(ctx, lease, remote, limits)
 	if errors.Is(err, errNoResult) && ctx.Err() == nil {
@@ -562,7 +615,17 @@ func (r *Runner) verify(ctx context.Context, lease *sshaccess.Lease, index int) 
 	if want == "" {
 		return nil
 	}
-	status, _, err := cephcmd.Run(ctx, onLease{r: r, lease: lease}, 0, cephcmd.Status())
+	started := time.Now()
+	status, raw, err := cephcmd.Run(ctx, onLease{r: r, lease: lease}, 0, cephcmd.Status())
+	if err == nil {
+		// The answer is a read of `status` like any other: the call that made the connection gets it instead of reading
+		// it again, if it asks for `status` within a moment.
+		if remote, rerr := r.command(cephcmd.Status().Argv().Words()); rerr == nil {
+			r.mu.Lock()
+			r.seed = &seed{lease: lease, remote: remote, out: cephcmd.Output{Stdout: raw}, at: started}
+			r.mu.Unlock()
+		}
+	}
 	if err != nil {
 		var cmd *cephcmd.Error
 		if errors.As(err, &cmd) && cmd.Kind != cephcmd.KindTransport && cmd.Kind != cephcmd.KindUnavailable && cmd.Kind != cephcmd.KindCanceled {

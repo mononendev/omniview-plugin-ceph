@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ import (
 
 	"github.com/omniviewdev/systems-broker/pkg/sshsection"
 
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd/cephcmdtest"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
 )
 
@@ -45,7 +48,13 @@ type Node struct {
 
 	Conns   atomic.Int64
 	Started atomic.Int64
-	open    atomic.Int64
+	// Channels, PtyReqs and ExecReqs count the session channels opened and the two requests that each wants a reply
+	// before the command runs: each is one round trip of the client.
+	Channels, PtyReqs, ExecReqs atomic.Int64
+	// BytesOut counts what the commands printed that went to the client.
+	BytesOut atomic.Int64
+	link     atomic.Pointer[Link]
+	open     atomic.Int64
 	// RefusePTY answers a request for a terminal with a refusal, as a key with the no-pty option does.
 	RefusePTY atomic.Bool
 	vanished  atomic.Bool
@@ -69,7 +78,27 @@ func Status(fsid string) string {
 const fakeCeph = `#!/bin/sh
 echo "$$" > "$FAKE/pid"
 echo "$@" >> "$FAKE/calls"
+echo "+ $$" >> "$FAKE/procs"
+trap 'echo "- $$" >> "$FAKE/procs"' EXIT
 if [ -f "$FAKE/sleep" ]; then sleep "$(cat "$FAKE/sleep")" & echo "$!" > "$FAKE/child"; wait "$!"; fi
+if [ -f "$FAKE/rules" ]; then
+  while IFS='	' read -r pat act arg; do
+    case " $* " in
+      *"$pat"*)
+        case "$act" in
+          sleep) sleep "$arg" ;;
+          hang) sleep 100000 ;;
+          exit) echo "Error: $pat failed" >&2; exit "$arg" ;;
+          big) head -c "$arg" /dev/zero | tr '\0' 'x'; exit 0 ;;
+          cat) cat "$arg"; exit 0 ;;
+          out) printf '%b' "$arg"; exit 0 ;;
+          rand) head -c "$arg" /dev/urandom | od -An -v -tx1 | tr -d ' \n'; exit 0 ;;
+          ignore) trap '' TERM ALRM HUP INT; sleep 100000 ;;
+        esac
+        break ;;
+    esac
+  done < "$FAKE/rules"
+fi
 if [ -f "$FAKE/big" ]; then head -c "$(cat "$FAKE/big")" /dev/zero | tr '\0' 'x'; exit 0; fi
 if [ -f "$FAKE/fail" ]; then echo "Error EACCES: access denied" >&2; exit 13; fi
 if [ -f "$FAKE/exit" ]; then cat "$FAKE/stderr" >&2; exit "$(cat "$FAKE/exit")"; fi
@@ -80,6 +109,10 @@ case " $* " in
   *" osd tree "*) f=osd_tree ;;
   *) f= ;;
 esac
+if [ -n "$f" ]; then
+  n=$(cat "$FAKE/n_$f" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$FAKE/n_$f"
+  if [ -f "$FAKE/$f.$n.json" ]; then cat "$FAKE/$f.$n.json"; exit 0; fi
+fi
 if [ -n "$f" ] && [ -f "$FAKE/$f.json" ]; then cat "$FAKE/$f.json"; else echo '{}'; fi
 `
 
@@ -139,6 +172,47 @@ func (n *fake) Unset(name string) { _ = os.Remove(filepath.Join(n.dir, name)) }
 func (n *fake) Calls() []string {
 	raw, _ := os.ReadFile(filepath.Join(n.dir, "calls"))
 	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+// MaxConcurrent is the most fake ceph processes that ran at the same time, by the log they keep.
+func (n *fake) MaxConcurrent() int {
+	raw, _ := os.ReadFile(filepath.Join(n.dir, "procs"))
+	cur, most := 0, 0
+	for _, l := range strings.Split(string(raw), "\n") {
+		switch {
+		case strings.HasPrefix(l, "+"):
+			cur++
+			most = max(most, cur)
+		case strings.HasPrefix(l, "-"):
+			cur--
+		}
+	}
+	return most
+}
+
+// Running is how many fake ceph processes are alive now, by the log they keep (a killed one never logs its end: use
+// Alive on PID for those).
+func (n *fake) Running() int {
+	raw, _ := os.ReadFile(filepath.Join(n.dir, "procs"))
+	live := map[string]bool{}
+	for _, l := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(l)
+		if len(f) != 2 {
+			continue
+		}
+		if f[0] == "+" {
+			live[f[1]] = true
+		} else {
+			delete(live, f[1])
+		}
+	}
+	c := 0
+	for pid := range live {
+		if p, err := strconv.Atoi(pid); err == nil && Alive(p) {
+			c++
+		}
+	}
+	return c
 }
 
 // pid is the process id of the last fake ceph; 0 when none ran.
@@ -203,6 +277,51 @@ func (n *Node) execWithoutTerminal(conn net.Conn, ch ssh.Channel, cmd *exec.Cmd)
 
 // Mute stops the answers to the requests of the connection itself (keepalive), as a node that hangs does.
 func (n *Node) Mute() { n.muted.Store(true) }
+
+// ServeFixtures makes the fake ceph of the node answer every command of the read table from the recorded files of dir
+// (see cephcmdtest): the answers of a whole cluster, over a real SSH connection.
+func (n *Node) ServeFixtures(dir string) {
+	n.t.Helper()
+	type rule struct{ pattern, file string }
+	var rs []rule
+	for _, s := range cephcmd.Table() {
+		if s.Program != "" || s.Change {
+			continue
+		}
+		file := filepath.Join(dir, cephcmdtest.FileName(s, nil))
+		if _, err := os.Stat(file); err != nil {
+			continue
+		}
+		words := append(slices.Clone(s.Prefix), s.Args...)
+		rs = append(rs, rule{" " + strings.Join(words, " ") + " ", file})
+	}
+	// the longest first: " status " is part of " balancer status "
+	slices.SortStableFunc(rs, func(a, b rule) int { return len(b.pattern) - len(a.pattern) })
+	var b strings.Builder
+	for _, r := range rs {
+		fmt.Fprintf(&b, "%s\tcat\t%s\n", r.pattern, r.file)
+	}
+	n.Set("rules", b.String())
+}
+
+// Link is a model of a slow link in front of the node: every reply that the client waits for is delayed by RTT, and
+// what the commands print goes out no faster than BytesPerSecond (after RTT/2 for the first byte). Zero is none.
+type Link struct {
+	RTT            time.Duration
+	BytesPerSecond int64
+}
+
+// SetLink puts the link in front of the replies and the output of the node.
+func (n *Node) SetLink(l Link) { n.link.Store(&l) }
+
+func (n *Node) wait() {
+	if l := n.link.Load(); l != nil && l.RTT > 0 {
+		time.Sleep(l.RTT)
+	}
+}
+
+// Round trips counted: sessions are 3 each (channel, pty, exec).
+func (n *Node) RoundTrips() int64 { return n.Channels.Load() + n.PtyReqs.Load() + n.ExecReqs.Load() }
 
 // DropConns closes every SSH connection from the server side, as a network that goes away does.
 func (n *Node) DropConns() {
@@ -284,6 +403,8 @@ func (n *Node) serve(c net.Conn) {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "no")
 			continue
 		}
+		n.Channels.Add(1)
+		n.wait()
 		ch, requests, err := newChannel.Accept()
 		if err != nil {
 			return
@@ -301,7 +422,16 @@ type countingWriter struct {
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
+	if l := c.n.link.Load(); l != nil {
+		if c.sent == 0 {
+			time.Sleep(l.RTT / 2)
+		}
+		if l.BytesPerSecond > 0 {
+			time.Sleep(time.Duration(int64(len(p)) * int64(time.Second) / l.BytesPerSecond))
+		}
+	}
 	k, err := c.w.Write(p)
+	c.n.BytesOut.Add(int64(k))
 	c.sent += int64(k)
 	if limit := c.n.DropAfter.Load(); limit > 0 && c.sent >= limit {
 		_ = c.conn.Close()
@@ -314,6 +444,8 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 	for req := range requests {
 		switch req.Type {
 		case "pty-req":
+			n.PtyReqs.Add(1)
+			n.wait()
 			_ = req.Reply(!n.RefusePTY.Load(), nil)
 		case "env", "window-change":
 			_ = req.Reply(true, nil)
@@ -323,6 +455,8 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 				_ = req.Reply(false, nil)
 				continue
 			}
+			n.ExecReqs.Add(1)
+			n.wait()
 			_ = req.Reply(true, nil)
 			n.Started.Add(1)
 			n.open.Add(1)
