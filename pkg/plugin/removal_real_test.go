@@ -74,6 +74,10 @@ func keptLab(t *testing.T) (*session, string, *sshdtest.Node, *atomic.Bool, *ato
 	c := sshdtest.NewCluster(t)
 	c.Extra = "broker: {enabled: true, keep_broker: true}\n"
 	node := c.Add("n1", testFSID)
+	// The library refuses a home that others may write to, whatever the umask of the test run made of it.
+	if err := os.Chmod(filepath.Dir(node.TmpDir()), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	node.NoTerminal()
 	var fail, hang atomic.Bool
 	node.OnCommand(func(command string) sshdtest.Fate {
