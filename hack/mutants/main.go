@@ -66,6 +66,22 @@ func (r *Runner) mutantFields(ctx context.Context, lease *sshaccess.Lease) {
 }
 `
 
+// A vector that command() let through (a tool vector, with the users of the tools named) given to the batch.
+const toolBatch = `package sshrunner
+
+import (
+	"context"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// mutantToolBatch is a bad change: a vector of rbd sent in a batch, past the tool lane and the pace.
+func (r *Runner) mutantToolBatch(ctx context.Context, v cephcmd.Vector) {
+	remote, _ := r.command(v.Words())
+	_, _ = r.runPlanned(ctx, []plannedItem{{remote: remote}}, func(int, cephcmd.Output, error) {})
+}
+`
+
 const windowsFile = `//go:build windows
 
 package plugin
@@ -237,6 +253,8 @@ var mutants = []mutant{
 		pkgs: []string{"./hack/changesafety/"}, run: "RawVector"},
 	{name: "bypass fields_exec: a command cut from a string to the session", file: "pkg/sshrunner/mutant_fields.go", add: fieldsExec,
 		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner|Built"},
+	{name: "bypass tool_batch: a vector of the tool table to the batch", file: "pkg/sshrunner/mutant_toolbatch.go", add: toolBatch,
+		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner"},
 	{name: "bypass windows_file: a start in a Windows file", file: "pkg/plugin/mutant_windows.go", add: windowsFile,
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
 	{name: "bypass new_cmd: exec.Cmd made with new", file: "pkg/plugin/mutant_newcmd.go", add: newCmd,

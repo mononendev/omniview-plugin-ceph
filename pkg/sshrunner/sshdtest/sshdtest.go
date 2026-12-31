@@ -92,6 +92,7 @@ if [ -f "$FAKE/rules" ]; then
           hang) sleep 100000 ;;
           exit) echo "Error: $pat failed" >&2; exit "$arg" ;;
           big) head -c "$arg" /dev/zero | tr '\0' 'x'; exit 0 ;;
+          needsfile) if [ -f "/proc/$$/fd/2" ]; then echo x >&2; exit 120; fi; echo '{"ok":1}'; exit 0 ;;
           cat) cat "$arg"; exit 0 ;;
           out) printf '%b' "$arg"; exit 0 ;;
           rand) head -c "$arg" /dev/urandom | od -An -v -tx1 | tr -d ' \n'; exit 0 ;;
@@ -154,6 +155,10 @@ func fakeDir(t *testing.T, fsid string) string {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "ceph"), []byte(fakeCeph), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// df answers from the file df of the node when there is one, as a node whose disk is full does
+	if err := os.WriteFile(filepath.Join(bin, "df"), []byte("#!/bin/sh\nif [ -f \"$FAKE/df\" ]; then cat \"$FAKE/df\"; else exec /usr/bin/env -i /bin/df \"$@\"; fi\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// `cephadm shell [--fsid F] -- ceph ...` runs the fake ceph

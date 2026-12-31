@@ -68,6 +68,7 @@ var stallSlack = 10 * time.Second
 // so that a command that hangs delays the others by its limit at most once; the runner runs the rest in a new one.
 // Cancel and hangup end the running command and the script as in the script of single commands.
 const batchScript = `stty -opost -onlcr -echo 2>/dev/null && case $(stty -a 2>/dev/null) in *-opost*) ;; *) false;; esac || { printf '\n%s 0 N notty\n' "$1"; exit 126; }; ` +
+	`ns() { [ "$r" = 0 ] && return 0; td=${TMPDIR:-/tmp}; df -Pk "$td" 2>/dev/null | tail -n 1 | { read -r _ _ _ fa _; case $fa in ''|*[!0-9]*) ;; *) [ "$fa" -lt 64 ] && printf 'omniview: the node has no free space in %s (ceph needs it for its own output, and fails with exit 120 without it)\n' "$td";; esac; }; return 0; }; ` +
 	`n=$1; shift; g=; command -v gzip >/dev/null 2>&1 && g=1; c=; k=; d=; set -m 2>/dev/null; ` +
 	`sg() { kill -"$1" "-$c" 2>/dev/null || { pkill -"$1" -P "$c" 2>/dev/null; kill -"$1" "$c" 2>/dev/null; }; }; ` +
 	`end() { sg TERM; ( sleep 3; sg KILL ) </dev/null >/dev/null 2>&1 & w=$!; wait "$c" 2>/dev/null; kill "-$w" 2>/dev/null || kill "$w" 2>/dev/null; ` +
@@ -86,8 +87,8 @@ const batchScript = `stty -opost -onlcr -echo 2>/dev/null && case $(stty -a 2>/d
 	`wait "$c"; [ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; ` +
 	`tm=; w=; while read -r a b <&7; do case $a in r) r=$b;; t) tm=1;; w) w=1;; esac; done; ` +
 	`f=-; if [ -n "$tm" ]; then f=T; [ -n "$r" ] || r=137; elif [ -n "$w" ] || [ -z "$r" ]; then f=N; r=125; fi; ` +
-	`t=$(wc -c <&6); t=$((t)); [ "$t" -gt 65536 ] && t=65536; ` +
-	`cat <&4; printf '\n%s %d E %d %s %d\n' "$n" "$x" "$r" "$f" "$t"; head -c "$t" <&8; ` +
+	`t=$(wc -c <&6); t=$((t)); [ "$t" -gt 60000 ] && t=60000; nt=$(ns); u=$(printf %s "$nt" | wc -c); u=$((u)); ` +
+	`cat <&4; printf '\n%s %d E %d %s %d\n' "$n" "$x" "$r" "$f" "$((t + u))"; printf %s "$nt"; head -c "$t" <&8; ` +
 	`[ "$f" = - ] || { sg TERM; sleep 1; sg KILL; exit 0; }; shift "$q"; x=$((x+1)); done`
 
 type plannedItem struct {
@@ -142,6 +143,11 @@ func (r *Runner) RunBatch(ctx context.Context, items []cephcmd.BatchItem, delive
 		} else {
 			var err error
 			notRun, err = r.runPlanned(ctx, plan2(plan, inBatch), func(k int, out cephcmd.Output, err error) {
+				if err == nil && noRoom(out) {
+					// the disk of the node is full: by itself, where it is read without a file for its error output
+					alone = append(alone, inBatch[k])
+					return
+				}
 				deliver(plan[inBatch[k]].index, out, err)
 			})
 			if err != nil {
@@ -376,7 +382,14 @@ func (s *batchSink) step() bool {
 			s.gzip = line == "S 1"
 		case len(line) >= 1 && line[0] == 'N':
 			s.nobatch = true
-			s.reason = reasonText(line)
+			switch {
+			case strings.Contains(line, "mktemp"):
+				s.reason = "the node could not make a temporary file"
+			case strings.Contains(line, "notty"):
+				s.reason = "the node gave the script no terminal whose output it could make raw"
+			default:
+				s.reason = reasonText(line)
+			}
 			return false
 		default:
 			s.broken = true

@@ -161,16 +161,18 @@ var allowedStarters = map[string]string{
 
 // sinks are the functions of the runners that send a vector they are given: only the listed sites may give one.
 var sinks = map[string]bool{
-	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).exec":      true,
-	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).send":      true,
-	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).execBatch": true,
-	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).exec":     true,
-	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).send":     true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).exec":       true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).send":       true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).execBatch":  true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).runPlanned": true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).exec":      true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).send":      true,
 }
 
 // allowedSinks is every use of a sink, with the reason.
 var allowedSinks = map[string]string{
 	"pkg/sshrunner (*Runner).Run: (*sshrunner.Runner).send":             "a read: the vector of command",
+	"pkg/sshrunner (*Runner).RunBatch: (*sshrunner.Runner).runPlanned":  "a batch of reads: the vectors that RunBatch took from command, each checked by validVector and not sensitive",
 	"pkg/sshrunner (*Runner).runPlanned: (*sshrunner.Runner).execBatch": "a batch of reads: the vectors that RunBatch took from command, each a read of ceph of the table that is not sensitive",
 	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).exec":            "send runs the vector it was given on a lease",
 	"pkg/sshrunner (*Runner).Write: (*sshrunner.Runner).exec":           "a write: the vector of changeCommand, from a ticket of the gate",

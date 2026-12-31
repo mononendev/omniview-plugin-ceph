@@ -1,6 +1,7 @@
 package sshrunner
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -423,6 +424,11 @@ func (r *Runner) send(ctx context.Context, remote []string, limits cephcmd.Limit
 		return out, nil
 	}
 	out, err := r.exec(ctx, lease, remote, limits)
+	if err == nil && noRoom(out) && ctx.Err() == nil {
+		// ceph (a program of Python) fails with exit 120 when it cannot write its error output to the full disk of the node:
+		// the command only reads, once more without a file for it.
+		return r.execMode(ctx, lease, remote, limits, true)
+	}
 	if errors.Is(err, errNoResult) && ctx.Err() == nil {
 		// sshd now and then ends a session with the last of its output not delivered (seen when the command is over and
 		// the shell leaves at once). The marker tells that the answer is incomplete, and the commands only read: once
@@ -672,6 +678,15 @@ func (o onLease) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limit
 // exec runs the remote command on the lease and reads what it printed. Cancelling ctx, the timeout and the limit end
 // the session, and closing a session with a terminal hangs up on the node: the command ends there too.
 func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+	return r.execMode(ctx, lease, remote, limits, false)
+}
+
+// noSpaceNote is the start of the line that the script prints when a command failed and the node has no free space in
+// its temporary directory.
+const noSpaceNote = "omniview: the node has no free space"
+
+// execMode is exec; noStderr runs the command with its standard error thrown away, so that no temporary file is needed.
+func (r *Runner) execMode(ctx context.Context, lease *sshaccess.Lease, remote []string, limits cephcmd.Limits, noStderr bool) (cephcmd.Output, error) {
 	if limits.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limits.Timeout)
@@ -701,7 +716,11 @@ func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []stri
 	out.onLimit = func() { stop(errTooLarge) }
 	stdin, input := io.Pipe()
 	defer func() { _ = input.Close() }()
-	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
+	mode := "0"
+	if noStderr {
+		mode = "1"
+	}
+	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout), mode}, remote...)
 	// The session does not follow ctx: a command that is cancelled is interrupted first, and the session is closed
 	// when the command has ended on the node or after the grace.
 	sctx, closeSession := context.WithCancel(context.WithoutCancel(ctx))
@@ -846,4 +865,9 @@ func isNoTerminal(err error) bool {
 func isSessionLimit(err error) bool {
 	var refused *ssh.OpenChannelError
 	return errors.As(err, &refused) && (refused.Reason == ssh.ResourceShortage || refused.Reason == ssh.ConnectionFailed)
+}
+
+// noRoom says that a command failed with exit 120 and the node said that it has no free space for its temporary files.
+func noRoom(out cephcmd.Output) bool {
+	return out.ExitCode == 120 && bytes.Contains(out.Stderr, []byte(noSpaceNote))
 }

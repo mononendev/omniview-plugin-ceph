@@ -793,3 +793,74 @@ func TestBatchFallbackHoldsOnePlaceForACommand(t *testing.T) {
 	}
 	<-done
 }
+
+// A command that fails because the disk of the node is full says so: the part shows the node's own reason, not only an
+// exit status. The free space is asked on the node only after a failure.
+func TestFailureOnAFullDiskNamesTheReason(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	rules(n, "fs dump\texit\t120")
+	full := "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 1000 0 100% /tmp\n"
+	n.Set("df", full)
+	_, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump())
+	var ce *cephcmd.Error
+	if !errors.As(err, &ce) || ce.ExitCode != 120 || !strings.Contains(ce.Detail, "no free space") {
+		t.Fatalf("one command: %v", err)
+	}
+	var detail string
+	var ok bool
+	if err := cephcmd.ExecBatch(context.Background(), r, 0, []cephcmd.AnyCommand{cephcmd.MonDump(), cephcmd.FSDump()}, func(i int, out cephcmd.Output, err error) {
+		if i == 0 && err != nil {
+			t.Errorf("mon dump: %v", err)
+		}
+		if i == 1 && errors.As(err, &ce) {
+			detail, ok = ce.Detail, true
+		}
+	}); err != nil || !ok || !strings.Contains(detail, "no free space") {
+		t.Fatalf("batch: %v %q", err, detail)
+	}
+	// with space left, the failure keeps the words of the command alone
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 10 990000 1% /tmp\n")
+	_, err = cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump())
+	if !errors.As(err, &ce) || strings.Contains(ce.Detail, "no free space") {
+		t.Fatalf("%v", err)
+	}
+	// a good command asks nothing
+	n.Unset("df")
+	out, err := r.Run(context.Background(), statusArgv, limits)
+	if err != nil || out.ExitCode != 0 {
+		t.Fatal(err)
+	}
+}
+
+// ceph itself fails with exit 120 when it cannot write its error output to a full disk. When the node says that it has no
+// room, the read is made again without a file for its error output, and has its answer; otherwise it fails as it did.
+func TestReadOnAFullDiskIsMadeAgainWithoutAFileForItsErrors(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	rules(n, "fs dump\tneedsfile")
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 1000 0 100% /tmp\n")
+	out, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump())
+	if err != nil || string(out.Stdout) != "{\"ok\":1}\n" {
+		t.Fatalf("one command: %v %q", err, out.Stdout)
+	}
+	var got []byte
+	if err := cephcmd.ExecBatch(context.Background(), r, 0, []cephcmd.AnyCommand{cephcmd.MonDump(), cephcmd.FSDump()}, func(i int, o cephcmd.Output, err error) {
+		if err != nil {
+			t.Errorf("item %d: %v", i, err)
+		}
+		if i == 1 {
+			got = o.Stdout
+		}
+	}); err != nil || string(got) != "{\"ok\":1}\n" {
+		t.Fatalf("batch: %v %q", err, got)
+	}
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 10 990000 1% /tmp\n")
+	if _, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump()); err == nil {
+		t.Fatal("a failure with room on the disk was made good")
+	}
+}
