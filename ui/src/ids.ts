@@ -30,6 +30,9 @@ export const POOL_PAGE = 'detail-pool';
 export const OSD_PAGE = 'detail-osd';
 export const PG_PAGE = 'detail-pg';
 
+/** The broker section of the Shelves page, on the record of the cluster (`pkg/plugin/brokerkept.go`): what a host keeps of the broker, its removal, and the stop of an upload. For people only. */
+export const BROKER_ACTIONS = { kept: 'broker-kept', remove: 'broker-remove', stop: 'broker-stop' } as const;
+
 /** The actions of the accepted risks, on the record of the cluster (`pkg/plugin/accepted.go`). They write the plugin's own file and nothing in the cluster. */
 export const ACCEPT_ACTIONS = { accept: 'accept-risk', stop: 'stop-accepting', confirm: 'confirm-accepted' } as const;
 

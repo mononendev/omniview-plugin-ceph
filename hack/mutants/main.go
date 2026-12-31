@@ -146,6 +146,32 @@ func mutantSession(c sessioner) {
 }
 `
 
+// A view of the shelves that asks a node what it keeps, outside the two listed functions.
+const keptView = `package plugin
+
+import (
+	"context"
+
+	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
+)
+
+// mutantKeptView is a bad change: a removal of the kept broker from a function that is not on the list.
+func (s *session) mutantKeptView(ctx context.Context) {
+	_, _ = s.brokers.RemoveKept(ctx, "any", nodebroker.RemoveAll)
+}
+`
+
+// A person-only function reached from a place other than the action of the broker section.
+const keptSink = `package plugin
+
+import "context"
+
+// mutantKeptSink is a bad change: the check of the kept broker asked by a view.
+func (s *session) mutantKeptSink(ctx context.Context) {
+	_, _ = s.checkKept(ctx, "any")
+}
+`
+
 const funcValueGate = `package cephgate
 
 import (
@@ -283,6 +309,85 @@ var mutants = []mutant{
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
 	{name: "bypass iface_session: NewSession through an interface", file: "pkg/plugin/mutant_session.go", add: ifaceSession,
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
+	{name: "bypass kept_view: RemoveKept from a function that is not on the list", file: "pkg/plugin/mutant_keptview.go", add: keptView,
+		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
+	{name: "bypass kept_sink: the check of the kept broker asked by a view", file: "pkg/plugin/mutant_keptsink.go", add: keptSink,
+		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner"},
+	{name: "the removal of the kept broker is offered to agents", file: "pkg/plugin/brokerkept.go",
+		old: "Effect: sdkaction.EffectDestructive, OpenWorld: true, Presentation: notForAgents(),", new: "Effect: sdkaction.EffectDestructive, OpenWorld: true,",
+		pkgs: []string{"./pkg/plugin/"}, run: "RemovalOfTheKept"},
+	{name: "an upload is not ended when it shows no sign of life", file: "pkg/plugin/shelves.go",
+		old: "} else if time.Since(moved) >= stall {", new: "} else if time.Since(moved) >= 1000*stall {",
+		pkgs: []string{"./pkg/plugin/"}, run: "UploadIsCut"},
+	{name: "an upload is cut by its age and not by its silence", file: "pkg/plugin/shelves.go",
+		old: "last, moved = seen, time.Now()", new: "last = seen",
+		pkgs: []string{"./pkg/plugin/"}, run: "UploadIsCut"},
+	{name: "a host that uploads keeps its place among the reads", file: "pkg/plugin/shelves.go",
+		old: "			s.drives.releaseSlot(host)\n", new: "",
+		pkgs: []string{"./pkg/plugin/"}, run: "UploadingHostsDo"},
+	{name: "a stop without a start marks the host stopped", file: "pkg/plugin/shelves.go",
+		old: "	if cancel == nil || d.removing[host] {\n		d.mu.Unlock()\n		return false\n	}", new: "	if cancel == nil {\n		cancel = func(error) {}\n	}",
+		pkgs: []string{"./pkg/plugin/"}, run: "LateOrDoubleStop"},
+	{name: "a second removal runs beside the first", file: "pkg/plugin/shelves.go",
+		old: "	if d.removing[host] {\n		d.mu.Unlock()\n		return errRemovalRunning\n	}", new: "",
+		pkgs: []string{"./pkg/plugin/"}, run: "ARemovalEnds"},
+	{name: "a removal does not end the start under way", file: "pkg/plugin/shelves.go",
+		old: "		cancel(errRemoved)", new: "		_ = cancel",
+		pkgs: []string{"./pkg/plugin/"}, run: "ARemovalEnds"},
+	{name: "the page may choose the scope of a removal", file: "pkg/plugin/brokerkept.go",
+		old: `parameters(req.Input, "host")`, new: `parameters(req.Input, "host", "scope")`,
+		pkgs: []string{"./pkg/plugin/"}, run: "BrokerActionsAsk"},
+	{name: "a removal that worked is undone by a failed look afterwards", file: "pkg/plugin/brokerkept.go",
+		old: "			case checkAfterRemovalFailed(err):", new: "			case false && checkAfterRemovalFailed(err):",
+		pkgs: []string{"./pkg/plugin/"}, run: "WorkedStaysRemoved"},
+	{name: "a standing link is not said", file: "pkg/plugin/shelves.go",
+		old: "if quiet >= quietAfter {", new: "if quiet >= 1000*quietAfter {",
+		pkgs: []string{"./pkg/plugin/"}, run: "StandsStill"},
+	{name: "a removal ends with the page that asked it", file: "pkg/plugin/brokerkept.go",
+		old: "context.WithTimeout(context.WithoutCancel(ctx), keptTimeout)", new: "context.WithTimeout(ctx, keptTimeout)",
+		pkgs: []string{"./pkg/plugin/"}, run: "SurvivesThePage"},
+	{name: "a removal that runs out of time is taken for a failed one", file: "pkg/plugin/brokerkept.go",
+		old: "			case rctx.Err() != nil:", new: "			case false:",
+		pkgs: []string{"./pkg/plugin/"}, run: "RunsOutOfTime"},
+	{name: "no answer is said outside the uploading phase", file: "pkg/plugin/shelves.go",
+		old: "	if st.State != nodebroker.Starting || st.Phase != nodebroker.PhaseUploading {\n		delete(d.uploads, host)", new: "	if st.State != nodebroker.Starting {\n		delete(d.uploads, host)",
+		pkgs: []string{"./pkg/plugin/"}, run: "StandsStill"},
+	{name: "a late answer during an upload to this node is called lost", file: "pkg/sshrunner/runner.go",
+		old: "	if same {\n		return true, true\n	}", new: "	if same && false {\n		return true, true\n	}",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "AnUploadMoves"},
+	{name: "an upload to another host gives the keepalive no more time", file: "pkg/sshrunner/runner.go",
+		old: "		wait = aliveWaitBusy", new: "		wait = aliveWait",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "AnUploadMoves"},
+	{name: "an upload that stands still proves the connection", file: "pkg/sshrunner/access.go",
+		old: "		if now.Sub(m.at) >= movedWithin {", new: "		if false {",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "AnUploadMoves"},
+	{name: "a first look at the bytes of an upload proves the node", file: "pkg/sshrunner/access.go",
+		old: "			m = uploadMark{sent: sent, at: now}\n", new: "			m = uploadMark{sent: sent, at: now, proved: true}\n",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "AnUploadMoves"},
+	{name: "a late command keeps its session place while it waits", file: "pkg/sshrunner/runner.go",
+		old: "		giveBack()\n		return r.ended(ctx, lease, err)", new: "		return r.ended(ctx, lease, err)",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "AnUploadMoves"},
+	{name: "the answer of another lease is used for this one", file: "pkg/sshrunner/runner.go",
+		old: "p.flight == nil && p.lease == lease && time.Since(p.at) < probeValid", new: "p.flight == nil && time.Since(p.at) < probeValid",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "LivenessAnswerBelongs"},
+	{name: "a short negative answer is used for a longer wait", file: "pkg/sshrunner/runner.go",
+		old: "(p.ok || p.wait >= wait)", new: "true",
+		pkgs: []string{"./pkg/sshrunner/"}, run: "LivenessAnswerBelongs"},
+	{name: "the watcher runs for ever", file: "pkg/plugin/shelves.go",
+		old: "	for idle < 2 {", new: "	for idle < 1<<30 {",
+		pkgs: []string{"./pkg/plugin/"}, run: "TheWatcherRuns"},
+	{name: "fewer bytes do not begin the age again", file: "pkg/plugin/shelves.go",
+		old: "	if st.BytesSent < u.lastSent {", new: "	if false {",
+		pkgs: []string{"./pkg/plugin/"}, run: "TheWatcherRuns"},
+	{name: "the time left is the rate of the last window", file: "pkg/plugin/shelves.go",
+		old: "rate = float64(st.BytesSent) / age.Seconds()", new: "rate = st.Rate",
+		pkgs: []string{"./pkg/plugin/"}, run: "TheRateOfTheWholeUpload"},
+	{name: "an answer waits for a host that uploads", file: "pkg/plugin/shelves.go",
+		old: "if !first.IsZero() && time.Since(first) >= cmp.Or(s.drives.settle, shelvesSettle) {", new: "if false {",
+		pkgs: []string{"./pkg/plugin/"}, run: "ThatUploads"},
+	{name: "a view begins a stopped upload again", file: "pkg/plugin/shelves.go",
+		old: "if held, ok := s.drives.heldFor(host); ok {", new: "if held, ok := s.drives.heldFor(host); ok && false {",
+		pkgs: []string{"./pkg/plugin/"}, run: "PersonStops|UploadIsCut"},
 	{name: "bypass funcvalue_gate: a method value of Target.Write", file: "pkg/cephgate/mutant_sneak.go", add: funcValueGate,
 		pkgs: []string{"./hack/changesafety/"}, run: "OnlyTheGateSends"},
 	{name: "bypass unsafe_forge: a ticket forged through unsafe", file: "pkg/plugin/mutant_forge.go", add: unsafeForge,
@@ -390,7 +495,7 @@ var mutants = []mutant{
 	{name: "a test skips on an environment variable", file: "pkg/cephgate/mutant_skip_test.go", add: skipOnEnv,
 		pkgs: []string{"./hack/changesafety/"}, run: "NothingSkips"},
 	{name: "allowed_file_start2: a session with any words in a file of the runner", file: "pkg/sshrunner/runner.go",
-		old: "func alive(lease *sshaccess.Lease) bool {", new: runWords + "func alive(lease *sshaccess.Lease) bool {",
+		old: "func alive(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool {", new: runWords + "func alive(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool {",
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
 	{name: "vector_field: a vector filled by assignment", file: "pkg/cephcmd/mutant_vector_field.go", add: vectorField,
 		pkgs: []string{"./hack/changesafety/"}, run: "RawVector"},

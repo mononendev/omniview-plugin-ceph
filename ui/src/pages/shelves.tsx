@@ -1,19 +1,22 @@
 import { Button, DataTable, EmptyState, Link, Notice, PageHeader, SectionCard, Stack, StatStrip, Status, ViewFrame, type DataTableColumn, type StatItem } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
+import { jsonToValue, runAction } from '@omniviewdev/runtime/ui/v2';
 import { useState, type ReactNode } from 'react';
 
 import { counted, formatCount, timeWords, type ClusterBody, type OSDPlace, type Shelf, type ShelfHost, type Shelves } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
+import { useRecords } from '../data/useRecords';
 import { useShelves } from '../data/useShelves';
-import { ACTIONS, SHELVES_PAGE } from '../ids';
+import { ACTIONS, BROKER_ACTIONS, CLUSTER_TYPE, SHELVES_PAGE } from '../ids';
 import { osdLink, simulateLink } from '../links';
 import { carefulWords, holdsLast, isAged } from '../model/pull';
-import { brokerWords, byReason, canRetry, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
+import { brokerWords, byReason, canRetry, canStop, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
 import { BehindDrives } from '../parts/BehindDrives';
+import { BrokerKept } from '../parts/BrokerKept';
 import { CommandList } from '../parts/CommandList';
 import { LookList } from '../parts/LookList';
 import { NotOpen } from '../parts/NotOpen';
@@ -79,7 +82,7 @@ function ShelfCard({ item, unread, openPage, collapse, children }: { readonly it
   );
 }
 
-function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined, openPage: CustomPageContextV1['openPage']): ReadonlyArray<DataTableColumn<ShelfHost>> {
+function hostColumns(retry: (host: ShelfHost) => void, stop: ((host: ShelfHost) => void) | undefined, noticed: ReadonlySet<string>, busy: string | undefined, openPage: CustomPageContextV1['openPage']): ReadonlyArray<DataTableColumn<ShelfHost>> {
   return [
     { id: 'name', header: 'Host', fit: 'id', cell: (host) => host.name, sortKey: (host) => host.name, text: (host) => host.name },
     {
@@ -94,6 +97,7 @@ function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined,
     {
       id: 'why', header: 'Why not read, or when', fit: 'flex',
       cell: (host) => (host.state === 'read' ? (timeWords(host.read_at) ?? '') : [host.reason, host.fix].filter((part) => part !== undefined && part !== '').join(' ')),
+      text: (host) => host.reason ?? '',
     },
     {
       id: 'act', header: '', fit: 'fixed', width: 220, align: 'end',
@@ -101,6 +105,10 @@ function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined,
         canRetry(host) ? (
           <Button size="row" variant="ghost" busy={busy === host.name} {...(busy === undefined ? {} : { disabledReason: 'The broker of another host is being started.' })} onClick={() => retry(host)}>
             Try again
+          </Button>
+        ) : canStop(host) && stop !== undefined && !noticed.has(host.name) ? (
+          <Button size="row" onClick={() => stop(host)}>
+            Cancel the broker upload
           </Button>
         ) : host.state === 'read' && host.behind.length > 0 && openPage !== undefined ? (
           <Button size="row" variant="ghost" onClick={() => openPage(simulateLink({ behind: [host.name], mode: 'permanent' }))}>
@@ -136,15 +144,39 @@ function Unplaced({ osds, more }: { readonly osds: readonly OSDPlace[]; readonly
   );
 }
 
-/** Hosts that were not read, before anything that could be taken for the whole. */
-function Unread({ hosts }: { readonly hosts: readonly ShelfHost[] }) {
-  const reading = hosts.filter((host) => host.state === 'reading').map((host) => host.name);
+/** What a host that is still read is doing, in the words of its upload, or that it waits its turn. */
+const readingWords = (host: ShelfHost): string => (host.reason !== undefined && host.reason !== '' ? host.reason : `Reading the drives of ${host.name}.`);
+
+/** At most this many hosts that are being read have a notice of their own at the top of the page; the others are in the table of the hosts. */
+export const NOTICED = 6;
+
+/** A sentence that ends: the words of a start end with a full stop, an ellipsis or a number. */
+const sentence = (words: string): string => (/[.…]$/.test(words) ? words : `${words}.`);
+
+/** Hosts that are being read, each with how far it is, and hosts that were not read, before anything that could be taken for the whole. */
+function Unread({ hosts, onStop }: { readonly hosts: readonly ShelfHost[]; readonly onStop: ((host: ShelfHost) => void) | undefined }) {
+  const reading = hosts.filter((host) => host.state === 'reading');
+  const noticed = reading.slice(0, NOTICED);
   const unread = hosts.filter((host) => host.state !== 'read' && host.state !== 'reading');
   return (
     <>
-      {reading.length === 0 ? null : (
-        <Notice tone="info">{`Still reading ${reading.slice(0, 4).join(', ')}${reading.length > 4 ? ` and ${counted(reading.length - 4, 'more host', 'more hosts')}` : ''}. What is shown is not complete. This page updates by itself.`}</Notice>
-      )}
+      {noticed.map((host) => (
+        <Notice
+          key={host.name}
+          tone="info"
+          title={host.name}
+          actions={
+            canStop(host) && onStop !== undefined ? (
+              <Button size="row" onClick={() => onStop(host)}>
+                Cancel the broker upload
+              </Button>
+            ) : undefined
+          }
+        >
+          {`${sentence(readingWords(host))} What is shown is not complete; this page updates by itself.`}
+        </Notice>
+      ))}
+      {reading.length > NOTICED ? <Notice tone="info">{`${counted(reading.length - NOTICED, 'more host', 'more hosts')} still being read: see Hosts below.`}</Notice> : null}
       {unread.slice(0, 3).map((host) => (
         <Notice key={host.name} tone="warning">{`${host.name} is not read: ${[host.reason, host.fix].filter((part) => part !== undefined && part !== '').join(' ') || 'no reason was given.'}${host.osds.length === 0 ? '' : ` Where the disks of its ${counted(host.osds.length, 'OSD')} are is not known.`}`}</Notice>
       ))}
@@ -160,7 +192,7 @@ type Press = { readonly host: string; readonly at: number };
 const OPEN = 3;
 
 /** What the page shows of an answer. Exported for its test. */
-export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
+export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onStop, brokerOf, busy, error, at, onShow, slotsOf }: {
   readonly data: Shelves;
   /** Why the verdicts are more careful than they need to be. */
   readonly careful?: string | undefined;
@@ -168,6 +200,10 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
   readonly flags: readonly string[];
   readonly openPage: CustomPageContextV1['openPage'];
   readonly onRetry: (host: ShelfHost) => void;
+  /** Ends the start of a host's broker, for the person who presses Cancel the broker upload. */
+  readonly onStop?: ((host: ShelfHost) => void) | undefined;
+  /** The section of what the hosts keep of the broker. */
+  readonly brokerOf?: ((hosts: readonly ShelfHost[]) => ReactNode) | undefined;
   readonly busy: string | undefined;
   readonly error: string | undefined;
   /** The slot that is shown. */
@@ -177,7 +213,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
 }) {
   const [turned, setTurned] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [asked, setAsked] = useState(0);
-  const columns = hostColumns(onRetry, busy, openPage);
+  const columns = hostColumns(onRetry, onStop, new Set(data.hosts.filter((host) => host.state === 'reading').slice(0, NOTICED).map((host) => host.name)), busy, openPage);
   const off = brokerWords(data);
   if (off !== undefined) {
     return <EmptyState icon="server" title={off.title} hint={off.hint} />;
@@ -186,6 +222,9 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
   const urgent = [...new Set(data.look.flatMap((look) => (look.shelf === undefined ? [] : [look.shelf])))];
   const first = new Set([...new Set([...urgent, ...data.shelves.map((item) => item.id)])].slice(0, OPEN));
   const read = data.hosts.filter((host) => host.state === 'read').length;
+  const busyHosts = data.hosts.filter((host) => host.state === 'reading').length;
+  const uploading = data.hosts.filter((host) => host.state === 'reading' && host.upload?.phase === 'uploading').length;
+  const busyWords = [uploading === 0 ? '' : `${uploading} uploading`, busyHosts - uploading === 0 ? '' : `${busyHosts - uploading} being read`].filter((part) => part !== '').join(', ');
   const unread = new Set(data.hosts.flatMap((host) => (host.state === 'read' ? [] : host.osds)));
   // Told once for all shelves. The OSDs of a host that was not read are told with the host.
   const roaming = data.anywhere.filter((id) => !unread.has(id));
@@ -198,7 +237,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
     { label: 'Disks to look at', value: formatCount(looks), ...(looks === 0 ? {} : { tone: data.look.some((look) => look.why === 'down' || look.why === 'db_down' || look.why === 'last_copy') ? ('error' as const) : ('warning' as const) }) },
     { label: 'Shelves', value: formatCount(data.shelves.length) },
     { label: 'OSDs placed', value: `${data.placed} / ${data.placed + data.unplaced}`, ...(data.unplaced > 0 ? { tone: 'warning' as const } : {}) },
-    { label: 'Hosts read', value: `${read} / ${data.hosts.length}`, ...(read < data.hosts.length ? { tone: 'warning' as const } : {}) },
+    { label: 'Hosts read', value: `${read} / ${data.hosts.length}${busyWords === '' ? '' : `, ${busyWords}`}`, ...(read + busyHosts < data.hosts.length ? { tone: 'warning' as const } : {}) },
   ];
   return (
     <Stack gap={12}>
@@ -211,7 +250,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
           <CommandList commands={lost.slice(0, 6).map((id) => `ceph device ls-by-daemon osd.${id}`)} />
         </>
       )}
-      <Unread hosts={data.hosts} />
+      <Unread hosts={data.hosts} onStop={onStop} />
       {roaming.length === 0 ? null : <Notice tone="warning">{`Where the disks of ${namesOf(roaming)} are is not known: they may be in any shelf, and a slot can be used by one of them without showing it.`}</Notice>}
       {careful === undefined ? null : <Notice tone="warning">{careful}</Notice>}
       {error === undefined ? null : <Notice tone="warning">{`The broker could not be asked to start again: ${error}`}</Notice>}
@@ -242,7 +281,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
         </SectionCard>
       )}
       {data.shelves.length === 0 ? (
-        <EmptyState compact icon="server" title="No shelf is known" hint={read === 0 ? 'No host was read.' : 'The hosts that were read report no enclosure. Drives inside a server without a backplane that reports slots have no shelf.'} />
+        <EmptyState compact icon="server" title="No shelf is known" hint={busyHosts > 0 ? `${counted(busyHosts, 'host')} still being read: see above.` : read === 0 ? 'No host was read.' : 'The hosts that were read report no enclosure. Drives inside a server without a backplane that reports slots have no shelf.'} />
       ) : (
         data.shelves.map((item) => (
           <ShelfCard key={item.id} item={item} unread={unread} openPage={openPage} collapse={{ open: turned.get(item.id) ?? (first.has(item.id) || at?.shelf === item.id), onOpenChange: (open) => turn(item.id, open) }}>
@@ -254,6 +293,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
       <SectionCard title="Hosts" count={data.hosts.length}>
         <DataTable label="Hosts that carry OSDs" rows={data.hosts} getRowKey={(host) => host.name} columns={columns} />
       </SectionCard>
+      {brokerOf === undefined ? null : brokerOf(data.hosts)}
       <p className={`${styles.prose} ${styles.muted}`}>
         The slots are in the order of their numbers. This is not how the front of a shelf looks: no host reports that. The broker reads the files of the kernel on each host and sends no command to a drive or a shelf.
       </p>
@@ -277,6 +317,12 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const refresh = () => setSince(Date.now());
   const busy = press !== undefined && retried.state === 'loading' ? press.host : undefined;
   const error = press !== undefined && retried.state === 'failed' ? answerWords(retried, 'This cluster does not have this host.') : undefined;
+  const reference = useRecords(connection, CLUSTER_TYPE).records[0]?.record.reference;
+  // Cancel the broker upload ends the start of a host's broker at once; the backend then holds the host until Try again.
+  const stop = (host: ShelfHost) => {
+    if (reference === undefined || connection.connection === undefined) return;
+    void runAction({ pluginID: connection.plugin, request: { route: { connection: connection.connection }, reference, action: BROKER_ACTIONS.stop, input: jsonToValue({ host: host.name }) } }).then(() => answer.retry());
+  };
   const slotsOf = (item: Shelf, asked: number, noDB: ReadonlySet<number>) => (
     <Slots connection={connection} cluster={cluster} item={item} noDB={noDB} since={after} selected={atShelf === item.id ? atSlot : undefined} asked={asked} onSelect={(slot) => show(item.id, slot)} />
   );
@@ -286,7 +332,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   } else {
     body = (
       <Answered answer={answer} cluster={cluster} what="The shelves">
-        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
+        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} onStop={stop} brokerOf={(hosts) => <BrokerKept connection={connection} hosts={hosts} onChanged={() => answer.retry()} />} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
       </Answered>
     );
   }

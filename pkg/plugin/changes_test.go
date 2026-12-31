@@ -294,7 +294,8 @@ func TestTheChangeActionsAreForPeopleOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range all {
-		if isAcceptAction(d.ID) {
+		if isAcceptAction(d.ID) || isBrokerAction(d.ID) {
+			// The broker section's actions are checked by TestTheRemovalOfTheKeptBrokerIsNotOfferedToAgents.
 			continue
 		}
 		if d.AgentEligible() || d.Effect != sdkaction.EffectWrite || d.Preview != sdkaction.PreviewDryRun || d.Confirmation == nil {

@@ -438,6 +438,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 				st.conn = Connection{State: conn, Since: now}
 			}
 			st.conn.Detail = err.Error()
+			st.conn.Busy = conn == ConnNoAnswer && errors.Is(err, cephcmd.ErrUploading)
 			if st.refusal != "" && conn == ConnNoQuorum {
 				// Without a key ceph sometimes prints only "timed out": the refusal is the more likely cause.
 				st.conn.Detail += "; before this, ceph refused the key of this connection (" + st.refusal + "), which is the more likely cause"

@@ -532,11 +532,18 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 			deliver(k, cephcmd.Output{}, err)
 		}
 	}
+	// A command that ran out of time may have to wait for the liveness of the node: it gives its place back before.
+	giveBack := func() {}
+	end := func(ctx context.Context, lease *sshaccess.Lease, err error) error {
+		giveBack()
+		return r.ended(ctx, lease, err)
+	}
 	select {
 	case r.sessions <- struct{}{}:
-		defer func() { <-r.sessions }()
+		giveBack = sync.OnceFunc(func() { <-r.sessions })
+		defer giveBack()
 	case <-ctx.Done():
-		all(0, r.ended(ctx, lease, context.Cause(ctx)))
+		all(0, end(ctx, lease, context.Cause(ctx)))
 		return nil, false
 	}
 	var nonce [16]byte
@@ -561,7 +568,7 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 	defer closeSession()
 	session, err := sshshell.Start(sctx, lease.Client(), &sshshell.Options{Stdin: stdin, Output: sink, Term: "dumb", Command: argv, Rows: 24, Columns: 200})
 	if err != nil {
-		all(0, r.ended(ctx, lease, err))
+		all(0, end(ctx, lease, err))
 		return nil, false
 	}
 	defer func() { _ = session.Close() }()
@@ -619,11 +626,11 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 			switch {
 			case delivered == len(remotes):
 			case res.err != nil && !sink.failed():
-				rest(r.ended(ctx, lease, res.err))
+				rest(end(ctx, lease, res.err))
 				// The connection is gone: the node ends the command with the hangup, a moment later.
 				return notRun, true
 			case ctx.Err() != nil:
-				rest(r.ended(ctx, lease, context.Cause(ctx)))
+				rest(end(ctx, lease, context.Cause(ctx)))
 			default:
 				sink.mu.Lock()
 				seen := sink.seen
@@ -643,7 +650,7 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 				forced = true
 			}
 			drain()
-			rest(r.ended(ctx, lease, context.Cause(ctx)))
+			rest(end(ctx, lease, context.Cause(ctx)))
 			return nil, forced
 		case <-tick.C:
 			idle := time.Since(time.Unix(0, last.Load()))
@@ -659,8 +666,13 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 			go func() { _, _ = input.Write([]byte{3}) }()
 			closeSession()
 			_ = session.Close()
-			if alive(lease) {
-				deliver(delivered, cephcmd.Output{}, fmt.Errorf("the command did not end at its time limit: %w", context.DeadlineExceeded))
+			giveBack()
+			if answered, busy := r.lateAnswer(lease); answered {
+				late := error(context.DeadlineExceeded)
+				if busy {
+					late = fmt.Errorf("%w: %w", cephcmd.ErrUploading, context.DeadlineExceeded)
+				}
+				deliver(delivered, cephcmd.Output{}, fmt.Errorf("the command did not end at its time limit: %w", late))
 				delivered++
 				rest(nil)
 				return notRun, true

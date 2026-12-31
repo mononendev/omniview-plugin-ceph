@@ -474,7 +474,7 @@ function Simulate({ context }: { readonly context: CustomPageContextV1 }) {
             </SectionCard>
             {known === undefined || known.unknown.length === 0 ? null : <Notice tone="warning">{`This cluster has no ${known.unknown.join(', ')}.`}</Notice>}
             {physical === undefined ? null : physical.unread.map((host) => (
-              <Notice key={host.name} tone="warning">{`The disks of ${host.name} are not in the result: the host is ${host.state === 'reading' ? 'still being read. The result updates by itself.' : `not read. ${host.reason ?? ''}`}`.trim()}</Notice>
+              <Notice key={host.name} tone={host.state === 'reading' ? 'info' : 'warning'}>{`The disks of ${host.name} are not in the result: the host is ${host.state === 'reading' ? `still being read${host.upload === undefined || host.reason === undefined ? '' : ` (${host.reason.replace(/\.$/, '')})`}. The result updates by itself.` : `not read. ${host.reason ?? ''}`}`.trim()}</Notice>
             ))}
             {physical === undefined ? null : physical.concluded.map((words) => (
               <Notice key={words} tone="info">{words}</Notice>

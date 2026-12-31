@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -600,10 +601,162 @@ func TestTimeoutIsATransportFailureOnlyWhenTheNodeIsSilent(t *testing.T) {
 		t.Fatalf("a slow command on a live node is a plain timeout: %v", err)
 	}
 	n.Mute()
+	// The answer of the liveness question is used again for a moment; the node went silent after it.
+	time.Sleep(probeValid)
 	_, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
 	if !errors.Is(err, cephcmd.ErrTransport) {
 		t.Fatalf("a command on a silent node is a transport failure: %v", err)
 	}
+}
+
+// While the broker is uploaded the link of this computer is full and the answer of a node is late. Bytes that arrive at
+// this very node prove it: slow, not lost. Bytes that arrive at another host prove nothing of this node: its keepalive gets
+// aliveWaitBusy instead of aliveWait, and only no answer in that time is lost. After the last byte, or with no upload, the
+// normal rule holds.
+func TestALateAnswerWhileAnUploadMovesIsSlowAndNotLost(t *testing.T) {
+	oldWait, oldBusy := aliveWait, aliveWaitBusy
+	aliveWait, aliveWaitBusy = 200*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { aliveWait, aliveWaitBusy = oldWait, oldBusy })
+	short := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 400 * time.Millisecond}
+	// start gives a runner on node A (the first), with node B beside it, whose keepalive is silent or slow.
+	start := func(t *testing.T) (*sshdtest.Node, *Runner, *Access) {
+		c := sshdtest.NewCluster(t)
+		a := c.Add("n1", fsidA)
+		c.Add("n2", fsidA)
+		r, acc := newRunner(t, c, connections.RunPlain, fsidA)
+		if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+			t.Fatal(err)
+		}
+		a.Set("sleep", "60")
+		return a, r, acc
+	}
+	uploading := func(acc *Access, hosts ...string) {
+		var sent atomic.Int64
+		acc.Uploads.SetSource(func() map[string]int64 {
+			m := map[string]int64{}
+			for _, h := range hosts {
+				m[h] = sent.Add(1000)
+			}
+			return m
+		})
+	}
+	run := func(r *Runner) (error, time.Duration) {
+		begun := time.Now()
+		_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
+		return err, time.Since(begun)
+	}
+	t.Run("this node uploads itself and is late", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		uploading(acc, "n1")
+		// A first look proves nothing: bytes that changed between two looks do.
+		acc.Uploads.Moving("n1")
+		if err, _ := run(r); !errors.Is(err, cephcmd.ErrUploading) || errors.Is(err, cephcmd.ErrTransport) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("another host uploads and this node is silent", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		uploading(acc, "n2")
+		err, took := run(r)
+		if !errors.Is(err, cephcmd.ErrTransport) || took < aliveWaitBusy {
+			t.Fatalf("lost only after the longer wait: %v after %s", err, took)
+		}
+	})
+	t.Run("another host uploads and this node answers slowly", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.SlowReplies(time.Second)
+		uploading(acc, "n2")
+		if err, _ := run(r); !errors.Is(err, cephcmd.ErrUploading) || errors.Is(err, cephcmd.ErrTransport) {
+			t.Fatalf("slow because of the upload: %v", err)
+		}
+	})
+	t.Run("no upload: the same slow answer is lost after the short wait", func(t *testing.T) {
+		a, r, _ := start(t)
+		a.SlowReplies(time.Second)
+		err, took := run(r)
+		if !errors.Is(err, cephcmd.ErrTransport) || took > aliveWaitBusy {
+			t.Fatalf("%v after %s", err, took)
+		}
+	})
+	t.Run("an upload whose bytes stopped proves nothing", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		acc.Uploads.SetSource(func() map[string]int64 { return map[string]int64{"n1": 5000} })
+		acc.Uploads.Moving("n1")
+		acc.Uploads.mu.Lock()
+		m := acc.Uploads.marks["n1"]
+		m.at, m.proved = time.Now().Add(-2*movedWithin), true
+		acc.Uploads.marks["n1"] = m
+		acc.Uploads.mu.Unlock()
+		if err, _ := run(r); !errors.Is(err, cephcmd.ErrTransport) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("a first look proves nothing: the long wait is taken", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		uploading(acc, "n1")
+		err, took := run(r)
+		if !errors.Is(err, cephcmd.ErrTransport) || took < aliveWaitBusy {
+			t.Fatalf("a first sight is lost only after the long wait: %v after %s", err, took)
+		}
+	})
+	t.Run("eight late commands wait for one question", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		uploading(acc, "n2")
+		begun := time.Now()
+		asked := a.Requests.Load()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if _, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short); !errors.Is(err, cephcmd.ErrTransport) {
+					t.Errorf("%v", err)
+				}
+			})
+		}
+		// While they wait for the question, they hold no session place.
+		time.Sleep(aliveWaitBusy / 2)
+		if held := len(r.sessions); held != 0 {
+			t.Errorf("%d session places are held by commands that wait for the liveness question", held)
+		}
+		wg.Wait()
+		// The commands cannot all run at once (a few places), but none waits for another's question: the whole takes a
+		// few limits and one wait, not eight waits.
+		if took := time.Since(begun); took > 2*short.Timeout+aliveWaitBusy+1500*time.Millisecond {
+			t.Fatalf("eight late commands took %s: each asked in turn", took)
+		}
+		if n := a.Requests.Load() - asked; n > 2 {
+			t.Fatalf("%d liveness questions for eight late commands", n)
+		}
+		// A command after them waits no longer than its own limit and one wait.
+		begun = time.Now()
+		_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
+		if !errors.Is(err, cephcmd.ErrTransport) || time.Since(begun) > short.Timeout+aliveWaitBusy+time.Second {
+			t.Fatalf("a following command: %v after %s", err, time.Since(begun))
+		}
+	})
+	// The batch session asks the same question, lateAnswer, of a node that stayed silent beyond the limit of its command
+	// (the fake node cannot make a running batch go silent, so the question is asked here directly).
+	t.Run("batch: the question of a silent session", func(t *testing.T) {
+		a, r, acc := start(t)
+		lease, err := r.connected(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.SlowReplies(time.Second)
+		uploading(acc, "n2")
+		if answered, busy := r.lateAnswer(lease); !answered || !busy {
+			t.Fatalf("slow because another host uploads: answered %v busy %v", answered, busy)
+		}
+		acc.Uploads.SetSource(func() map[string]int64 { return nil })
+		time.Sleep(probeValid)
+		if answered, _ := r.lateAnswer(lease); answered {
+			t.Fatal("a slow answer without an upload is lost after the short wait")
+		}
+	})
 }
 
 // On a shell without job control (no terminal) the command is not the leader of a group of its own: the limit on the
@@ -725,5 +878,47 @@ func TestEveryCommandOfThePluginPassesEveryRunner(t *testing.T) {
 		if validVector(append(append([]string{"--connect-timeout", "15"}, v...), "--format", "json")) {
 			t.Errorf("accepted %v", v)
 		}
+	}
+}
+
+// The answer to the liveness question belongs to the lease it was asked on, and a negative answer made with a shorter wait
+// is not used for an asker that would have waited longer.
+func TestTheLivenessAnswerBelongsToItsLeaseAndItsWait(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	lease, err := r.connected(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	took := func(wait time.Duration) (bool, time.Duration) {
+		begun := time.Now()
+		ok := r.probe.ask(ctx, lease, wait)
+		return ok, time.Since(begun)
+	}
+	time.Sleep(probeValid)
+	if ok, _ := took(time.Second); !ok {
+		t.Fatal("a live node did not answer")
+	}
+	n.Mute()
+	// The same lease: the positive answer is used again at once, though the node went silent.
+	if ok, d := took(time.Second); !ok || d > 200*time.Millisecond {
+		t.Fatalf("not reused: %v after %s", ok, d)
+	}
+	// Another lease: a new question, which the silent node does not answer.
+	r.probe.mu.Lock()
+	r.probe.lease = nil
+	r.probe.mu.Unlock()
+	if ok, d := took(300 * time.Millisecond); ok || d < 250*time.Millisecond {
+		t.Fatalf("an answer of another lease was used: %v after %s", ok, d)
+	}
+	// The negative answer of a short wait is used again for a short wait, not for a longer one.
+	if ok, d := took(300 * time.Millisecond); ok || d > 200*time.Millisecond {
+		t.Fatalf("a negative answer of the same wait is not used: %v after %s", ok, d)
+	}
+	if ok, d := took(time.Second); ok || d < 800*time.Millisecond {
+		t.Fatalf("a short negative answer was used for a longer wait: %v after %s", ok, d)
 	}
 }

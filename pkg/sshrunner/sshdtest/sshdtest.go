@@ -41,10 +41,14 @@ import (
 // the process group, which is what sshd does when the pty goes away.
 type Node struct {
 	fake
-	ln     net.Listener
-	Port   int
-	signer ssh.Signer
-	client ssh.PublicKey
+	replyDelay atomic.Int64
+	// Requests counts the requests of the connection itself (keepalive), answered or not.
+	Requests  atomic.Int64
+	onCommand atomic.Pointer[func(command string) Fate]
+	ln        net.Listener
+	Port      int
+	signer    ssh.Signer
+	client    ssh.PublicKey
 
 	Conns   atomic.Int64
 	Started atomic.Int64
@@ -300,6 +304,13 @@ func (n *Node) execWithoutTerminal(conn net.Conn, ch ssh.Channel, cmd *exec.Cmd)
 	w := &countingWriter{w: ch, n: n, conn: conn}
 	cmd.Stdout, cmd.Stderr = w, w
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// What the client sends is the command's standard input, bytes as they are: the broker is uploaded on it.
+	if in, err := cmd.StdinPipe(); err == nil {
+		go func() {
+			_, _ = io.Copy(in, ch)
+			_ = in.Close()
+		}()
+	}
 	status := uint32(0)
 	if err := cmd.Run(); err != nil {
 		status = 127
@@ -310,6 +321,9 @@ func (n *Node) execWithoutTerminal(conn net.Conn, ch ssh.Channel, cmd *exec.Cmd)
 	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ S uint32 }{status}))
 	_ = ch.Close()
 }
+
+// SlowReplies delays the answers to the requests of the connection itself (keepalive) by d, as a full link does.
+func (n *Node) SlowReplies(d time.Duration) { n.replyDelay.Store(int64(d)) }
 
 // Mute stops the answers to the requests of the connection itself (keepalive), as a node that hangs does.
 func (n *Node) Mute() { n.muted.Store(true) }
@@ -398,6 +412,21 @@ func (n *Node) accept() {
 	}
 }
 
+// Fate is what a command that arrives on the node comes to.
+type Fate int
+
+const (
+	// FateRun runs the command with the shell.
+	FateRun Fate = iota
+	// FateFail answers with exit status 1 and no output, without running it.
+	FateFail
+	// FateHang never answers.
+	FateHang
+)
+
+// OnCommand decides, for each later command, whether it runs, fails or hangs: a node whose one kind of command goes wrong.
+func (n *Node) OnCommand(decide func(command string) Fate) { n.onCommand.Store(&decide) }
+
 // OpenSessions is the number of commands that run now.
 func (n *Node) OpenSessions() int { return int(n.open.Load()) }
 
@@ -429,7 +458,11 @@ func (n *Node) serve(c net.Conn) {
 	defer func() { _ = conn.Close() }()
 	go func() {
 		for req := range reqs {
+			n.Requests.Add(1)
 			if req.WantReply && !n.muted.Load() {
+				if d := time.Duration(n.replyDelay.Load()); d > 0 {
+					time.Sleep(d)
+				}
 				_ = req.Reply(false, nil)
 			}
 		}
@@ -508,6 +541,18 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 // to turn into SIGINT for the foreground group), and when the client closes the channel while the command runs the
 // terminal is closed, which makes the kernel send the hangup to the session leader and nobody else.
 func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
+	if hook := n.onCommand.Load(); hook != nil {
+		switch (*hook)(command) {
+		case FateFail:
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+			_ = ch.Close()
+			return
+		case FateHang:
+			// Until the client closes the channel or the connection ends.
+			_, _ = io.Copy(io.Discard, ch)
+			return
+		}
+	}
 	if blocks := n.fileLimit.Load(); blocks > 0 {
 		command = "trap '' XFSZ; ulimit -f " + strconv.FormatInt(blocks, 10) + "; " + command
 	}

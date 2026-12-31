@@ -8,6 +8,8 @@ package sshrunner
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	logging "github.com/omniviewdev/plugin-sdk/log"
 
@@ -22,6 +24,67 @@ type Access struct {
 	*sshaccess.Manager
 	Spec  connections.Spec
 	Nodes []connections.Node
+	// Uploads says whether the broker is being uploaded to a host of the cluster, and so whether the link is busy with it.
+	Uploads UploadWatch
+}
+
+// UploadWatch tells whether bytes of an upload arrive at the hosts of the cluster, and at which. Bytes that arrive at the
+// very node of a late question prove that node, whatever session they come by: the question is late because the upload
+// fills the link, and no loss. Bytes that arrive at another host fill the same link of this computer, but prove nothing
+// of this node: its keepalive gets more time before it is called lost. The program sets the source; without it nothing is
+// moving.
+type UploadWatch struct {
+	mu     sync.Mutex
+	source func() map[string]int64
+	marks  map[string]uploadMark
+}
+
+type uploadMark struct {
+	sent int64
+	at   time.Time
+	// proved: the bytes changed between two looks. A first look proves nothing.
+	proved bool
+}
+
+// movedWithin is how recently the bytes of an upload must have changed, or been seen first, to count. It does not extend
+// a stopped upload: after its last byte the normal rule holds.
+const movedWithin = 5 * time.Second
+
+// SetSource sets how the watch reads the bytes that arrived, for each host whose broker is being uploaded.
+func (w *UploadWatch) SetSource(source func() map[string]int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.source, w.marks = source, nil
+}
+
+// Moving says whether bytes of an upload arrived at node between two looks of the watch (same), and whether an upload to
+// any host runs that has not stopped (any): a host seen for the first time counts as running, not as proved.
+func (w *UploadWatch) Moving(node string) (same, any bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.source == nil {
+		return false, false
+	}
+	now := time.Now()
+	current := w.source()
+	next := make(map[string]uploadMark, len(current))
+	for host, sent := range current {
+		m, seen := w.marks[host]
+		switch {
+		case !seen:
+			m = uploadMark{sent: sent, at: now}
+		case sent != m.sent:
+			m = uploadMark{sent: sent, at: now, proved: true}
+		}
+		next[host] = m
+		if now.Sub(m.at) >= movedWithin {
+			continue
+		}
+		any = true
+		same = same || host == node && m.proved
+	}
+	w.marks = next
+	return same, any
 }
 
 // Texts are the plugin's words in the manager's messages.
