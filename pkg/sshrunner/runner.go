@@ -789,12 +789,19 @@ func (e *SessionLimitError) Error() string {
 	return "node " + e.Node + " refused another SSH session: the limit of sessions per connection (MaxSessions in sshd_config) is reached"
 }
 
-// aliveWait is how long the node's sshd has to answer a keepalive request.
-const aliveWait = 2 * time.Second
+// aliveWait is how long the node's sshd has to answer a keepalive request. aliveWaitBusy is how long it has while an
+// upload to another host of the cluster fills the link of this computer: its bytes prove nothing of this node, but they
+// delay its answer, and 20 s is the time in which a healthy link under a full window answers; only no answer in that time is
+// lost. Tests shorten both.
+var (
+	aliveWait     = 2 * time.Second
+	aliveWaitBusy = 20 * time.Second
+)
 
-// alive says whether the sshd of the connection answers a request at all, whatever the answer: a command that ran out
-// of time on a node whose sshd still answers was too slow there; one whose sshd is silent never came back.
-func alive(lease *sshaccess.Lease) bool {
+// alive says whether the sshd of the connection answers a request at all within wait, whatever the answer: a command that
+// ran out of time on a node whose sshd still answers was too slow there; one whose sshd is silent never came back. ctx
+// ends the wait without an answer: it is the life of the runner, so that leaving the page does not hold it.
+func alive(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool {
 	replied := make(chan error, 1)
 	go func() {
 		_, _, err := lease.Client().SendRequest("keepalive@openssh.com", true, nil)
@@ -803,9 +810,26 @@ func alive(lease *sshaccess.Lease) bool {
 	select {
 	case err := <-replied:
 		return err == nil
-	case <-time.After(aliveWait):
+	case <-time.After(wait):
+		return false
+	case <-ctx.Done():
 		return false
 	}
+}
+
+// lateAnswer says what a command that ran out of time means for the node: whether the node answered at all, and whether
+// the answer is late only because the broker is uploaded. Bytes that arrive at this very node prove it at once; an upload
+// to another host gives the keepalive aliveWaitBusy instead of aliveWait; without one it is as it was.
+func (r *Runner) lateAnswer(lease *sshaccess.Lease) (answered, busy bool) {
+	same, other := r.acc.Uploads.Moving(r.currentNode())
+	if same {
+		return true, true
+	}
+	wait := aliveWait
+	if other {
+		wait = aliveWaitBusy
+	}
+	return alive(r.life, lease, wait), other
 }
 
 // Node is the node the commands run on now ("" before the first connection): a reader that proved something of the
@@ -833,12 +857,17 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 		return cephcmd.ErrOutputTooLarge
 	case context.Cause(ctx) != nil && errors.Is(context.Cause(ctx), ErrClosed):
 		return transport(ErrClosed)
-	case errors.Is(ctx.Err(), context.DeadlineExceeded) && r.acc.Uploads.Moving():
-		// An upload fills the link and the node's answer is late: it is slow, not lost. Bytes that arrive prove the connection.
-		return fmt.Errorf("%w: %w", cephcmd.ErrUploading, ctx.Err())
-	case errors.Is(ctx.Err(), context.DeadlineExceeded) && !alive(lease):
-		// The time ran out and the node's sshd gave no sign of life: the answer did not come back.
-		return transport(fmt.Errorf("the node did not answer within the time limit: %w", ctx.Err()))
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		answered, busy := r.lateAnswer(lease)
+		switch {
+		case !answered:
+			// The time ran out and the node's sshd gave no sign of life: the answer did not come back.
+			return transport(fmt.Errorf("the node did not answer within the time limit: %w", ctx.Err()))
+		case busy:
+			// An upload fills the link and the node's answer is late: it is slow, not lost.
+			return fmt.Errorf("%w: %w", cephcmd.ErrUploading, ctx.Err())
+		}
+		return ctx.Err()
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case isNoTerminal(err):

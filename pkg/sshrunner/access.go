@@ -28,46 +28,61 @@ type Access struct {
 	Uploads UploadWatch
 }
 
-// UploadWatch tells whether bytes of an upload arrive at a host of the cluster. Such bytes prove the connection of the
-// cluster, whatever session they come by: a question that is late while they arrive is slow because the upload fills
-// the link, and no loss. The program sets the source; without it nothing is moving.
+// UploadWatch tells whether bytes of an upload arrive at the hosts of the cluster, and at which. Bytes that arrive at the
+// very node of a late question prove that node, whatever session they come by: the question is late because the upload
+// fills the link, and no loss. Bytes that arrive at another host fill the same link of this computer, but prove nothing
+// of this node: its keepalive gets more time before it is called lost. The program sets the source; without it nothing is
+// moving.
 type UploadWatch struct {
 	mu     sync.Mutex
-	source func() (sent int64, uploading bool)
-	last   int64
-	at     time.Time
+	source func() map[string]int64
+	marks  map[string]uploadMark
 }
 
-// stallLimit is how long no byte of an upload may arrive before it proves nothing: the library ends an upload that stalls
-// for 30 s.
-const stallLimit = 30 * time.Second
+type uploadMark struct {
+	sent int64
+	at   time.Time
+}
 
-// SetSource sets how the watch reads the bytes that arrived at the hosts, summed over the uploads that run, and whether
-// one runs.
-func (w *UploadWatch) SetSource(source func() (sent int64, uploading bool)) {
+// movedWithin is how recently the bytes of an upload must have changed to count as moving. It does not extend a stopped
+// upload: after its last byte the normal rule holds.
+const movedWithin = 5 * time.Second
+
+// SetSource sets how the watch reads the bytes that arrived, for each host whose broker is being uploaded.
+func (w *UploadWatch) SetSource(source func() map[string]int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.source = source
+	w.source, w.marks = source, nil
 }
 
-// Moving says whether an upload runs whose bytes arrived within the last stallLimit.
-func (w *UploadWatch) Moving() bool {
+// Moving says whether bytes of an upload arrived at node, and whether they arrived at another host of the cluster,
+// within movedWithin of what the watch saw before (a first sight counts as moving).
+func (w *UploadWatch) Moving(node string) (same, other bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.source == nil {
-		return false
+		return false, false
 	}
-	sent, uploading := w.source()
 	now := time.Now()
-	if !uploading {
-		w.last, w.at = 0, time.Time{}
-		return false
+	current := w.source()
+	next := make(map[string]uploadMark, len(current))
+	for host, sent := range current {
+		m, seen := w.marks[host]
+		if !seen || sent != m.sent {
+			m = uploadMark{sent, now}
+		}
+		next[host] = m
+		if now.Sub(m.at) >= movedWithin {
+			continue
+		}
+		if host == node {
+			same = true
+		} else {
+			other = true
+		}
 	}
-	if w.at.IsZero() || sent != w.last {
-		w.last, w.at = sent, now
-		return true
-	}
-	return now.Sub(w.at) < stallLimit
+	w.marks = next
+	return same, other
 }
 
 // Texts are the plugin's words in the manager's messages.

@@ -92,15 +92,14 @@ func newBrokers(spec connections.Spec, acc *sshrunner.Access) hostBrokers {
 	})
 	// Bytes of an upload that arrive at a host prove the connection of the cluster: the runner does not call a late
 	// answer lost while they do.
-	acc.Uploads.SetSource(func() (int64, bool) {
-		var sent int64
-		uploading := false
+	acc.Uploads.SetSource(func() map[string]int64 {
+		uploading := map[string]int64{}
 		for _, name := range acc.NodeNames() {
 			if st := brokers.Status(name); st.State == nodebroker.Starting && st.Phase == nodebroker.PhaseUploading {
-				sent, uploading = sent+st.BytesSent, true
+				uploading[name] = st.BytesSent
 			}
 		}
-		return sent, uploading
+		return uploading
 	})
 	return liveBrokers{brokers}
 }

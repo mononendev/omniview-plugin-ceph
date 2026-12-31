@@ -41,11 +41,12 @@ import (
 // the process group, which is what sshd does when the pty goes away.
 type Node struct {
 	fake
-	onCommand atomic.Pointer[func(command string) Fate]
-	ln        net.Listener
-	Port      int
-	signer    ssh.Signer
-	client    ssh.PublicKey
+	replyDelay atomic.Int64
+	onCommand  atomic.Pointer[func(command string) Fate]
+	ln         net.Listener
+	Port       int
+	signer     ssh.Signer
+	client     ssh.PublicKey
 
 	Conns   atomic.Int64
 	Started atomic.Int64
@@ -319,6 +320,9 @@ func (n *Node) execWithoutTerminal(conn net.Conn, ch ssh.Channel, cmd *exec.Cmd)
 	_ = ch.Close()
 }
 
+// SlowReplies delays the answers to the requests of the connection itself (keepalive) by d, as a full link does.
+func (n *Node) SlowReplies(d time.Duration) { n.replyDelay.Store(int64(d)) }
+
 // Mute stops the answers to the requests of the connection itself (keepalive), as a node that hangs does.
 func (n *Node) Mute() { n.muted.Store(true) }
 
@@ -453,6 +457,9 @@ func (n *Node) serve(c net.Conn) {
 	go func() {
 		for req := range reqs {
 			if req.WantReply && !n.muted.Load() {
+				if d := time.Duration(n.replyDelay.Load()); d > 0 {
+					time.Sleep(d)
+				}
 				_ = req.Reply(false, nil)
 			}
 		}

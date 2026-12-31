@@ -607,39 +607,107 @@ func TestTimeoutIsATransportFailureOnlyWhenTheNodeIsSilent(t *testing.T) {
 	}
 }
 
-// While the broker is uploaded to a host of the cluster the link is full and the answer of a node is late. Bytes that
-// arrive prove the connection: the late command is slow because of the upload, not lost. When no byte has arrived for the
-// stall time, or no upload runs, a silent node is a lost connection as before.
+// While the broker is uploaded the link of this computer is full and the answer of a node is late. Bytes that arrive at
+// this very node prove it: slow, not lost. Bytes that arrive at another host prove nothing of this node: its keepalive gets
+// aliveWaitBusy instead of aliveWait, and only no answer in that time is lost. After the last byte, or with no upload, the
+// normal rule holds.
 func TestALateAnswerWhileAnUploadMovesIsSlowAndNotLost(t *testing.T) {
-	c := sshdtest.NewCluster(t)
-	n := c.Add("n1", fsidA)
-	r, acc := newRunner(t, c, connections.RunPlain, fsidA)
-	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
-		t.Fatal(err)
+	oldWait, oldBusy := aliveWait, aliveWaitBusy
+	aliveWait, aliveWaitBusy = 200*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { aliveWait, aliveWaitBusy = oldWait, oldBusy })
+	short := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 400 * time.Millisecond}
+	// start gives a runner on node A (the first), with node B beside it, whose keepalive is silent or slow.
+	start := func(t *testing.T) (*sshdtest.Node, *Runner, *Access) {
+		c := sshdtest.NewCluster(t)
+		a := c.Add("n1", fsidA)
+		c.Add("n2", fsidA)
+		r, acc := newRunner(t, c, connections.RunPlain, fsidA)
+		if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+			t.Fatal(err)
+		}
+		a.Set("sleep", "60")
+		return a, r, acc
 	}
-	n.Set("sleep", "60")
-	n.Mute()
-	short := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 500 * time.Millisecond}
-	var sent atomic.Int64
-	acc.Uploads.SetSource(func() (int64, bool) { return sent.Add(1000), true })
-	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
-	if !errors.Is(err, cephcmd.ErrUploading) || errors.Is(err, cephcmd.ErrTransport) {
-		t.Fatalf("a late answer while bytes arrive: %v", err)
+	uploading := func(acc *Access, hosts ...string) {
+		var sent atomic.Int64
+		acc.Uploads.SetSource(func() map[string]int64 {
+			m := map[string]int64{}
+			for _, h := range hosts {
+				m[h] = sent.Add(1000)
+			}
+			return m
+		})
 	}
-	// The same bytes, for longer than the stall time: nothing proves the connection.
-	acc.Uploads.SetSource(func() (int64, bool) { return 5000, true })
-	acc.Uploads.Moving()
-	acc.Uploads.mu.Lock()
-	acc.Uploads.at = time.Now().Add(-2 * stallLimit)
-	acc.Uploads.mu.Unlock()
-	if _, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short); !errors.Is(err, cephcmd.ErrTransport) {
-		t.Fatalf("an upload that stands still proves nothing: %v", err)
+	run := func(r *Runner) (error, time.Duration) {
+		begun := time.Now()
+		_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
+		return err, time.Since(begun)
 	}
-	// No upload at all.
-	acc.Uploads.SetSource(func() (int64, bool) { return 0, false })
-	if _, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short); !errors.Is(err, cephcmd.ErrTransport) {
-		t.Fatalf("no upload: %v", err)
-	}
+	t.Run("this node uploads itself and is late", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		uploading(acc, "n1")
+		if err, _ := run(r); !errors.Is(err, cephcmd.ErrUploading) || errors.Is(err, cephcmd.ErrTransport) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("another host uploads and this node is silent", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		uploading(acc, "n2")
+		err, took := run(r)
+		if !errors.Is(err, cephcmd.ErrTransport) || took < aliveWaitBusy {
+			t.Fatalf("lost only after the longer wait: %v after %s", err, took)
+		}
+	})
+	t.Run("another host uploads and this node answers slowly", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.SlowReplies(time.Second)
+		uploading(acc, "n2")
+		if err, _ := run(r); !errors.Is(err, cephcmd.ErrUploading) || errors.Is(err, cephcmd.ErrTransport) {
+			t.Fatalf("slow because of the upload: %v", err)
+		}
+	})
+	t.Run("no upload: the same slow answer is lost after the short wait", func(t *testing.T) {
+		a, r, _ := start(t)
+		a.SlowReplies(time.Second)
+		err, took := run(r)
+		if !errors.Is(err, cephcmd.ErrTransport) || took > aliveWaitBusy {
+			t.Fatalf("%v after %s", err, took)
+		}
+	})
+	t.Run("an upload whose bytes stopped proves nothing", func(t *testing.T) {
+		a, r, acc := start(t)
+		a.Mute()
+		acc.Uploads.SetSource(func() map[string]int64 { return map[string]int64{"n1": 5000} })
+		acc.Uploads.Moving("n1")
+		acc.Uploads.mu.Lock()
+		m := acc.Uploads.marks["n1"]
+		m.at = time.Now().Add(-2 * movedWithin)
+		acc.Uploads.marks["n1"] = m
+		acc.Uploads.mu.Unlock()
+		if err, _ := run(r); !errors.Is(err, cephcmd.ErrTransport) {
+			t.Fatalf("%v", err)
+		}
+	})
+	// The batch session asks the same question, lateAnswer, of a node that stayed silent beyond the limit of its command
+	// (the fake node cannot make a running batch go silent, so the question is asked here directly).
+	t.Run("batch: the question of a silent session", func(t *testing.T) {
+		a, r, acc := start(t)
+		lease, err := r.connected(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.SlowReplies(time.Second)
+		uploading(acc, "n2")
+		if answered, busy := r.lateAnswer(lease); !answered || !busy {
+			t.Fatalf("slow because another host uploads: answered %v busy %v", answered, busy)
+		}
+		acc.Uploads.SetSource(func() map[string]int64 { return nil })
+		if answered, _ := r.lateAnswer(lease); answered {
+			t.Fatal("a slow answer without an upload is lost after the short wait")
+		}
+	})
 }
 
 // On a shell without job control (no terminal) the command is not the leader of a group of its own: the limit on the
