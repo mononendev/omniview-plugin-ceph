@@ -176,6 +176,8 @@ type Cluster struct {
 
 	// gen counts the changes that were made to the cluster (Invalidate): answers that were read before one are not used.
 	gen atomic.Uint64
+	// cold: the parts pass that runs reads most parts for the first time; used in the parts lane only.
+	cold bool
 	// passGen is gen when the parts pass began; guarded by mu.
 	passGen uint64
 

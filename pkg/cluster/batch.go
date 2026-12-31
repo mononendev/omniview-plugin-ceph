@@ -117,12 +117,8 @@ func (c *Cluster) planBatch(ctx context.Context, order []Part) *plan {
 		label string
 	}
 	var mon, mgr []step
-	pending := 0
 	monSince, mgrSince := 0, 0
 	for _, p := range order {
-		if c.st.parts[p].State == StatePending {
-			pending++
-		}
 		s, ok := c.stepOf(p)
 		if ok && !(managerPart(p) && !c.st.manager()) && c.due(p, now, s.changed, s.every) {
 			for _, cmd := range c.planned(p) {
@@ -135,7 +131,7 @@ func (c *Cluster) planBatch(ctx context.Context, order []Part) *plan {
 				}
 			}
 		}
-		if label, early := earlyCommit[p]; early {
+		if label, early := earlyCommit[p]; early && c.cold {
 			if managerPart(p) && mgrSince > 0 {
 				mgr, mgrSince = append(mgr, step{cmd: cephcmd.Status(), label: label}), 0
 			} else if !managerPart(p) && monSince > 0 {
@@ -162,14 +158,14 @@ func (c *Cluster) planBatch(ctx context.Context, order []Part) *plan {
 	}
 	m, g := mk(mon), mk(mgr)
 	var groups [][]*slot
-	if pending >= batchParallelParts {
+	if c.cold {
 		groups = [][]*slot{m, g}
 	} else {
 		groups = [][]*slot{slices.Concat(m, g)}
 	}
 	groups = slices.DeleteFunc(groups, func(g []*slot) bool { return len(g) == 0 })
 	var early []*slot
-	if pending >= batchParallelParts {
+	if c.cold {
 		if i := slices.IndexFunc(g, func(s *slot) bool { return s.label == "mgr1" }); i >= 0 {
 			early = g[:i+1]
 		}

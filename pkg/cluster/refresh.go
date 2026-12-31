@@ -558,6 +558,17 @@ func (c *Cluster) readParts(ctx context.Context) error {
 	})
 	c.mu.Unlock()
 	// The commands of the pass are read in one or two batches, planned now; the loop below asks for them as before.
+	c.mu.Lock()
+	pending := 0
+	for _, p := range order {
+		if c.st.parts[p].State == StatePending {
+			pending++
+		}
+	}
+	// A pass that reads most parts for the first time confirms and publishes the first parts at once (earlyCommit); any
+	// other pass confirms once for the monitor parts and once for the manager parts, as it always did.
+	c.cold = pending >= batchParallelParts
+	c.mu.Unlock()
 	if batches = c.planBatch(ctx, order); batches != nil {
 		ctx = context.WithValue(ctx, planKey{}, batches)
 		defer batches.close()
@@ -625,7 +636,7 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		// With two batches the manager's batch is far ahead by now: the placement groups, which a source of the host
 		// waits for, are taken as soon as the first monitor parts are, when their answers are there (never waited for,
 		// so that a manager that hangs holds no monitor part back).
-		if earlyCommit[p] == "mon1" && batches != nil && batches.mgrEarlyReady() {
+		if c.cold && earlyCommit[p] == "mon1" && batches != nil && batches.mgrEarlyReady() {
 			for _, q := range []Part{PartPGs, PartPGDetails} {
 				done[q] = true
 				if err := part(q); err != nil {
@@ -646,7 +657,7 @@ func (c *Cluster) readParts(ctx context.Context) error {
 // commitEarly confirms and publishes what the pass staged so far when p is the end of the first monitor parts or the
 // first manager parts.
 func (c *Cluster) commitEarly(ctx context.Context, p Part) error {
-	if label, ok := earlyCommit[p]; ok {
+	if label, ok := earlyCommit[p]; ok && c.cold {
 		return c.commit(ctx, label)
 	}
 	return nil
