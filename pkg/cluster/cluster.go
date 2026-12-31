@@ -488,21 +488,33 @@ var partCommands = map[Part][]cephcmd.Name{
 	PartLog:       {cephcmd.CmdLogLast},
 }
 
-// partOrder is the order of a parts pass: the monitor parts, the OSD map
-// first, then the manager parts, so that a manager that does not answer
-// holds no monitor part back.
+// partOrder is the order of a parts pass: the monitor parts, then the manager parts, so that a manager that does not
+// answer holds no monitor part back. Health comes first. The parts that a source of the host waits for in its first 30
+// seconds (the monitors, the managers and the file systems; the placement groups among the manager parts) come before
+// the large ones, and are kept at their own commit (see earlyCommit): the host ends a source that has no first snapshot
+// by then, and the OSD map, the biggest of the monitor parts, would hold them back on a slow link.
 var partOrder = func() []Part {
-	// Health first, then the OSD map: a pass that stops early has read what says most.
-	out := []Part{PartHealth, PartOSDMap}
-	for _, mgr := range []bool{false, true} {
-		for _, p := range Parts() {
-			if p != PartStatus && p != PartHealth && p != PartOSDMap && managerPart(p) == mgr {
-				out = append(out, p)
-			}
+	first := []Part{PartHealth, PartMons, PartMgrs, PartFS, PartOSDMap}
+	out := slices.Clone(first)
+	for _, p := range Parts() {
+		if p != PartStatus && !slices.Contains(first, p) && !managerPart(p) {
+			out = append(out, p)
+		}
+	}
+	mgr := []Part{PartPGs, PartPGDetails}
+	out = append(out, mgr...)
+	for _, p := range Parts() {
+		if p != PartStatus && !slices.Contains(mgr, p) && managerPart(p) {
+			out = append(out, p)
 		}
 	}
 	return out
 }()
+
+// earlyCommit are the parts after which the staged reads of the pass are confirmed by a read of `status` at once, and
+// published: the last of the first monitor parts and the last of the first manager parts. Each has a name, the label of
+// the read of `status` that a batch plans for it.
+var earlyCommit = map[Part]string{PartFS: "mon1", PartPGDetails: "mgr1"}
 
 // managerPart reports whether every command of the part is served by the
 // manager, so that the part cannot be read without an active one.

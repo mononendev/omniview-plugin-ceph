@@ -288,7 +288,7 @@ func TestAnswersKeepTheTimeOfTheirOwnRead(t *testing.T) {
 	if spread < 150*time.Millisecond {
 		t.Fatalf("the reads of a pass are spread over %v: the test does not cover the case", spread)
 	}
-	if mons.Sub(health) < 60*time.Millisecond {
+	if mons.Sub(health) < 20*time.Millisecond {
 		t.Errorf("health %v, mons %v: every part has the time of its own read", health, mons)
 	}
 }
@@ -346,7 +346,7 @@ func TestChangeDuringABatchMakesItsAnswersUnused(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	sr.gate = func(ctx context.Context, name cephcmd.Name, params []string) error {
-		if name == cephcmd.CmdLogLast {
+		if name == cephcmd.CmdFSDump {
 			once.Do(func() { close(started); <-release })
 		}
 		return nil

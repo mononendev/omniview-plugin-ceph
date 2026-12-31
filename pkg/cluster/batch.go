@@ -59,6 +59,29 @@ type plan struct {
 	mu     sync.Mutex
 	slots  []*slot
 	groups [][]*slot
+	// mgrEarly are the slots of the first manager parts (the placement groups and their read of `status`) when the
+	// manager's commands run in a batch of their own; see Cluster.readParts.
+	mgrEarly []*slot
+}
+
+// mgrEarlyReady says that the first manager parts of a pass that runs two batches are all answered.
+func (p *plan) mgrEarlyReady() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.mgrEarly) == 0 {
+		return false
+	}
+	for _, s := range p.mgrEarly {
+		select {
+		case <-s.done:
+			if errors.Is(s.err, cephcmd.ErrNotRun) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func keyOf(v cephcmd.Vector, label string) string {
@@ -87,53 +110,72 @@ func (c *Cluster) planBatch(ctx context.Context, order []Part) *plan {
 	}
 	now := c.now()
 	rel := c.st.release()
-	var mon, mgr []cephcmd.AnyCommand
+	// Each group is its commands in the order of the pass, with a read of `status` planned where the pass confirms what it
+	// staged: after the first parts of the group (earlyCommit) and at its end, when more was read after the first ones.
+	type step struct {
+		cmd   cephcmd.AnyCommand
+		label string
+	}
+	var mon, mgr []step
 	pending := 0
+	monSince, mgrSince := 0, 0
 	for _, p := range order {
 		if c.st.parts[p].State == StatePending {
 			pending++
 		}
 		s, ok := c.stepOf(p)
-		if !ok || (managerPart(p) && !c.st.manager()) || !c.due(p, now, s.changed, s.every) {
-			continue
+		if ok && !(managerPart(p) && !c.st.manager()) && c.due(p, now, s.changed, s.every) {
+			for _, cmd := range c.planned(p) {
+				if managerPart(p) {
+					mgr = append(mgr, step{cmd: cmd})
+					mgrSince++
+				} else {
+					mon = append(mon, step{cmd: cmd})
+					monSince++
+				}
+			}
 		}
-		cmds := c.planned(p)
-		if managerPart(p) {
-			mgr = append(mgr, cmds...)
-		} else {
-			mon = append(mon, cmds...)
+		if label, early := earlyCommit[p]; early {
+			if managerPart(p) && mgrSince > 0 {
+				mgr, mgrSince = append(mgr, step{cmd: cephcmd.Status(), label: label}), 0
+			} else if !managerPart(p) && monSince > 0 {
+				mon, monSince = append(mon, step{cmd: cephcmd.Status(), label: label}), 0
+			}
 		}
 	}
-	if len(mon)+len(mgr) < 2 {
+	if monSince > 0 {
+		mon = append(mon, step{cmd: cephcmd.Status(), label: "mon2"})
+	}
+	if mgrSince > 0 {
+		mgr = append(mgr, step{cmd: cephcmd.Status(), label: "mgr2"})
+	}
+	if len(mon)+len(mgr) < 3 {
 		return nil
 	}
-	status := cephcmd.Status()
-	var groups [][]*slot
-	mk := func(cmds []cephcmd.AnyCommand, label string) []*slot {
-		if len(cmds) == 0 {
-			return nil
-		}
-		cmds = append(cmds, status)
-		out := make([]*slot, len(cmds))
-		for i, cmd := range cmds {
-			l := ""
-			if i == len(cmds)-1 {
-				l = label
-			}
-			out[i] = &slot{cmd: cmd, label: l, key: keyOf(cmd.ArgvFor(rel), l), rel: rel, gen: c.gen.Load(),
+	mk := func(steps []step) []*slot {
+		out := make([]*slot, len(steps))
+		for i, st := range steps {
+			out[i] = &slot{cmd: st.cmd, label: st.label, key: keyOf(st.cmd.ArgvFor(rel), st.label), rel: rel, gen: c.gen.Load(),
 				began: now, after: c.st.statusReads, mark: c.st.statusMark(), done: make(chan struct{})}
 		}
 		return out
 	}
-	m, g := mk(mon, "mon"), mk(mgr, "mgr")
+	m, g := mk(mon), mk(mgr)
+	var groups [][]*slot
 	if pending >= batchParallelParts {
 		groups = [][]*slot{m, g}
 	} else {
 		groups = [][]*slot{slices.Concat(m, g)}
 	}
 	groups = slices.DeleteFunc(groups, func(g []*slot) bool { return len(g) == 0 })
+	var early []*slot
+	if pending >= batchParallelParts {
+		if i := slices.IndexFunc(g, func(s *slot) bool { return s.label == "mgr1" }); i >= 0 {
+			early = g[:i+1]
+		}
+	}
 	pctx, cancel := context.WithCancel(ctx)
-	p := &plan{c: c, br: br, ctx: pctx, cancel: cancel, groups: groups}
+	p := &plan{c: c, br: br, ctx: pctx, cancel: cancel, groups: groups, mgrEarly: early}
 	for _, g := range groups {
 		p.slots = append(p.slots, g...)
 	}

@@ -33,6 +33,9 @@ const MaxBulk = MaxProcesses - 1
 // script of the node ends its command with TERM, and KILL three seconds later.
 var killGrace = 6 * time.Second
 
+// maxBatchBytes is the cut of the standard output of a command that is given no limit.
+const maxBatchBytes = 64 << 20
+
 // stallSlack is how long after the time limit of the item that runs the node may stay silent before the session is
 // given up: the limit is enforced on the node, a silent node is one that cannot end its command or is gone. Bytes of
 // answers that are on their way are progress and restart the wait: a large answer on a slow link takes as long as it
@@ -108,7 +111,12 @@ func (r *Runner) RunBatch(ctx context.Context, items []cephcmd.BatchItem, delive
 			deliver(i, cephcmd.Output{}, err)
 			continue
 		}
-		plan = append(plan, planned{i, remote, it.Limits})
+		lim := it.Limits
+		if lim.MaxBytes <= 0 {
+			// the script cuts the answer of each command: no limit is the largest of the table
+			lim.MaxBytes = maxBatchBytes
+		}
+		plan = append(plan, planned{i, remote, lim})
 	}
 	if len(plan) == 0 {
 		return nil

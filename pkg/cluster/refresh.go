@@ -552,7 +552,8 @@ func (c *Cluster) readParts(ctx context.Context) error {
 	c.mu.Lock()
 	// The manager parts tried longest ago go first, so that one that times out does not hold the others back.
 	first := slices.IndexFunc(order, managerPart)
-	slices.SortStableFunc(order[first:], func(a, b Part) int {
+	// the placement groups stay first, the other manager parts go by the time of their last try
+	slices.SortStableFunc(order[first+2:], func(a, b Part) int {
 		return c.st.parts[a].lastAttempt.Compare(c.st.parts[b].lastAttempt)
 	})
 	c.mu.Unlock()
@@ -561,12 +562,10 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		ctx = context.WithValue(ctx, planKey{}, batches)
 		defer batches.close()
 	}
-	for i, p := range order {
-		if i == first {
-			if err := c.commit(ctx, "mon"); err != nil {
-				return err
-			}
-		}
+	// errEnd ends the pass without an error: the connection is not ok any more.
+	errEnd := errors.New("end of the pass")
+	// part reads one part of the pass if it is due.
+	part := func(p Part) error {
 		c.mu.Lock()
 		if c.st.wrong != nil {
 			c.mu.Unlock()
@@ -574,7 +573,7 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		}
 		if c.st.conn.State != ConnOK {
 			c.mu.Unlock()
-			return nil
+			return errEnd
 		}
 		now := c.now()
 		s, ok := c.stepOf(p)
@@ -588,7 +587,7 @@ func (c *Cluster) readParts(ctx context.Context) error {
 		failures := c.st.parts[p].failures
 		c.mu.Unlock()
 		if !ok {
-			continue
+			return c.commitEarly(ctx, p)
 		}
 		if err := s.read(ctx, rel); err != nil {
 			if errors.Is(err, errStop) {
@@ -605,11 +604,52 @@ func (c *Cluster) readParts(ctx context.Context) error {
 			mgrTimedOut = mgrTimedOut || (ps.failures > failures && ps.Cause == CauseTimeout)
 			c.mu.Unlock()
 		}
+		return c.commitEarly(ctx, p)
 	}
-	if err := c.commit(ctx, "mgr"); err != nil {
+	done := map[Part]bool{}
+	for i, p := range order {
+		if i == first {
+			if err := c.commit(ctx, "mon2"); err != nil {
+				return err
+			}
+		}
+		if done[p] {
+			continue
+		}
+		if err := part(p); err != nil {
+			if err == errEnd {
+				return nil
+			}
+			return err
+		}
+		// With two batches the manager's batch is far ahead by now: the placement groups, which a source of the host
+		// waits for, are taken as soon as the first monitor parts are, when their answers are there (never waited for,
+		// so that a manager that hangs holds no monitor part back).
+		if earlyCommit[p] == "mon1" && batches != nil && batches.mgrEarlyReady() {
+			for _, q := range []Part{PartPGs, PartPGDetails} {
+				done[q] = true
+				if err := part(q); err != nil {
+					if err == errEnd {
+						return nil
+					}
+					return err
+				}
+			}
+		}
+	}
+	if err := c.commit(ctx, "mgr2"); err != nil {
 		return err
 	}
 	return c.confirmPlacement(ctx)
+}
+
+// commitEarly confirms and publishes what the pass staged so far when p is the end of the first monitor parts or the
+// first manager parts.
+func (c *Cluster) commitEarly(ctx context.Context, p Part) error {
+	if label, ok := earlyCommit[p]; ok {
+		return c.commit(ctx, label)
+	}
+	return nil
 }
 
 // commit keeps the staged reads of the pass when `status`, read after them,

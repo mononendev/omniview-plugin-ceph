@@ -499,6 +499,8 @@ func (r *Runner) acquire(ctx context.Context) (*sshaccess.Lease, error) {
 			return nil, transport(ErrClosed)
 		}
 		r.lease, r.leased = lease.lease, lease.index
+		// what a node cannot do is known of that node only
+		r.noBatch.Store(false)
 		r.lastErr, r.wait, r.retryAt = nil, 0, time.Time{}
 		r.info = Info{Node: r.acc.Nodes[lease.index].Name, State: "connected", Since: r.nowFn(), Passed: lease.passed}
 		r.mu.Unlock()

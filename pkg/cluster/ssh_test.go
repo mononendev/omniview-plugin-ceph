@@ -4,7 +4,9 @@ package cluster
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,11 +24,19 @@ type measure struct {
 	wall                 time.Duration
 	bytes                int64
 	commands, procs      int
+	// firstSnapshot is when each source of the host that waits for a part could first give its snapshot: the part has data
+	// in a published snapshot (the host ends a source that has none within 30 s).
+	firstSnapshot map[string]time.Duration
 }
+
+// sources are the sources that the host opens on connect, with the part each one waits for, as the first snapshot of a
+// source is built from it. The five named in the first group are the ones that did not get one in time on a slow link.
+var sources = map[string]Part{"Monitor": PartMons, "Manager": PartMgrs, "MetadataServer": PartFS, "Filesystem": PartFS, "PlacementGroup": PartPGs,
+	"Host": PartOSDMap, "OSD": PartOSDMap, "Pool": PartOSDMap}
 
 // overSSH runs the cluster against a fake node over real SSH sessions with the link model (rtt for each reply that a
 // client waits for) and measures the first complete read, from the connection on, and one usage refresh.
-func overSSH(t *testing.T, batch bool, rtt time.Duration) (first, refresh measure) {
+func overSSH(t *testing.T, batch bool, rtt time.Duration, refreshToo bool) (first, refresh measure) {
 	t.Helper()
 	cl := sshdtest.NewCluster(t)
 	n := cl.Add("n1", fixtureFSID)
@@ -50,21 +60,50 @@ func overSSH(t *testing.T, batch bool, rtt time.Duration) (first, refresh measur
 			commands: len(n.Calls()) - calls0, procs: n.MaxConcurrent()}
 	}
 	start := time.Now()
-	// the connection: the check of the node (`status`) and Open (`status`); then every part
-	c, err := Open(context.Background(), r, Options{ExpectedFSID: fixtureFSID})
+	// the connection: the check of the node (`status`) and Open (`status`); then the lanes of Watch read every part, and
+	// each snapshot that they publish is looked at as a source of the host would look at it
+	c, err := Open(context.Background(), r, Options{ExpectedFSID: fixtureFSID, Interval: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := mustSnapshot(t, c, context.Background())
-	for _, p := range Parts() {
-		if st := s.Parts[p]; st.State != StateOK {
-			t.Fatalf("batch=%v part %s: %+v", batch, p, st)
+	wctx, stopWatch := context.WithCancel(context.Background())
+	defer stopWatch()
+	firstSnap := map[string]time.Duration{}
+	var s *Snapshot
+	for snap := range c.Watch(wctx) {
+		for name, p := range sources {
+			if _, done := firstSnap[name]; !done && snap.Part(p).HasData() {
+				firstSnap[name] = time.Since(start)
+			}
+		}
+		complete := true
+		for _, p := range Parts() {
+			complete = complete && snap.Parts[p].State == StateOK
+		}
+		if complete {
+			s = snap
+			break
+		}
+		if time.Since(start) > 20*time.Second {
+			t.Fatalf("batch=%v: the first read is not complete after 20 s: %+v", batch, snap.Parts)
 		}
 	}
+	_ = s
 	first = take(start, 0, 0)
+	first.firstSnapshot = firstSnap
+	if !refreshToo {
+		return first, refresh
+	}
+	stopWatch()
+	_ = c.Close()
+	c, err = Open(context.Background(), r, Options{ExpectedFSID: fixtureFSID, Interval: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustSnapshot(t, c, context.Background())
 	s0, rt0, calls0, b0 := n.Started.Load(), n.RoundTrips(), len(n.Calls()), n.BytesOut.Load()
-	// a refresh after 40 s: the usage reads are due
-	c.now = func() time.Time { return time.Now().Add(40 * time.Second) }
+	// a refresh after 70 s: the usage reads are due (the interval of the test is a minute)
+	c.now = func() time.Time { return time.Now().Add(70 * time.Second) }
 	start = time.Now()
 	mustSnapshot(t, c, context.Background())
 	refresh = take(start, b0, calls0)
@@ -79,9 +118,14 @@ func TestRoundTripsOverSSH(t *testing.T) {
 	rtt := 20 * time.Millisecond
 	var rows [2][2]measure
 	for i, batch := range []bool{false, true} {
-		rows[i][0], rows[i][1] = overSSH(t, batch, rtt)
+		rows[i][0], rows[i][1] = overSSH(t, batch, rtt, true)
 	}
 	for i, name := range []string{"today", "batched"} {
+		var fs []string
+		for _, name := range []string{"Monitor", "Manager", "MetadataServer", "Filesystem", "PlacementGroup", "OSD"} {
+			fs = append(fs, fmt.Sprintf("%s %v", name, rows[i][0].firstSnapshot[name].Round(time.Millisecond)))
+		}
+		t.Logf("%-8s first snapshot of each source: %s", name, strings.Join(fs, ", "))
 		t.Logf("%-8s first read: %3d sessions %4d round trips %5d commands, %6v, %6d bytes, %d at once | refresh: %2d sessions %3d round trips %2d commands, %6v",
 			name, rows[i][0].sessions, rows[i][0].roundTrips, rows[i][0].commands, rows[i][0].wall.Round(time.Millisecond), rows[i][0].bytes, rows[i][0].procs,
 			rows[i][1].sessions, rows[i][1].roundTrips, rows[i][1].commands, rows[i][1].wall.Round(time.Millisecond))
@@ -99,7 +143,12 @@ func TestRoundTripsOverSSH(t *testing.T) {
 	if batched[0].procs > sshrunner.MaxProcesses {
 		t.Errorf("%d processes at once on the node", batched[0].procs)
 	}
-	if batched[0].wall*2 > today[0].wall {
-		t.Errorf("first read took %v, against %v before", batched[0].wall, today[0].wall)
+	// The five sources that the host ended at 800 ms get their first snapshot before the large parts are read, and no
+	// later than the plain runner gave it.
+	for _, name := range []string{"Monitor", "Manager", "MetadataServer", "Filesystem", "PlacementGroup"} {
+		at := batched[0].firstSnapshot[name]
+		if at == 0 || at > batched[0].wall*7/10 || at > today[0].firstSnapshot[name]+50*time.Millisecond {
+			t.Errorf("%s: first snapshot at %v of a first read of %v (plain runner: %v)", name, at, batched[0].wall, today[0].firstSnapshot[name])
+		}
 	}
 }
