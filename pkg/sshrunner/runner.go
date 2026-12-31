@@ -828,42 +828,58 @@ func alive(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool
 // probe is the one liveness question of a connection. Every late command that asks while it is out shares it, and its
 // answer is valid for probeValid: eight commands that are late at once wait for one keepalive, not for eight in turn.
 type probe struct {
-	mu     sync.Mutex
-	flight chan struct{}
-	ok     bool
-	at     time.Time
+	mu sync.Mutex
+	// flight is the question that is out, asked on flightLease with flightWait.
+	flight      chan struct{}
+	flightLease *sshaccess.Lease
+	flightWait  time.Duration
+	// The last answer: ok, made at, on lease, with wait.
+	ok    bool
+	at    time.Time
+	lease *sshaccess.Lease
+	wait  time.Duration
 }
 
 // probeValid is how long the answer of a liveness question is used again.
 const probeValid = 2 * time.Second
 
-// ask returns whether the node answered, within wait of the question that is out or is made now. ctx ends the wait.
+// ask returns whether the node answered. The question is shared by the connection's late commands and its answer is used
+// again for probeValid, but only on the lease it was asked on (a new lease is a new connection), and a negative answer
+// only for an asker that would have waited no longer than the question did. ctx ends the wait.
 func (p *probe) ask(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool {
-	p.mu.Lock()
-	if p.flight == nil && !p.at.IsZero() && time.Since(p.at) < probeValid {
-		defer p.mu.Unlock()
-		return p.ok
-	}
-	if p.flight == nil {
-		flight := make(chan struct{})
-		p.flight = flight
-		go func() {
-			ok := alive(ctx, lease, wait)
-			p.mu.Lock()
-			p.ok, p.at, p.flight = ok, time.Now(), nil
-			p.mu.Unlock()
-			close(flight)
-		}()
-	}
-	flight := p.flight
-	p.mu.Unlock()
-	select {
-	case <-flight:
+	for {
 		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.ok
-	case <-ctx.Done():
-		return false
+		if p.flight == nil && p.lease == lease && time.Since(p.at) < probeValid && (p.ok || p.wait >= wait) {
+			defer p.mu.Unlock()
+			return p.ok
+		}
+		if p.flight == nil || p.flightLease != lease {
+			flight := make(chan struct{})
+			p.flight, p.flightLease, p.flightWait = flight, lease, wait
+			go func() {
+				ok := alive(ctx, lease, wait)
+				p.mu.Lock()
+				p.ok, p.at, p.lease, p.wait = ok, time.Now(), lease, wait
+				if p.flight == flight {
+					p.flight = nil
+				}
+				p.mu.Unlock()
+				close(flight)
+			}()
+		}
+		flight, flightWait := p.flight, p.flightWait
+		p.mu.Unlock()
+		select {
+		case <-flight:
+		case <-ctx.Done():
+			return false
+		}
+		p.mu.Lock()
+		ok, shorter := p.ok, !p.ok && flightWait < wait
+		p.mu.Unlock()
+		if !shorter {
+			return ok
+		}
 	}
 }
 

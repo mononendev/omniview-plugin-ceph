@@ -71,6 +71,9 @@ func newSession(spec connections.Spec, runner cephcmd.Runner, acc *sshrunner.Acc
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{spec: spec, runner: runner, acc: acc, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{}), simulations: make(chan struct{}, 1),
 		brokers: newBrokers(spec, acc)}
+	if s.brokers != nil {
+		go s.watchUploads()
+	}
 	updates := c.Watch(ctx)
 	go func() {
 		defer close(s.done)

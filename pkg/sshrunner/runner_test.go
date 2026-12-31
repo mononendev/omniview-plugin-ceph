@@ -880,3 +880,45 @@ func TestEveryCommandOfThePluginPassesEveryRunner(t *testing.T) {
 		}
 	}
 }
+
+// The answer to the liveness question belongs to the lease it was asked on, and a negative answer made with a shorter wait
+// is not used for an asker that would have waited longer.
+func TestTheLivenessAnswerBelongsToItsLeaseAndItsWait(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	lease, err := r.connected(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	took := func(wait time.Duration) (bool, time.Duration) {
+		begun := time.Now()
+		ok := r.probe.ask(ctx, lease, wait)
+		return ok, time.Since(begun)
+	}
+	time.Sleep(probeValid)
+	if ok, _ := took(time.Second); !ok {
+		t.Fatal("a live node did not answer")
+	}
+	n.Mute()
+	// The same lease: the positive answer is used again at once, though the node went silent.
+	if ok, d := took(time.Second); !ok || d > 200*time.Millisecond {
+		t.Fatalf("not reused: %v after %s", ok, d)
+	}
+	// Another lease: a new question, which the silent node does not answer.
+	r.probe.mu.Lock()
+	r.probe.lease = nil
+	r.probe.mu.Unlock()
+	if ok, d := took(300 * time.Millisecond); ok || d < 250*time.Millisecond {
+		t.Fatalf("an answer of another lease was used: %v after %s", ok, d)
+	}
+	// The negative answer of a short wait is used again for a short wait, not for a longer one.
+	if ok, d := took(300 * time.Millisecond); ok || d > 200*time.Millisecond {
+		t.Fatalf("a negative answer of the same wait is not used: %v after %s", ok, d)
+	}
+	if ok, d := took(time.Second); ok || d < 800*time.Millisecond {
+		t.Fatalf("a short negative answer was used for a longer wait: %v after %s", ok, d)
+	}
+}

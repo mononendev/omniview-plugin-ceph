@@ -113,11 +113,12 @@ const (
 // maxLeft is the longest time left that is told.
 const maxLeft = 15 * time.Minute
 
-// roundLeft rounds the seconds left: up to whole seconds below 30, to the nearest 10 s above.
+// roundLeft rounds the seconds left: up to the next 5 s below 30, so that the slow last seconds never show far too short,
+// and to the nearest 10 s above.
 func roundLeft(seconds float64) int {
 	s := int(math.Ceil(seconds))
 	if s < 30 {
-		return s
+		return (s + 4) / 5 * 5
 	}
 	return (s + 5) / 10 * 10
 }

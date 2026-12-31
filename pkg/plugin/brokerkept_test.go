@@ -166,12 +166,11 @@ func TestAHostThatUploadsDoesNotHoldBackTheOnesThatAreRead(t *testing.T) {
 		t.Fatalf("reason %q, want %q", up.Reason, want)
 	}
 	s.drives.mu.Lock()
-	// 95 kB/s over the whole upload of 11 s, so far.
+	// 2.4 MB in 11 s: 218 kB/s over the whole upload, so far.
 	s.drives.uploads[hosts[0]].since = time.Now().Add(-11 * time.Second)
-	s.drives.uploads[hosts[0]].first = 2_400_000 - 95_000*11
 	s.drives.mu.Unlock()
 	late := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
-	if want := "Uploading the broker: 2.4 of 6.2 MB, about 40 s left"; late.Reason != want || late.Upload.SecondsLeft != 40 {
+	if want := "Uploading the broker: 2.4 of 6.2 MB, about 20 s left"; late.Reason != want || late.Upload.SecondsLeft != 20 {
 		t.Fatalf("reason %q, want %q", late.Reason, want)
 	}
 
@@ -743,7 +742,7 @@ func TestARemovalThatWorkedStaysRemovedWhenTheCheckAfterItFails(t *testing.T) {
 // the library, and is hidden while no byte arrives.
 func TestTheTimeLeftIsTheRateOfTheWholeUploadAndHiddenInSilence(t *testing.T) {
 	t.Parallel()
-	d := &drives{uploads: map[string]*uploadTrack{"n1": {since: time.Now().Add(-40 * time.Second), lastAt: time.Now().Add(-2 * time.Second), first: 0, lastSent: 1_000_000}}}
+	d := &drives{uploads: map[string]*uploadTrack{"n1": {since: time.Now().Add(-40 * time.Second), lastAt: time.Now().Add(-2 * time.Second), lastSent: 1_000_000}}}
 	// A burst in the last window says 400 kB/s; the whole upload says 50 kB/s: 4 MB to come take 80 s.
 	st := startingUpload(2_000_000, 6_000_000, 400_000)
 	age, rate, quiet := d.track("n1", &st)
@@ -762,5 +761,34 @@ func TestTheTimeLeftIsTheRateOfTheWholeUploadAndHiddenInSilence(t *testing.T) {
 	st = startingUpload(2_000_000, 6_000_000, 400_000)
 	if up := uploadOf(&st, 40*time.Second, 50_000, 15*time.Second); up.SecondsLeft != 0 {
 		t.Fatalf("no byte for 15 s, yet left %d", up.SecondsLeft)
+	}
+}
+
+// Samples of a real upload over 0.9 Mbit/s with 800 ms (the upload began at 14:14:55; 6.4 MB), the same as in the Proxmox VE
+// plugin: the time shown is within a factor of 1.5 of the time that was really left. The first megabytes go into the
+// buffers of the link at once and arrive late, so a rate that starts after them showed 11 minutes with 55 s to go.
+func TestTheTimeLeftOfARealUploadIsWithinAFactorOf1AndAHalf(t *testing.T) {
+	t.Parallel()
+	const total = 6_400_000
+	for _, c := range []struct {
+		at      string
+		age     time.Duration
+		sentMB  float64
+		realSec float64
+	}{
+		{"14:15:28", 33, 2.1, 55}, {"14:15:35", 40, 2.4, 48}, {"14:15:41", 46, 3.0, 42}, {"14:15:45", 50, 3.6, 38},
+		{"14:15:52", 57, 4.3, 31}, {"14:15:58", 63, 4.8, 25}, {"14:16:04", 69, 5.3, 19}, {"14:16:11", 76, 5.8, 12}, {"14:16:17", 82, 6.3, 6},
+	} {
+		sent := int64(c.sentMB * 1e6)
+		st := startingUpload(sent, total, 0)
+		age := c.age * time.Second
+		up := uploadOf(&st, age, float64(sent)/age.Seconds(), 0)
+		if up.SecondsLeft == 0 {
+			t.Errorf("%s: no time left", c.at)
+			continue
+		}
+		if factor := max(float64(up.SecondsLeft)/c.realSec, c.realSec/float64(up.SecondsLeft)); factor > 1.5 {
+			t.Errorf("%s: shown %d s, really %v s (factor %.2f)", c.at, up.SecondsLeft, c.realSec, factor)
+		}
 	}
 }

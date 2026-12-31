@@ -133,13 +133,13 @@ type drives struct {
 // uploadTrack is what views saw of one upload: when and at how many bytes the first view saw it, and when the bytes last
 // moved.
 type uploadTrack struct {
-	since, lastAt   time.Time
-	first, lastSent int64
+	since, lastAt time.Time
+	lastSent      int64
 }
 
-// track says how long views have seen host's upload, its rate over all of that time (the bytes confirmed since the
-// first view over the time since it, not a short window), and for how long no byte arrived. All are zero outside the
-// uploading phase.
+// track says how long the upload of host has been seen (by the watcher of the session, every watcherEvery, and by the
+// views), its rate (all bytes that arrived over that time, not a short window: the first megabytes go into the buffers of
+// the link at once and arrive late), and for how long no byte arrived. All are zero outside the uploading phase.
 func (d *drives) track(host string, st *nodebroker.Status) (age time.Duration, rate float64, quiet time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -153,17 +153,39 @@ func (d *drives) track(host string, st *nodebroker.Status) (age time.Duration, r
 	now := time.Now()
 	u := d.uploads[host]
 	if u == nil {
-		u = &uploadTrack{since: now, lastAt: now, first: st.BytesSent, lastSent: st.BytesSent}
+		u = &uploadTrack{since: now, lastAt: now, lastSent: st.BytesSent}
 		d.uploads[host] = u
 	}
 	if st.BytesSent != u.lastSent {
 		u.lastSent, u.lastAt = st.BytesSent, now
 	}
 	age, quiet = now.Sub(u.since), now.Sub(u.lastAt)
-	if age > 0 && st.BytesSent > u.first {
-		rate = float64(st.BytesSent-u.first) / age.Seconds()
+	if age > 0 && st.BytesSent > 0 {
+		rate = float64(st.BytesSent) / age.Seconds()
 	}
 	return age, rate, quiet
+}
+
+// watcherEvery is how often the watcher of a session looks at the starts of its brokers, whatever pages are open: the
+// begin of an upload is seen at most this late.
+const watcherEvery = 500 * time.Millisecond
+
+// watchUploads looks at every host's start until the session ends, so that the age of an upload is counted from its
+// begin and not from the first page that asked.
+func (s *session) watchUploads() {
+	tick := time.NewTicker(watcherEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.life.Done():
+			return
+		case <-tick.C:
+		}
+		for _, host := range s.acc.NodeNames() {
+			st := s.brokers.Status(host)
+			s.drives.track(host, &st)
+		}
+	}
 }
 
 // quietAfter is how long an upload may show no new byte before the page says so.
