@@ -676,3 +676,50 @@ func TestACopyThatStaysAfterARemovalIsSaidSo(t *testing.T) {
 		t.Fatalf("scope %v", fake.removals)
 	}
 }
+
+// A link that stands still keeps the last known state of the upload and says for how long no byte came; bytes that
+// arrive again take the words away.
+func TestAnUploadOnALinkThatStandsStillSaysForHowLong(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	fake.acquire = func(ctx context.Context, _ string) (hostLease, error) { <-ctx.Done(); return nil, ctx.Err() }
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	s.drives.wait = 20 * time.Millisecond
+	fake.set(hosts[0], startingUpload(2_400_000, 6_200_000, 0))
+	first := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if strings.Contains(first.Reason, "no answer") {
+		t.Fatalf("at once: %q", first.Reason)
+	}
+	s.drives.mu.Lock()
+	s.drives.progressAt[hosts[0]] = progressMark{2_400_000, time.Now().Add(-45 * time.Second)}
+	s.drives.mu.Unlock()
+	still := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if still.State != shelves.HostReading || !strings.Contains(still.Reason, "Uploading the broker: 2.4 of 6.2 MB") || !strings.Contains(still.Reason, "; no answer from the node for 45 s") {
+		t.Fatalf("a standing link: %+v", still)
+	}
+	fake.set(hosts[0], startingUpload(2_500_000, 6_200_000, 1000))
+	back := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if strings.Contains(back.Reason, "no answer") || !strings.Contains(back.Reason, "2.5 of 6.2 MB") {
+		t.Fatalf("link back: %q", back.Reason)
+	}
+}
+
+// A removal that worked stays removed when the look at the node afterwards fails: no error, the state not known, and no
+// new upload.
+func TestARemovalThatWorkedStaysRemovedWhenTheCheckAfterItFails(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{keptErr: &sshaccess.Error{Class: nodebroker.ClassKept, Title: "Broker copy not handled", Message: "Failed while checking the broker kept on n1."}}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	out := s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": hosts[0]})
+	if out["state"] != "unknown" || out["removable"] != false {
+		t.Fatalf("answer %v", out)
+	}
+	held, ok := s.drives.heldFor(hosts[0])
+	if !ok || held.State != shelves.HostStopped || !strings.Contains(held.Reason, "the check afterwards got no answer") {
+		t.Fatalf("held %+v", held)
+	}
+	fake.acquire = func(context.Context, string) (hostLease, error) { return fakeLease{}, nil }
+	if got := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]; got.State != shelves.HostStopped || fake.count(hosts[0]) != 0 {
+		t.Fatalf("a view started the broker: %+v", got)
+	}
+}

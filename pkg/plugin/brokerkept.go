@@ -129,6 +129,12 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 		err := s.drives.remove(host, func() (string, error) {
 			var err error
 			kept, err = s.removeKept(ctx, host)
+			if checkAfterRemovalFailed(err) {
+				// The removal worked; only the look at the node afterwards failed. The host stays removed, what it holds is
+				// not known, and no upload starts.
+				kept = nodebroker.Kept{State: nodebroker.KeptUnknown}
+				return "You removed it from the node, but the check afterwards got no answer, so what the node keeps is not known. Nothing starts it again until you ask.", nil
+			}
 			if kept.State == nodebroker.KeptKept || kept.State == nodebroker.KeptForeignVersion {
 				// The removal took this installation's reference; a copy that is still there is another's.
 				return wordsUsedByOthers + " Nothing starts the broker again until you ask.", err
@@ -184,4 +190,11 @@ func (s *session) runBrokerActionOnCluster(ctx context.Context, req resource.Act
 		return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This connection reaches another cluster than the record names."}
 	}
 	return s.runBrokerAction(ctx, req)
+}
+
+// checkAfterRemovalFailed says whether err is the library's failure of the look at the node after a removal that had
+// worked: it words the failed step, and the removal itself is the step before.
+func checkAfterRemovalFailed(err error) bool {
+	failure, ok := errors.AsType[*sshaccess.Error](err)
+	return ok && failure.Class == nodebroker.ClassKept && strings.Contains(failure.Message, "checking the broker kept on")
 }

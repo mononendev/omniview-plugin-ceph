@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -115,7 +116,36 @@ type drives struct {
 	slots    map[string]func()
 	// uploadingSince is when a view first saw each host's upload phase, until it sees another.
 	uploadingSince map[string]time.Time
+	// progressAt is when the bytes sent of each starting host last changed, with their count.
+	progressAt map[string]progressMark
 }
+
+type progressMark struct {
+	sent int64
+	at   time.Time
+}
+
+// quietFor is how long no byte of host's upload arrived, as views saw it; zero while bytes arrive or no start runs.
+func (d *drives) quietFor(host string, st *nodebroker.Status) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st.State != nodebroker.Starting {
+		delete(d.progressAt, host)
+		return 0
+	}
+	if d.progressAt == nil {
+		d.progressAt = map[string]progressMark{}
+	}
+	mark, ok := d.progressAt[host]
+	if !ok || mark.sent != st.BytesSent {
+		d.progressAt[host] = progressMark{st.BytesSent, time.Now()}
+		return 0
+	}
+	return time.Since(mark.at)
+}
+
+// quietAfter is how long an upload may show no new byte before the page says so.
+const quietAfter = 10 * time.Second
 
 // uploadingFor is how long views have seen host's broker in the uploading phase without a break.
 func (d *drives) uploadingFor(host string, st *nodebroker.Status) time.Duration {
@@ -436,6 +466,10 @@ func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
 	st := s.brokers.Status(host)
 	if up := uploadOf(&st, s.drives.uploadingFor(host, &st)); up != nil {
 		t.Upload, t.Reason = up, uploadWords(up)
+		// A link that stands still keeps the last known state, and says for how long nothing came.
+		if quiet := s.drives.quietFor(host, &st); quiet >= quietAfter && st.Phase != nodebroker.PhaseWaiting {
+			t.Reason += fmt.Sprintf("; no answer from the node for %d s", int(quiet.Seconds()))
+		}
 	}
 	return t
 }
