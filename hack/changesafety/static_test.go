@@ -170,15 +170,15 @@ var sinks = map[string]bool{
 
 // allowedSinks is every use of a sink, with the reason.
 var allowedSinks = map[string]string{
-	"pkg/sshrunner (*Runner).Run: (*sshrunner.Runner).send":           "a read: the vector of command",
-	"pkg/sshrunner (*Runner).RunBatch: (*sshrunner.Runner).execBatch": "a batch of reads: the vectors of command, each a read of ceph of the table",
-	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).exec":          "send runs the vector it was given on a lease",
-	"pkg/sshrunner (*Runner).Write: (*sshrunner.Runner).exec":         "a write: the vector of changeCommand, from a ticket of the gate",
-	"pkg/sshrunner onLease.Run: (*sshrunner.Runner).exec":             "a read on a lease: the vector of command",
-	"pkg/sshrunner (*Toolbox).Run: (*sshrunner.Toolbox).send":         "a read: the vector of command",
-	"pkg/sshrunner (*Toolbox).send: (*sshrunner.Toolbox).exec":        "send runs the vector it was given in a pod",
-	"pkg/sshrunner (*Toolbox).Write: (*sshrunner.Toolbox).exec":       "a write: the vector of changeCommand, from a ticket of the gate",
-	"pkg/sshrunner onPod.Run: (*sshrunner.Toolbox).exec":              "a read in one pod: the vector of command",
+	"pkg/sshrunner (*Runner).Run: (*sshrunner.Runner).send":             "a read: the vector of command",
+	"pkg/sshrunner (*Runner).runPlanned: (*sshrunner.Runner).execBatch": "a batch of reads: the vectors that RunBatch took from command, each a read of ceph of the table that is not sensitive",
+	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).exec":            "send runs the vector it was given on a lease",
+	"pkg/sshrunner (*Runner).Write: (*sshrunner.Runner).exec":           "a write: the vector of changeCommand, from a ticket of the gate",
+	"pkg/sshrunner onLease.Run: (*sshrunner.Runner).exec":               "a read on a lease: the vector of command",
+	"pkg/sshrunner (*Toolbox).Run: (*sshrunner.Toolbox).send":           "a read: the vector of command",
+	"pkg/sshrunner (*Toolbox).send: (*sshrunner.Toolbox).exec":          "send runs the vector it was given in a pod",
+	"pkg/sshrunner (*Toolbox).Write: (*sshrunner.Toolbox).exec":         "a write: the vector of changeCommand, from a ticket of the gate",
+	"pkg/sshrunner onPod.Run: (*sshrunner.Toolbox).exec":                "a read in one pod: the vector of command",
 }
 
 // the write path: who may use what. A use is any: a call, a method value, a method expression.
