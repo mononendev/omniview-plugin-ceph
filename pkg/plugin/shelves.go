@@ -156,6 +156,10 @@ func (d *drives) track(host string, st *nodebroker.Status) (age time.Duration, r
 		u = &uploadTrack{since: now, lastAt: now, lastSent: st.BytesSent}
 		d.uploads[host] = u
 	}
+	if st.BytesSent < u.lastSent {
+		// Fewer bytes than before: another upload began.
+		*u = uploadTrack{since: now, lastAt: now, lastSent: st.BytesSent}
+	}
 	if st.BytesSent != u.lastSent {
 		u.lastSent, u.lastAt = st.BytesSent, now
 	}
@@ -166,24 +170,41 @@ func (d *drives) track(host string, st *nodebroker.Status) (age time.Duration, r
 	return age, rate, quiet
 }
 
-// watcherEvery is how often the watcher of a session looks at the starts of its brokers, whatever pages are open: the
-// begin of an upload is seen at most this late.
-const watcherEvery = 500 * time.Millisecond
+// watcherEvery is how often the watcher of a session looks at the starts of its brokers while one is under way, whatever
+// pages are open: the begin of an upload is seen at most this late. A test shortens it.
+var watcherEvery = 500 * time.Millisecond
 
-// watchUploads looks at every host's start until the session ends, so that the age of an upload is counted from its
-// begin and not from the first page that asked.
+// ensureWatch starts the watcher when none runs. It begins with a start and ends with it: after two looks at no start
+// under way it stops, and the next start begins it again.
+func (s *session) ensureWatch() {
+	if s.watching.CompareAndSwap(false, true) {
+		go s.watchUploads()
+	}
+}
+
+// watchUploads looks at every host's start every watcherEvery until none is under way, or the session ends, so that the
+// age of an upload is counted from its begin and not from the first page that asked.
 func (s *session) watchUploads() {
+	defer s.watching.Store(false)
 	tick := time.NewTicker(watcherEvery)
 	defer tick.Stop()
-	for {
+	idle := 0
+	for idle < 2 {
 		select {
 		case <-s.life.Done():
 			return
 		case <-tick.C:
 		}
+		busy := false
 		for _, host := range s.acc.NodeNames() {
 			st := s.brokers.Status(host)
 			s.drives.track(host, &st)
+			busy = busy || st.State == nodebroker.Starting
+		}
+		if busy {
+			idle = 0
+		} else {
+			idle++
 		}
 	}
 }
@@ -502,6 +523,7 @@ func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
 
 // readDrives runs host.drive-topology on the broker of host. end ends ctx with a cause.
 func (s *session) readDrives(ctx context.Context, host string, end context.CancelCauseFunc) shelves.Topology {
+	s.ensureWatch()
 	watching := make(chan struct{})
 	go s.watchStart(ctx, host, end, watching)
 	lease, err := s.brokers.Acquire(ctx, host)

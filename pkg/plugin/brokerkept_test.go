@@ -792,3 +792,43 @@ func TestTheTimeLeftOfARealUploadIsWithinAFactorOf1AndAHalf(t *testing.T) {
 		}
 	}
 }
+
+// The watcher counts the age of an upload from its begin with no page open, runs only while a start is under way, and
+// counts again when the bytes sent get fewer.
+func TestTheWatcherRunsOnlyWithAStartAndSeesTheBeginOfAnUpload(t *testing.T) {
+	old := watcherEvery
+	watcherEvery = 10 * time.Millisecond
+	t.Cleanup(func() { watcherEvery = old })
+	fake := &fakeBrokers{}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	s.ensureWatch()
+	time.Sleep(100 * time.Millisecond)
+	if s.watching.Load() {
+		t.Fatal("the watcher runs with no start under way")
+	}
+	fake.set(hosts[0], startingUpload(1000, 6_000_000, 0))
+	s.ensureWatch()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		s.drives.mu.Lock()
+		u := s.drives.uploads[hosts[0]]
+		s.drives.mu.Unlock()
+		if u != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the watcher did not see the upload")
+		}
+	}
+	fake.set(hosts[0], nodebroker.Status{State: nodebroker.Idle})
+	for deadline := time.Now().Add(2 * time.Second); s.watching.Load(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the watcher did not end with the start")
+		}
+	}
+	// Fewer bytes than before: the age begins again.
+	d := &drives{uploads: map[string]*uploadTrack{"n1": {since: time.Now().Add(-40 * time.Second), lastAt: time.Now(), lastSent: 3_000_000}}}
+	st := startingUpload(1000, 6_000_000, 0)
+	if age, _, _ := d.track("n1", &st); age > time.Second {
+		t.Fatalf("the age was not reset: %s", age)
+	}
+}

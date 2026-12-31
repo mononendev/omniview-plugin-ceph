@@ -52,6 +52,8 @@ type session struct {
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
 	brokers hostBrokers
 	drives  drives
+	// watching: the watcher of the starts runs.
+	watching atomic.Bool
 	// failedReads keeps why a read action failed, for the page that shows the failure.
 	failedReads failedReads
 
@@ -71,9 +73,6 @@ func newSession(spec connections.Spec, runner cephcmd.Runner, acc *sshrunner.Acc
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{spec: spec, runner: runner, acc: acc, cluster: c, cancel: cancel, done: make(chan struct{}), life: ctx, changed: make(chan struct{}), simulations: make(chan struct{}, 1),
 		brokers: newBrokers(spec, acc)}
-	if s.brokers != nil {
-		go s.watchUploads()
-	}
 	updates := c.Watch(ctx)
 	go func() {
 		defer close(s.done)
