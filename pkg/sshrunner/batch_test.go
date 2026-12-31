@@ -945,3 +945,30 @@ func TestToolboxScriptIsTheOneOf031(t *testing.T) {
 		t.Errorf("toolboxScript changed: %s", got)
 	}
 }
+
+// The full disk is remembered, but the script looks at the room at each read: when the space is back, a failing command
+// keeps its error text.
+func TestSpaceComingBackGivesTheErrorTextAgainWhileTheFullDiskIsRemembered(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	rules(n, "fs dump\tneedsfile")
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 1000 0 100% /tmp\n")
+	if _, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump()); err != nil {
+		t.Fatal(err)
+	}
+	if !r.noFile() {
+		t.Fatal("the full disk is not remembered")
+	}
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 10 990000 1% /tmp\n")
+	rules(n, "fs dump\texit\t13")
+	_, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump())
+	var ce *cephcmd.Error
+	if !errors.As(err, &ce) || ce.ExitCode != 13 || !strings.Contains(ce.Detail, "fs dump failed") {
+		t.Fatalf("the error text is lost although the room is back: %v", err)
+	}
+	if !r.noFile() {
+		t.Error("the memory was dropped by a read")
+	}
+}
