@@ -115,14 +115,16 @@ type state struct {
 
 	status   *cephcmd.StatusReport
 	statusAt time.Time // when status was read
-	health   *cephcmd.HealthDetailReport
-	osd      *cephcmd.OSDDumpReport
-	crush    *cephcmd.CrushDump
-	crushMap *placement.CrushMap
-	tree     *cephcmd.OSDTreeReport
-	crushErr string // why crushMap is nil
-	place    *placement.Snapshot
-	placeErr string
+	// statusStarted is when the command of the status held began, on the real clock: an older read does not replace it.
+	statusStarted time.Time
+	health        *cephcmd.HealthDetailReport
+	osd           *cephcmd.OSDDumpReport
+	crush         *cephcmd.CrushDump
+	crushMap      *placement.CrushMap
+	tree          *cephcmd.OSDTreeReport
+	crushErr      string // why crushMap is nil
+	place         *placement.Snapshot
+	placeErr      string
 	// what confirmPlacement ran on last
 	confirmedPlace *placement.Snapshot
 	confirmedPGs   *cephcmd.PGBriefReport
@@ -395,6 +397,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	rel := c.st.release()
 	c.mu.Unlock()
 
+	startedAt := time.Now()
 	status, _, sl, err := run(c, ctx, rel, cephcmd.Status())
 
 	c.mu.Lock()
@@ -404,7 +407,7 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 	}
 	now := c.now()
 	if sl != nil {
-		now = sl.at
+		now, startedAt = sl.at, sl.started
 	}
 	st := c.st
 	if err != nil {
@@ -449,6 +452,12 @@ func (c *Cluster) readStatus(ctx context.Context) error {
 		c.publish(now)
 		return wrong
 	}
+	if startedAt.Before(st.statusStarted) {
+		// A read of `status` that began before the one held (a confirmation of a batch that came after the status lane's
+		// own newer read) is no newer data: it only confirms the cluster for the pass.
+		return nil
+	}
+	st.statusStarted = startedAt
 	c.acceptStatus(now, status)
 	return nil
 }
@@ -527,6 +536,36 @@ type step struct {
 // readParts runs the parts lane once: every part that is due, one command
 // at a time, publishing after each part.
 func (c *Cluster) readParts(ctx context.Context) error {
+	for {
+		err := c.readPass(ctx)
+		if !errors.Is(err, errInvalidated) {
+			return err
+		}
+		// The cluster was changed during the pass: what it read is not used. With several changes in a row, the pass
+		// starts again once, after the last of them.
+		for {
+			seen := c.gen.Load()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.done:
+				return ErrClosed
+			case <-time.After(changeSettle):
+			}
+			if c.gen.Load() == seen {
+				break
+			}
+		}
+	}
+}
+
+// errInvalidated ends a parts pass at its next part: a change was made to the cluster (Invalidate).
+var errInvalidated = errors.New("cluster: parts pass ended, the cluster was changed")
+
+// changeSettle is how long after a change the next pass waits for a further one (a variable for tests).
+var changeSettle = 300 * time.Millisecond
+
+func (c *Cluster) readPass(ctx context.Context) error {
 	if err := c.halted(); err != nil {
 		return err
 	}
@@ -578,6 +617,10 @@ func (c *Cluster) readParts(ctx context.Context) error {
 	// part reads one part of the pass if it is due.
 	part := func(p Part) error {
 		c.mu.Lock()
+		if c.gen.Load() != c.passGen {
+			c.mu.Unlock()
+			return errInvalidated
+		}
 		if c.st.wrong != nil {
 			c.mu.Unlock()
 			return c.st.wrong
@@ -676,8 +719,11 @@ func (c *Cluster) commit(ctx context.Context, label string) error {
 		// and nothing holds the parts back from being read again.
 		c.staged, c.stagedPGs, c.passGen = nil, nil, gen
 		c.mu.Unlock()
-		// The status of the cluster now says what has changed.
-		return c.readStatus(ctx)
+		// The status of the cluster now says what has changed; the pass starts again.
+		if err := c.readStatus(ctx); err != nil {
+			return err
+		}
+		return errInvalidated
 	}
 	c.mu.Unlock()
 	if n == 0 {

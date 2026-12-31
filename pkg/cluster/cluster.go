@@ -168,6 +168,7 @@ type Cluster struct {
 	stagedPGsStart time.Time
 	stagedPGsAfter uint64
 	latest         atomic.Pointer[Snapshot]
+	first          atomic.Pointer[Snapshot]
 	subs           map[chan *Snapshot]struct{}
 
 	// initial is the status that Open read, for the first round of the status lane; guarded by mu.
@@ -283,6 +284,10 @@ func (c *Cluster) closed() bool {
 		return false
 	}
 }
+
+// First returns the first snapshot that was published, or nil before it: what a connection judges its start by, however
+// soon the next one follows.
+func (c *Cluster) First() *Snapshot { return c.first.Load() }
 
 // Latest returns the last snapshot without reading, or nil before the
 // first refresh.
@@ -408,6 +413,7 @@ func (c *Cluster) takeInitial() bool {
 	if in == nil || c.st.status != nil || c.st.wrong != nil || time.Since(c.initialAt) > c.opts.Interval {
 		return false
 	}
+	c.st.statusStarted = c.initialAt
 	c.acceptStatus(c.now(), in)
 	return true
 }
@@ -456,6 +462,7 @@ func (c *Cluster) publish(now time.Time) *Snapshot {
 	c.st.seq++
 	snap := c.assemble(now)
 	c.latest.Store(snap)
+	c.first.CompareAndSwap(nil, snap)
 	for ch := range c.subs {
 		select {
 		case <-ch:

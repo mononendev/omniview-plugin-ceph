@@ -43,6 +43,8 @@ type Options struct {
 	// Changes is the opt-in of the connection (`changes: true`): only then does the runner run a command of the change
 	// table, as Run.ChangeUser. Without it every change is refused before a connection is used.
 	Changes bool
+	// Notice is told once when batches of commands are off for a connection, with the reason.
+	Notice func(string)
 }
 
 // ClusterMismatchError says that a node reached another cluster than the one the connection is for. It is not a
@@ -69,6 +71,8 @@ type Info struct {
 	// Passed are the nodes that were tried and did not answer before Node did, in the order they were tried. A dial
 	// that reaches a node with the first try leaves it empty.
 	Passed []Passed
+	// BatchesOff is why the commands of this connection do not run in batches ("" when they do).
+	BatchesOff string
 }
 
 // Passed is a node that was given up in favour of the next one.
@@ -111,6 +115,9 @@ type Runner struct {
 	procs, bulk chan struct{}
 	// seed: see takeSeed.
 	seed *seed
+	// batchOff is why batches are off for this connection ("" when they are on); notice says it once. Guarded by mu.
+	batchOff string
+	notice   func(string)
 	// noBatch: the node cannot run the batch script; the commands run one by one.
 	noBatch atomic.Bool
 }
@@ -133,7 +140,7 @@ func New(o Options) (*Runner, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions),
-		procs: make(chan struct{}, MaxProcesses), bulk: make(chan struct{}, MaxBulk)}, nil
+		procs: make(chan struct{}, MaxProcesses), bulk: make(chan struct{}, MaxBulk), notice: o.Notice}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -147,7 +154,9 @@ func (r *Runner) SetFSID(fsid string) {
 func (r *Runner) Info() Info {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.info
+	info := r.info
+	info.BatchesOff = r.batchOff
+	return info
 }
 
 // Reset forgets the wait after a failure, so that the next Run dials at once. It is called after a host key was
@@ -501,6 +510,7 @@ func (r *Runner) acquire(ctx context.Context) (*sshaccess.Lease, error) {
 		r.lease, r.leased = lease.lease, lease.index
 		// what a node cannot do is known of that node only
 		r.noBatch.Store(false)
+		r.batchOff = ""
 		r.lastErr, r.wait, r.retryAt = nil, 0, time.Time{}
 		r.info = Info{Node: r.acc.Nodes[lease.index].Name, State: "connected", Since: r.nowFn(), Passed: lease.passed}
 		r.mu.Unlock()

@@ -181,8 +181,8 @@ func TestFirstReadAndRefreshNeedFewSessions(t *testing.T) {
 	}
 	// the status of the open, the status of the snapshot, two batches and the long read of the log, which is read when the
 	// short one does not date every check
-	if rows[true].first > 5 {
-		t.Errorf("first read: %d sessions, want at most 5", rows[true].first)
+	if rows[true].first > 6 {
+		t.Errorf("first read: %d sessions, want at most 6", rows[true].first)
 	}
 	// the status of the snapshot and one batch
 	if rows[true].refresh > 2 {
@@ -360,20 +360,55 @@ func TestChangeDuringABatchMakesItsAnswersUnused(t *testing.T) {
 	c.Invalidate()
 	close(release)
 	s := <-done
-	if st := s.Parts[PartOSDMap]; st.State == StateOK && s.Epoch != 43 {
-		t.Errorf("the OSD map of before the change is shown as current after it: %+v (snapshot epoch %d, status %+v, order %v)", st, s.Epoch, s.Parts[PartStatus], sr.order)
+	// the pass started again after the change: what it gives is the cluster after it
+	if st := s.Parts[PartOSDMap]; s.Epoch != 43 || st.State != StateOK {
+		t.Errorf("after the change: epoch %d, %+v (order %v)", s.Epoch, st, sr.order)
 	}
-	if st := s.Parts[PartHealth]; st.State == StateOK {
-		t.Errorf("what the pass read before the change was kept: %+v", st)
-	}
-	// the next pass reads what was left out, at once, and the map is the new one
-	clk.add(40 * time.Second)
-	if now := mustSnapshot(t, c, context.Background()); now.Epoch != 43 || now.Parts[PartOSDMap].State != StateOK {
-		t.Errorf("after the next pass: epoch %d, %+v", now.Epoch, now.Parts[PartOSDMap])
-	}
-	for _, p := range []Part{PartHealth, PartMons} {
-		if st := mustSnapshot(t, c, context.Background()).Parts[p]; st.State != StateOK {
+	for _, p := range Parts() {
+		if st := s.Parts[p]; st.State != StateOK {
 			t.Errorf("part %s is not read again after the change: %+v", p, st)
+		}
+	}
+	_ = clk
+}
+
+// A change during the first read costs one more clean read at most, ten in a row do not multiply it, and the status read
+// is not cancelled by them.
+func TestChangesDuringTheFirstReadCostOneMoreCleanReadAtMost(t *testing.T) {
+	old := changeSettle
+	changeSettle = 30 * time.Millisecond
+	t.Cleanup(func() { changeSettle = old })
+	measure := func(changes int) (sessions int, snap *Snapshot) {
+		r := newSessionRunner(t, "squid", true)
+		sr := sessionsOf(r)
+		c, _ := open(t, r, Options{})
+		var once sync.Once
+		sr.gate = func(ctx context.Context, name cephcmd.Name, params []string) error {
+			if name == cephcmd.CmdOSDDump {
+				once.Do(func() {
+					for range changes {
+						c.Invalidate()
+					}
+				})
+			}
+			return nil
+		}
+		snap = mustSnapshot(t, c, context.Background())
+		sr.mu.Lock()
+		defer sr.mu.Unlock()
+		return sr.sessions, snap
+	}
+	clean, _ := measure(0)
+	for _, n := range []int{1, 10} {
+		got, snap := measure(n)
+		t.Logf("%d changes: %d sessions, clean read %d", n, got, clean)
+		if got > 2*clean {
+			t.Errorf("%d changes cost %d sessions, a clean read %d", n, got, clean)
+		}
+		for _, p := range Parts() {
+			if st := snap.Parts[p]; st.State != StateOK {
+				t.Errorf("%d changes: part %s: %+v", n, p, st)
+			}
 		}
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephgate"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
@@ -236,7 +238,16 @@ func TestBatchCancelLeavesNoProcessOnTheNode(t *testing.T) {
 func TestBatchRefusesWhatIsNotAReadOfCeph(t *testing.T) {
 	c := sshdtest.NewCluster(t)
 	n := c.Add("n1", fsidA)
-	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	// with the users of the tools named, command() would accept the tool vector: only the guard of the batch keeps it out
+	acc, err := NewAccess(c.Spec(connections.RunPlain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(Options{Access: acc, Run: connections.Run{Mode: connections.RunPlain, RBDUser: "rbd", RGWUser: "rgw"}, FSID: fsidA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close(); acc.Close() })
 	warm(t, r)
 	rbd := rbdInfoVector(t)
 	before := n.Started.Load()
@@ -598,5 +609,167 @@ func TestBatchOnACephadmNode(t *testing.T) {
 	}
 	if calls := n.Calls(); !strings.Contains(calls[len(calls)-1], "fs dump") {
 		t.Errorf("%v", calls)
+	}
+}
+
+// A node whose disk is full is not one whose commands hit their limit: the node says that it could not keep the answer,
+// the command runs by itself with the same answer as ever, and the connection says once why it has no batches.
+func TestBatchOnAFullDiskIsNotATimeLimitAndFallsBack(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	acc, err := NewAccess(c.Spec(connections.RunPlain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices []string
+	var mu sync.Mutex
+	r, err := New(Options{Access: acc, Run: connections.Run{Mode: connections.RunPlain}, FSID: fsidA,
+		Notice: func(s string) { mu.Lock(); notices = append(notices, s); mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close(); acc.Close() })
+	warm(t, r)
+	rules(n, "osd dump\trand\t30000")
+	n.FileLimit(40) // 20 KB
+	before := n.Started.Load()
+	res := batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.OSDDump().Argv(), cephcmd.FSDump().Argv())
+	for i, g := range res {
+		if g.err != nil {
+			t.Fatalf("item %d: %v (a full disk is no time limit)", i, g.err)
+		}
+	}
+	if len(res[1].out.Stdout) != 60000 {
+		t.Errorf("the answer of the command that did not fit: %d bytes", len(res[1].out.Stdout))
+	}
+	if got := n.Started.Load() - before; got != 3 {
+		t.Errorf("%d sessions: the batch, and the two that it did not run", got)
+	}
+	info := r.Info()
+	if !r.noBatch.Load() || !strings.Contains(info.BatchesOff, "temporary file") {
+		t.Errorf("the connection does not say why it has no batches: %q", info.BatchesOff)
+	}
+	batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(notices) != 1 || !strings.Contains(notices[0], "temporary file") {
+		t.Errorf("notices: %q", notices)
+	}
+}
+
+// Only the watcher says that a command timed out: a real exit status 137 is 137.
+func TestBatchRealExitStatus137IsNotATimeLimit(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	rules(n, "mon dump\texit\t137")
+	res := batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	if res[0].err != nil || res[0].out.ExitCode != 137 || res[1].err != nil {
+		t.Fatalf("%+v %+v", res[0], res[1])
+	}
+}
+
+// config dump may hold secrets: it is never written in a file on the node by a batch, it runs by itself.
+func TestBatchNeverStagesASensitiveCommand(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	before := n.Started.Load()
+	// a limit of the file size of 0 blocks would break a batch that stages: a lone command writes no file
+	n.FileLimit(1)
+	res := batch(t, r, context.Background(), limits, cephcmd.ConfigDump().Argv(), cephcmd.MonDump().Argv())
+	if res[0].err != nil || res[1].err != nil {
+		t.Fatalf("%v %v", res[0].err, res[1].err)
+	}
+	if got := n.Started.Load() - before; got != 2 {
+		t.Errorf("%d sessions: one batch for mon dump and one lone config dump", got)
+	}
+	calls := n.Calls()
+	if !strings.Contains(strings.Join(calls, "\n"), "config dump") {
+		t.Fatalf("%v", calls)
+	}
+}
+
+// `head -c` cuts a big answer on the node also when it is compressed: what crosses the link is bounded by the limit.
+func TestBatchCutsACompressedAnswerOnTheNode(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	rules(n, "osd dump\trand\t2000000")
+	lim := cephcmd.Limits{MaxBytes: 100000, MaxStderrBytes: 4096, Timeout: 20 * time.Second}
+	before := n.BytesOut.Load()
+	res := batch(t, r, context.Background(), lim, cephcmd.OSDDump().Argv())
+	if !errors.Is(res[0].err, cephcmd.ErrOutputTooLarge) {
+		t.Fatalf("%v", res[0].err)
+	}
+	if sent := n.BytesOut.Load() - before; sent > 120000 {
+		t.Errorf("%d bytes crossed the link for a limit of 100000 (4 MB of text)", sent)
+	}
+}
+
+// A node that had no batches gets them again with a new connection.
+func TestBatchesComeBackWithANewConnection(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	n.NoTerminal()
+	batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	if !r.noBatch.Load() {
+		t.Fatal("no batches are expected on a node without a terminal")
+	}
+	n.Terminal()
+	n.DropConns()
+	time.Sleep(400 * time.Millisecond)
+	warm(t, r)
+	before := n.Started.Load()
+	res := batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	if res[0].err != nil || res[1].err != nil || r.noBatch.Load() || r.Info().BatchesOff != "" || n.Started.Load()-before != 1 {
+		t.Errorf("%v %v off=%v sessions=%d", res[0].err, res[1].err, r.noBatch.Load(), n.Started.Load()-before)
+	}
+}
+
+// The answer of the check of a connection is for the first read of `status` only, on that connection, and only for a
+// moment.
+func TestSeedIsOnlyForTheSameConnectionAndAMoment(t *testing.T) {
+	r := &Runner{}
+	remote := []string{"ceph", "status"}
+	out := cephcmd.Output{Stdout: []byte("x")}
+	mk := func(lease *sshaccess.Lease, at time.Time) {
+		r.seed = &seed{lease: lease, remote: remote, out: out, at: at}
+	}
+	var a, b sshaccess.Lease
+	mk(&a, time.Now())
+	if _, ok := r.takeSeed(&b, remote); ok {
+		t.Error("the answer of another connection was taken")
+	}
+	mk(&a, time.Now().Add(-2*seedAge))
+	if _, ok := r.takeSeed(&a, remote); ok {
+		t.Error("an old answer was taken")
+	}
+	mk(&a, time.Now())
+	if _, ok := r.takeSeed(&a, []string{"ceph", "osd", "dump"}); ok {
+		t.Error("the answer was given to another command")
+	}
+	mk(&a, time.Now())
+	if got, ok := r.takeSeed(&a, remote); !ok || string(got.Stdout) != "x" {
+		t.Error("the answer of the check was not taken")
+	}
+	if _, ok := r.takeSeed(&a, remote); ok {
+		t.Error("taken twice")
+	}
+}
+
+func TestBatchSinkKeepsStderrWithinItsBound(t *testing.T) {
+	lim := cephcmd.Limits{MaxBytes: 1 << 10, MaxStderrBytes: 16, Timeout: time.Second}
+	long := strings.Repeat("e", 5000)
+	s, ch := sinkOf(2, lim)
+	_, _ = s.Write([]byte(frameOf("NONCE", 0, "a", false, 3, "-", long) + frameOf("NONCE", 1, "b", false, 0, "-", "")))
+	r0, r1 := <-ch, <-ch
+	if len(r0.out.Stderr) != 16 || string(r1.out.Stdout) != "b" {
+		t.Errorf("%d bytes of stderr kept, next answer %q", len(r0.out.Stderr), r1.out.Stdout)
 	}
 }

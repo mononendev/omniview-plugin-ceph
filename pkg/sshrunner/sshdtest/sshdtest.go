@@ -61,6 +61,7 @@ type Node struct {
 	muted     atomic.Bool
 	noTTY     atomic.Bool
 	noGzip    atomic.Bool
+	fileLimit atomic.Int64
 	Hangups   atomic.Int64
 	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
 	DropAfter atomic.Int64
@@ -278,6 +279,13 @@ func (n *Node) NoGzip() {
 	n.noGzip.Store(true)
 }
 
+// FileLimit caps the size of the files that commands which start later write, in blocks of 512 bytes, as a disk that is
+// nearly full does: a write beyond it fails with an error (the signal is ignored), the process goes on. Zero is none.
+func (n *Node) FileLimit(blocks int) { n.fileLimit.Store(int64(blocks)) }
+
+// Terminal gives the commands that start later a terminal again after NoTerminal.
+func (n *Node) Terminal() { n.noTTY.Store(false) }
+
 // NoTerminal makes the commands that start later run with no terminal at all, as on a node that gave the session no
 // pty: the shell has no job control, and no ^C or hangup exists.
 func (n *Node) NoTerminal() { n.noTTY.Store(true) }
@@ -494,6 +502,9 @@ func (n *Node) session(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.Reque
 // to turn into SIGINT for the foreground group), and when the client closes the channel while the command runs the
 // terminal is closed, which makes the kernel send the hangup to the session leader and nobody else.
 func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
+	if blocks := n.fileLimit.Load(); blocks > 0 {
+		command = "trap '' XFSZ; ulimit -f " + strconv.FormatInt(blocks, 10) + "; " + command
+	}
 	cmd := exec.Command("sh", "-c", command)
 	path := filepath.Join(n.dir, "bin") + ":/usr/bin:/bin"
 	if n.noGzip.Load() {

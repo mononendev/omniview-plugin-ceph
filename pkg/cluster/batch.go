@@ -37,13 +37,15 @@ type slot struct {
 	after uint64
 	mark  *StatusMark
 
-	done  chan struct{}
-	out   cephcmd.Output
-	err   error
-	at    time.Time
-	took  time.Duration
-	taken bool
-	reran bool
+	done chan struct{}
+	// started is when the batch began the command, on the real clock.
+	started time.Time
+	out     cephcmd.Output
+	err     error
+	at      time.Time
+	took    time.Duration
+	taken   bool
+	reran   bool
 	// run numbers the batch that owns the slot: a slot that was given to a new batch ignores the old one.
 	run int
 }
@@ -226,8 +228,7 @@ func (c *Cluster) planned(p Part) []cephcmd.AnyCommand {
 		return []cephcmd.AnyCommand{cephcmd.BalancerStatus()}
 	case PartMetadata:
 		return []cephcmd.AnyCommand{cephcmd.OSDMetadata()}
-	case PartConfig:
-		return []cephcmd.AnyCommand{cephcmd.ConfigDump()}
+	// PartConfig (`config dump`) is Sensitive: it is never put in a batch, whose answers are staged in files on the node.
 	case PartVersions:
 		return []cephcmd.AnyCommand{cephcmd.Versions()}
 	case PartDevices:
@@ -267,6 +268,7 @@ func (p *plan) start(g []*slot) {
 			}
 			delivered[i] = true
 			s.out, s.err, s.at, s.took = out, err, p.c.now(), took
+			s.started = time.Now().Add(-took)
 			close(s.done)
 		}
 		err := cephcmd.ExecBatch(p.ctx, p.br, rel, cmds, func(i int, out cephcmd.Output, err error) {

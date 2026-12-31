@@ -18,8 +18,14 @@ var (
 // --connect-timeout of the entry, its prefix and fixed arguments, then the parameters of that entry in the form its
 // constructor writes them, then `--format json`. Nothing else is run on a node, whatever it looks like.
 func validVector(argv []string) bool {
+	_, ok := specOf(argv)
+	return ok
+}
+
+// specOf is the entry of the read table that argv is the complete vector of.
+func specOf(argv []string) (cephcmd.Spec, bool) {
 	if len(argv) < 3 || argv[len(argv)-2] != "--format" || argv[len(argv)-1] != "json" {
-		return false
+		return cephcmd.Spec{}, false
 	}
 	body := argv[:len(argv)-2]
 	for _, spec := range cephcmd.Table() {
@@ -29,10 +35,10 @@ func validVector(argv []string) bool {
 		}
 		// An entry whose words are a prefix of another's (`osd tree`, `osd tree …`) is told apart by its parameters.
 		if validParams(spec.Name, body[len(head):]) {
-			return true
+			return spec, true
 		}
 	}
-	return false
+	return cephcmd.Spec{}, false
 }
 
 // pgid is a placement group id as cephcmd.PGIDText writes it.

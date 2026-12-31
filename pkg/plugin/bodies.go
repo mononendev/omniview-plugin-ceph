@@ -605,6 +605,9 @@ type transportBody struct {
 	Nodes []string `json:"nodes,omitempty"`
 	// Passed are the nodes that were tried and did not answer before Node did, in order.
 	Passed []passedNode `json:"passed,omitempty"`
+	// BatchesOff is why the commands of the connection run one SSH session each and not in batches (a node that cannot keep
+	// temporary files, or has no terminal for the script); absent when they run in batches.
+	BatchesOff string `json:"batches_off,omitempty"`
 }
 
 type passedNode struct {
@@ -625,7 +628,7 @@ func (t *transportBody) key() string {
 	for _, p := range t.Passed {
 		key += "|" + p.Node + "/" + p.Message
 	}
-	return key
+	return key + "|" + t.BatchesOff
 }
 
 // transportBody is the transport of the session, nil when its runner is a test's or has not tried a node or a pod.
@@ -644,5 +647,6 @@ func (s *session) transportBody() *transportBody {
 	for _, p := range info.passed {
 		body.Passed = append(body.Passed, passedNode{Node: p.Node, Title: p.Title, Message: p.Message})
 	}
+	body.BatchesOff = info.batchesOff
 	return body
 }

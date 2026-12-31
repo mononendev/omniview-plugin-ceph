@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,7 +63,8 @@ var stallSlack = 10 * time.Second
 //	<standard output, raw or gzip>   after it has ended
 //	\n<nonce> <index> E <exit> <flags> <stderr length>\n<stderr>
 //
-// where flags is T when the command hit its limit on the node (ALRM at the limit, KILL 5 s later): that ends the batch,
+// where flags is T when the watcher of the node fired at the limit (ALRM at the limit, KILL 5 s later), and N when the
+// node could not keep the answer (no status line, a failed write of a temporary file: a full disk): both end the batch,
 // so that a command that hangs delays the others by its limit at most once; the runner runs the rest in a new one.
 // Cancel and hangup end the running command and the script as in the script of single commands.
 const batchScript = `stty -opost -onlcr -echo 2>/dev/null && case $(stty -a 2>/dev/null) in *-opost*) ;; *) false;; esac || { printf '\n%s 0 N notty\n' "$1"; exit 126; }; ` +
@@ -72,21 +74,27 @@ const batchScript = `stty -opost -onlcr -echo 2>/dev/null && case $(stty -a 2>/d
 	`[ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; sg KILL; exit 129; }; ` +
 	`trap 'k=1; [ -n "$c" ] && end' HUP INT TERM; ` +
 	`run() { q=$1; shift; j=0; while [ "$j" -lt "$q" ]; do set -- "$@" "$1"; shift; j=$((j+1)); done; shift $(($# - q)); ` +
-	`if [ -n "$g" ]; then { "$@" 2>&5 </dev/null; echo "r $?" >&9; } | head -c "$m" | gzip -1cf >&3; ` +
-	`else { "$@" 2>&5 </dev/null; echo "r $?" >&9; } | head -c "$m" >&3; fi; }; ` +
+	`if [ -n "$g" ]; then { "$@" 2>&5 </dev/null; echo "r $?" >&9; } | head -c "$m" | gzip -1cf >&3 || echo w >&9; ` +
+	`else { "$@" 2>&5 </dev/null; echo "r $?" >&9; } | head -c "$m" >&3 || echo w >&9; fi; }; ` +
 	`x=0; while [ "$#" -gt 0 ]; do l=$1; m=$(($2 + 1)); q=$3; shift 3; ` +
 	`e=$(mktemp) && s=$(mktemp) && o=$(mktemp) || { printf '\n%s %d N 125 mktemp\n' "$n" "$x"; exit 126; }; ` +
 	`exec 5>"$e" 6<"$e" 8<"$e" 9>"$s" 7<"$s" 3>"$o" 4<"$o"; rm -f "$e" "$s" "$o"; c=; d=; r=; ` +
 	`printf '\n%s %d S %s\n' "$n" "$x" "${g:-0}"; ` +
 	`run "$q" "$@" 4<&- 6<&- 7<&- 8<&- & c=$!; [ -n "$k" ] && end; ` +
 	`if [ "$l" -gt 0 ]; then ( i=0; while [ "$i" -lt "$l" ] && kill -0 "$$" 2>/dev/null; do sleep 1; i=$((i+1)); done; ` +
-	`sg ALRM; sleep 5; sg KILL ) </dev/null >/dev/null 2>&1 & d=$!; fi; ` +
+	`echo t >&9; sg ALRM; sleep 5; sg KILL ) </dev/null >/dev/null 2>&1 & d=$!; fi; ` +
 	`wait "$c"; [ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; ` +
-	`while read -r a b <&7; do [ "$a" = r ] && r=$b; done; [ -n "$r" ] || r=137; ` +
+	`tm=; w=; while read -r a b <&7; do case $a in r) r=$b;; t) tm=1;; w) w=1;; esac; done; ` +
+	`f=-; if [ -n "$tm" ]; then f=T; [ -n "$r" ] || r=137; elif [ -n "$w" ] || [ -z "$r" ]; then f=N; r=125; fi; ` +
 	`t=$(wc -c <&6); t=$((t)); [ "$t" -gt 65536 ] && t=65536; ` +
-	`f=-; [ "$r" = 142 ] || [ "$r" = 137 ] && f=T; ` +
 	`cat <&4; printf '\n%s %d E %d %s %d\n' "$n" "$x" "$r" "$f" "$t"; head -c "$t" <&8; ` +
-	`[ "$f" = T ] && { sg TERM; sleep 1; sg KILL; exit 0; }; shift "$q"; x=$((x+1)); done`
+	`[ "$f" = - ] || { sg TERM; sleep 1; sg KILL; exit 0; }; shift "$q"; x=$((x+1)); done`
+
+type plannedItem struct {
+	index  int
+	remote []string
+	limits cephcmd.Limits
+}
 
 // RunBatch runs commands of the read table in one SSH session, one after the other, and delivers each result as soon as
 // its command has ended. See cephcmd.BatchRunner. The vectors are those of Run: only reads of ceph of the table (a
@@ -94,12 +102,7 @@ const batchScript = `stty -opost -onlcr -echo 2>/dev/null && case $(stty -a 2>/d
 // the node cannot run the script (no terminal, no mktemp, a full temporary directory), the commands run one at a time
 // as Run does.
 func (r *Runner) RunBatch(ctx context.Context, items []cephcmd.BatchItem, deliver func(i int, out cephcmd.Output, err error)) error {
-	type planned struct {
-		index  int
-		remote []string
-		limits cephcmd.Limits
-	}
-	var plan []planned
+	var plan []plannedItem
 	for i, it := range items {
 		argv := it.Vector.Words()
 		if !validVector(argv) {
@@ -116,56 +119,112 @@ func (r *Runner) RunBatch(ctx context.Context, items []cephcmd.BatchItem, delive
 			// the script cuts the answer of each command: no limit is the largest of the table
 			lim.MaxBytes = maxBatchBytes
 		}
-		plan = append(plan, planned{i, remote, lim})
+		plan = append(plan, plannedItem{i, remote, lim})
 	}
 	if len(plan) == 0 {
 		return nil
 	}
-	if r.noBatch.Load() {
-		for _, p := range plan {
-			out, err := r.Run(ctx, items[p.index].Vector, p.limits)
-			deliver(p.index, out, err)
+	// what runs alone, after the batch and with none of its places: a command whose answer may hold a secret is never put
+	// in a file on the node, and what the batch did not run when the node cannot run batches
+	var alone []int
+	var inBatch []int
+	for k, p := range plan {
+		if sensitiveVector(items[p.index].Vector.Words()) {
+			alone = append(alone, k)
+		} else {
+			inBatch = append(inBatch, k)
 		}
-		return nil
 	}
+	var notRun []int
+	if len(inBatch) > 0 {
+		if r.noBatch.Load() {
+			alone = append(alone, inBatch...)
+		} else {
+			var err error
+			notRun, err = r.runPlanned(ctx, plan2(plan, inBatch), func(k int, out cephcmd.Output, err error) {
+				deliver(plan[inBatch[k]].index, out, err)
+			})
+			if err != nil {
+				return err
+			}
+			for i := range notRun {
+				notRun[i] = inBatch[notRun[i]]
+			}
+		}
+	}
+	for _, k := range notRun {
+		if r.noBatch.Load() && ctx.Err() == nil {
+			// The node cannot run the script: the rest runs as it always did.
+			alone = append(alone, k)
+			continue
+		}
+		deliver(plan[k].index, cephcmd.Output{}, cephcmd.ErrNotRun)
+	}
+	for _, k := range alone {
+		out, err := r.Run(ctx, items[plan[k].index].Vector, plan[k].limits)
+		deliver(plan[k].index, out, err)
+	}
+	return nil
+}
+
+// plan2 are the commands of plan at the indexes of keep, for runPlanned.
+func plan2[T any](plan []T, keep []int) []T {
+	out := make([]T, len(keep))
+	for i, k := range keep {
+		out[i] = plan[k]
+	}
+	return out
+}
+
+// runPlanned runs the commands in one batch, holding the places of a batch until it has ended, and returns the indexes
+// (of its argument) of those that were not run.
+func (r *Runner) runPlanned(ctx context.Context, plan []plannedItem, deliver func(k int, out cephcmd.Output, err error)) ([]int, error) {
 	if err := r.bulkLane(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	release := r.bulkRelease
 	defer func() { release() }()
 	lease, err := r.connected(ctx)
 	if err != nil {
-		for _, p := range plan {
-			deliver(p.index, cephcmd.Output{}, err)
+		for k := range plan {
+			deliver(k, cephcmd.Output{}, err)
 		}
-		return nil
+		return nil, nil
 	}
 	remotes := make([][]string, len(plan))
 	limits := make([]cephcmd.Limits, len(plan))
 	for k, p := range plan {
 		remotes[k], limits[k] = p.remote, p.limits
 	}
-	notRun, forced := r.execBatch(ctx, lease, remotes, limits, func(k int, out cephcmd.Output, err error) { deliver(plan[k].index, out, err) })
+	notRun, forced := r.execBatch(ctx, lease, remotes, limits, deliver)
 	if forced {
 		// The session was closed with a command that may still run: its place stays taken until the script of the node
 		// has had the time to end it.
 		release = func() { time.AfterFunc(killGrace, r.bulkRelease) }
 	}
-	if len(notRun) == 0 {
-		return nil
+	return notRun, nil
+}
+
+// batchesOff records that this connection's node cannot run batches, and says so once (in the log and in Info).
+func (r *Runner) batchesOff(why string) {
+	if why == "" {
+		why = "the node cannot run the batch script"
 	}
-	if r.noBatch.Load() && ctx.Err() == nil {
-		// The node cannot run the script: the rest runs as it always did.
-		for _, k := range notRun {
-			out, err := r.Run(ctx, items[plan[k].index].Vector, plan[k].limits)
-			deliver(plan[k].index, out, err)
-		}
-		return nil
+	r.mu.Lock()
+	first := r.batchOff == ""
+	r.batchOff = why
+	notice := r.notice
+	r.mu.Unlock()
+	r.noBatch.Store(true)
+	if first && notice != nil {
+		notice("batches of commands are off for this connection, every command runs in its own SSH session: " + why)
 	}
-	for _, k := range notRun {
-		deliver(plan[k].index, cephcmd.Output{}, cephcmd.ErrNotRun)
-	}
-	return nil
+}
+
+// sensitiveVector says whether argv is a command of the table that is marked Sensitive: its answer may hold secrets.
+func sensitiveVector(argv []string) bool {
+	spec, ok := specOf(argv)
+	return ok && spec.Sensitive
 }
 
 // bulkLane takes the place of a batch or a tool command among the MaxBulk, and then one of the MaxProcesses. A place is
@@ -240,6 +299,16 @@ type batchSink struct {
 	// nobatch: the node said that it cannot run batches. broken: the stream is no valid frame sequence. seen: a start
 	// line came.
 	nobatch, broken, seen bool
+	// refused: a frame said that the node could not keep an answer (flag N); reason says why, as the node told.
+	refused bool
+	reason  string
+}
+
+// unusable says that the node cannot run batches, and why.
+func (s *batchSink) unusable() (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nobatch || s.refused, s.reason
 }
 
 func (s *batchSink) failed() bool {
@@ -307,6 +376,7 @@ func (s *batchSink) step() bool {
 			s.gzip = line == "S 1"
 		case len(line) >= 1 && line[0] == 'N':
 			s.nobatch = true
+			s.reason = reasonText(line)
 			return false
 		default:
 			s.broken = true
@@ -378,6 +448,17 @@ func (s *batchSink) takeBody(b []byte) {
 	s.body.Write(b)
 }
 
+// reasonText is a line of what the node said, safe and short for a message.
+func reasonText(line string) string {
+	b := make([]byte, 0, 120)
+	for i := 0; i < len(line) && len(b) < 120; i++ {
+		if c := line[i]; c >= 0x20 && c < 0x7f {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
 // finish turns the frame into the result of command s.next.
 func (s *batchSink) finish() {
 	k, lim := s.next, s.limits[s.next]
@@ -385,6 +466,15 @@ func (s *batchSink) finish() {
 	s.state = seekStart
 	res := batchResult{k: k}
 	defer func() { s.results <- res }()
+	if s.flags == "N" {
+		s.refused = true
+		s.reason = "the node could not keep the answer of a command in a temporary file"
+		if line, _, _ := strings.Cut(s.stderr.String(), "\n"); line != "" {
+			s.reason += ": " + reasonText(line)
+		}
+		res.err = cephcmd.ErrNotRun
+		return
+	}
 	if s.flags == "T" {
 		res.err = fmt.Errorf("the command hit its time limit on the node: %w", context.DeadlineExceeded)
 		return
@@ -472,7 +562,11 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 	}()
 	delivered := 0
 	take := func(res batchResult) {
-		deliver(res.k, res.out, res.err)
+		if errors.Is(res.err, cephcmd.ErrNotRun) {
+			notRun = append(notRun, res.k)
+		} else {
+			deliver(res.k, res.out, res.err)
+		}
 		delivered++
 	}
 	drain := func() {
@@ -495,6 +589,11 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 			}
 		}
 	}
+	defer func() {
+		if bad, why := sink.unusable(); bad {
+			r.batchesOff(why)
+		}
+	}()
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for delivered < len(remotes) {
@@ -513,10 +612,10 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 				rest(r.ended(ctx, lease, context.Cause(ctx)))
 			default:
 				sink.mu.Lock()
-				unusable := sink.nobatch || !sink.seen
+				seen := sink.seen
 				sink.mu.Unlock()
-				if unusable {
-					r.noBatch.Store(true)
+				if !seen {
+					r.batchesOff("the batch script did not start on the node")
 				}
 				rest(nil)
 			}
