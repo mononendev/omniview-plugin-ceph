@@ -29,7 +29,7 @@ export function keptOf(value: unknown): KeptBroker | undefined {
     removable: body.removable === true,
     ...(typeof body.version === 'string' ? { version: body.version } : {}),
     ...(typeof body.size === 'number' ? { size: body.size } : {}),
-    ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
+    ...(body.used_by_others === true ? { used_by_others: true } : {}),
   };
 }
 
@@ -37,7 +37,7 @@ export function keptOf(value: unknown): KeptBroker | undefined {
  * What each host keeps of the broker, asked when a person opens this section and again when they press Check again, and never by a timer or by a view of the shelves. A copy is there only with keep_broker in the
  * ssh section, or from a time when it was on. The removal is the person's: the host asks for their confirmation in its own window, and the backend offers it to no agent. The same words as the Proxmox VE plugin's.
  */
-export function BrokerKept({ connection, hosts }: { readonly connection: CephConnection; readonly hosts: readonly ShelfHost[] }) {
+export function BrokerKept({ connection, hosts, onChanged }: { readonly connection: CephConnection; readonly hosts: readonly ShelfHost[]; /** Told after a removal that worked, so that the page reads its hosts again at once. */ readonly onChanged?: (() => void) | undefined }) {
   const reference = useRecords(connection, CLUSTER_TYPE).records[0]?.record.reference;
   const [open, setOpen] = useState(false);
   const [rows, setRows] = useState<ReadonlyMap<string, Row>>(new Map());
@@ -76,7 +76,7 @@ export function BrokerKept({ connection, hosts }: { readonly connection: CephCon
   };
 
   const remove = async (kept: KeptBroker) => {
-    const asked = request(BROKER_ACTIONS.remove, { host: kept.host, scope: kept.scope ?? 'own' });
+    const asked = request(BROKER_ACTIONS.remove, { host: kept.host });
     if (asked === undefined) return;
     setError(undefined);
     set(kept.host, { state: 'removing', kept });
@@ -85,6 +85,7 @@ export function BrokerKept({ connection, hosts }: { readonly connection: CephCon
     if (outcome.status === 'ok') {
       const after = keptOf(valueToJSON(outcome.value));
       set(kept.host, after === undefined ? { state: 'failed', message: 'The answer could not be read.' } : { state: 'told', kept: after });
+      onChanged?.();
       return;
     }
     set(kept.host, { state: 'told', kept });
@@ -117,9 +118,9 @@ export function BrokerKept({ connection, hosts }: { readonly connection: CephCon
                   <Status role="error">{row.message}</Status>
                 ) : (
                   <>
-                    <Status role={row.kept.state === 'kept' ? 'healthy' : row.kept.state === 'foreign_version' ? 'attention' : 'info'}>{row.kept.text}</Status>
-                    {row.kept.removable ? (
-                      <Button size="row" variant="ghost" busy={row.state === 'removing'} onClick={() => void remove(row.kept)}>
+                    <Status role={row.kept.used_by_others === true ? 'attention' : row.kept.state === 'kept' ? 'healthy' : row.kept.state === 'foreign_version' ? 'attention' : 'info'}>{row.kept.text}</Status>
+                    {row.kept.removable && row.kept.used_by_others !== true ? (
+                      <Button size="row" icon="trash" busy={row.state === 'removing'} onClick={() => void remove(row.kept)}>
                         {REMOVE_WORDS}
                       </Button>
                     ) : null}
@@ -131,7 +132,7 @@ export function BrokerKept({ connection, hosts }: { readonly connection: CephCon
         </ul>
         {open && names.length > 0 ? (
           <div>
-            <Button size="row" variant="ghost" onClick={check}>
+            <Button size="row" onClick={check}>
               Check again
             </Button>
           </div>

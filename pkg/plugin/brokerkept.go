@@ -2,14 +2,17 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
 	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
 )
 
 // The broker that stays on a host. With ssh.broker.keep_broker the plugin leaves the broker in a private directory of
@@ -47,20 +50,17 @@ func brokerDescriptors() []sdkaction.Descriptor {
 		},
 		{
 			ID: actionBrokerRemove, Label: wordsRemove, Icon: "trash-2", Hidden: true,
-			Description: "Removes the broker that a host keeps for this plugin, after the library's checks of its owner. A broker of this plugin that runs on the host is stopped first. For the person who reads the shelf views.",
-			Scope:       sdkaction.ScopeInstance, Effect: sdkaction.EffectDestructive, OpenWorld: true, Presentation: notForAgents(),
+			Description: "Remove this installation's copy of the systems broker from the host, and stop the broker. The copy is in the SSH account's home directory, with this installation's reference to it. " +
+				"A copy that another program or computer still uses stays until it stops using it. For the person who reads the shelf views.",
+			Scope: sdkaction.ScopeInstance, Effect: sdkaction.EffectDestructive, OpenWorld: true, Presentation: notForAgents(),
 			Confirmation: &sdkaction.Confirmation{
 				Title: "Remove the broker from the node?",
-				Message: "This removes the broker from the SSH account on the node: the file in its .systems-broker-kept-v1 directory, " +
-					"and this computer's reference to it. A broker of this plugin that runs on the node is stopped first. " +
-					"Where only another version is on the node, the directory is removed whole; other programs and computers that use it upload it again at their next start. " +
-					"The next read of the drives uploads the broker again, and keeps it again while keep_broker is on. Nothing else on the node is touched.",
-				Label: wordsRemove,
+				Message: "This removes this plugin's reference to the systems broker in the SSH account's home directory on the node, and the copy " +
+					"itself unless another program or computer still uses it. The broker stops on this node, and stays stopped until you press Try again; " +
+					"the next start then uploads it again, which takes a while on a slow link.",
+				Label: "Remove",
 			},
-			ParamsSchema: params(map[string]sdkaction.SchemaProperty{
-				"scope": {Type: sdkaction.SchemaString, Enum: []string{string(nodebroker.RemoveOwn), string(nodebroker.RemoveAll)}, Description: "own: this computer's reference, and the copy when no other reference names it. all: the whole directory."},
-			}, "scope"),
-			OutputSchema: actionSchemaOf(reflect.TypeFor[keptOutput]()),
+			ParamsSchema: params(nil), OutputSchema: actionSchemaOf(reflect.TypeFor[keptOutput]()),
 		},
 		{
 			ID: actionBrokerStop, Label: "Stop the upload of the broker", Icon: "square", Hidden: true,
@@ -85,10 +85,11 @@ type keptOutput struct {
 	Size    int64  `json:"size,omitempty"`
 	// Text says it in words.
 	Text string `json:"text"`
-	// Removable: a person can remove it, with Scope: "own" for a copy of this version, "all" where only another
-	// version is there.
-	Removable bool   `json:"removable"`
-	Scope     string `json:"scope,omitempty"`
+	// Removable: a person can remove this installation's part of it.
+	Removable bool `json:"removable"`
+	// UsedByOthers: a removal took this installation's reference, and the copy stays because another program or
+	// computer uses it.
+	UsedByOthers bool `json:"used_by_others,omitempty"`
 }
 
 type stopOutput struct {
@@ -100,18 +101,15 @@ type stopOutput struct {
 func keptOutputOf(host string, k *nodebroker.Kept) keptOutput {
 	text, removable := keptWords(*k)
 	out := keptOutput{Host: host, State: string(k.State), Text: text, Removable: removable}
-	switch k.State {
-	case nodebroker.KeptKept:
-		out.Version, out.Size, out.Scope = k.Version, k.Size, string(nodebroker.RemoveOwn)
-	case nodebroker.KeptForeignVersion:
-		out.Scope = string(nodebroker.RemoveAll)
+	if k.State == nodebroker.KeptKept {
+		out.Version, out.Size = k.Version, k.Size
 	}
 	return out
 }
 
 // runBrokerAction runs an action of the broker section on host of the session.
 func (s *session) runBrokerAction(ctx context.Context, req resource.ActionRequest) (resource.Value, error) {
-	params, err := parameters(req.Input, "host", "scope")
+	params, err := parameters(req.Input, "host")
 	if err != nil {
 		return resource.Value{}, err
 	}
@@ -127,18 +125,32 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 	case actionBrokerStop:
 		return answer(stopOutput{Host: host, Running: s.drives.stop(host)})
 	case actionBrokerRemove:
-		scope, err := textParam(params, "scope", true, 8)
-		if err != nil {
-			return resource.Value{}, err
+		var kept nodebroker.Kept
+		err := s.drives.remove(host, func() (string, error) {
+			var err error
+			kept, err = s.removeKept(ctx, host)
+			if kept.State == nodebroker.KeptKept || kept.State == nodebroker.KeptForeignVersion {
+				// The removal took this installation's reference; a copy that is still there is another's.
+				return wordsUsedByOthers + " Nothing starts the broker again until you ask.", err
+			}
+			return wordsRemoved, err
+		})
+		if errors.Is(err, errRemovalRunning) {
+			return resource.Value{}, &resource.ResourceOperationError{Code: "CONFLICT", Title: "Removal running", Message: "A removal is already running on this node."}
 		}
-		if scope != string(nodebroker.RemoveOwn) && scope != string(nodebroker.RemoveAll) {
-			return resource.Value{}, invalidInput("scope", "scope is own or all.")
-		}
-		kept, err := s.removeKept(ctx, host, nodebroker.RemoveScope(scope))
 		if err != nil {
+			if failure, ok := errors.AsType[*sshaccess.Error](err); ok && failure.Class == nodebroker.ClassKept && strings.Contains(failure.Message, "keeps nothing") {
+				failure.Message = "Nothing was removed: this installation has no reference on the node. A copy that is still there is not named by it; another program or computer may still use it, or none does any more."
+			}
 			return resource.Value{}, classifier{}.ClassifyError(err)
 		}
-		return answer(keptOutputOf(host, &kept))
+		out := keptOutputOf(host, &kept)
+		// The removal took this installation's reference; a copy that is still there is another's.
+		out.UsedByOthers = kept.State == nodebroker.KeptKept || kept.State == nodebroker.KeptForeignVersion
+		if out.UsedByOthers {
+			out.Text, out.Removable = wordsUsedByOthers, false
+		}
+		return answer(out)
 	}
 	kept, err := s.checkKept(ctx, host)
 	if err != nil {
@@ -155,10 +167,10 @@ func (s *session) checkKept(ctx context.Context, host string) (nodebroker.Kept, 
 }
 
 // removeKept removes what host keeps of the broker. Only a person's confirmed press gets here.
-func (s *session) removeKept(ctx context.Context, host string, scope nodebroker.RemoveScope) (nodebroker.Kept, error) {
+func (s *session) removeKept(ctx context.Context, host string) (nodebroker.Kept, error) {
 	ctx, cancel := context.WithTimeout(ctx, keptTimeout)
 	defer cancel()
-	return s.brokers.RemoveKept(ctx, host, scope)
+	return s.brokers.RemoveKept(ctx, host, nodebroker.RemoveOwn)
 }
 
 // runBrokerActionOnCluster runs an action of the broker section for the record of the cluster that the connection

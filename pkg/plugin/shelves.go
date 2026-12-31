@@ -110,6 +110,9 @@ type drives struct {
 	// person's Try again: a start that a person stopped, or that showed no sign of life, is not begun again by a view.
 	running map[string]context.CancelCauseFunc
 	held    map[string]shelves.Topology
+	// removing marks the hosts whose kept broker is being removed; slots holds how to give back the read place of a host.
+	removing map[string]bool
+	slots    map[string]func()
 	// uploadingSince is when a view first saw each host's upload phase, until it sees another.
 	uploadingSince map[string]time.Time
 }
@@ -432,7 +435,7 @@ func (s *session) topology(ctx context.Context, host, state string, since time.T
 func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
 	st := s.brokers.Status(host)
 	if up := uploadOf(&st, s.drives.uploadingFor(host, &st)); up != nil {
-		t.Upload, t.Reason = up, uploadWords(host, up)
+		t.Upload, t.Reason = up, uploadWords(up)
 	}
 	return t
 }
@@ -500,6 +503,9 @@ func (s *session) watchStart(ctx context.Context, host string, end context.Cance
 		case <-tick.C:
 		}
 		st := s.brokers.Status(host)
+		if st.State == nodebroker.Starting && (st.Phase == nodebroker.PhaseWaiting || st.Phase == nodebroker.PhaseUploading) {
+			s.drives.releaseSlot(host)
+		}
 		seen := sign{st.State, st.Phase, st.BytesSent}
 		if seen != last || st.Phase == nodebroker.PhaseWaiting {
 			last, moved = seen, time.Now()
@@ -513,10 +519,15 @@ func (s *session) watchStart(ctx context.Context, host string, end context.Cance
 // brokerFailure is a host whose broker did not start, with its reason and when it starts again. ctx is the read's: a
 // person's stop and a start without a sign of life end it with their own cause, which is no failure of the broker.
 func (s *session) brokerFailure(ctx context.Context, host string, err error) shelves.Topology {
-	if errors.Is(context.Cause(ctx), errStopped) {
-		return s.drives.hold(host, shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true,
-			Reason: "You stopped the start of the broker on " + host + ". The upload was cut off; the host cleans up its temporary files within about a minute.",
-			Fix:    "Try again starts it again."})
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, errStopped):
+		return s.drives.hold(host, stoppedTopology(host, wordsCanceled))
+	case errors.Is(cause, errRemoved):
+		return stoppedTopology(host, wordsRemoving)
+	}
+	// The library ends a start itself when a removal runs: the plugin's own context is alive, and a hold says why.
+	if t, ok := s.drives.heldFor(host); ok && s.life.Err() == nil && errors.Is(err, context.Canceled) {
+		return t
 	}
 	if stall, ok := errors.AsType[*stalled](context.Cause(ctx)); ok {
 		return s.drives.hold(host, shelves.Topology{Node: host, State: "failed", NeedsRetry: true, Reason: stall.Error(),
@@ -572,7 +583,19 @@ func (d *drives) read(ctx context.Context, host string, since time.Time, read fu
 		go func() {
 			defer close(r.done)
 			d.reads <- struct{}{}
-			defer func() { <-d.reads }()
+			release := sync.OnceFunc(func() { <-d.reads })
+			d.mu.Lock()
+			if d.slots == nil {
+				d.slots = map[string]func(){}
+			}
+			d.slots[host] = release
+			d.mu.Unlock()
+			defer func() {
+				release()
+				d.mu.Lock()
+				delete(d.slots, host)
+				d.mu.Unlock()
+			}()
 			r.topo = read()
 			d.remember(host, r.topo)
 		}()
@@ -665,29 +688,85 @@ func (d *drives) heldFor(host string) (shelves.Topology, bool) {
 	return t, ok
 }
 
+// The words of a host that a person keeps stopped.
+const (
+	wordsCanceled = "You canceled its start. Nothing starts it again until you ask. The host cleans up its temporary files within about a minute."
+	wordsRemoved  = "You removed it from the node. Nothing starts it again until you ask."
+	wordsRemoving = "It is being removed from the node. Nothing starts it again until you ask."
+)
+
+func stoppedTopology(host, reason string) shelves.Topology {
+	return shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true, Reason: reason, Fix: "Try again starts it again."}
+}
+
 // stop ends the start of the broker of host that a person stopped, at once, and holds it until the person's Try again.
-// It returns whether a start ran.
+// It does something only when a start is really under way and no removal runs: a late or a second press changes nothing.
+// It returns whether a start was ended.
 func (d *drives) stop(host string) bool {
 	d.mu.Lock()
 	cancel := d.running[host]
+	if cancel == nil || d.removing[host] {
+		d.mu.Unlock()
+		return false
+	}
 	if d.held == nil {
 		d.held = map[string]shelves.Topology{}
 	}
-	d.held[host] = shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true,
-		Reason: "You stopped the start of the broker on " + host + ". The upload was cut off; the host cleans up its temporary files within about a minute.",
-		Fix:    "Try again starts it again."}
+	d.held[host] = stoppedTopology(host, wordsCanceled)
 	d.mu.Unlock()
-	if cancel == nil {
-		return false
-	}
 	cancel(errStopped)
 	return true
 }
 
-// forget drops what is kept of host, and what held its start back.
+// errRemovalRunning is the answer to a removal that is asked while another one runs on the host.
+var errRemovalRunning = errors.New("a removal is already running on this node")
+
+// remove runs a removal of the kept broker of host. While it runs, a start under way ends and no view starts another:
+// the host is held as being removed. A removal that worked keeps the host stopped until Try again; one that failed puts
+// the state back as it was. A second removal is refused.
+func (d *drives) remove(host string, run func() (string, error)) error {
+	d.mu.Lock()
+	if d.removing[host] {
+		d.mu.Unlock()
+		return errRemovalRunning
+	}
+	if d.removing == nil {
+		d.removing = map[string]bool{}
+	}
+	if d.held == nil {
+		d.held = map[string]shelves.Topology{}
+	}
+	d.removing[host] = true
+	before, hadHeld := d.held[host]
+	d.held[host] = stoppedTopology(host, wordsRemoving)
+	cancel := d.running[host]
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel(errRemoved)
+	}
+	reason, err := run()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.removing, host)
+	switch {
+	case err == nil:
+		d.held[host] = stoppedTopology(host, reason)
+		delete(d.hosts, host)
+	case hadHeld:
+		d.held[host] = before
+	default:
+		delete(d.held, host)
+	}
+	return err
+}
+
+// forget drops what is kept of host, and what held its start back. A removal that runs keeps its hold.
 func (d *drives) forget(host string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.removing[host] {
+		return
+	}
 	delete(d.held, host)
 	if r := d.hosts[host]; r != nil {
 		select {
@@ -695,6 +774,17 @@ func (d *drives) forget(host string) {
 			delete(d.hosts, host)
 		default:
 		}
+	}
+}
+
+// releaseSlot gives back the place that the read of host holds among maxDriveReads: a host that waits for the upload
+// place or uploads must not keep a host with a kept copy waiting.
+func (d *drives) releaseSlot(host string) {
+	d.mu.Lock()
+	release := d.slots[host]
+	d.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 

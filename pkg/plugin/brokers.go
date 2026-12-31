@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/omniviewdev/systems-broker/pkg/bootstrap"
@@ -56,11 +55,12 @@ func (l liveLease) DriveTopology(ctx context.Context) (*client.DriveTopology, er
 
 // The words of the broker kept on a node and of its upload. They are the same in the Proxmox VE plugin, to the letter.
 const (
-	wordsKept        = "Broker kept on the node"
-	wordsNotKept     = "Not kept on the node"
-	wordsOtherKept   = "Another version of the broker is on the node"
-	wordsKeptUnknown = "The node did not say whether the broker is kept on it"
-	wordsRemove      = "Remove from the node"
+	wordsKept         = "Broker kept on the node"
+	wordsNotKept      = "Not kept on the node"
+	wordsOtherKept    = "Another version of the broker is on the node"
+	wordsKeptUnknown  = "The node did not say whether the broker is kept on it"
+	wordsRemove       = "Remove from the node"
+	wordsUsedByOthers = "This plugin no longer uses the copy on the node. It stays, because another program or computer uses it."
 )
 
 // megabytes words a size as the upload does: decimal megabytes with one digit.
@@ -139,32 +139,33 @@ func uploadOf(st *nodebroker.Status, uploading time.Duration) *shelves.Upload {
 	return up
 }
 
-// uploadWords says what the start of the broker on host is doing.
-func uploadWords(host string, up *shelves.Upload) string {
+// uploadWords says what the start of the broker on a host is doing, in the words of the Proxmox VE plugin.
+func uploadWords(up *shelves.Upload) string {
 	switch nodebroker.Phase(up.Phase) {
 	case nodebroker.PhaseUploading:
 		if up.Total <= 0 {
-			return "Uploading the broker"
+			return "Uploading the broker…"
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "Uploading the broker: %s of %s MB", megabytes(up.Sent), megabytes(up.Total))
-		if up.SecondsLeft > 0 {
-			if up.SecondsLeft >= 90 {
-				fmt.Fprintf(&b, ", about %d min left", (up.SecondsLeft+30)/60)
-			} else {
-				fmt.Fprintf(&b, ", about %d s left", up.SecondsLeft)
-			}
+		out := fmt.Sprintf("Uploading the broker: %s of %s MB", megabytes(min(up.Sent, up.Total)), megabytes(up.Total))
+		switch {
+		case up.SecondsLeft >= 90:
+			out += fmt.Sprintf(", about %d min left", (up.SecondsLeft+30)/60)
+		case up.SecondsLeft > 0:
+			out += fmt.Sprintf(", about %d s left", up.SecondsLeft)
 		}
-		return b.String()
+		return out
 	case nodebroker.PhaseWaiting:
-		return "Waiting for another upload of the broker to end before " + host + " gets it."
+		return "Waiting for its turn to upload the broker…"
 	case nodebroker.PhaseVerifying:
-		return host + " is unpacking and checking the broker."
+		return "The node is unpacking and checking the broker…"
 	case nodebroker.PhaseStarting:
-		return "The broker on " + host + " is starting."
+		return "Starting the broker…"
 	}
-	return "Connecting to " + host + "."
+	return "Connecting to the node…"
 }
 
 // errStopped is why a start ended: a person stopped it.
 var errStopped = errors.New("stopped by a person")
+
+// errRemoved is why a start ended: a person removes the broker from the node.
+var errRemoved = errors.New("removed by a person")

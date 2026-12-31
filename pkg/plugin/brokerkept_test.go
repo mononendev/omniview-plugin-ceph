@@ -4,6 +4,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,8 @@ type fakeBrokers struct {
 	removals []nodebroker.RemoveScope
 	kept     nodebroker.Kept
 	keptErr  error
+	// afterRemoval is what the node holds once a removal worked.
+	afterRemoval nodebroker.Kept
 }
 
 func (f *fakeBrokers) Acquire(ctx context.Context, host string) (hostLease, error) {
@@ -85,6 +88,9 @@ func (f *fakeBrokers) RemoveKept(_ context.Context, _ string, scope nodebroker.R
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.removals = append(f.removals, scope)
+	if f.afterRemoval.State != "" {
+		return f.afterRemoval, f.keptErr
+	}
 	return nodebroker.Kept{State: nodebroker.KeptNone}, f.keptErr
 }
 
@@ -282,7 +288,7 @@ func TestAPersonStopsAnUploadAndNothingBeginsItAgain(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got.State != shelves.HostStopped || !got.NeedsRetry || !strings.Contains(got.Reason, "You stopped") || strings.Contains(got.Reason, "nothing behind") || !strings.Contains(got.Reason, "within about a minute") {
+	if got.State != shelves.HostStopped || !got.NeedsRetry || !strings.Contains(got.Reason, "You canceled its start") || strings.Contains(got.Reason, "nothing behind") || !strings.Contains(got.Reason, "within about a minute") {
 		t.Fatalf("after the stop: %+v", got)
 	}
 	if time.Since(stopped) > 2*time.Second {
@@ -360,7 +366,7 @@ func TestAnOldCopyIsFoundByThePersonsCheckAndNoViewAsks(t *testing.T) {
 		t.Fatalf("views asked the node: %d checks, %d removals", fake.checks.Load(), len(fake.removals))
 	}
 	out := s.runBrokerActionAnswer(t, actionBrokerKept, map[string]any{"host": hosts[0]})
-	if out["state"] != "kept" || out["text"] != "Broker kept on the node: v0.4.0, 16.1 MB" || out["removable"] != true || out["scope"] != "own" {
+	if out["state"] != "kept" || out["text"] != "Broker kept on the node: v0.4.0, 16.1 MB" || out["removable"] != true || false {
 		t.Fatalf("check: %v", out)
 	}
 	if fake.checks.Load() != 1 {
@@ -369,11 +375,11 @@ func TestAnOldCopyIsFoundByThePersonsCheckAndNoViewAsks(t *testing.T) {
 	// Only another version there: the person may remove the directory.
 	fake.kept = nodebroker.Kept{State: nodebroker.KeptForeignVersion}
 	out = s.runBrokerActionAnswer(t, actionBrokerKept, map[string]any{"host": hosts[0]})
-	if out["text"] != "Another version of the broker is on the node" || out["removable"] != true || out["scope"] != "all" {
+	if out["text"] != "Another version of the broker is on the node" || out["removable"] != true || false {
 		t.Fatalf("foreign: %v", out)
 	}
-	out = s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": hosts[0], "scope": "all"})
-	if len(fake.removals) != 1 || fake.removals[0] != nodebroker.RemoveAll || out["text"] != "Not kept on the node" || out["removable"] != false {
+	out = s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": hosts[0]})
+	if len(fake.removals) != 1 || fake.removals[0] != nodebroker.RemoveOwn || out["text"] != "Not kept on the node" || out["removable"] != false {
 		t.Fatalf("removal: %v %v", fake.removals, out)
 	}
 }
@@ -481,11 +487,11 @@ func TestTheBrokerActionsAskNoNodeThatIsNotTheirs(t *testing.T) {
 			t.Errorf("%s was accepted for a host that is no node of the connection", action)
 		}
 	}
-	if _, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": hosts[0], "scope": "everything"})}); err == nil {
-		t.Error("a removal of the scope everything was accepted")
-	}
-	if _, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": hosts[0]})}); err == nil {
-		t.Error("a removal without a scope was accepted")
+	// The server takes no scope from a page: the removal is always this installation's own.
+	for _, scope := range []string{"all", "own", "everything"} {
+		if _, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": hosts[0], "scope": scope})}); err == nil {
+			t.Errorf("a scope %q from the page was accepted", scope)
+		}
 	}
 	off, _ := labSession(t, 1, "", fake)
 	if _, err := off.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerKept, Input: mustValue(t, map[string]any{"host": hosts[0]})}); err == nil {
@@ -520,10 +526,153 @@ func TestTheTimeLeftIsShownLateAndRounded(t *testing.T) {
 			t.Errorf("%+v: left %d, want %d", c.up, c.up.SecondsLeft, c.left)
 		}
 	}
-	if got := uploadWords("n1", &shelves.Upload{Phase: "uploading", Sent: 1_000_000, Total: 6_000_000, SecondsLeft: 120}); got != "Uploading the broker: 1.0 of 6.0 MB, about 2 min left" {
+	if got := uploadWords(&shelves.Upload{Phase: "uploading", Sent: 1_000_000, Total: 6_000_000, SecondsLeft: 120}); got != "Uploading the broker: 1.0 of 6.0 MB, about 2 min left" {
 		t.Errorf("%q", got)
 	}
-	if got := uploadWords("n1", &shelves.Upload{Phase: "uploading", Sent: 1_000_000, Total: 6_000_000, SecondsLeft: 80}); got != "Uploading the broker: 1.0 of 6.0 MB, about 80 s left" {
+	if got := uploadWords(&shelves.Upload{Phase: "uploading", Sent: 1_000_000, Total: 6_000_000, SecondsLeft: 80}); got != "Uploading the broker: 1.0 of 6.0 MB, about 80 s left" {
 		t.Errorf("%q", got)
+	}
+}
+
+// A stop that finds no start under way, or comes twice, changes nothing: the host is not marked as stopped.
+func TestALateOrDoubleStopDoesNothing(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	fake.acquire = func(context.Context, string) (hostLease, error) { return fakeLease{}, nil }
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	if s.drives.stop(hosts[0]) {
+		t.Fatal("a stop without a start ended one")
+	}
+	got := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if got.State == shelves.HostStopped || got.Drives == nil {
+		t.Fatalf("a late stop marked the host: %+v", got)
+	}
+}
+
+// A removal that runs ends the start under way and says so, holds the host so that no view starts a new upload, refuses
+// a second removal, and puts the state back when it fails; one that worked keeps the host stopped until Try again.
+func TestARemovalEndsTheStartAndKeepsTheHostStopped(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	begun := make(chan struct{}, 4)
+	fake.acquire = func(ctx context.Context, host string) (hostLease, error) {
+		begun <- struct{}{}
+		<-ctx.Done()
+		// The library ends a start of a removal with its own cancel; ours carries the cause.
+		return nil, context.Canceled
+	}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	fake.set(hosts[0], startingUpload(1000, 6_200_000, 1000))
+	s.drives.wait = 20 * time.Millisecond
+	s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+	<-begun
+	inRemoval := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- s.drives.remove(hosts[0], func() (string, error) { close(inRemoval); <-release; return wordsRemoved, nil })
+	}()
+	<-inRemoval
+	if err := s.drives.remove(hosts[0], func() (string, error) { return "", nil }); err != errRemovalRunning {
+		t.Fatalf("a second removal: %v", err)
+	}
+	var got shelves.Topology
+	s.drives.wait = 2 * time.Second
+	for range 200 {
+		if got = s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]; got.State == shelves.HostStopped {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got.State != shelves.HostStopped || !strings.Contains(got.Reason, "being removed") {
+		t.Fatalf("during the removal: %+v", got)
+	}
+	s.drives.forget(hosts[0])
+	s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+	if n := fake.count(hosts[0]); n != 1 {
+		t.Fatalf("a view started an upload during the removal: %d starts", n)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got = s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if got.State != shelves.HostStopped || !strings.Contains(got.Reason, "You removed it from the node") || !got.NeedsRetry {
+		t.Fatalf("after the removal: %+v", got)
+	}
+	s.drives.forget(hosts[0])
+	if _, ok := s.drives.heldFor(hosts[0]); ok {
+		t.Fatal("Try again kept the hold")
+	}
+	// A failed removal puts the state back as it was.
+	failure := errors.New("no")
+	if err := s.drives.remove(hosts[0], func() (string, error) { return "", failure }); err != failure {
+		t.Fatalf("failed removal: %v", err)
+	}
+	if _, ok := s.drives.heldFor(hosts[0]); ok {
+		t.Fatal("a failed removal kept the host stopped")
+	}
+}
+
+// A host that waits for the upload place or uploads gives back its place among the reads, so that a host with a kept
+// copy is shown at once beside many uploading ones.
+func TestUploadingHostsDoNotHoldTheReadPlaces(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	fake.acquire = func(ctx context.Context, host string) (hostLease, error) {
+		if host == "n9" || host == "n8" {
+			return fakeLease{}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s, hosts := labSession(t, 9, "broker: {enabled: true}\n", fake)
+	for _, h := range hosts[:7] {
+		fake.set(h, startingUpload(1000, 6_200_000, 1000))
+	}
+	s.drives.wait = 10 * time.Second
+	// The uploading hosts begin first and fill the places of the reads.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.topologies(ctx, hosts[:7], brokerOn, time.Time{})
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		total := 0
+		for _, h := range hosts[:7] {
+			total += fake.count(h)
+		}
+		if total >= maxDriveReads {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the uploads did not begin")
+		}
+	}
+	begun := time.Now()
+	out := s.topologies(context.Background(), hosts[7:], brokerOn, time.Time{})
+	if out[hosts[8]].Drives == nil || out[hosts[7]].Drives == nil {
+		t.Fatalf("the hosts with a kept copy are not shown: %+v %+v", out[hosts[7]].State, out[hosts[8]].State)
+	}
+	if took := time.Since(begun); took > 8*time.Second {
+		t.Fatalf("took %s", took)
+	}
+}
+
+// A copy that stays after a removal, because another program or computer uses it, is said so, in the words of both
+// plugins, and the host stays stopped with those words, without "You removed it" and without a Remove button.
+func TestACopyThatStaysAfterARemovalIsSaidSo(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{afterRemoval: nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 6_200_000}}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	out := s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": hosts[0]})
+	words := "This plugin no longer uses the copy on the node. It stays, because another program or computer uses it."
+	if out["text"] != words || out["removable"] != false || out["used_by_others"] != true {
+		t.Fatalf("answer %v", out)
+	}
+	held, ok := s.drives.heldFor(hosts[0])
+	if !ok || held.Reason != words+" Nothing starts the broker again until you ask." || strings.Contains(held.Reason, "You removed") {
+		t.Fatalf("held %+v", held)
+	}
+	if fake.removals[0] != nodebroker.RemoveOwn {
+		t.Fatalf("scope %v", fake.removals)
 	}
 }

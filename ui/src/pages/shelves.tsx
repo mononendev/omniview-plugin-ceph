@@ -107,7 +107,7 @@ function hostColumns(retry: (host: ShelfHost) => void, stop: ((host: ShelfHost) 
             Try again
           </Button>
         ) : canStop(host) && stop !== undefined ? (
-          <Button size="row" variant="ghost" onClick={() => stop(host)}>
+          <Button size="row" onClick={() => stop(host)}>
             Stop the upload
           </Button>
         ) : host.state === 'read' && host.behind.length > 0 && openPage !== undefined ? (
@@ -157,7 +157,7 @@ function Unread({ hosts, onStop }: { readonly hosts: readonly ShelfHost[]; reado
         <div key={host.name}>
           <Notice tone="info" title={host.name}>{`${readingWords(host)} What is shown is not complete; this page updates by itself.`}</Notice>
           {canStop(host) && onStop !== undefined ? (
-            <Button size="row" variant="ghost" onClick={() => onStop(host)}>
+            <Button size="row" onClick={() => onStop(host)}>
               Stop the upload
             </Button>
           ) : null}
@@ -319,7 +319,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   } else {
     body = (
       <Answered answer={answer} cluster={cluster} what="The shelves">
-        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} onStop={stop} brokerOf={(hosts) => <BrokerKept connection={connection} hosts={hosts} />} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
+        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} onStop={stop} brokerOf={(hosts) => <BrokerKept connection={connection} hosts={hosts} onChanged={() => answer.retry()} />} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
       </Answered>
     );
   }

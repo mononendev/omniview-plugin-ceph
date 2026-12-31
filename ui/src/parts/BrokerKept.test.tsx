@@ -14,9 +14,9 @@ const connection = { plugin: 'ceph', connection: 'lab', name: 'Lab', status: 're
 const host = (name: string, over: Partial<ShelfHost> = {}): ShelfHost => ({ name, state: 'read', osds: [], shelves: [], drives: 0, behind: [], behind_unplaced: [], ...over });
 const told = (value: unknown) => runtime.jsonToValue(value as Parameters<typeof runtime.jsonToValue>[0]);
 
-const KEPT = { host: 'ceph1', state: 'kept', version: 'v0.4.0', size: 16100000, text: 'Broker kept on the node: v0.4.0, 16.1 MB', removable: true, scope: 'own' };
+const KEPT = { host: 'ceph1', state: 'kept', version: 'v0.4.0', size: 16100000, text: 'Broker kept on the node: v0.4.0, 16.1 MB', removable: true };
 const NONE = { host: 'ceph2', state: 'none', text: 'Not kept on the node', removable: false };
-const OTHER = { host: 'ceph3', state: 'foreign_version', text: 'Another version of the broker is on the node', removable: true, scope: 'all' };
+const OTHER = { host: 'ceph3', state: 'foreign_version', text: 'Another version of the broker is on the node', removable: true };
 
 beforeEach(() => {
   vi.mocked(runtime.callAction).mockReset();
@@ -57,7 +57,7 @@ test('the removal is asked of the host as its own run, without the sheet taking 
   await waitFor(() => expect(screen.getByText('Not kept on the node')).toBeInTheDocument());
   const options = vi.mocked(runtime.runAction).mock.calls[0]![0];
   expect(options.request.action).toBe('broker-remove');
-  expect(runtime.valueToJSON(options.request.input)).toEqual({ host: 'ceph1', scope: 'own' });
+  expect(runtime.valueToJSON(options.request.input)).toEqual({ host: 'ceph1' });
   expect(options).not.toHaveProperty('reviewed');
   expect(screen.queryByRole('button', { name: 'Remove from the node' })).toBeNull();
 });
@@ -85,4 +85,18 @@ test('a host that cannot be asked says why, and the others are shown', async () 
   open();
   await waitFor(() => expect(screen.getByText('Not kept on the node')).toBeInTheDocument());
   expect(screen.getAllByRole('listitem')).toHaveLength(2);
+});
+
+test('a copy that stays after a removal is said so in the words of both plugins, with no Remove button, and the page is told', async () => {
+  const stays = { host: 'ceph1', state: 'kept', version: 'v0.4.0', size: 16100000, text: 'This plugin no longer uses the copy on the node. It stays, because another program or computer uses it.', removable: false, used_by_others: true };
+  vi.mocked(runtime.callAction).mockResolvedValue(told(KEPT));
+  vi.mocked(runtime.runAction).mockResolvedValue({ status: 'ok', value: told(stays) });
+  const changed = vi.fn();
+  render(<BrokerKept connection={connection} hosts={[host('ceph1')]} onChanged={changed} />);
+  open();
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove from the node' }));
+  await waitFor(() => expect(screen.getByText(stays.text)).toBeInTheDocument());
+  expect(screen.queryByText(/Broker kept on the node/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Remove from the node' })).toBeNull();
+  expect(changed).toHaveBeenCalledTimes(1);
 });
