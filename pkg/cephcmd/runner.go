@@ -75,3 +75,24 @@ var ErrNotAllowed = errors.New("cephcmd: the runner does not allow this command"
 // ErrOutputTooLarge is returned by a runner when standard output exceeds
 // Limits.MaxBytes.
 var ErrOutputTooLarge = errors.New("cephcmd: output exceeds limit")
+
+// BatchItem is one command of a batch with the limits of its own.
+type BatchItem struct {
+	Vector Vector
+	Limits Limits
+}
+
+// ErrNotRun marks an item of a batch that was not run, or whose answer did not come: the batch ended before it (an
+// earlier item hit its time limit, the batch was cancelled, or the node cannot run batches). Nothing is known of the
+// command, and it is safe to run it again by itself. It is never a failure of the connection.
+var ErrNotRun = errors.New("cephcmd: the command was not run in this batch")
+
+// BatchRunner is a Runner that runs several commands of the read table in one go, so that they share one remote
+// session. RunBatch calls deliver once for each item, in the order of the items, as soon as that item has ended: the
+// result is as Run returns it. deliver is not called concurrently and must not block for long. An item that was not
+// run gets ErrNotRun. RunBatch returns when the batch has ended, after the last deliver; its error is only a failure
+// that no item can carry (ctx ended before anything ran).
+type BatchRunner interface {
+	Runner
+	RunBatch(ctx context.Context, items []BatchItem, deliver func(i int, out Output, err error)) error
+}

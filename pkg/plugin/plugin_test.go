@@ -13,6 +13,7 @@ import (
 	"github.com/omniviewdev/plugin-sdk/pkg/types"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
 )
 
 func TestPluginThroughTheSDKTransport(t *testing.T) {
@@ -272,28 +273,30 @@ func TestDeniedStatusRefusesTheStart(t *testing.T) {
 	}
 }
 
-func TestAClusterLostAtTheFirstReadDoesNotStart(t *testing.T) {
+// The status that proved the cluster is its first read: a cluster that answers it starts, and one that is gone right
+// after is lost in the snapshots that follow.
+func TestAClusterLostRightAfterTheFirstReadStartsAndIsShownLost(t *testing.T) {
 	h := newHarness(t)
-	// Probe, and the probe that Open makes, read `status`; every call after them fails: the first refresh finds nothing.
-	h.runners["lab"].set(func(f *fakeRunner) { f.downAfter = 3 })
+	// Probe reads `status` (the one call that is answered) and every call after it fails.
+	h.runners["lab"].set(func(f *fakeRunner) { f.downAfter = 2 })
 	if _, err := h.client.LoadConnections(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	_, err := h.client.StartConnection(context.Background(), "lab")
-	if err == nil {
-		t.Fatal("a connection that cannot read its cluster starts")
+	if _, err := h.client.StartConnection(context.Background(), "lab"); err != nil {
+		t.Fatalf("a cluster that answered its first read does not start: %v", err)
 	}
-	if code := codeOf(err); code != "CONNECTION_ERROR" {
-		t.Errorf("code %s: %v", code, err)
+	s, ok := h.sessions().get("lab")
+	if !ok {
+		t.Fatal("no session")
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for !h.runners["lab"].isClosed() {
+	for {
+		if snap := s.cluster.Latest(); snap != nil && snap.Conn.State == cluster.ConnLost {
+			return
+		}
 		if time.Now().After(deadline) {
-			t.Fatal("the runner of a failed start is closed")
+			t.Fatalf("the cluster is not shown lost: %+v", s.cluster.Latest().Conn)
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-	if _, ok := h.sessions().get("lab"); ok {
-		t.Error("a failed start leaves its session registered")
 	}
 }

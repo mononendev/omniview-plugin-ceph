@@ -191,6 +191,7 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 			}
 		}
 	}
+	var probed *cluster.ProbeResult
 	if fsid == "" {
 		probe, err := cluster.Probe(ctx, runner)
 		if err != nil {
@@ -198,11 +199,12 @@ func (p *provider) createClient(ctx context.Context, conn types.Connection) (*se
 			return nil, startFailure(spec, runner, err)
 		}
 		fsid = probe.FSID
+		probed = &probe
 		if setter, ok := runner.(interface{ SetFSID(string) }); ok {
 			setter.SetFSID(fsid)
 		}
 	}
-	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Changes: spec.Changes, Interval: refreshInterval})
+	c, err := cluster.Open(ctx, runner, cluster.Options{ExpectedFSID: fsid, Sensitive: spec.Sensitive, Changes: spec.Changes, Interval: refreshInterval, Probed: probed})
 	if err != nil {
 		_ = runner.Close()
 		err = startFailure(spec, runner, err)
@@ -236,9 +238,14 @@ func (p *provider) destroyClient(ctx context.Context, s *session) error {
 // onStart waits for the first snapshot, which comes right after the first `status`: the parts arrive in later
 // snapshots. A connection whose monitors do not answer does not start.
 func (p *provider) onStart(ctx context.Context, conn types.Connection, s *session) error {
-	snap, _, err := s.next(ctx, 0)
-	if err != nil {
+	if _, _, err := s.next(ctx, 0); err != nil {
 		return err
+	}
+	// The start is judged by the first thing the cluster published, not by what a later read made of it: a cluster that
+	// answered once and was lost right after starts, and is shown as lost.
+	snap := s.cluster.First()
+	if snap == nil {
+		return errSessionClosed
 	}
 	if _, err := s.newest(); err != nil {
 		return err
@@ -469,6 +476,8 @@ type transportInfo struct {
 	failure  *transportFailure
 	mismatch *sshrunner.ClusterMismatchError
 	passed   []sshrunner.Passed
+	// batchesOff: see transportBody.BatchesOff.
+	batchesOff string
 	// insecure: the kubeconfig of a Rook cluster does not check the certificate of the API server.
 	insecure bool
 }
@@ -486,7 +495,7 @@ func transportOf(s *session) *transportInfo {
 	switch r := s.runner.(type) {
 	case *sshrunner.Runner:
 		info := r.Info()
-		out := &transportInfo{via: viaSSH, node: info.Node, state: info.State, since: info.Since, mismatch: info.Mismatch, passed: info.Passed}
+		out := &transportInfo{via: viaSSH, node: info.Node, state: info.State, since: info.Since, mismatch: info.Mismatch, passed: info.Passed, batchesOff: info.BatchesOff}
 		if f := info.Failure; f != nil {
 			out.failure = &transportFailure{Class: string(f.Class), Title: f.Title, Message: f.Message, Suggestion: f.Suggestion}
 		}

@@ -326,8 +326,9 @@ func TestLoadWhileEverythingChanges(t *testing.T) {
 			t.Errorf("%s read %d times in one minute", fast, perName[fast])
 		}
 	}
-	// status: the status lane, and at most two confirmations per pass.
-	if perName[cephcmd.CmdStatus] > 18 {
+	// status: the status lane, and at most two confirmations per pass; the pass of the first full read confirms two more
+	// times, so that the sources that wait for the first parts have them early (earlyCommit).
+	if perName[cephcmd.CmdStatus] > 18+2 {
 		t.Errorf("status %d times a minute", perName[cephcmd.CmdStatus])
 	}
 	tries := 0

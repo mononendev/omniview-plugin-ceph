@@ -1,6 +1,7 @@
 package sshrunner
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -42,6 +44,8 @@ type Options struct {
 	// Changes is the opt-in of the connection (`changes: true`): only then does the runner run a command of the change
 	// table, as Run.ChangeUser. Without it every change is refused before a connection is used.
 	Changes bool
+	// Notice is told once when batches of commands are off for a connection, with the reason.
+	Notice func(string)
 }
 
 // ClusterMismatchError says that a node reached another cluster than the one the connection is for. It is not a
@@ -68,6 +72,8 @@ type Info struct {
 	// Passed are the nodes that were tried and did not answer before Node did, in the order they were tried. A dial
 	// that reaches a node with the first try leaves it empty.
 	Passed []Passed
+	// BatchesOff is why the commands of this connection do not run in batches ("" when they do).
+	BatchesOff string
 }
 
 // Passed is a node that was given up in favour of the next one.
@@ -105,6 +111,19 @@ type Runner struct {
 	trying string
 	// tools is the lane of rbd and radosgw-admin: MaxToolSessions of the sessions at most.
 	tools chan struct{}
+	// procs and bulk bound the processes of ceph, rbd and radosgw-admin that the reads of this runner have on the node
+	// at once (MaxProcesses), of which batches and tool commands at most MaxBulk.
+	procs, bulk chan struct{}
+	// seed: see takeSeed.
+	seed *seed
+	// noFileUntil: until then the reads of this connection run without a file for their error output, because the node
+	// said that it has no room (see noRoom); a new connection forgets it. Guarded by mu.
+	noFileUntil time.Time
+	// batchOff is why batches are off for this connection ("" when they are on); notice says it once. Guarded by mu.
+	batchOff string
+	notice   func(string)
+	// noBatch: the node cannot run the batch script; the commands run one by one.
+	noBatch atomic.Bool
 }
 
 // MaxSessions is how many commands a runner runs at once on its connection.
@@ -124,7 +143,8 @@ func New(o Options) (*Runner, error) {
 		o.Backoff = DefaultBackoff
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions)}, nil
+	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions),
+		procs: make(chan struct{}, MaxProcesses), bulk: make(chan struct{}, MaxBulk), notice: o.Notice}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -138,7 +158,9 @@ func (r *Runner) SetFSID(fsid string) {
 func (r *Runner) Info() Info {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.info
+	info := r.info
+	info.BatchesOff = r.batchOff
+	return info
 }
 
 // Reset forgets the wait after a failure, so that the next Run dials at once. It is called after a host key was
@@ -324,7 +346,24 @@ func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limit
 		return cephcmd.Output{}, err
 	}
 	defer release()
+	// The process of the command counts among the MaxProcesses; a tool command is bulk work (see MaxBulk).
+	if isToolVector(argv) {
+		if err := r.bulkLane(ctx); err != nil {
+			return cephcmd.Output{}, err
+		}
+		defer r.bulkRelease()
+	} else {
+		if err := r.procLane(ctx); err != nil {
+			return cephcmd.Output{}, err
+		}
+		defer func() { <-r.procs }()
+	}
 	return r.send(ctx, remote, limits)
+}
+
+// isToolVector says whether argv is a vector of rbd or radosgw-admin.
+func isToolVector(argv []string) bool {
+	return len(argv) > 0 && slices.Contains(cephcmd.Programs, cephcmd.Program(argv[0]))
 }
 
 // Write runs the write that the change gate approved with t, once. See cephgate.Target.
@@ -355,12 +394,48 @@ func (r *Runner) connected(ctx context.Context) (*sshaccess.Lease, error) {
 	return lease, err
 }
 
+// seed is the answer of the check of a new connection, `status`, kept for the next read of `status`.
+type seed struct {
+	lease  *sshaccess.Lease
+	remote []string
+	out    cephcmd.Output
+	at     time.Time
+}
+
+// seedAge is how old the answer of the check of a connection may be when a read of `status` takes it.
+const seedAge = 3 * time.Second
+
+// takeSeed gives the answer of the check of the connection to the read of remote, once, when it is that command on this
+// connection and the answer is a moment old.
+func (r *Runner) takeSeed(lease *sshaccess.Lease, remote []string) (cephcmd.Output, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sd := r.seed
+	r.seed = nil
+	if sd == nil || sd.lease != lease || !slices.Equal(sd.remote, remote) || time.Since(sd.at) > seedAge {
+		return cephcmd.Output{}, false
+	}
+	return sd.out, true
+}
+
 func (r *Runner) send(ctx context.Context, remote []string, limits cephcmd.Limits) (cephcmd.Output, error) {
 	lease, err := r.connected(ctx)
 	if err != nil {
 		return cephcmd.Output{}, err
 	}
+	if out, ok := r.takeSeed(lease, remote); ok {
+		return out, nil
+	}
+	if r.noFile() {
+		return r.execMode(ctx, lease, remote, limits, true)
+	}
 	out, err := r.exec(ctx, lease, remote, limits)
+	if err == nil && noRoom(out) && ctx.Err() == nil {
+		// ceph (a program of Python) fails with exit 120 when it cannot write its error output to the full disk of the node:
+		// the command only reads, once more without a file for it, and so do the next ones for a while.
+		r.setNoFile(noFileFor)
+		return r.execMode(ctx, lease, remote, limits, true)
+	}
 	if errors.Is(err, errNoResult) && ctx.Err() == nil {
 		// sshd now and then ends a session with the last of its output not delivered (seen when the command is over and
 		// the shell leaves at once). The marker tells that the answer is incomplete, and the commands only read: once
@@ -446,6 +521,10 @@ func (r *Runner) acquire(ctx context.Context) (*sshaccess.Lease, error) {
 			return nil, transport(ErrClosed)
 		}
 		r.lease, r.leased = lease.lease, lease.index
+		// what a node cannot do is known of that node only
+		r.noBatch.Store(false)
+		r.batchOff = ""
+		r.noFileUntil = time.Time{}
 		r.lastErr, r.wait, r.retryAt = nil, 0, time.Time{}
 		r.info = Info{Node: r.acc.Nodes[lease.index].Name, State: "connected", Since: r.nowFn(), Passed: lease.passed}
 		r.mu.Unlock()
@@ -562,7 +641,17 @@ func (r *Runner) verify(ctx context.Context, lease *sshaccess.Lease, index int) 
 	if want == "" {
 		return nil
 	}
-	status, _, err := cephcmd.Run(ctx, onLease{r: r, lease: lease}, 0, cephcmd.Status())
+	started := time.Now()
+	status, raw, err := cephcmd.Run(ctx, onLease{r: r, lease: lease}, 0, cephcmd.Status())
+	if err == nil {
+		// The answer is a read of `status` like any other: the call that made the connection gets it instead of reading
+		// it again, if it asks for `status` within a moment.
+		if remote, rerr := r.command(cephcmd.Status().Argv().Words()); rerr == nil {
+			r.mu.Lock()
+			r.seed = &seed{lease: lease, remote: remote, out: cephcmd.Output{Stdout: raw}, at: started}
+			r.mu.Unlock()
+		}
+	}
 	if err != nil {
 		var cmd *cephcmd.Error
 		if errors.As(err, &cmd) && cmd.Kind != cephcmd.KindTransport && cmd.Kind != cephcmd.KindUnavailable && cmd.Kind != cephcmd.KindCanceled {
@@ -597,6 +686,15 @@ func (o onLease) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limit
 // exec runs the remote command on the lease and reads what it printed. Cancelling ctx, the timeout and the limit end
 // the session, and closing a session with a terminal hangs up on the node: the command ends there too.
 func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []string, limits cephcmd.Limits) (cephcmd.Output, error) {
+	return r.execMode(ctx, lease, remote, limits, false)
+}
+
+// noSpaceNote is the start of the line that the script prints when a command failed and the node has no free space in
+// its temporary directory.
+const noSpaceNote = "omniview: the node has no free space"
+
+// execMode is exec; noStderr runs the command with its standard error thrown away, so that no temporary file is needed.
+func (r *Runner) execMode(ctx context.Context, lease *sshaccess.Lease, remote []string, limits cephcmd.Limits, noStderr bool) (cephcmd.Output, error) {
 	if limits.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limits.Timeout)
@@ -626,7 +724,11 @@ func (r *Runner) exec(ctx context.Context, lease *sshaccess.Lease, remote []stri
 	out.onLimit = func() { stop(errTooLarge) }
 	stdin, input := io.Pipe()
 	defer func() { _ = input.Close() }()
-	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
+	mode := "0"
+	if noStderr {
+		mode = "1"
+	}
+	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout), mode}, remote...)
 	// The session does not follow ctx: a command that is cancelled is interrupted first, and the session is closed
 	// when the command has ended on the node or after the grace.
 	sctx, closeSession := context.WithCancel(context.WithoutCancel(ctx))
@@ -771,4 +873,26 @@ func isNoTerminal(err error) bool {
 func isSessionLimit(err error) bool {
 	var refused *ssh.OpenChannelError
 	return errors.As(err, &refused) && (refused.Reason == ssh.ResourceShortage || refused.Reason == ssh.ConnectionFailed)
+}
+
+// noRoom says that a command failed with exit 120 and the node said that it has no free space for its temporary files.
+func noRoom(out cephcmd.Output) bool {
+	return out.ExitCode == 120 && bytes.Contains(out.Stderr, []byte(noSpaceNote))
+}
+
+// noFileFor is how long the reads of a connection go without a file for their error output after the node said that it
+// has no room for one.
+const noFileFor = 5 * time.Minute
+
+func (r *Runner) setNoFile(d time.Duration) {
+	r.mu.Lock()
+	r.noFileUntil = time.Now().Add(d)
+	r.mu.Unlock()
+}
+
+// noFile says that the reads run without a file for their error output now.
+func (r *Runner) noFile() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Now().Before(r.noFileUntil)
 }

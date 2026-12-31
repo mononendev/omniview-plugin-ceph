@@ -23,8 +23,26 @@ import (
 // busybox lacks. `stty -onlcr` keeps the output byte for byte.
 //
 // The script is fixed text. The command is passed as arguments, which sshshell quotes one by one: no shell string is
-// built from data. $1 is the nonce, $2 the limit on the node in seconds.
-const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; shift 2; ` +
+// built from data. $1 is the nonce, $2 the limit on the node in seconds, $3 is 1 to keep no standard error (no
+// temporary file) when, and only when, the node has no room for one at that moment: where the disk is full ceph itself
+// fails when it cannot write its error output. With room, the error output is kept as ever.
+const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; q=$3; shift 3; ` +
+	`td=${TMPDIR:-/tmp}; lo() { fa=$(df -Pk "$td" 2>/dev/null | tail -n 1 | { read -r _ _ _ f _; echo "$f"; }); case $fa in ''|*[!0-9]*) return 1;; esac; [ "$fa" -lt 64 ]; }; ` +
+	`ns() { [ "$r" = 0 ] && return 0; lo && printf 'omniview: the node has no free space in %s (ceph needs it for its own output and fails with exit 120 without it; the error text of a command is not kept while it is full)\n' "$td"; return 0; }; ` +
+	`if [ "$q" = 1 ] && lo; then e=/dev/null; else e=$(mktemp) || { printf '\n%s 125\nno temporary file could be made on the node\n' "$n"; exit 125; }; fi; ` +
+	`exec 3>"$e" 4<"$e"; [ "$e" = /dev/null ] || rm -f "$e"; c=; k=; set -m 2>/dev/null; ` +
+	`sg() { kill -"$1" "-$c" 2>/dev/null || { pkill -"$1" -P "$c" 2>/dev/null; kill -"$1" "$c" 2>/dev/null; }; }; ` +
+	`end() { sg TERM; ( sleep 3; sg KILL ) </dev/null >/dev/null 2>&1 & w=$!; wait "$c" 2>/dev/null; kill "-$w" 2>/dev/null || kill "$w" 2>/dev/null; ` +
+	`[ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; sg KILL; exit 129; }; ` +
+	`trap 'k=1; [ -n "$c" ] && end' HUP INT TERM; ` +
+	`"$@" 2>&3 3>&- 4<&- </dev/null & c=$!; [ -n "$k" ] && end; ` +
+	`if [ "$l" -gt 0 ]; then ( i=0; while [ "$i" -lt "$l" ] && kill -0 "$$" 2>/dev/null; do sleep 1; i=$((i+1)); done; ` +
+	`sg TERM; sleep 5; sg KILL ) </dev/null >/dev/null 2>&1 & d=$!; fi; ` +
+	`wait "$c"; r=$?; [ -n "$d" ] && { kill "-$d" 2>/dev/null || kill "$d" 2>/dev/null; }; printf '\n%s %d\n' "$n" "$r"; ns; head -c 65536 <&4`
+
+// toolboxScript is the script of 0.3.1, byte for byte, which the runner of a Rook toolbox runs in its pod: it takes no mode
+// argument and does not look at the free space of a disk. See script for what it does.
+const toolboxScript = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; shift 2; ` +
 	`e=$(mktemp) || { printf '\n%s 125\nno temporary file could be made on the node\n' "$n"; exit 125; }; ` +
 	`exec 3>"$e" 4<"$e"; rm -f "$e"; c=; k=; set -m 2>/dev/null; ` +
 	`sg() { kill -"$1" "-$c" 2>/dev/null || { pkill -"$1" -P "$c" 2>/dev/null; kill -"$1" "$c" 2>/dev/null; }; }; ` +

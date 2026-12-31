@@ -492,11 +492,12 @@ func TestWatchAndClose(t *testing.T) {
 	}
 	ch := c.Watch(context.Background())
 	s := <-ch
-	if s == nil || s.Seq != 1 {
+	if s == nil || s.Seq < 1 {
 		t.Fatalf("first watch value %+v", s)
 	}
-	if c.Latest() != s {
-		t.Fatal("Latest differs from the watched snapshot")
+	// the lanes go on reading, so Latest may already be newer than the first value
+	if l := c.Latest(); l == nil || l.Seq < s.Seq {
+		t.Fatal("Latest is older than the watched snapshot")
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)

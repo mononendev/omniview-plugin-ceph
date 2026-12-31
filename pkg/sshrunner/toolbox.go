@@ -641,7 +641,7 @@ func (t *Toolbox) exec(ctx context.Context, p *toolboxPod, remote []string, limi
 	out.onLimit = func() { stop(errTooLarge) }
 	stdin, input := io.Pipe()
 	defer func() { _ = input.Close() }()
-	argv := append([]string{"sh", "-c", script, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
+	argv := append([]string{"sh", "-c", toolboxScript, "omniview-ceph", hex.EncodeToString(nonce[:]), nodeLimit(limits.Timeout)}, remote...)
 	executor, err := p.api.executor(t.rook.Namespace, p.name, p.container, argv, &t.spdy)
 	if err != nil {
 		return cephcmd.Output{}, transport(&ToolboxError{Class: ClassKubeconfig, Title: "Context not usable", Message: "The exec client of the " + where(&t.rook) + " cannot be built."})

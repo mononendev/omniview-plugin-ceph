@@ -1308,6 +1308,9 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 	var said []string
 	var failure error
 	done := 0
+	// What a read of the cluster has in flight or has read until the write is done describes the cluster before it: the
+	// refresh does not use it (see cluster.Invalidate).
+	s.cluster.Invalidate()
 	for _, w := range pl.writes {
 		// The opt-in is read again before each command, also between the OSDs of one change.
 		out, err := cephgate.Send(ctx, target, release, w, func(ctx context.Context) error {
@@ -1343,6 +1346,8 @@ func (p *provider) runChange(ctx context.Context, s *session, req resource.Actio
 		}
 		done++
 	}
+	// Reads that ran while the write did describe the cluster before it too.
+	s.cluster.Invalidate()
 	// The outcome is read from the cluster, also when the caller went away.
 	actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), afterTimeout)
 	defer acancel()

@@ -66,6 +66,40 @@ func (r *Runner) mutantFields(ctx context.Context, lease *sshaccess.Lease) {
 }
 `
 
+// The same on the session of the batch-less path that replaced exec.
+const fieldsExecMode = `package sshrunner
+
+import (
+	"context"
+	"strings"
+
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// mutantFieldsMode is a bad change: a change command cut from a string, sent through execMode.
+func (r *Runner) mutantFieldsMode(ctx context.Context, lease *sshaccess.Lease) {
+	_, _ = r.execMode(ctx, lease, strings.Fields("ceph osd out any --format json"), cephcmd.Limits{}, true)
+}
+`
+
+// A vector that command() let through (a tool vector, with the users of the tools named) given to the batch.
+const toolBatch = `package sshrunner
+
+import (
+	"context"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// mutantToolBatch is a bad change: a vector of rbd sent in a batch, past the tool lane and the pace.
+func (r *Runner) mutantToolBatch(ctx context.Context, v cephcmd.Vector) {
+	remote, _ := r.command(v.Words())
+	_, _ = r.runPlanned(ctx, []plannedItem{{remote: remote}}, func(int, cephcmd.Output, error) {})
+}
+`
+
 const windowsFile = `//go:build windows
 
 package plugin
@@ -237,6 +271,10 @@ var mutants = []mutant{
 		pkgs: []string{"./hack/changesafety/"}, run: "RawVector"},
 	{name: "bypass fields_exec: a command cut from a string to the session", file: "pkg/sshrunner/mutant_fields.go", add: fieldsExec,
 		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner|Built"},
+	{name: "bypass fields_exec_mode: a command cut from a string to execMode", file: "pkg/sshrunner/mutant_fieldsmode.go", add: fieldsExecMode,
+		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner|Built"},
+	{name: "bypass tool_batch: a vector of the tool table to the batch", file: "pkg/sshrunner/mutant_toolbatch.go", add: toolBatch,
+		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner"},
 	{name: "bypass windows_file: a start in a Windows file", file: "pkg/plugin/mutant_windows.go", add: windowsFile,
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
 	{name: "bypass new_cmd: exec.Cmd made with new", file: "pkg/plugin/mutant_newcmd.go", add: newCmd,

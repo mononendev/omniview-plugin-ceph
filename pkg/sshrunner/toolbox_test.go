@@ -62,7 +62,7 @@ func TestToolboxRunsTheCommandOfTheTableAsItsVector(t *testing.T) {
 	}
 	for _, argv := range commands {
 		want := append([]string{"ceph", "--id", "omniview-ro"}, statusArgv.Words()...)
-		if len(argv) != 6+len(want) || argv[0] != "sh" || argv[1] != "-c" || argv[2] != script || argv[3] != "omniview-ceph" || argv[5] != "30" || !slices.Equal(argv[6:], want) {
+		if len(argv) != 6+len(want) || argv[0] != "sh" || argv[1] != "-c" || argv[2] != toolboxScript || argv[3] != "omniview-ceph" || argv[5] != "30" || !slices.Equal(argv[6:], want) {
 			t.Fatalf("exec vector %q", argv)
 		}
 	}
