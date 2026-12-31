@@ -62,7 +62,7 @@ func TestToolboxRunsTheCommandOfTheTableAsItsVector(t *testing.T) {
 	}
 	for _, argv := range commands {
 		want := append([]string{"ceph", "--id", "omniview-ro"}, statusArgv.Words()...)
-		if len(argv) != 7+len(want) || argv[0] != "sh" || argv[1] != "-c" || argv[2] != script || argv[3] != "omniview-ceph" || argv[5] != "30" || argv[6] != "0" || !slices.Equal(argv[7:], want) {
+		if len(argv) != 6+len(want) || argv[0] != "sh" || argv[1] != "-c" || argv[2] != toolboxScript || argv[3] != "omniview-ceph" || argv[5] != "30" || !slices.Equal(argv[6:], want) {
 			t.Fatalf("exec vector %q", argv)
 		}
 	}
@@ -689,10 +689,10 @@ func TestToolboxWritesWhatTheJudgeAllows(t *testing.T) {
 		}
 		commands := k.Commands()
 		argv := commands[len(commands)-1]
-		if len(argv) < 10 || !slices.Equal(argv[7:10], []string{"ceph", "--id", "omniview-rw"}) {
+		if len(argv) < 9 || !slices.Equal(argv[6:9], []string{"ceph", "--id", "omniview-rw"}) {
 			t.Fatalf("exec vector %q", argv)
 		}
-		cmd, ok := gatetest.Read(argv[10:])
+		cmd, ok := gatetest.Read(argv[9:])
 		if !ok {
 			t.Fatalf("the judge cannot read %q", argv)
 		}
