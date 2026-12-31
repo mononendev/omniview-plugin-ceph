@@ -45,6 +45,9 @@ var starterPackages = map[string]bool{
 	"github.com/omniviewdev/systems-broker/pkg/sshshell": true,
 }
 
+// keptStarters are the methods that check or remove the broker that stays on a node.
+var keptStarters = map[string]bool{"CheckKept": true, "RemoveKept": true}
+
 // starterNames are the objects of other packages that do: SSH clients, sessions and channels, and the process calls of
 // the operating system.
 var (
@@ -57,6 +60,12 @@ var (
 func starterObject(obj types.Object) bool {
 	if obj == nil || obj.Pkg() == nil {
 		return false
+	}
+	// CheckKept and RemoveKept of the brokers run a fixed script of the library on a node over its SSH connection. They take
+	// a host name and a scope and no command, but they open a session, so they are a start by name: of the library's and of
+	// the plugin's own interface that stands for it.
+	if fn, ok := obj.(*types.Func); ok && keptStarters[fn.Name()] {
+		return true
 	}
 	switch path := obj.Pkg().Path(); {
 	case starterPackages[path]:
@@ -136,6 +145,8 @@ var allowedStarters = map[string]string{
 	"pkg/sshrunner/runner.go (*Runner).execMode":                     "the one SSH session of the plain and cephadm runners; its vector comes only from command (reads of the table) or changeCommand (a ticket of the gate)",
 	"pkg/sshrunner/batch.go (*Runner).execBatch":                     "the one SSH session of a batch of reads of the plain and cephadm runners; its vectors come only from command, for reads of ceph of the table (validVector), never from a change or a tool",
 	"pkg/sshrunner/runner.go alive":                                  "a keepalive request on the SSH client of the lease; it opens no session",
+	"pkg/plugin/brokerkept.go (*session).checkKept":                  "the one place that asks a host what it holds of the broker: a fixed check of the library on the host's shared SSH connection, for a host name of the connection; it takes no command, and only a person's press reaches it (runBrokerAction)",
+	"pkg/plugin/brokerkept.go (*session).removeKept":                 "the one place that removes the broker a host keeps: a fixed removal of the library, with its own checks of owner and marker, for a host name of the connection and the scope own or all; it takes no command, and only a person's confirmed press reaches it (runBrokerAction)",
 	"pkg/sshrunner/kube.go (*kubeAPI).executor":                      "makes the exec stream of the toolbox runner, for (*Toolbox).exec only",
 	"pkg/sshrunner/toolbox.go (*Toolbox).exec":                       "runs the vector of (*Toolbox).command or changeCommand in the pod",
 	"pkg/sshrunner/sshdtest/sshdtest.go (*Node).serve":               "test helper: the SSH server of a fake node on this computer",
@@ -168,22 +179,27 @@ var sinks = map[string]bool{
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).execMode":   true,
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).exec":      true,
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).send":      true,
+	// The two places that open a session on a node to check or remove the kept broker: only a person's action reaches them.
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/plugin.session).checkKept":  true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/plugin.session).removeKept": true,
 }
 
 // allowedSinks is every use of a sink, with the reason.
 var allowedSinks = map[string]string{
-	"pkg/sshrunner (*Runner).Run: (*sshrunner.Runner).send":             "a read: the vector of command",
-	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).execMode":        "a read made again without a file for its standard error, on a node with a full disk",
-	"pkg/sshrunner (*Runner).exec: (*sshrunner.Runner).execMode":        "exec is execMode with the usual standard error",
-	"pkg/sshrunner (*Runner).RunBatch: (*sshrunner.Runner).runPlanned":  "a batch of reads: the vectors that RunBatch took from command, each checked by validVector and not sensitive",
-	"pkg/sshrunner (*Runner).runPlanned: (*sshrunner.Runner).execBatch": "a batch of reads: the vectors that RunBatch took from command, each a read of ceph of the table that is not sensitive",
-	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).exec":            "send runs the vector it was given on a lease",
-	"pkg/sshrunner (*Runner).Write: (*sshrunner.Runner).exec":           "a write: the vector of changeCommand, from a ticket of the gate",
-	"pkg/sshrunner onLease.Run: (*sshrunner.Runner).exec":               "a read on a lease: the vector of command",
-	"pkg/sshrunner (*Toolbox).Run: (*sshrunner.Toolbox).send":           "a read: the vector of command",
-	"pkg/sshrunner (*Toolbox).send: (*sshrunner.Toolbox).exec":          "send runs the vector it was given in a pod",
-	"pkg/sshrunner (*Toolbox).Write: (*sshrunner.Toolbox).exec":         "a write: the vector of changeCommand, from a ticket of the gate",
-	"pkg/sshrunner onPod.Run: (*sshrunner.Toolbox).exec":                "a read in one pod: the vector of command",
+	"pkg/sshrunner (*Runner).Run: (*sshrunner.Runner).send":               "a read: the vector of command",
+	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).execMode":          "a read made again without a file for its standard error, on a node with a full disk",
+	"pkg/sshrunner (*Runner).exec: (*sshrunner.Runner).execMode":          "exec is execMode with the usual standard error",
+	"pkg/sshrunner (*Runner).RunBatch: (*sshrunner.Runner).runPlanned":    "a batch of reads: the vectors that RunBatch took from command, each checked by validVector and not sensitive",
+	"pkg/sshrunner (*Runner).runPlanned: (*sshrunner.Runner).execBatch":   "a batch of reads: the vectors that RunBatch took from command, each a read of ceph of the table that is not sensitive",
+	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).exec":              "send runs the vector it was given on a lease",
+	"pkg/sshrunner (*Runner).Write: (*sshrunner.Runner).exec":             "a write: the vector of changeCommand, from a ticket of the gate",
+	"pkg/sshrunner onLease.Run: (*sshrunner.Runner).exec":                 "a read on a lease: the vector of command",
+	"pkg/sshrunner (*Toolbox).Run: (*sshrunner.Toolbox).send":             "a read: the vector of command",
+	"pkg/sshrunner (*Toolbox).send: (*sshrunner.Toolbox).exec":            "send runs the vector it was given in a pod",
+	"pkg/sshrunner (*Toolbox).Write: (*sshrunner.Toolbox).exec":           "a write: the vector of changeCommand, from a ticket of the gate",
+	"pkg/sshrunner onPod.Run: (*sshrunner.Toolbox).exec":                  "a read in one pod: the vector of command",
+	"pkg/plugin (*session).runBrokerAction: (*plugin.session).checkKept":  "the action of the broker section, which the descriptor keeps from agents and menus",
+	"pkg/plugin (*session).runBrokerAction: (*plugin.session).removeKept": "the action of the broker section, which the descriptor confirms and keeps from agents and menus",
 }
 
 // the write path: who may use what. A use is any: a call, a method value, a method expression.

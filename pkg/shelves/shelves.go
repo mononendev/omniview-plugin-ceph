@@ -63,6 +63,8 @@ const (
 	HostNotRead = "not_read"
 	// HostReading: the read of the host had not ended when the answer was given; the next view uses it.
 	HostReading = "reading"
+	// HostStopped: a person stopped the start of the broker on the host; only the person's Try again starts it.
+	HostStopped = "stopped"
 )
 
 // Why a place is worth a look.
@@ -111,6 +113,18 @@ type Topology struct {
 	// view may start it again by itself.
 	NeedsRetry bool
 	RetryAt    *time.Time
+	// Upload is the broker on its way to the host, while State is HostReading.
+	Upload *Upload
+}
+
+// Upload is the broker on its way to a host: Sent of Total bytes have arrived on the host, and SecondsLeft is the
+// estimate at the present rate (0: not known). Phase is the step of the start: "connecting", "waiting" (for another
+// upload to end), "uploading", "verifying" or "starting".
+type Upload struct {
+	Phase       string `json:"phase"`
+	Sent        int64  `json:"sent"`
+	Total       int64  `json:"total"`
+	SecondsLeft int    `json:"seconds_left,omitempty"`
 }
 
 // Report is where the OSDs are. Build gives all of it; the views of views.go give the parts that fit an answer.
@@ -166,6 +180,8 @@ type Host struct {
 	// NeedsRetry and RetryAt say when the broker starts again after a failure.
 	NeedsRetry bool       `json:"needs_retry,omitempty"`
 	RetryAt    *time.Time `json:"retry_at,omitempty"`
+	// Upload is set while the broker is on its way to the host and the host is still being read.
+	Upload *Upload `json:"upload,omitempty"`
 	// Partial: the host could not see everything; what is absent is unknown, not empty.
 	Partial bool    `json:"partial,omitempty"`
 	OSDs    []int32 `json:"osds"`
@@ -699,7 +715,7 @@ func (b *builder) hostOut(name string, osds []int32) Host {
 		h.Reason = "The drives of " + name + " were not read."
 		return h
 	}
-	h.Node, h.Reason, h.Fix, h.NeedsRetry, h.RetryAt = t.Node, t.Reason, t.Fix, t.NeedsRetry, t.RetryAt
+	h.Node, h.Reason, h.Fix, h.NeedsRetry, h.RetryAt, h.Upload = t.Node, t.Reason, t.Fix, t.NeedsRetry, t.RetryAt, t.Upload
 	if t.State != "" {
 		h.State = t.State
 	}

@@ -102,6 +102,9 @@ function slotSection(osd: OSDBody, slots: Answer<Shelves>): KindDetail['sections
   const place = data.osds.find((candidate) => candidate.id === osd.id);
   const devices = place?.devices ?? [];
   if (devices.length === 0) {
+    // A host whose broker is on its way (an upload, say) is being read: the reason holds how far it is.
+    const reading = data.hosts.some((candidate) => candidate.name === place?.host && candidate.state === 'reading');
+    if (reading) return section([{ id: 'reading', lead: { kind: 'status', label: 'Reading', role: 'progress' }, title: { kind: 'text', text: place?.reason ?? 'Reading the drives of its host' } }]);
     return section([{ id: 'unknown', lead: { kind: 'status', label: 'Not known', role: 'info' }, title: { kind: 'text', text: place?.reason ?? 'Its devices are not known.' } }]);
   }
   const drives = drivesOf(data);

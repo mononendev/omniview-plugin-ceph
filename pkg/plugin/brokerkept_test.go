@@ -1,0 +1,489 @@
+//go:build !windows
+
+package plugin
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
+
+	v1 "github.com/omniviewdev/systems-broker/api/v1"
+	"github.com/omniviewdev/systems-broker/pkg/bootstrap"
+	"github.com/omniviewdev/systems-broker/pkg/client"
+	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/connections"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/shelves"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner"
+	"github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner/sshdtest"
+)
+
+// fakeBrokers are the brokers of hosts that a test drives: how each start goes, what a node holds, and what was asked.
+type fakeBrokers struct {
+	mu       sync.Mutex
+	acquire  func(ctx context.Context, host string) (hostLease, error)
+	statuses map[string]nodebroker.Status
+	acquired map[string]int
+	retried  []string
+	checks   atomic.Int32
+	removals []nodebroker.RemoveScope
+	kept     nodebroker.Kept
+	keptErr  error
+}
+
+func (f *fakeBrokers) Acquire(ctx context.Context, host string) (hostLease, error) {
+	f.mu.Lock()
+	if f.acquired == nil {
+		f.acquired = map[string]int{}
+	}
+	f.acquired[host]++
+	acquire := f.acquire
+	f.mu.Unlock()
+	return acquire(ctx, host)
+}
+
+func (f *fakeBrokers) Status(host string) nodebroker.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.statuses[host]
+}
+
+func (f *fakeBrokers) set(host string, st nodebroker.Status) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.statuses == nil {
+		f.statuses = map[string]nodebroker.Status{}
+	}
+	f.statuses[host] = st
+}
+
+func (f *fakeBrokers) count(host string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.acquired[host]
+}
+
+func (f *fakeBrokers) Retry(host string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retried = append(f.retried, host)
+}
+
+func (f *fakeBrokers) CheckKept(context.Context, string) (nodebroker.Kept, error) {
+	f.checks.Add(1)
+	return f.kept, f.keptErr
+}
+
+func (f *fakeBrokers) RemoveKept(_ context.Context, _ string, scope nodebroker.RemoveScope) (nodebroker.Kept, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removals = append(f.removals, scope)
+	return nodebroker.Kept{State: nodebroker.KeptNone}, f.keptErr
+}
+
+func (f *fakeBrokers) Close() {}
+
+type fakeLease struct{}
+
+func (fakeLease) DriveTopology(context.Context) (*client.DriveTopology, error) {
+	return &client.DriveTopology{Batch: &v1.Batch{}}, nil
+}
+func (fakeLease) Release() {}
+
+// labSession is a session of a lab with n hosts whose brokers are the fake's, with fast waits.
+func labSession(t *testing.T, n int, extra string, fake *fakeBrokers) (*session, []string) {
+	t.Helper()
+	c := sshdtest.NewCluster(t)
+	c.Extra = extra
+	for i := range n {
+		c.Add("n"+string(rune('1'+i)), testFSID)
+	}
+	spec := c.Spec(connections.RunPlain)
+	acc, err := sshrunner.NewAccess(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(acc.Manager.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := &session{spec: spec, acc: acc, brokers: fake, life: ctx}
+	s.drives = drives{wait: 10 * time.Second, settle: 30 * time.Millisecond, poll: 10 * time.Millisecond, stall: time.Minute}
+	return s, acc.NodeNames()
+}
+
+func startingUpload(sent, total int64, rate float64) nodebroker.Status {
+	return nodebroker.Status{State: nodebroker.Starting, Phase: nodebroker.PhaseUploading, BytesSent: sent, BytesTotal: total, Rate: rate}
+}
+
+// One host uploads its broker for a long time while another is read: the answer comes with the read host and shows the
+// other as uploading, with how far it is, in the words that both plugins use. The upload is not begun again, and its
+// host is shown when it ends.
+func TestAHostThatUploadsDoesNotHoldBackTheOnesThatAreRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	fake := &fakeBrokers{}
+	fake.acquire = func(ctx context.Context, host string) (hostLease, error) {
+		if !strings.HasPrefix(host, "n1") {
+			return fakeLease{}, nil
+		}
+		select {
+		case <-release:
+			return fakeLease{}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	s, hosts := labSession(t, 2, "broker: {enabled: true}\n", fake)
+	fake.set(hosts[0], startingUpload(2_400_000, 6_200_000, 95_000))
+
+	begun := time.Now()
+	out := s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+	if took := time.Since(begun); took > 3*time.Second {
+		t.Fatalf("the answer waited %s for the upload", took)
+	}
+	if out[hosts[1]].Drives == nil {
+		t.Fatalf("the host that is read is not shown: %+v", out[hosts[1]])
+	}
+	up := out[hosts[0]]
+	if up.State != shelves.HostReading || up.Upload == nil || up.Upload.Sent != 2_400_000 || up.Upload.Total != 6_200_000 || up.Upload.SecondsLeft != 40 {
+		t.Fatalf("the uploading host: %+v %+v", up, up.Upload)
+	}
+	if want := "Uploading the broker: 2.4 of 6.2 MB, about 40 s left"; up.Reason != want {
+		t.Fatalf("reason %q, want %q", up.Reason, want)
+	}
+
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		out = s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+		if out[hosts[0]].Drives != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the host was not shown after its upload: %+v", out[hosts[0]])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := fake.count(hosts[0]); n != 1 {
+		t.Fatalf("the upload was begun %d times", n)
+	}
+}
+
+// An upload that goes on is not cut by its age, however long, and one that stops showing a sign of life is ended and
+// waits for the person: no view begins it again.
+func TestAnUploadIsCutByItsSilenceAndNeverByItsAge(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	var sent atomic.Int64
+	fake.acquire = func(ctx context.Context, host string) (hostLease, error) {
+		if strings.HasPrefix(host, "n1") {
+			// Bytes arrive for six times the stall, then the broker is there.
+			end := time.After(600 * time.Millisecond)
+			tick := time.NewTicker(20 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-end:
+					return fakeLease{}, nil
+				case <-tick.C:
+					fake.set(host, startingUpload(sent.Add(1000), 1_000_000, 1000))
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			}
+		}
+		fake.set(host, startingUpload(10, 1_000_000, 0))
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s, hosts := labSession(t, 2, "broker: {enabled: true}\n", fake)
+	s.drives.stall = 100 * time.Millisecond
+
+	// The silent host ends first, and the answer does not wait for the one that uploads: it is read again until the
+	// upload ends, and shows no failure while bytes arrive.
+	begun := time.Now()
+	var out map[string]shelves.Topology
+	for {
+		out = s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+		if out[hosts[0]].Drives != nil {
+			break
+		}
+		if got := out[hosts[0]]; got.State != shelves.HostReading || time.Since(begun) > 5*time.Second {
+			t.Fatalf("an upload that made progress for 6 stalls was cut: %+v", got)
+		}
+	}
+	if time.Since(begun) < 500*time.Millisecond {
+		t.Fatalf("the upload ended after %s: the test did not run six stalls", time.Since(begun))
+	}
+	if n := fake.count(hosts[0]); n != 1 {
+		t.Fatalf("the upload was begun %d times", n)
+	}
+	silent := out[hosts[1]]
+	if silent.State != "failed" || !silent.NeedsRetry || !strings.Contains(silent.Reason, "showed no sign of life for 100ms") {
+		t.Fatalf("the silent upload: %+v", silent)
+	}
+	// Views that come later do not begin it again.
+	for range 3 {
+		s.topologies(context.Background(), hosts[1:], brokerOn, time.Time{})
+	}
+	if n := fake.count(hosts[1]); n != 1 {
+		t.Fatalf("the silent upload was begun %d times", n)
+	}
+	// The person's Try again lets it begin again.
+	s.drives.forget(hosts[1])
+	s.topologies(context.Background(), hosts[1:], brokerOn, time.Time{})
+	if n := fake.count(hosts[1]); n != 2 {
+		t.Fatalf("after Try again the upload was begun %d times", n)
+	}
+}
+
+// A person stops an upload: it ends at once, says so, and nothing begins it again before the person says Try again.
+func TestAPersonStopsAnUploadAndNothingBeginsItAgain(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	begun := make(chan struct{}, 4)
+	fake.acquire = func(ctx context.Context, host string) (hostLease, error) {
+		begun <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	fake.set(hosts[0], startingUpload(1000, 6_200_000, 1000))
+	s.drives.wait = 20 * time.Millisecond
+
+	if out := s.topologies(context.Background(), hosts, brokerOn, time.Time{}); out[hosts[0]].State != shelves.HostReading {
+		t.Fatalf("not reading: %+v", out[hosts[0]])
+	}
+	<-begun
+	stopped := time.Now()
+	if !s.drives.stop(hosts[0]) {
+		t.Fatal("the stop found no start")
+	}
+	var got shelves.Topology
+	for range 200 {
+		s.drives.wait = 2 * time.Second
+		if got = s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]; got.State == shelves.HostStopped {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got.State != shelves.HostStopped || !got.NeedsRetry || !strings.Contains(got.Reason, "You stopped") {
+		t.Fatalf("after the stop: %+v", got)
+	}
+	if time.Since(stopped) > 2*time.Second {
+		t.Fatalf("the stop took %s", time.Since(stopped))
+	}
+	for range 3 {
+		s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+	}
+	if n := fake.count(hosts[0]); n != 1 {
+		t.Fatalf("a view began the stopped upload again: %d starts", n)
+	}
+	s.drives.forget(hosts[0])
+	s.drives.wait = 20 * time.Millisecond
+	s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+	<-begun
+	if n := fake.count(hosts[0]); n != 2 {
+		t.Fatalf("after Try again: %d starts", n)
+	}
+}
+
+// A failure shows the library's own reason and advice, whatever the cause; after two failures the node waits for the
+// person, whose Try again reaches the brokers and begins the next start.
+func TestAFailureShowsTheLibrarysReasonAndTwoFailuresWaitForTheOperson(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	failure := &sshaccess.Error{Class: nodebroker.ClassStart, Title: "Broker did not start", Message: "The link to n1 stalled: 1.2 of 6.2 MB arrived in 30 s.", Suggestion: "Try again when the link is faster."}
+	fake.acquire = func(context.Context, string) (hostLease, error) { return nil, failure }
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+
+	first := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if first.State != "failed" || first.Reason != "Broker did not start: The link to n1 stalled: 1.2 of 6.2 MB arrived in 30 s." || first.Fix != "Try again when the link is faster." {
+		t.Fatalf("first failure: %+v", first)
+	}
+	if first.NeedsRetry {
+		t.Fatalf("one failed upload waits for the person: %+v", first)
+	}
+	// The second failed upload: the library says that only the person's Retry starts it again.
+	fake.set(hosts[0], nodebroker.Status{State: nodebroker.Failed, NeedsRetry: true})
+	second := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
+	if !second.NeedsRetry || second.State != string(nodebroker.Failed) || second.Reason != first.Reason {
+		t.Fatalf("second failure: %+v", second)
+	}
+	retry := mustValue(t, map[string]any{"host": hosts[0], "at": 1})
+	if _, err := s.runShelvesAction(context.Background(), resource.ActionRequest{Action: actionShelvesRetry, Input: retry}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.retried) != 1 || fake.retried[0] != hosts[0] {
+		t.Fatalf("Retry reached the brokers as %v", fake.retried)
+	}
+	fake.set(hosts[0], nodebroker.Status{State: nodebroker.Idle})
+	fake.acquire = func(context.Context, string) (hostLease, error) { return fakeLease{}, nil }
+	if got := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]; got.Drives == nil {
+		t.Fatalf("after Try again: %+v", got)
+	}
+	if n := fake.count(hosts[0]); n != 3 {
+		t.Fatalf("%d starts", n)
+	}
+}
+
+// With keep_broker off and an old copy on the node, a person's check finds it and offers the removal: the state is
+// asked only by that press, and no view of the shelves asks it.
+func TestAnOldCopyIsFoundByThePersonsCheckAndNoViewAsks(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	fake.acquire = func(context.Context, string) (hostLease, error) { return fakeLease{}, nil }
+	fake.kept = nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 16_123_456}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	if s.spec.SSH.Broker.KeepBroker {
+		t.Fatal("the option is on")
+	}
+	for range 3 {
+		s.topologies(context.Background(), hosts, brokerOn, time.Time{})
+	}
+	if fake.checks.Load() != 0 || len(fake.removals) != 0 {
+		t.Fatalf("views asked the node: %d checks, %d removals", fake.checks.Load(), len(fake.removals))
+	}
+	out := s.runBrokerActionAnswer(t, actionBrokerKept, map[string]any{"host": hosts[0]})
+	if out["state"] != "kept" || out["text"] != "Broker kept on the node: v0.4.0, 16.1 MB" || out["removable"] != true || out["scope"] != "own" {
+		t.Fatalf("check: %v", out)
+	}
+	if fake.checks.Load() != 1 {
+		t.Fatalf("%d checks", fake.checks.Load())
+	}
+	// Only another version there: the person may remove the directory.
+	fake.kept = nodebroker.Kept{State: nodebroker.KeptForeignVersion}
+	out = s.runBrokerActionAnswer(t, actionBrokerKept, map[string]any{"host": hosts[0]})
+	if out["text"] != "Another version of the broker is on the node" || out["removable"] != true || out["scope"] != "all" {
+		t.Fatalf("foreign: %v", out)
+	}
+	out = s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": hosts[0], "scope": "all"})
+	if len(fake.removals) != 1 || fake.removals[0] != nodebroker.RemoveAll || out["text"] != "Not kept on the node" || out["removable"] != false {
+		t.Fatalf("removal: %v %v", fake.removals, out)
+	}
+}
+
+func (s *session) runBrokerActionAnswer(t *testing.T, action string, input map[string]any) map[string]any {
+	t.Helper()
+	value, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: action, Input: mustValue(t, input)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := resource.NativeFromValue(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return native.(map[string]any)
+}
+
+// The words of the node's state are the same in both plugins; a copy that was not stored says why, as the node said.
+func TestTheWordsOfTheKeptBroker(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		kept      nodebroker.Kept
+		text      string
+		removable bool
+	}{
+		{nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 6_200_000}, "Broker kept on the node: v0.4.0, 6.2 MB", true},
+		{nodebroker.Kept{State: nodebroker.KeptNone}, "Not kept on the node", false},
+		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored, Reason: bootstrap.KeptNoSpace}}, "Not kept on the node: the home directory of the SSH account has no space left", false},
+		{nodebroker.Kept{State: nodebroker.KeptForeignVersion}, "Another version of the broker is on the node", true},
+		{nodebroker.Kept{State: nodebroker.KeptUnknown}, "The node did not say whether the broker is kept on it", false},
+	} {
+		if text, removable := keptWords(c.kept); text != c.text || removable != c.removable {
+			t.Errorf("%+v: %q %v", c.kept, text, removable)
+		}
+	}
+}
+
+// The broker section's actions are for people: no agent and no palette is offered them, they are hidden, and the removal
+// is a destructive action that the host confirms. The same holds in every registration of the cluster.
+func TestTheRemovalOfTheKeptBrokerIsNotOfferedToAgents(t *testing.T) {
+	check := func(where string, actions []sdkaction.Descriptor) {
+		t.Helper()
+		seen := 0
+		for i := range actions {
+			d := &actions[i]
+			if !isBrokerAction(d.ID) {
+				continue
+			}
+			seen++
+			if d.AgentEligible() {
+				t.Errorf("%s: %s is eligible for agents", where, d.ID)
+			}
+			if !d.Hidden || d.Presentation == nil || d.Presentation.Agent == nil || *d.Presentation.Agent || d.Presentation.Palette == nil || *d.Presentation.Palette || d.Presentation.AgentOnly {
+				t.Errorf("%s: %s is offered to agents or menus: %+v", where, d.ID, d.Presentation)
+			}
+			if d.ID == actionBrokerRemove && (d.Effect != sdkaction.EffectDestructive || d.Confirmation == nil || d.Label != "Remove from the node") {
+				t.Errorf("%s: the removal is not confirmed: %+v", where, d)
+			}
+		}
+		if seen != 3 {
+			t.Errorf("%s: %d broker actions", where, seen)
+		}
+	}
+	check("descriptors", brokerDescriptors())
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.client.LoadConnections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.StartConnection(ctx, "lab"); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := h.provider.resolveRegistration(ctx, resource.AccessRoute{Connection: "lab"}, typeCluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("registration", reg.Actions)
+	// No other type, and no connection action, carries them.
+	for _, typ := range []string{typeOSD, typePool} {
+		other, err := h.provider.resolveRegistration(ctx, resource.AccessRoute{Connection: "lab"}, typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range other.Actions {
+			if isBrokerAction(other.Actions[i].ID) {
+				t.Errorf("%s carries %s", typ, other.Actions[i].ID)
+			}
+		}
+	}
+	for _, d := range h.provider.connectionActions().Actions {
+		if isBrokerAction(d.ID) {
+			t.Errorf("the connection carries %s", d.ID)
+		}
+	}
+}
+
+// The actions refuse a host that is no SSH host of the connection, and a connection without the broker, before they
+// ask a node anything.
+func TestTheBrokerActionsAskNoNodeThatIsNotTheirs(t *testing.T) {
+	t.Parallel()
+	fake := &fakeBrokers{}
+	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+	for _, action := range []string{actionBrokerKept, actionBrokerRemove, actionBrokerStop} {
+		if _, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: action, Input: mustValue(t, map[string]any{"host": "elsewhere.example", "scope": "own"})}); err == nil {
+			t.Errorf("%s was accepted for a host that is no node of the connection", action)
+		}
+	}
+	if _, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": hosts[0], "scope": "everything"})}); err == nil {
+		t.Error("a removal of the scope everything was accepted")
+	}
+	if _, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": hosts[0]})}); err == nil {
+		t.Error("a removal without a scope was accepted")
+	}
+	off, _ := labSession(t, 1, "", fake)
+	if _, err := off.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerKept, Input: mustValue(t, map[string]any{"host": hosts[0]})}); err == nil {
+		t.Error("a connection without the broker was asked")
+	}
+	if fake.checks.Load() != 0 || len(fake.removals) != 0 {
+		t.Fatalf("a node was asked: %d checks, %d removals", fake.checks.Load(), len(fake.removals))
+	}
+}

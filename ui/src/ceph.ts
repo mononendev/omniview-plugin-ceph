@@ -560,6 +560,10 @@ export type BehindDrive = {
   readonly osds: readonly SlotOSD[];
   readonly pull?: Pull;
 };
+/** The start of a broker: `connecting`, `waiting` for another upload, `uploading` (bytes that arrived on the host), `verifying` or `starting`. */
+export type ShelfUpload = { readonly phase: string; readonly sent: number; readonly total: number; readonly seconds_left?: number };
+/** What a host holds of the broker, as the backend words it (`broker-kept`, `broker-remove`). `scope` is what a removal takes. */
+export type KeptBroker = { readonly host: string; readonly state: string; readonly version?: string; readonly size?: number; readonly text: string; readonly removable: boolean; readonly scope?: string };
 export type ShelfHost = {
   readonly name: string;
   readonly node?: string;
@@ -570,6 +574,8 @@ export type ShelfHost = {
   readonly read_at?: string;
   readonly needs_retry?: boolean;
   readonly retry_at?: string;
+  /** The broker on its way to the host while the host is still being read. `reason` says it in words. */
+  readonly upload?: ShelfUpload;
   readonly partial?: boolean;
   readonly osds: readonly number[];
   readonly shelves: readonly string[];

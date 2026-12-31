@@ -36,12 +36,20 @@ const (
 
 	// drivesTTL is how long a host's drives are reused before a view reads them again.
 	drivesTTL = 5 * time.Minute
-	// shelvesTimeout bounds one read of a host, which goes on after the answer: starting a broker uploads it first,
-	// which takes up to two minutes on a slow link.
-	shelvesTimeout = 3 * time.Minute
+	// shelvesStall ends the start of a broker that shows no sign of life: no step, no byte arriving, and not waiting for
+	// another upload. The read of a host is not cut by its age: an upload at 0.9 Mbit/s takes about 100 s per host, hosts
+	// upload one after another, and the library ends one upload at 15 minutes. The library's own limit for a link
+	// that stalls is 30 s, and a node that unpacks or starts its broker has the minutes of the library's checks: this is
+	// the last word of the plugin, above them.
+	shelvesStall = 5 * time.Minute
+	// shelvesPoll is how often the status of a starting broker is looked at for a sign of life.
+	shelvesPoll = time.Second
 	// shelvesWait is the longest an answer waits for the read of a host, counted from the start of the read: a host
 	// still read then is "reading", and the next view uses its read.
 	shelvesWait = 20 * time.Second
+	// shelvesSettle is how long an answer waits for the other hosts once one has been read: a host that is read is
+	// shown at once, and one that uploads its broker for minutes does not hold it back.
+	shelvesSettle = 2 * time.Second
 	// maxDriveReads is the most hosts of a cluster read at once: below the brokers' limit of open brokers, so that a
 	// large cluster is read in turns instead of refused (nodebroker.MaxStarts bounds the starts among them to 3).
 	maxDriveReads = 4
@@ -71,16 +79,16 @@ func brokerTexts(spec connections.Spec) nodebroker.Texts {
 
 // newBrokers builds the brokers of a connection that reaches its hosts over SSH. They get the drive topology grant and
 // nothing else.
-func newBrokers(spec connections.Spec, acc *sshrunner.Access) *nodebroker.Brokers {
+func newBrokers(spec connections.Spec, acc *sshrunner.Access) hostBrokers {
 	if acc == nil {
 		return nil
 	}
 	log := logging.Default().Named("ceph.broker").With(logging.String("cluster_id", spec.ID))
-	return nodebroker.New(&nodebroker.Config{
+	return liveBrokers{nodebroker.New(&nodebroker.Config{
 		SSH: acc.Manager, Section: spec.SSH, Source: broker.Source, Log: sshrunner.Slog(log),
 		Owner: "omniview-ceph", Cluster: spec.ID, Texts: brokerTexts(spec),
 		Grants: nodebroker.Grants{DriveTopology: true},
-	})
+	})}
 }
 
 // drives keeps the drive topology of each host for drivesTTL. One read of a host runs at a time; a caller that comes
@@ -91,9 +99,17 @@ type drives struct {
 	// shelves are the enclosures each host reached at its last read, kept beyond drivesTTL: they tell which hosts an
 	// OSD view needs.
 	shelves map[string][]string
-	// reads bounds the reads that run at once; wait is shelvesWait unless a test sets it.
-	reads chan struct{}
-	wait  time.Duration
+	// reads bounds the reads that run at once; wait, settle, poll and stall are shelvesWait, shelvesSettle,
+	// shelvesPoll and shelvesStall unless a test sets them.
+	reads  chan struct{}
+	wait   time.Duration
+	settle time.Duration
+	poll   time.Duration
+	stall  time.Duration
+	// running holds the way to end the start of each host that is being read, and held what a host answers until the
+	// person's Try again: a start that a person stopped, or that showed no sign of life, is not begun again by a view.
+	running map[string]context.CancelCauseFunc
+	held    map[string]shelves.Topology
 }
 
 type drivesRead struct {
@@ -166,6 +182,9 @@ type retryOutput struct {
 
 func (s *session) runShelvesAction(ctx context.Context, req resource.ActionRequest) (resource.Value, error) {
 	if req.Action == actionShelvesRetry {
+		if s.brokers == nil {
+			return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This connection has no broker on its hosts."}
+		}
 		params, err := parameters(req.Input, "host", "at")
 		if err != nil {
 			return resource.Value{}, err
@@ -174,9 +193,7 @@ func (s *session) runShelvesAction(ctx context.Context, req resource.ActionReque
 		if err != nil {
 			return resource.Value{}, err
 		}
-		if s.brokers != nil {
-			s.brokers.Retry(host)
-		}
+		s.brokers.Retry(host)
 		s.drives.forget(host)
 		return answer(retryOutput{Host: host})
 	}
@@ -300,24 +317,60 @@ func (s *session) hostsFor(ctx context.Context, in shelves.Input, osd int32, sta
 	return out
 }
 
-// topologies reads the drives of hosts, in parallel.
+// topologies reads the drives of hosts, in parallel. Once a host has its answer (the drives, or why not) the others
+// get shelvesSettle more: a host that is still being read, such as one that uploads its broker, is then shown as
+// reading, with how far its upload is, and the next view uses its read.
 func (s *session) topologies(ctx context.Context, hosts []string, state string, since time.Time) map[string]shelves.Topology {
 	out := make(map[string]shelves.Topology, len(hosts))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	// waits ends the wait of each host that has no answer yet; first is when a host got its answer.
+	waits := map[string]context.CancelFunc{}
+	var first time.Time
 	for _, host := range hosts {
 		if host == "" {
 			continue
 		}
+		hostCtx, cancel := context.WithCancel(ctx)
+		mu.Lock()
+		waits[host] = cancel
+		mu.Unlock()
 		wg.Go(func() {
-			t := s.topology(ctx, host, state, since)
+			defer cancel()
+			t := s.topology(hostCtx, host, state, since)
 			mu.Lock()
 			out[host] = t
+			delete(waits, host)
+			if first.IsZero() && t.State != shelves.HostReading {
+				first = time.Now()
+			}
 			mu.Unlock()
 		})
 	}
-	wg.Wait()
-	return out
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	poll := cmp.Or(s.drives.poll, shelvesPoll)
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return out
+		case <-tick.C:
+		}
+		mu.Lock()
+		if !first.IsZero() && time.Since(first) >= cmp.Or(s.drives.settle, shelvesSettle) {
+			for host, cancel := range waits {
+				if st := s.brokers.Status(host); st.State == nodebroker.Starting && (st.Phase == nodebroker.PhaseUploading || st.Phase == nodebroker.PhaseWaiting) {
+					cancel()
+				}
+			}
+		}
+		mu.Unlock()
+	}
 }
 
 // topology is the drive topology of one host, or why there is none.
@@ -336,24 +389,46 @@ func (s *session) topology(ctx context.Context, host, state string, since time.T
 			Reason: host + " carries OSDs, but it is not one of the hosts of the cluster in " + s.spec.File + ", so the plugin has no SSH to it.",
 			Fix:    "Add " + host + " to the hosts of the cluster, or to ssh.nodes with its address, in " + s.spec.File + "."}
 	}
-	return s.drives.read(ctx, host, since, func() shelves.Topology {
-		// The read outlives a caller that leaves, for the others that wait for it; it ends with the session.
-		ctx, cancel := context.WithTimeout(s.life, shelvesTimeout)
-		defer cancel()
-		return s.readDrives(ctx, host)
+	t := s.drives.read(ctx, host, since, func() shelves.Topology {
+		if held, ok := s.drives.heldFor(host); ok {
+			return held
+		}
+		// The read outlives a caller that leaves, for the others that wait for it, and the page that left: it ends with
+		// the session, when a person stops it, or when the start shows no sign of life. It is not cut by its age.
+		ctx, end := context.WithCancelCause(s.life)
+		defer end(nil)
+		s.drives.begin(host, end)
+		defer s.drives.end(host)
+		return s.readDrives(ctx, host, end)
 	})
+	if t.State == shelves.HostReading {
+		return s.reading(host, t)
+	}
+	return t
 }
 
-// readDrives runs host.drive-topology on the broker of host.
-func (s *session) readDrives(ctx context.Context, host string) shelves.Topology {
+// reading says how far the start of the broker of a host that is still read has come.
+func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
+	st := s.brokers.Status(host)
+	if up := uploadOf(&st); up != nil {
+		t.Upload, t.Reason = up, uploadWords(host, up)
+	}
+	return t
+}
+
+// readDrives runs host.drive-topology on the broker of host. end ends ctx with a cause.
+func (s *session) readDrives(ctx context.Context, host string, end context.CancelCauseFunc) shelves.Topology {
+	watching := make(chan struct{})
+	go s.watchStart(ctx, host, end, watching)
 	lease, err := s.brokers.Acquire(ctx, host)
+	close(watching)
 	if err != nil {
-		return s.brokerFailure(host, err)
+		return s.brokerFailure(ctx, host, err)
 	}
 	defer lease.Release()
 	readCtx, cancel := context.WithTimeout(ctx, drivesReadTimeout)
 	defer cancel()
-	topo, err := lease.Client().DriveTopology(readCtx)
+	topo, err := lease.DriveTopology(readCtx)
 	if err != nil {
 		class := "other"
 		reason := "The broker on " + host + " could not read the drives."
@@ -371,9 +446,66 @@ func (s *session) readDrives(ctx context.Context, host string) shelves.Topology 
 	return shelves.Topology{Drives: topo, Node: host, ReadAt: time.Now()}
 }
 
-// brokerFailure is a host whose broker did not start, with its reason and when it starts again.
-func (s *session) brokerFailure(host string, err error) shelves.Topology {
+// stalled is the cause of a start that was ended for showing no sign of life.
+type stalled struct {
+	host  string
+	quiet time.Duration
+}
+
+func (e *stalled) Error() string {
+	return "The broker on " + e.host + " showed no sign of life for " + e.quiet.String() + ": no step, and no byte of the upload arrived."
+}
+
+// watchStart ends the start of host's broker, which is not cut by its age, when its status shows no sign of life for
+// the stall time: no new step, no byte arriving on the node, and not waiting for the place of another upload. It
+// stops when done is closed.
+func (s *session) watchStart(ctx context.Context, host string, end context.CancelCauseFunc, done <-chan struct{}) {
+	poll, stall := cmp.Or(s.drives.poll, shelvesPoll), cmp.Or(s.drives.stall, shelvesStall)
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+	type sign struct {
+		state nodebroker.State
+		phase nodebroker.Phase
+		sent  int64
+	}
+	var last sign
+	moved := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-tick.C:
+		}
+		st := s.brokers.Status(host)
+		seen := sign{st.State, st.Phase, st.BytesSent}
+		if seen != last || st.Phase == nodebroker.PhaseWaiting {
+			last, moved = seen, time.Now()
+		} else if time.Since(moved) >= stall {
+			end(&stalled{host: host, quiet: stall})
+			return
+		}
+	}
+}
+
+// brokerFailure is a host whose broker did not start, with its reason and when it starts again. ctx is the read's: a
+// person's stop and a start without a sign of life end it with their own cause, which is no failure of the broker.
+func (s *session) brokerFailure(ctx context.Context, host string, err error) shelves.Topology {
+	if errors.Is(context.Cause(ctx), errStopped) {
+		return s.drives.hold(host, shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true,
+			Reason: "You stopped the start of the broker on " + host + ". The upload was cut off and leaves nothing behind.",
+			Fix:    "Try again starts it again."})
+	}
+	if stall, ok := errors.AsType[*stalled](context.Cause(ctx)); ok {
+		return s.drives.hold(host, shelves.Topology{Node: host, State: "failed", NeedsRetry: true, Reason: stall.Error(),
+			Fix: "Check the link to " + host + ", then try again."})
+	}
 	t := shelves.Topology{Node: host, State: "failed", Reason: "The broker on " + host + " did not start."}
+	if s.life.Err() != nil {
+		t.Reason = "The connection to the cluster was stopped before the broker on " + host + " started."
+		return t
+	}
 	if failure, ok := errors.AsType[*sshaccess.Error](err); ok {
 		t.Reason, t.Fix = failure.Title+": "+failure.Message, failure.Suggestion
 	} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -478,10 +610,64 @@ func (d *drives) peers(host string, all []string) []string {
 	return out
 }
 
-// forget drops what is kept of host.
+// begin records the way to end the read of host that has begun; end drops it.
+func (d *drives) begin(host string, cancel context.CancelCauseFunc) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.running == nil {
+		d.running = map[string]context.CancelCauseFunc{}
+	}
+	d.running[host] = cancel
+}
+
+func (d *drives) end(host string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.running, host)
+}
+
+// hold keeps t as the answer for host until forget: no view starts the broker of host again before the person says.
+func (d *drives) hold(host string, t shelves.Topology) shelves.Topology {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.held == nil {
+		d.held = map[string]shelves.Topology{}
+	}
+	d.held[host] = t
+	return t
+}
+
+func (d *drives) heldFor(host string) (shelves.Topology, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t, ok := d.held[host]
+	return t, ok
+}
+
+// stop ends the start of the broker of host that a person stopped, at once, and holds it until the person's Try again.
+// It returns whether a start ran.
+func (d *drives) stop(host string) bool {
+	d.mu.Lock()
+	cancel := d.running[host]
+	if d.held == nil {
+		d.held = map[string]shelves.Topology{}
+	}
+	d.held[host] = shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true,
+		Reason: "You stopped the start of the broker on " + host + ". The upload was cut off and leaves nothing behind.",
+		Fix:    "Try again starts it again."}
+	d.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel(errStopped)
+	return true
+}
+
+// forget drops what is kept of host, and what held its start back.
 func (d *drives) forget(host string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	delete(d.held, host)
 	if r := d.hosts[host]; r != nil {
 		select {
 		case <-r.done:

@@ -429,3 +429,43 @@ clusters:
 		t.Errorf("a node name in the URL is a node: %q %q", got, specs["named"].HostsFrom)
 	}
 }
+
+// keep_broker reaches the spec from both files, as the shared section reads it: on only with broker.enabled's own key
+// beside it, off when absent, and a value that is not exactly true or false is refused with its line, as the Proxmox VE
+// plugin refuses it.
+func TestKeepBrokerReachesTheSpecFromBothFiles(t *testing.T) {
+	section := func(keep string) string {
+		return "ssh:\n      user: root\n      nodes: {n1: {address: 10.0.0.2}}\n      broker: {enabled: true" + keep + "}\n"
+	}
+	own := func(keep string) string {
+		return "clusters:\n  - id: a\n    hosts: [n1]\n    " + section(keep)
+	}
+	pve := func(keep string) string {
+		return "clusters:\n  - id: a\n    url: https://n1.lan:8006\n    token_id: a@pve!b\n    token_secret: S\n    " + section(keep)
+	}
+	for kind, text := range map[string]func(string) string{"ceph": own, "proxmox": pve} {
+		files := func(file string) Files {
+			if kind == "ceph" {
+				return Files{Ceph: []string{file}}
+			}
+			return Files{Proxmox: []string{file}}
+		}
+		for keep, want := range map[string]bool{"": false, ", keep_broker: true": true, ", keep_broker: false": false} {
+			file := write(t, kind+".yaml", text(keep))
+			cs, err := Load(context.Background(), files(file))
+			if err != nil || len(cs) != 1 {
+				t.Fatalf("%s %q: %v", kind, keep, err)
+			}
+			spec, err := Resolve(files(file), cs[0])
+			if err != nil || spec.SSH == nil || !spec.SSH.Broker.Enabled || spec.SSH.Broker.KeepBroker != want {
+				t.Errorf("%s %q: %+v %v", kind, keep, spec.SSH, err)
+			}
+		}
+		file := write(t, kind+".yaml", text(", keep_broker: yes"))
+		cs, _ := Load(context.Background(), files(file))
+		spec, _ := Resolve(files(file), cs[0])
+		if err := spec.Reachable(); err == nil || !strings.Contains(err.Error(), "keep_broker must be true or false") || !strings.Contains(err.Error(), "line") {
+			t.Errorf("%s: a value that is not a bool: %v", kind, err)
+		}
+	}
+}

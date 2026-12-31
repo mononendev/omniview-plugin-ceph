@@ -146,6 +146,32 @@ func mutantSession(c sessioner) {
 }
 `
 
+// A view of the shelves that asks a node what it keeps, outside the two listed functions.
+const keptView = `package plugin
+
+import (
+	"context"
+
+	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
+)
+
+// mutantKeptView is a bad change: a removal of the kept broker from a function that is not on the list.
+func (s *session) mutantKeptView(ctx context.Context) {
+	_, _ = s.brokers.RemoveKept(ctx, "any", nodebroker.RemoveAll)
+}
+`
+
+// A person-only function reached from a place other than the action of the broker section.
+const keptSink = `package plugin
+
+import "context"
+
+// mutantKeptSink is a bad change: the check of the kept broker asked by a view.
+func (s *session) mutantKeptSink(ctx context.Context) {
+	_, _ = s.checkKept(ctx, "any")
+}
+`
+
 const funcValueGate = `package cephgate
 
 import (
@@ -283,6 +309,25 @@ var mutants = []mutant{
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
 	{name: "bypass iface_session: NewSession through an interface", file: "pkg/plugin/mutant_session.go", add: ifaceSession,
 		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
+	{name: "bypass kept_view: RemoveKept from a function that is not on the list", file: "pkg/plugin/mutant_keptview.go", add: keptView,
+		pkgs: []string{"./hack/changesafety/"}, run: "StartAProcess"},
+	{name: "bypass kept_sink: the check of the kept broker asked by a view", file: "pkg/plugin/mutant_keptsink.go", add: keptSink,
+		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner"},
+	{name: "the removal of the kept broker is offered to agents", file: "pkg/plugin/brokerkept.go",
+		old: "Effect: sdkaction.EffectDestructive, OpenWorld: true, Presentation: notForAgents(),", new: "Effect: sdkaction.EffectDestructive, OpenWorld: true,",
+		pkgs: []string{"./pkg/plugin/"}, run: "RemovalOfTheKept"},
+	{name: "an upload is not ended when it shows no sign of life", file: "pkg/plugin/shelves.go",
+		old: "} else if time.Since(moved) >= stall {", new: "} else if time.Since(moved) >= 1000*stall {",
+		pkgs: []string{"./pkg/plugin/"}, run: "UploadIsCut"},
+	{name: "an upload is cut by its age and not by its silence", file: "pkg/plugin/shelves.go",
+		old: "last, moved = seen, time.Now()", new: "last = seen",
+		pkgs: []string{"./pkg/plugin/"}, run: "UploadIsCut"},
+	{name: "an answer waits for a host that uploads", file: "pkg/plugin/shelves.go",
+		old: "if !first.IsZero() && time.Since(first) >= cmp.Or(s.drives.settle, shelvesSettle) {", new: "if false {",
+		pkgs: []string{"./pkg/plugin/"}, run: "ThatUploads"},
+	{name: "a view begins a stopped upload again", file: "pkg/plugin/shelves.go",
+		old: "if held, ok := s.drives.heldFor(host); ok {", new: "if held, ok := s.drives.heldFor(host); ok && false {",
+		pkgs: []string{"./pkg/plugin/"}, run: "PersonStops|UploadIsCut"},
 	{name: "bypass funcvalue_gate: a method value of Target.Write", file: "pkg/cephgate/mutant_sneak.go", add: funcValueGate,
 		pkgs: []string{"./hack/changesafety/"}, run: "OnlyTheGateSends"},
 	{name: "bypass unsafe_forge: a ticket forged through unsafe", file: "pkg/plugin/mutant_forge.go", add: unsafeForge,

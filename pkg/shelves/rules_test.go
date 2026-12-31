@@ -611,3 +611,22 @@ func TestTheDrivesToKeepAreOrderedByHarm(t *testing.T) {
 		t.Fatalf("order %v", got)
 	}
 }
+
+// A host whose broker is on its way is shown as reading, with how far the upload is, and its OSDs say the same instead of
+// a plain "not read": a page and an OSD view show the progress from the same words.
+func TestAHostThatUploadsItsBrokerIsShownWithItsProgress(t *testing.T) {
+	t.Parallel()
+	in := Input{MetadataRead: true}
+	o := dataOSD(1, "ceph2", 1)
+	in.OSDs = append(in.OSDs, cluster.OSD{ID: o.id, Host: o.host, Exists: true, Up: true, In: true})
+	in.Metadata = append(in.Metadata, o.meta())
+	words := "Uploading the broker: 2.4 of 6.2 MB, about 40 s left"
+	up := &Upload{Phase: "uploading", Sent: 2_400_000, Total: 6_200_000, SecondsLeft: 40}
+	r := Build(in, map[string]Topology{"ceph2": {Node: "ceph2", State: HostReading, Reason: words, Upload: up}}, Options{})
+	if len(r.Hosts) != 1 || r.Hosts[0].State != HostReading || r.Hosts[0].Upload == nil || *r.Hosts[0].Upload != *up {
+		t.Fatalf("host %+v", r.Hosts)
+	}
+	if got := osdOf(t, r, 1); got.Known || got.Reason != words {
+		t.Fatalf("osd %+v", got)
+	}
+}

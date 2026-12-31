@@ -158,7 +158,9 @@ export function hostState(host: ShelfHost): Told {
     case 'read':
       return host.partial ? { label: 'Read, not complete', role: 'attention' } : { label: 'Read', role: 'healthy' };
     case 'reading':
-      return { label: 'Still reading', role: 'progress' };
+      return host.upload === undefined ? { label: 'Still reading', role: 'progress' } : { label: host.upload.phase === 'uploading' ? 'Uploading the broker' : 'Starting the broker', role: 'progress' };
+    case 'stopped':
+      return { label: 'Stopped by you', role: 'attention' };
     case 'off':
       return { label: 'Broker off', role: 'stopped' };
     case 'not_bundled':
@@ -173,6 +175,9 @@ export function hostState(host: ShelfHost): Told {
       return { label: 'Not read', role: 'error' };
   }
 }
+
+/** Whether the start of a host's broker runs and a person can stop it. */
+export const canStop = (host: ShelfHost): boolean => host.state === 'reading' && host.upload !== undefined;
 
 /** Whether a person can ask the broker of a host to start again now. */
 export const canRetry = (host: ShelfHost): boolean => host.state !== 'read' && (host.needs_retry === true || host.retry_at !== undefined);

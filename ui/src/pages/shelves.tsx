@@ -1,19 +1,22 @@
 import { Button, DataTable, EmptyState, Link, Notice, PageHeader, SectionCard, Stack, StatStrip, Status, ViewFrame, type DataTableColumn, type StatItem } from '@omniviewdev/kit';
 import type { CustomPageContextV1, CustomPageV1 } from '@omniviewdev/runtime/ui/pages/v1';
+import { jsonToValue, runAction } from '@omniviewdev/runtime/ui/v2';
 import { useState, type ReactNode } from 'react';
 
 import { counted, formatCount, timeWords, type ClusterBody, type OSDPlace, type Shelf, type ShelfHost, type Shelves } from '../ceph';
 import type { CephConnection } from '../data/connection';
 import { useAnswer } from '../data/useAnswer';
 import { useCluster } from '../data/useCluster';
+import { useRecords } from '../data/useRecords';
 import { useShelves } from '../data/useShelves';
-import { ACTIONS, SHELVES_PAGE } from '../ids';
+import { ACTIONS, BROKER_ACTIONS, CLUSTER_TYPE, SHELVES_PAGE } from '../ids';
 import { osdLink, simulateLink } from '../links';
 import { carefulWords, holdsLast, isAged } from '../model/pull';
-import { brokerWords, byReason, canRetry, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
+import { brokerWords, byReason, canRetry, canStop, drivesOf, foldLooks, hostState, namesOf, slotsLine, withoutDB } from '../model/shelves';
 import { ActionList } from '../parts/ActionList';
 import { Banner } from '../parts/Banner';
 import { BehindDrives } from '../parts/BehindDrives';
+import { BrokerKept } from '../parts/BrokerKept';
 import { CommandList } from '../parts/CommandList';
 import { LookList } from '../parts/LookList';
 import { NotOpen } from '../parts/NotOpen';
@@ -79,7 +82,7 @@ function ShelfCard({ item, unread, openPage, collapse, children }: { readonly it
   );
 }
 
-function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined, openPage: CustomPageContextV1['openPage']): ReadonlyArray<DataTableColumn<ShelfHost>> {
+function hostColumns(retry: (host: ShelfHost) => void, stop: ((host: ShelfHost) => void) | undefined, busy: string | undefined, openPage: CustomPageContextV1['openPage']): ReadonlyArray<DataTableColumn<ShelfHost>> {
   return [
     { id: 'name', header: 'Host', fit: 'id', cell: (host) => host.name, sortKey: (host) => host.name, text: (host) => host.name },
     {
@@ -94,6 +97,7 @@ function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined,
     {
       id: 'why', header: 'Why not read, or when', fit: 'flex',
       cell: (host) => (host.state === 'read' ? (timeWords(host.read_at) ?? '') : [host.reason, host.fix].filter((part) => part !== undefined && part !== '').join(' ')),
+      text: (host) => host.reason ?? '',
     },
     {
       id: 'act', header: '', fit: 'fixed', width: 220, align: 'end',
@@ -101,6 +105,10 @@ function hostColumns(retry: (host: ShelfHost) => void, busy: string | undefined,
         canRetry(host) ? (
           <Button size="row" variant="ghost" busy={busy === host.name} {...(busy === undefined ? {} : { disabledReason: 'The broker of another host is being started.' })} onClick={() => retry(host)}>
             Try again
+          </Button>
+        ) : canStop(host) && stop !== undefined ? (
+          <Button size="row" variant="ghost" onClick={() => stop(host)}>
+            Stop the upload
           </Button>
         ) : host.state === 'read' && host.behind.length > 0 && openPage !== undefined ? (
           <Button size="row" variant="ghost" onClick={() => openPage(simulateLink({ behind: [host.name], mode: 'permanent' }))}>
@@ -160,7 +168,7 @@ type Press = { readonly host: string; readonly at: number };
 const OPEN = 3;
 
 /** What the page shows of an answer. Exported for its test. */
-export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, busy, error, at, onShow, slotsOf }: {
+export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onStop, brokerOf, busy, error, at, onShow, slotsOf }: {
   readonly data: Shelves;
   /** Why the verdicts are more careful than they need to be. */
   readonly careful?: string | undefined;
@@ -168,6 +176,10 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
   readonly flags: readonly string[];
   readonly openPage: CustomPageContextV1['openPage'];
   readonly onRetry: (host: ShelfHost) => void;
+  /** Ends the start of a host's broker, for the person who presses Stop the upload. */
+  readonly onStop?: ((host: ShelfHost) => void) | undefined;
+  /** The section of what the hosts keep of the broker. */
+  readonly brokerOf?: ((hosts: readonly ShelfHost[]) => ReactNode) | undefined;
   readonly busy: string | undefined;
   readonly error: string | undefined;
   /** The slot that is shown. */
@@ -177,7 +189,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
 }) {
   const [turned, setTurned] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [asked, setAsked] = useState(0);
-  const columns = hostColumns(onRetry, busy, openPage);
+  const columns = hostColumns(onRetry, onStop, busy, openPage);
   const off = brokerWords(data);
   if (off !== undefined) {
     return <EmptyState icon="server" title={off.title} hint={off.hint} />;
@@ -254,6 +266,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, bus
       <SectionCard title="Hosts" count={data.hosts.length}>
         <DataTable label="Hosts that carry OSDs" rows={data.hosts} getRowKey={(host) => host.name} columns={columns} />
       </SectionCard>
+      {brokerOf === undefined ? null : brokerOf(data.hosts)}
       <p className={`${styles.prose} ${styles.muted}`}>
         The slots are in the order of their numbers. This is not how the front of a shelf looks: no host reports that. The broker reads the files of the kernel on each host and sends no command to a drive or a shelf.
       </p>
@@ -277,6 +290,12 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const refresh = () => setSince(Date.now());
   const busy = press !== undefined && retried.state === 'loading' ? press.host : undefined;
   const error = press !== undefined && retried.state === 'failed' ? answerWords(retried, 'This cluster does not have this host.') : undefined;
+  const reference = useRecords(connection, CLUSTER_TYPE).records[0]?.record.reference;
+  // Stop the upload ends the start of a host's broker at once; the backend then holds the host until Try again.
+  const stop = (host: ShelfHost) => {
+    if (reference === undefined || connection.connection === undefined) return;
+    void runAction({ pluginID: connection.plugin, request: { route: { connection: connection.connection }, reference, action: BROKER_ACTIONS.stop, input: jsonToValue({ host: host.name }) } }).then(() => answer.retry());
+  };
   const slotsOf = (item: Shelf, asked: number, noDB: ReadonlySet<number>) => (
     <Slots connection={connection} cluster={cluster} item={item} noDB={noDB} since={after} selected={atShelf === item.id ? atSlot : undefined} asked={asked} onSelect={(slot) => show(item.id, slot)} />
   );
@@ -286,7 +305,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   } else {
     body = (
       <Answered answer={answer} cluster={cluster} what="The shelves">
-        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
+        {(data) => <ShelvesBody data={data} careful={carefulWords(cluster)} aged={isAged(answer, cluster)} flags={cluster?.flags ?? []} openPage={context.openPage} onRetry={(host) => setPress({ host: host.name, at: Date.now() })} onStop={stop} brokerOf={(hosts) => <BrokerKept connection={connection} hosts={hosts} />} busy={busy} error={error} at={atShelf === undefined || atSlot === undefined ? undefined : { shelf: atShelf, slot: atSlot }} onShow={show} slotsOf={slotsOf} />}
       </Answered>
     );
   }

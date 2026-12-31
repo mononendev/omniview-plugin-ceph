@@ -6,8 +6,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
-
 	"github.com/mononendev/omniview-plugin-ceph/pkg/analysis"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
 	"github.com/mononendev/omniview-plugin-ceph/pkg/cluster"
@@ -52,7 +50,7 @@ type session struct {
 	// reviewed are the facts of recent dry runs by revision, to say what differs when a run is refused.
 	reviewed reviewedFacts
 	// brokers run the broker on the hosts for the shelf views; nil without SSH. drives keeps what they read.
-	brokers *nodebroker.Brokers
+	brokers hostBrokers
 	drives  drives
 	// failedReads keeps why a read action failed, for the page that shows the failure.
 	failedReads failedReads

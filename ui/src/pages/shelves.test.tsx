@@ -240,3 +240,21 @@ test('a shelf with no slot and no controller is still told as one the hosts list
   expect(slotsLine({ slot_count: 0, states: {} })).toBe('The hosts list no slot of it');
   expect(slotsLine({ slot_count: 0, states: {}, controller: { ...controller, drive_count: 1 } })).toBe('The hosts list no slot of it; 1 drive behind the same RAID controller, slot not known');
 });
+
+test('a host that uploads its broker shows how far it is, beside a host that is read, and offers to stop it', () => {
+  const stopped: string[] = [];
+  const uploading = host('ceph2', { state: 'reading', reason: 'Uploading the broker: 2.4 of 6.2 MB, about 40 s left', upload: { phase: 'uploading', sent: 2400000, total: 6200000, seconds_left: 40 } });
+  inPage(<ShelvesBody data={answer({ hosts: [host('ceph1'), uploading] })} aged={false} flags={[]} openPage={() => {}} onRetry={() => {}} onStop={(h) => stopped.push(h.name)} busy={undefined} error={undefined} at={undefined} onShow={() => {}} slotsOf={() => null} />);
+  expect(screen.getByText('Uploading the broker: 2.4 of 6.2 MB, about 40 s left')).toBeInTheDocument();
+  expect(screen.getByText('Uploading the broker')).toBeInTheDocument();
+  expect(screen.getByText('Read')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Stop the upload' }));
+  expect(stopped).toEqual(['ceph2']);
+});
+
+test('a host that a person stopped waits for Try again and offers no stop', () => {
+  show(answer({ hosts: [host('ceph2', { state: 'stopped', reason: 'You stopped the start of the broker on ceph2. The upload was cut off and leaves nothing behind.', needs_retry: true })] }));
+  expect(screen.getByText('Stopped by you')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Stop the upload' })).toBeNull();
+});
