@@ -133,7 +133,7 @@ func starterType(t types.Type, seen map[types.Type]bool) bool {
 // allowedStarters are the functions that may use a starter (file and function), with the reason. Any use counts: a
 // call, a method or function value, a type, an interface that gives one.
 var allowedStarters = map[string]string{
-	"pkg/sshrunner/runner.go (*Runner).exec":                         "the one SSH session of the plain and cephadm runners; its vector comes only from command (reads of the table) or changeCommand (a ticket of the gate)",
+	"pkg/sshrunner/runner.go (*Runner).execMode":                     "the one SSH session of the plain and cephadm runners; its vector comes only from command (reads of the table) or changeCommand (a ticket of the gate)",
 	"pkg/sshrunner/batch.go (*Runner).execBatch":                     "the one SSH session of a batch of reads of the plain and cephadm runners; its vectors come only from command, for reads of ceph of the table (validVector), never from a change or a tool",
 	"pkg/sshrunner/runner.go alive":                                  "a keepalive request on the SSH client of the lease; it opens no session",
 	"pkg/sshrunner/kube.go (*kubeAPI).executor":                      "makes the exec stream of the toolbox runner, for (*Toolbox).exec only",
@@ -165,6 +165,7 @@ var sinks = map[string]bool{
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).send":       true,
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).execBatch":  true,
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).runPlanned": true,
+	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Runner).execMode":   true,
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).exec":      true,
 	"(*github.com/mononendev/omniview-plugin-ceph/pkg/sshrunner.Toolbox).send":      true,
 }
@@ -172,6 +173,8 @@ var sinks = map[string]bool{
 // allowedSinks is every use of a sink, with the reason.
 var allowedSinks = map[string]string{
 	"pkg/sshrunner (*Runner).Run: (*sshrunner.Runner).send":             "a read: the vector of command",
+	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).execMode":        "a read made again without a file for its standard error, on a node with a full disk",
+	"pkg/sshrunner (*Runner).exec: (*sshrunner.Runner).execMode":        "exec is execMode with the usual standard error",
 	"pkg/sshrunner (*Runner).RunBatch: (*sshrunner.Runner).runPlanned":  "a batch of reads: the vectors that RunBatch took from command, each checked by validVector and not sensitive",
 	"pkg/sshrunner (*Runner).runPlanned: (*sshrunner.Runner).execBatch": "a batch of reads: the vectors that RunBatch took from command, each a read of ceph of the table that is not sensitive",
 	"pkg/sshrunner (*Runner).send: (*sshrunner.Runner).exec":            "send runs the vector it was given on a lease",
