@@ -392,13 +392,13 @@ func TestChangesDuringTheFirstReadCostOneMoreCleanReadAtMost(t *testing.T) {
 	old := changeSettle
 	changeSettle = 30 * time.Millisecond
 	t.Cleanup(func() { changeSettle = old })
-	measure := func(changes int) (sessions int, snap *Snapshot) {
+	measure := func(changes int, at cephcmd.Name) (sessions int, snap *Snapshot) {
 		r := newSessionRunner(t, "squid", true)
 		sr := sessionsOf(r)
 		c, _ := open(t, r, Options{})
 		var once sync.Once
 		sr.gate = func(ctx context.Context, name cephcmd.Name, params []string) error {
-			if name == cephcmd.CmdOSDDump {
+			if name == at {
 				once.Do(func() {
 					for range changes {
 						c.Invalidate()
@@ -412,10 +412,14 @@ func TestChangesDuringTheFirstReadCostOneMoreCleanReadAtMost(t *testing.T) {
 		defer sr.mu.Unlock()
 		return sr.sessions, snap
 	}
-	clean, _ := measure(0)
-	for _, n := range []int{1, 10} {
-		got, snap := measure(n)
-		t.Logf("%d changes: %d sessions, clean read %d", n, got, clean)
+	clean, _ := measure(0, "")
+	for _, c := range []struct {
+		n  int
+		at cephcmd.Name
+	}{{1, cephcmd.CmdOSDDump}, {10, cephcmd.CmdOSDDump}, {1, cephcmd.CmdLogLast}, {10, cephcmd.CmdLogLast}, {1, cephcmd.CmdPoolStats}, {10, cephcmd.CmdPoolStats}} {
+		n := c.n
+		got, snap := measure(n, c.at)
+		t.Logf("%d changes at %s: %d sessions, clean read %d", n, c.at, got, clean)
 		if got > 2*clean {
 			t.Errorf("%d changes cost %d sessions, a clean read %d", n, got, clean)
 		}
