@@ -494,7 +494,7 @@ func (s *session) watchStart(ctx context.Context, host string, end context.Cance
 func (s *session) brokerFailure(ctx context.Context, host string, err error) shelves.Topology {
 	if errors.Is(context.Cause(ctx), errStopped) {
 		return s.drives.hold(host, shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true,
-			Reason: "You stopped the start of the broker on " + host + ". The upload was cut off and leaves nothing behind.",
+			Reason: "You stopped the start of the broker on " + host + ". The upload was cut off; the host cleans up its temporary files within about a minute.",
 			Fix:    "Try again starts it again."})
 	}
 	if stall, ok := errors.AsType[*stalled](context.Cause(ctx)); ok {
@@ -653,7 +653,7 @@ func (d *drives) stop(host string) bool {
 		d.held = map[string]shelves.Topology{}
 	}
 	d.held[host] = shelves.Topology{Node: host, State: shelves.HostStopped, NeedsRetry: true,
-		Reason: "You stopped the start of the broker on " + host + ". The upload was cut off and leaves nothing behind.",
+		Reason: "You stopped the start of the broker on " + host + ". The upload was cut off; the host cleans up its temporary files within about a minute.",
 		Fix:    "Try again starts it again."}
 	d.mu.Unlock()
 	if cancel == nil {

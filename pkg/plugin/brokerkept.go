@@ -64,7 +64,7 @@ func brokerDescriptors() []sdkaction.Descriptor {
 		},
 		{
 			ID: actionBrokerStop, Label: "Stop the upload of the broker", Icon: "square", Hidden: true,
-			Description: "Ends the start of the broker on a host, also while it uploads, at once and without leaving anything on the host. Nothing starts it again until the person says Try again. For the person who reads the shelf views.",
+			Description: "Ends the start of the broker on a host, also while it uploads, at once; the host cleans up its temporary files within about a minute. Nothing starts it again until the person says Try again. For the person who reads the shelf views.",
 			Scope:       sdkaction.ScopeInstance, Effect: sdkaction.EffectWrite, Presentation: notForAgents(),
 			ParamsSchema: params(nil), OutputSchema: actionSchemaOf(reflect.TypeFor[stopOutput]()),
 		},

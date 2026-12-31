@@ -274,7 +274,7 @@ func TestAPersonStopsAnUploadAndNothingBeginsItAgain(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got.State != shelves.HostStopped || !got.NeedsRetry || !strings.Contains(got.Reason, "You stopped") {
+	if got.State != shelves.HostStopped || !got.NeedsRetry || !strings.Contains(got.Reason, "You stopped") || strings.Contains(got.Reason, "nothing behind") || !strings.Contains(got.Reason, "within about a minute") {
 		t.Fatalf("after the stop: %+v", got)
 	}
 	if time.Since(stopped) > 2*time.Second {

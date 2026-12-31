@@ -154,7 +154,7 @@ test('a failed shared DB drive is one entry, and the disks of its OSDs are no su
 
 test('a host that is still being read is no failure', () => {
   show(answer({ hosts: [host('ceph1'), host('ceph2', { state: 'reading' })] }));
-  expect(screen.getByText(/Still reading ceph2.*updates by itself/)).toBeInTheDocument();
+  expect(screen.getByText(/Reading the drives of ceph2.*updates by itself/)).toBeInTheDocument();
   expect(screen.queryByText(/ceph2 is not read/)).not.toBeInTheDocument();
   expect(screen.getByText(/Nothing was found so far/)).toBeInTheDocument();
 });
@@ -245,16 +245,33 @@ test('a host that uploads its broker shows how far it is, beside a host that is 
   const stopped: string[] = [];
   const uploading = host('ceph2', { state: 'reading', reason: 'Uploading the broker: 2.4 of 6.2 MB, about 40 s left', upload: { phase: 'uploading', sent: 2400000, total: 6200000, seconds_left: 40 } });
   inPage(<ShelvesBody data={answer({ hosts: [host('ceph1'), uploading] })} aged={false} flags={[]} openPage={() => {}} onRetry={() => {}} onStop={(h) => stopped.push(h.name)} busy={undefined} error={undefined} at={undefined} onShow={() => {}} slotsOf={() => null} />);
-  expect(screen.getByText('Uploading the broker: 2.4 of 6.2 MB, about 40 s left')).toBeInTheDocument();
+  expect(screen.getAllByText(/Uploading the broker: 2\.4 of 6\.2 MB, about 40 s left/).length).toBeGreaterThan(0);
   expect(screen.getByText('Uploading the broker')).toBeInTheDocument();
   expect(screen.getByText('Read')).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: 'Stop the upload' }));
+  fireEvent.click(screen.getAllByRole('button', { name: 'Stop the upload' })[0]!);
   expect(stopped).toEqual(['ceph2']);
 });
 
 test('a host that a person stopped waits for Try again and offers no stop', () => {
-  show(answer({ hosts: [host('ceph2', { state: 'stopped', reason: 'You stopped the start of the broker on ceph2. The upload was cut off and leaves nothing behind.', needs_retry: true })] }));
+  show(answer({ hosts: [host('ceph2', { state: 'stopped', reason: 'You stopped the start of the broker on ceph2. The upload was cut off; the host cleans up its temporary files within about a minute.', needs_retry: true })] }));
   expect(screen.getByText('Stopped by you')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Stop the upload' })).toBeNull();
+});
+
+test('while a host uploads the page says so at the top, per host, with progress and Stop, and never sounds like a failure', () => {
+  const stopped: string[] = [];
+  const uploading = host('ceph2', { state: 'reading', osds: [3], reason: 'Uploading the broker: 2.4 of 6.2 MB, about 40 s left', upload: { phase: 'uploading', sent: 2400000, total: 6200000, seconds_left: 40 } });
+  const waiting = host('ceph3', { state: 'reading', reason: 'Waiting for another upload of the broker to end before ceph3 gets it.', upload: { phase: 'waiting', sent: 0, total: 0 } });
+  const body = inPage(<ShelvesBody data={answer({ hosts: [uploading, waiting], shelves: [], unplaced: 3 })} aged={false} flags={[]} openPage={() => {}} onRetry={() => {}} onStop={(h) => stopped.push(h.name)} busy={undefined} error={undefined} at={undefined} onShow={() => {}} slotsOf={() => null} />);
+  expect(screen.getAllByText(/Uploading the broker: 2\.4 of 6\.2 MB, about 40 s left/).length).toBeGreaterThan(1);
+  expect(screen.getAllByText(/Waiting for another upload of the broker to end before ceph3 gets it/).length).toBeGreaterThan(1);
+  expect(screen.getByText('Hosts read')).toBeInTheDocument();
+  expect(screen.getByText('0 / 2, 1 uploading, 1 being read')).toBeInTheDocument();
+  expect(screen.queryByText(/No host was read/)).toBeNull();
+  expect(screen.queryByText(/Not everything was read/)).toBeNull();
+  expect(screen.queryByText(/is not read/)).toBeNull();
+  fireEvent.click(screen.getAllByRole('button', { name: 'Stop the upload' })[0]!);
+  expect(stopped).toEqual(['ceph2']);
+  body.unmount();
 });

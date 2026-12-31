@@ -144,15 +144,26 @@ function Unplaced({ osds, more }: { readonly osds: readonly OSDPlace[]; readonly
   );
 }
 
-/** Hosts that were not read, before anything that could be taken for the whole. */
-function Unread({ hosts }: { readonly hosts: readonly ShelfHost[] }) {
-  const reading = hosts.filter((host) => host.state === 'reading').map((host) => host.name);
+/** What a host that is still read is doing, in the words of its upload, or that it waits its turn. */
+const readingWords = (host: ShelfHost): string => (host.reason !== undefined && host.reason !== '' ? host.reason : `Reading the drives of ${host.name}.`);
+
+/** Hosts that are being read, each with how far it is, and hosts that were not read, before anything that could be taken for the whole. */
+function Unread({ hosts, onStop }: { readonly hosts: readonly ShelfHost[]; readonly onStop: ((host: ShelfHost) => void) | undefined }) {
+  const reading = hosts.filter((host) => host.state === 'reading');
   const unread = hosts.filter((host) => host.state !== 'read' && host.state !== 'reading');
   return (
     <>
-      {reading.length === 0 ? null : (
-        <Notice tone="info">{`Still reading ${reading.slice(0, 4).join(', ')}${reading.length > 4 ? ` and ${counted(reading.length - 4, 'more host', 'more hosts')}` : ''}. What is shown is not complete. This page updates by itself.`}</Notice>
-      )}
+      {reading.slice(0, 6).map((host) => (
+        <div key={host.name}>
+          <Notice tone="info" title={host.name}>{`${readingWords(host)} What is shown is not complete; this page updates by itself.`}</Notice>
+          {canStop(host) && onStop !== undefined ? (
+            <Button size="row" variant="ghost" onClick={() => onStop(host)}>
+              Stop the upload
+            </Button>
+          ) : null}
+        </div>
+      ))}
+      {reading.length > 6 ? <Notice tone="info">{`${counted(reading.length - 6, 'more host', 'more hosts')} still being read: see Hosts below.`}</Notice> : null}
       {unread.slice(0, 3).map((host) => (
         <Notice key={host.name} tone="warning">{`${host.name} is not read: ${[host.reason, host.fix].filter((part) => part !== undefined && part !== '').join(' ') || 'no reason was given.'}${host.osds.length === 0 ? '' : ` Where the disks of its ${counted(host.osds.length, 'OSD')} are is not known.`}`}</Notice>
       ))}
@@ -198,6 +209,9 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onS
   const urgent = [...new Set(data.look.flatMap((look) => (look.shelf === undefined ? [] : [look.shelf])))];
   const first = new Set([...new Set([...urgent, ...data.shelves.map((item) => item.id)])].slice(0, OPEN));
   const read = data.hosts.filter((host) => host.state === 'read').length;
+  const busyHosts = data.hosts.filter((host) => host.state === 'reading').length;
+  const uploading = data.hosts.filter((host) => host.state === 'reading' && host.upload?.phase === 'uploading').length;
+  const busyWords = [uploading === 0 ? '' : `${uploading} uploading`, busyHosts - uploading === 0 ? '' : `${busyHosts - uploading} being read`].filter((part) => part !== '').join(', ');
   const unread = new Set(data.hosts.flatMap((host) => (host.state === 'read' ? [] : host.osds)));
   // Told once for all shelves. The OSDs of a host that was not read are told with the host.
   const roaming = data.anywhere.filter((id) => !unread.has(id));
@@ -210,7 +224,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onS
     { label: 'Disks to look at', value: formatCount(looks), ...(looks === 0 ? {} : { tone: data.look.some((look) => look.why === 'down' || look.why === 'db_down' || look.why === 'last_copy') ? ('error' as const) : ('warning' as const) }) },
     { label: 'Shelves', value: formatCount(data.shelves.length) },
     { label: 'OSDs placed', value: `${data.placed} / ${data.placed + data.unplaced}`, ...(data.unplaced > 0 ? { tone: 'warning' as const } : {}) },
-    { label: 'Hosts read', value: `${read} / ${data.hosts.length}`, ...(read < data.hosts.length ? { tone: 'warning' as const } : {}) },
+    { label: 'Hosts read', value: `${read} / ${data.hosts.length}${busyWords === '' ? '' : `, ${busyWords}`}`, ...(read + busyHosts < data.hosts.length ? { tone: 'warning' as const } : {}) },
   ];
   return (
     <Stack gap={12}>
@@ -223,7 +237,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onS
           <CommandList commands={lost.slice(0, 6).map((id) => `ceph device ls-by-daemon osd.${id}`)} />
         </>
       )}
-      <Unread hosts={data.hosts} />
+      <Unread hosts={data.hosts} onStop={onStop} />
       {roaming.length === 0 ? null : <Notice tone="warning">{`Where the disks of ${namesOf(roaming)} are is not known: they may be in any shelf, and a slot can be used by one of them without showing it.`}</Notice>}
       {careful === undefined ? null : <Notice tone="warning">{careful}</Notice>}
       {error === undefined ? null : <Notice tone="warning">{`The broker could not be asked to start again: ${error}`}</Notice>}
@@ -254,7 +268,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onS
         </SectionCard>
       )}
       {data.shelves.length === 0 ? (
-        <EmptyState compact icon="server" title="No shelf is known" hint={read === 0 ? 'No host was read.' : 'The hosts that were read report no enclosure. Drives inside a server without a backplane that reports slots have no shelf.'} />
+        <EmptyState compact icon="server" title="No shelf is known" hint={busyHosts > 0 ? `${counted(busyHosts, 'host')} still being read: see above.` : read === 0 ? 'No host was read.' : 'The hosts that were read report no enclosure. Drives inside a server without a backplane that reports slots have no shelf.'} />
       ) : (
         data.shelves.map((item) => (
           <ShelfCard key={item.id} item={item} unread={unread} openPage={openPage} collapse={{ open: turned.get(item.id) ?? (first.has(item.id) || at?.shelf === item.id), onOpenChange: (open) => turn(item.id, open) }}>
