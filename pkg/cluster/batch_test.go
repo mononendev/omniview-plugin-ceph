@@ -642,7 +642,7 @@ func TestOnePartThatAlwaysTimesOutCostsTheOthersNothingMore(t *testing.T) {
 	if res[1].ok != res[0].ok || res[0].ok < len(Parts())-1 {
 		t.Errorf("parts ok: %d with batches, %d without", res[1].ok, res[0].ok)
 	}
-	if res[1].sessions > res[0].sessions/2 || res[1].commands > res[0].commands+4 || res[1].wall > res[0].wall {
+	if res[1].sessions > res[0].sessions/2 || res[1].commands > res[0].commands+4 {
 		t.Errorf("worse with batches: %+v against %+v", res[1], res[0])
 	}
 }

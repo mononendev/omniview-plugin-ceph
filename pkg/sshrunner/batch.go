@@ -68,7 +68,7 @@ var stallSlack = 10 * time.Second
 // so that a command that hangs delays the others by its limit at most once; the runner runs the rest in a new one.
 // Cancel and hangup end the running command and the script as in the script of single commands.
 const batchScript = `stty -opost -onlcr -echo 2>/dev/null && case $(stty -a 2>/dev/null) in *-opost*) ;; *) false;; esac || { printf '\n%s 0 N notty\n' "$1"; exit 126; }; ` +
-	`ns() { [ "$r" = 0 ] && return 0; td=${TMPDIR:-/tmp}; df -Pk "$td" 2>/dev/null | tail -n 1 | { read -r _ _ _ fa _; case $fa in ''|*[!0-9]*) ;; *) [ "$fa" -lt 64 ] && printf 'omniview: the node has no free space in %s (ceph needs it for its own output, and fails with exit 120 without it)\n' "$td";; esac; }; return 0; }; ` +
+	`ns() { [ "$r" = 0 ] && return 0; td=${TMPDIR:-/tmp}; df -Pk "$td" 2>/dev/null | tail -n 1 | { read -r _ _ _ fa _; case $fa in ''|*[!0-9]*) ;; *) [ "$fa" -lt 64 ] && printf 'omniview: the node has no free space in %s (ceph needs it for its own output and fails with exit 120 without it; the error text of a command is not kept while it is full)\n' "$td";; esac; }; return 0; }; ` +
 	`n=$1; shift; g=; command -v gzip >/dev/null 2>&1 && g=1; c=; k=; d=; set -m 2>/dev/null; ` +
 	`sg() { kill -"$1" "-$c" 2>/dev/null || { pkill -"$1" -P "$c" 2>/dev/null; kill -"$1" "$c" 2>/dev/null; }; }; ` +
 	`end() { sg TERM; ( sleep 3; sg KILL ) </dev/null >/dev/null 2>&1 & w=$!; wait "$c" 2>/dev/null; kill "-$w" 2>/dev/null || kill "$w" 2>/dev/null; ` +
@@ -138,13 +138,14 @@ func (r *Runner) RunBatch(ctx context.Context, items []cephcmd.BatchItem, delive
 	}
 	var notRun []int
 	if len(inBatch) > 0 {
-		if r.noBatch.Load() {
+		if r.noBatch.Load() || r.noFile() {
 			alone = append(alone, inBatch...)
 		} else {
 			var err error
 			notRun, err = r.runPlanned(ctx, plan2(plan, inBatch), func(k int, out cephcmd.Output, err error) {
 				if err == nil && noRoom(out) {
 					// the disk of the node is full: by itself, where it is read without a file for its error output
+					r.setNoFile(noFileFor)
 					alone = append(alone, inBatch[k])
 					return
 				}

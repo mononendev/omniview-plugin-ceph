@@ -93,6 +93,7 @@ if [ -f "$FAKE/rules" ]; then
           exit) echo "Error: $pat failed" >&2; exit "$arg" ;;
           big) head -c "$arg" /dev/zero | tr '\0' 'x'; exit 0 ;;
           needsfile) if [ -f "/proc/$$/fd/2" ]; then echo x >&2; exit 120; fi; echo '{"ok":1}'; exit 0 ;;
+          errbig) head -c 100000 /dev/zero | tr '\\0' e >&2; exit 1 ;;
           cat) cat "$arg"; exit 0 ;;
           out) printf '%b' "$arg"; exit 0 ;;
           rand) head -c "$arg" /dev/urandom | od -An -v -tx1 | tr -d ' \n'; exit 0 ;;

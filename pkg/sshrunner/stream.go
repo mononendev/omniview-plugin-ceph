@@ -27,7 +27,7 @@ import (
 // temporary file: for a node whose disk is full, where ceph itself fails when it cannot write its error output).
 const script = `stty -onlcr -echo 2>/dev/null; n=$1; l=$2; q=$3; shift 3; ` +
 	`if [ "$q" = 1 ]; then e=/dev/null; else e=$(mktemp) || { printf '\n%s 125\nno temporary file could be made on the node\n' "$n"; exit 125; }; fi; ` +
-	`ns() { [ "$r" = 0 ] && return 0; td=${TMPDIR:-/tmp}; df -Pk "$td" 2>/dev/null | tail -n 1 | { read -r _ _ _ fa _; case $fa in ''|*[!0-9]*) ;; *) [ "$fa" -lt 64 ] && printf 'omniview: the node has no free space in %s (ceph needs it for its own output, and fails with exit 120 without it)\n' "$td";; esac; }; return 0; }; ` +
+	`ns() { [ "$r" = 0 ] && return 0; td=${TMPDIR:-/tmp}; df -Pk "$td" 2>/dev/null | tail -n 1 | { read -r _ _ _ fa _; case $fa in ''|*[!0-9]*) ;; *) [ "$fa" -lt 64 ] && printf 'omniview: the node has no free space in %s (ceph needs it for its own output and fails with exit 120 without it; the error text of a command is not kept while it is full)\n' "$td";; esac; }; return 0; }; ` +
 	`exec 3>"$e" 4<"$e"; [ "$e" = /dev/null ] || rm -f "$e"; c=; k=; set -m 2>/dev/null; ` +
 	`sg() { kill -"$1" "-$c" 2>/dev/null || { pkill -"$1" -P "$c" 2>/dev/null; kill -"$1" "$c" 2>/dev/null; }; }; ` +
 	`end() { sg TERM; ( sleep 3; sg KILL ) </dev/null >/dev/null 2>&1 & w=$!; wait "$c" 2>/dev/null; kill "-$w" 2>/dev/null || kill "$w" 2>/dev/null; ` +

@@ -5,6 +5,8 @@ package sshrunner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -860,7 +862,86 @@ func TestReadOnAFullDiskIsMadeAgainWithoutAFileForItsErrors(t *testing.T) {
 		t.Fatalf("batch: %v %q", err, got)
 	}
 	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 10 990000 1% /tmp\n")
+	r.mu.Lock()
+	r.noFileUntil = time.Time{} // what the connection remembers of the full disk is another test's
+	r.mu.Unlock()
 	if _, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump()); err == nil {
 		t.Fatal("a failure with room on the disk was made good")
+	}
+}
+
+func countCalls(n *sshdtest.Node, what string) int {
+	c := 0
+	for _, l := range n.Calls() {
+		if strings.Contains(l, what) {
+			c++
+		}
+	}
+	return c
+}
+
+// Once the node has said that it has no room, the reads of the connection go without a file at once: one run for each
+// command, not a batch, a single and a third again at each pass. A new connection forgets it.
+func TestAFullDiskIsRememberedForTheConnection(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	rules(n, "fs dump\tneedsfile")
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 1000 0 100% /tmp\n")
+	for range 3 {
+		if _, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := countCalls(n, "fs dump"); got != 4 {
+		t.Errorf("%d runs of fs dump for 3 reads: the first one twice, the others once", got)
+	}
+	before := n.Started.Load()
+	res := batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	if res[0].err != nil || res[1].err != nil || n.Started.Load()-before != 2 {
+		t.Errorf("a batch on a node with a full disk: %v %v, %d sessions, want one for each command", res[0].err, res[1].err, n.Started.Load()-before)
+	}
+	// a new connection forgets it
+	n.DropConns()
+	time.Sleep(400 * time.Millisecond)
+	warm(t, r)
+	if r.noFile() {
+		t.Error("a new connection still reads without a file")
+	}
+}
+
+// The note of a full disk and the read again belong to exit 120 only; the error output that the script keeps is bounded.
+func TestNoteAndRetryOnlyForExit120AndStderrIsBounded(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	n.Set("df", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 1000 0 100% /tmp\n")
+	rules(n, "fs dump\texit\t1")
+	_, err := cephcmd.Exec(context.Background(), r, 0, cephcmd.FSDump())
+	var ce *cephcmd.Error
+	if !errors.As(err, &ce) || ce.ExitCode != 1 || countCalls(n, "fs dump") != 1 {
+		t.Fatalf("a failure other than 120 was read again: %v, %d runs", err, countCalls(n, "fs dump"))
+	}
+	n.Unset("df")
+	rules(n, "fs dump\terrbig")
+	big := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 1 << 20, Timeout: 20 * time.Second}
+	res := batch(t, r, context.Background(), big, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv(), cephcmd.Versions().Argv())
+	if res[1].err != nil || res[1].out.ExitCode != 1 || len(res[1].out.Stderr) != 60000 || res[2].err != nil || string(res[2].out.Stdout) != "{}\n" {
+		t.Errorf("batch: %v exit %d, %d bytes of stderr, next %v %q", res[1].err, res[1].out.ExitCode, len(res[1].out.Stderr), res[2].err, res[2].out.Stdout)
+	}
+	out, err := r.Run(context.Background(), cephcmd.FSDump().Argv(), big)
+	if err != nil || len(out.Stderr) != 65536 {
+		t.Errorf("one command: %v, %d bytes of stderr", err, len(out.Stderr))
+	}
+}
+
+// The Rook toolbox runs the script of 0.3.1, byte for byte: it takes no mode word, and a change of the script of the
+// plain runner does not reach it.
+func TestToolboxScriptIsTheOneOf031(t *testing.T) {
+	sum := sha256.Sum256([]byte(toolboxScript))
+	if got := hex.EncodeToString(sum[:]); got != "72d763b5a477f30618d489221c49a0542f4b86cd9c226f48e324a4fee8018f2a" {
+		t.Errorf("toolboxScript changed: %s", got)
 	}
 }

@@ -116,6 +116,9 @@ type Runner struct {
 	procs, bulk chan struct{}
 	// seed: see takeSeed.
 	seed *seed
+	// noFileUntil: until then the reads of this connection run without a file for their error output, because the node
+	// said that it has no room (see noRoom); a new connection forgets it. Guarded by mu.
+	noFileUntil time.Time
 	// batchOff is why batches are off for this connection ("" when they are on); notice says it once. Guarded by mu.
 	batchOff string
 	notice   func(string)
@@ -423,10 +426,14 @@ func (r *Runner) send(ctx context.Context, remote []string, limits cephcmd.Limit
 	if out, ok := r.takeSeed(lease, remote); ok {
 		return out, nil
 	}
+	if r.noFile() {
+		return r.execMode(ctx, lease, remote, limits, true)
+	}
 	out, err := r.exec(ctx, lease, remote, limits)
 	if err == nil && noRoom(out) && ctx.Err() == nil {
 		// ceph (a program of Python) fails with exit 120 when it cannot write its error output to the full disk of the node:
-		// the command only reads, once more without a file for it.
+		// the command only reads, once more without a file for it, and so do the next ones for a while.
+		r.setNoFile(noFileFor)
 		return r.execMode(ctx, lease, remote, limits, true)
 	}
 	if errors.Is(err, errNoResult) && ctx.Err() == nil {
@@ -517,6 +524,7 @@ func (r *Runner) acquire(ctx context.Context) (*sshaccess.Lease, error) {
 		// what a node cannot do is known of that node only
 		r.noBatch.Store(false)
 		r.batchOff = ""
+		r.noFileUntil = time.Time{}
 		r.lastErr, r.wait, r.retryAt = nil, 0, time.Time{}
 		r.info = Info{Node: r.acc.Nodes[lease.index].Name, State: "connected", Since: r.nowFn(), Passed: lease.passed}
 		r.mu.Unlock()
@@ -870,4 +878,21 @@ func isSessionLimit(err error) bool {
 // noRoom says that a command failed with exit 120 and the node said that it has no free space for its temporary files.
 func noRoom(out cephcmd.Output) bool {
 	return out.ExitCode == 120 && bytes.Contains(out.Stderr, []byte(noSpaceNote))
+}
+
+// noFileFor is how long the reads of a connection go without a file for their error output after the node said that it
+// has no room for one.
+const noFileFor = 5 * time.Minute
+
+func (r *Runner) setNoFile(d time.Duration) {
+	r.mu.Lock()
+	r.noFileUntil = time.Now().Add(d)
+	r.mu.Unlock()
+}
+
+// noFile says that the reads run without a file for their error output now.
+func (r *Runner) noFile() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Now().Before(r.noFileUntil)
 }
