@@ -91,6 +91,7 @@ type Runner struct {
 	changes bool
 
 	life   context.Context
+	probe  probe
 	cancel context.CancelFunc
 
 	mu      sync.Mutex
@@ -710,11 +711,18 @@ func (r *Runner) execMode(ctx context.Context, lease *sshaccess.Lease, remote []
 		case <-ctx.Done():
 		}
 	}()
+	// A command that ran out of time may have to wait for the liveness of the node: it gives its place back before.
+	giveBack := func() {}
+	end := func(ctx context.Context, lease *sshaccess.Lease, err error) error {
+		giveBack()
+		return r.ended(ctx, lease, err)
+	}
 	select {
 	case r.sessions <- struct{}{}:
-		defer func() { <-r.sessions }()
+		giveBack = sync.OnceFunc(func() { <-r.sessions })
+		defer giveBack()
 	case <-ctx.Done():
-		return cephcmd.Output{}, r.ended(ctx, lease, context.Cause(ctx))
+		return cephcmd.Output{}, end(ctx, lease, context.Cause(ctx))
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -735,7 +743,7 @@ func (r *Runner) execMode(ctx context.Context, lease *sshaccess.Lease, remote []
 	defer closeSession()
 	session, err := sshshell.Start(sctx, lease.Client(), &sshshell.Options{Stdin: stdin, Output: out, Term: "dumb", Command: argv, Rows: 24, Columns: 200})
 	if err != nil {
-		return cephcmd.Output{}, r.ended(ctx, lease, err)
+		return cephcmd.Output{}, end(ctx, lease, err)
 	}
 	defer func() { _ = session.Close() }()
 	type result struct {
@@ -757,14 +765,14 @@ func (r *Runner) execMode(ctx context.Context, lease *sshaccess.Lease, remote []
 		case <-done:
 		case <-time.After(interruptGrace):
 		}
-		return cephcmd.Output{}, r.ended(ctx, lease, context.Cause(ctx))
+		return cephcmd.Output{}, end(ctx, lease, context.Cause(ctx))
 	}
 	if res.err != nil {
-		return cephcmd.Output{}, r.ended(ctx, lease, res.err)
+		return cephcmd.Output{}, end(ctx, lease, res.err)
 	}
 	if ctx.Err() != nil {
 		// The command ended while it was being ended, with the status of its interrupt: that is not an answer.
-		return cephcmd.Output{}, r.ended(ctx, lease, context.Cause(ctx))
+		return cephcmd.Output{}, end(ctx, lease, context.Cause(ctx))
 	}
 	exit := res.exit
 	if out.exceeded() {
@@ -817,19 +825,67 @@ func alive(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool
 	}
 }
 
+// probe is the one liveness question of a connection. Every late command that asks while it is out shares it, and its
+// answer is valid for probeValid: eight commands that are late at once wait for one keepalive, not for eight in turn.
+type probe struct {
+	mu     sync.Mutex
+	flight chan struct{}
+	ok     bool
+	at     time.Time
+}
+
+// probeValid is how long the answer of a liveness question is used again.
+const probeValid = 2 * time.Second
+
+// ask returns whether the node answered, within wait of the question that is out or is made now. ctx ends the wait.
+func (p *probe) ask(ctx context.Context, lease *sshaccess.Lease, wait time.Duration) bool {
+	p.mu.Lock()
+	if p.flight == nil && !p.at.IsZero() && time.Since(p.at) < probeValid {
+		defer p.mu.Unlock()
+		return p.ok
+	}
+	if p.flight == nil {
+		flight := make(chan struct{})
+		p.flight = flight
+		go func() {
+			ok := alive(ctx, lease, wait)
+			p.mu.Lock()
+			p.ok, p.at, p.flight = ok, time.Now(), nil
+			p.mu.Unlock()
+			close(flight)
+		}()
+	}
+	flight := p.flight
+	p.mu.Unlock()
+	select {
+	case <-flight:
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.ok
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // lateAnswer says what a command that ran out of time means for the node: whether the node answered at all, and whether
-// the answer is late only because the broker is uploaded. Bytes that arrive at this very node prove it at once; an upload
-// to another host gives the keepalive aliveWaitBusy instead of aliveWait; without one it is as it was.
+// the answer is late because the broker is uploaded. Bytes that arrive at this very node, seen between two looks, prove it
+// at once. Otherwise the keepalive is asked, once for the connection, with aliveWait, or with aliveWaitBusy while an upload
+// runs; the mark "busy" is what the uploads say at the end of that wait.
 func (r *Runner) lateAnswer(lease *sshaccess.Lease) (answered, busy bool) {
-	same, other := r.acc.Uploads.Moving(r.currentNode())
+	node := r.currentNode()
+	same, any := r.acc.Uploads.Moving(node)
 	if same {
 		return true, true
 	}
 	wait := aliveWait
-	if other {
+	if any {
 		wait = aliveWaitBusy
 	}
-	return alive(r.life, lease, wait), other
+	if answered = r.probe.ask(r.life, lease, wait); !answered {
+		return false, false
+	}
+	same, any = r.acc.Uploads.Moving(node)
+	return true, same || any
 }
 
 // Node is the node the commands run on now ("" before the first connection): a reader that proved something of the

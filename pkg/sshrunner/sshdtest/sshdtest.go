@@ -42,11 +42,13 @@ import (
 type Node struct {
 	fake
 	replyDelay atomic.Int64
-	onCommand  atomic.Pointer[func(command string) Fate]
-	ln         net.Listener
-	Port       int
-	signer     ssh.Signer
-	client     ssh.PublicKey
+	// Requests counts the requests of the connection itself (keepalive), answered or not.
+	Requests  atomic.Int64
+	onCommand atomic.Pointer[func(command string) Fate]
+	ln        net.Listener
+	Port      int
+	signer    ssh.Signer
+	client    ssh.PublicKey
 
 	Conns   atomic.Int64
 	Started atomic.Int64
@@ -456,6 +458,7 @@ func (n *Node) serve(c net.Conn) {
 	defer func() { _ = conn.Close() }()
 	go func() {
 		for req := range reqs {
+			n.Requests.Add(1)
 			if req.WantReply && !n.muted.Load() {
 				if d := time.Duration(n.replyDelay.Load()); d > 0 {
 					time.Sleep(d)

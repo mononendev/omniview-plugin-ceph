@@ -42,10 +42,12 @@ type UploadWatch struct {
 type uploadMark struct {
 	sent int64
 	at   time.Time
+	// proved: the bytes changed between two looks. A first look proves nothing.
+	proved bool
 }
 
-// movedWithin is how recently the bytes of an upload must have changed to count as moving. It does not extend a stopped
-// upload: after its last byte the normal rule holds.
+// movedWithin is how recently the bytes of an upload must have changed, or been seen first, to count. It does not extend
+// a stopped upload: after its last byte the normal rule holds.
 const movedWithin = 5 * time.Second
 
 // SetSource sets how the watch reads the bytes that arrived, for each host whose broker is being uploaded.
@@ -55,9 +57,9 @@ func (w *UploadWatch) SetSource(source func() map[string]int64) {
 	w.source, w.marks = source, nil
 }
 
-// Moving says whether bytes of an upload arrived at node, and whether they arrived at another host of the cluster,
-// within movedWithin of what the watch saw before (a first sight counts as moving).
-func (w *UploadWatch) Moving(node string) (same, other bool) {
+// Moving says whether bytes of an upload arrived at node between two looks of the watch (same), and whether an upload to
+// any host runs that has not stopped (any): a host seen for the first time counts as running, not as proved.
+func (w *UploadWatch) Moving(node string) (same, any bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.source == nil {
@@ -68,21 +70,21 @@ func (w *UploadWatch) Moving(node string) (same, other bool) {
 	next := make(map[string]uploadMark, len(current))
 	for host, sent := range current {
 		m, seen := w.marks[host]
-		if !seen || sent != m.sent {
-			m = uploadMark{sent, now}
+		switch {
+		case !seen:
+			m = uploadMark{sent: sent, at: now}
+		case sent != m.sent:
+			m = uploadMark{sent: sent, at: now, proved: true}
 		}
 		next[host] = m
 		if now.Sub(m.at) >= movedWithin {
 			continue
 		}
-		if host == node {
-			same = true
-		} else {
-			other = true
-		}
+		any = true
+		same = same || host == node && m.proved
 	}
 	w.marks = next
-	return same, other
+	return same, any
 }
 
 // Texts are the plugin's words in the manager's messages.
