@@ -66,6 +66,24 @@ func (r *Runner) mutantFields(ctx context.Context, lease *sshaccess.Lease) {
 }
 `
 
+// The same on the session of the batch-less path that replaced exec.
+const fieldsExecMode = `package sshrunner
+
+import (
+	"context"
+	"strings"
+
+	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
+
+	"github.com/mononendev/omniview-plugin-ceph/pkg/cephcmd"
+)
+
+// mutantFieldsMode is a bad change: a change command cut from a string, sent through execMode.
+func (r *Runner) mutantFieldsMode(ctx context.Context, lease *sshaccess.Lease) {
+	_, _ = r.execMode(ctx, lease, strings.Fields("ceph osd out any --format json"), cephcmd.Limits{}, true)
+}
+`
+
 // A vector that command() let through (a tool vector, with the users of the tools named) given to the batch.
 const toolBatch = `package sshrunner
 
@@ -252,6 +270,8 @@ var mutants = []mutant{
 	{name: "a vector made of strings", file: "pkg/cephcmd/mutant_vector.go", add: rawVector,
 		pkgs: []string{"./hack/changesafety/"}, run: "RawVector"},
 	{name: "bypass fields_exec: a command cut from a string to the session", file: "pkg/sshrunner/mutant_fields.go", add: fieldsExec,
+		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner|Built"},
+	{name: "bypass fields_exec_mode: a command cut from a string to execMode", file: "pkg/sshrunner/mutant_fieldsmode.go", add: fieldsExecMode,
 		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner|Built"},
 	{name: "bypass tool_batch: a vector of the tool table to the batch", file: "pkg/sshrunner/mutant_toolbatch.go", add: toolBatch,
 		pkgs: []string{"./hack/changesafety/"}, run: "GiveARunner"},
