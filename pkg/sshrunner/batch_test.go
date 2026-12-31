@@ -773,3 +773,23 @@ func TestBatchSinkKeepsStderrWithinItsBound(t *testing.T) {
 		t.Errorf("%d bytes of stderr kept, next answer %q", len(r0.out.Stderr), r1.out.Stdout)
 	}
 }
+
+// The command that the batch did not run (the node has no batches) runs by itself and holds one place, not two.
+func TestBatchFallbackHoldsOnePlaceForACommand(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, _ := newRunner(t, c, connections.RunPlain, fsidA)
+	warm(t, r)
+	n.NoTerminal()
+	rules(n, "mon dump\tsleep\t1", "fs dump\tsleep\t1")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		batch(t, r, context.Background(), limits, cephcmd.MonDump().Argv(), cephcmd.FSDump().Argv())
+	}()
+	waitFor(t, "a command to run by itself", func() bool { return r.noBatch.Load() && n.Running() == 1 })
+	if len(r.procs) != 1 || len(r.bulk) != 0 {
+		t.Errorf("a fallback command holds procs=%d bulk=%d, want 1 and 0", len(r.procs), len(r.bulk))
+	}
+	<-done
+}

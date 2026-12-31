@@ -36,7 +36,7 @@ var sources = map[string]Part{"Monitor": PartMons, "Manager": PartMgrs, "Metadat
 
 // overSSH runs the cluster against a fake node over real SSH sessions with the link model (rtt for each reply that a
 // client waits for) and measures the first complete read, from the connection on, and one usage refresh.
-func overSSH(t *testing.T, batch bool, rtt time.Duration, refreshToo bool) (first, refresh measure) {
+func overSSH(t *testing.T, batch bool, link sshdtest.Link, refreshToo bool) (first, refresh measure) {
 	t.Helper()
 	cl := sshdtest.NewCluster(t)
 	n := cl.Add("n1", fixtureFSID)
@@ -50,7 +50,7 @@ func overSSH(t *testing.T, batch bool, rtt time.Duration, refreshToo bool) (firs
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = run.Close(); acc.Close() })
-	n.SetLink(sshdtest.Link{RTT: rtt})
+	n.SetLink(link)
 	var r cephcmd.Runner = run
 	if !batch {
 		r = plainOnly{run}
@@ -84,8 +84,8 @@ func overSSH(t *testing.T, batch bool, rtt time.Duration, refreshToo bool) (firs
 			s = snap
 			break
 		}
-		if time.Since(start) > 20*time.Second {
-			t.Fatalf("batch=%v: the first read is not complete after 20 s: %+v", batch, snap.Parts)
+		if time.Since(start) > 200*time.Second {
+			t.Fatalf("batch=%v: the first read is not complete after 200 s: %+v", batch, snap.Parts)
 		}
 	}
 	_ = s
@@ -118,7 +118,7 @@ func TestRoundTripsOverSSH(t *testing.T) {
 	rtt := 20 * time.Millisecond
 	var rows [2][2]measure
 	for i, batch := range []bool{false, true} {
-		rows[i][0], rows[i][1] = overSSH(t, batch, rtt, true)
+		rows[i][0], rows[i][1] = overSSH(t, batch, sshdtest.Link{RTT: rtt}, true)
 	}
 	for i, name := range []string{"today", "batched"} {
 		var fs []string
@@ -149,6 +149,26 @@ func TestRoundTripsOverSSH(t *testing.T) {
 		at := batched[0].firstSnapshot[name]
 		if at == 0 || at > batched[0].wall*7/10 || at > today[0].firstSnapshot[name]+50*time.Millisecond {
 			t.Errorf("%s: first snapshot at %v of a first read of %v (plain runner: %v)", name, at, batched[0].wall, today[0].firstSnapshot[name])
+		}
+	}
+}
+
+// The link of the target: 800 ms and 0.9 Mbit/s. The first read of a cluster of the size of the fixtures, with batches:
+// every source of the host has its first snapshot well before the 30 s after which the host ends it.
+func TestFirstSnapshotOfEverySourceOnTheSlowLink(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes about 30 s")
+	}
+	first, refresh := overSSH(t, true, sshdtest.Link{RTT: 800 * time.Millisecond, BytesPerSecond: 112500}, true)
+	var fs []string
+	for _, name := range []string{"Monitor", "Manager", "MetadataServer", "Filesystem", "PlacementGroup", "Host", "OSD", "Pool"} {
+		fs = append(fs, fmt.Sprintf("%s %v", name, first.firstSnapshot[name].Round(100*time.Millisecond)))
+	}
+	t.Logf("800 ms, 0.9 Mbit/s: first read %d sessions %d round trips %v, %d bytes; first snapshot of %s; refresh %d sessions %v",
+		first.sessions, first.roundTrips, first.wall.Round(100*time.Millisecond), first.bytes, strings.Join(fs, ", "), refresh.sessions, refresh.wall.Round(100*time.Millisecond))
+	for name := range sources {
+		if at := first.firstSnapshot[name]; at == 0 || at > 20*time.Second {
+			t.Errorf("%s: first snapshot at %v, the host ends a source at 30 s", name, at)
 		}
 	}
 }

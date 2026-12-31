@@ -542,7 +542,15 @@ func (n *Node) exec(conn net.Conn, ch ssh.Channel, command string) {
 	err = cmd.Wait()
 	finished.Store(true)
 	// A process left on the terminal keeps its master open: sshd drains what is there and stops.
-	timer := time.AfterFunc(300*time.Millisecond, func() { _ = ptmx.Close() })
+	// On a slow link the drain takes as long as the link needs for what is still in the terminal.
+	drain := 300 * time.Millisecond
+	if l := n.link.Load(); l != nil {
+		drain += l.RTT
+		if l.BytesPerSecond > 0 {
+			drain += time.Duration(int64(64<<10) * int64(time.Second) / l.BytesPerSecond)
+		}
+	}
+	timer := time.AfterFunc(drain, func() { _ = ptmx.Close() })
 	<-copied
 	timer.Stop()
 	_ = ptmx.Close()

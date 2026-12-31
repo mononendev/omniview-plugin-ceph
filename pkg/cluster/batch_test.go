@@ -28,6 +28,8 @@ type sessionRunner struct {
 	order    []string // commands in the order they ran, a batch in [ ]
 	live     atomic.Int32
 	liveMax  atomic.Int32
+	// cost is what a session costs before its first command (the round trips of its start).
+	cost time.Duration
 	// gate, when set, is called before each command runs (by name and parameters).
 	gate func(ctx context.Context, name cephcmd.Name, params []string) error
 }
@@ -75,6 +77,7 @@ func (s *sessionRunner) Run(ctx context.Context, v cephcmd.Vector, limits cephcm
 	s.mu.Lock()
 	s.sessions++
 	s.mu.Unlock()
+	time.Sleep(s.cost)
 	return s.one(ctx, v, limits)
 }
 
@@ -92,6 +95,7 @@ func (s *sessionRunner) RunBatch(ctx context.Context, items []cephcmd.BatchItem,
 	s.batches++
 	s.order = append(s.order, "[")
 	s.mu.Unlock()
+	time.Sleep(s.cost)
 	defer func() {
 		s.mu.Lock()
 		s.order = append(s.order, "]")
@@ -115,6 +119,16 @@ func (s *sessionRunner) RunBatch(ctx context.Context, items []cephcmd.BatchItem,
 		deliver(i, out, err)
 	}
 	return nil
+}
+
+func (s *sessionRunner) commands2() int {
+	n := 0
+	for _, c := range s.order {
+		if c != "[" && c != "]" {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *sessionRunner) commands() int {
@@ -513,4 +527,118 @@ func TestOpenTakesTheStatusOfTheProbeAsTheFirst(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	_ = c.Close()
+}
+
+func statusWithEpoch(t *testing.T, r *cephcmdtest.Runner, epoch int) []byte {
+	t.Helper()
+	editJSON(t, r, "status.json", func(m map[string]any) { m["osdmap"].(map[string]any)["epoch"] = epoch })
+	return slices.Clone(r.File("status.json"))
+}
+
+// planWith is a plan of the pass with one answered slot.
+func planWith(c *Cluster, r cephcmd.Runner, label string, answer []byte, started time.Time, gen uint64) *plan {
+	pctx, cancel := context.WithCancel(context.Background())
+	sl := &slot{cmd: cephcmd.Status(), label: label, key: keyOf(cephcmd.Status().ArgvFor(0), label), gen: gen, done: make(chan struct{}),
+		out: cephcmd.Output{Stdout: answer}, at: c.now(), started: started}
+	close(sl.done)
+	p := &plan{c: c, ctx: pctx, cancel: cancel, slots: []*slot{sl}}
+	return p
+}
+
+func statusEpoch(c *Cluster) uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st.status.OSDMap.Epoch
+}
+
+// An older status of a batch, taken after a newer one of the status lane, does not replace it.
+func TestOlderStatusOfABatchDoesNotReplaceANewerOne(t *testing.T) {
+	r := fixtureRunner(t, "squid")
+	c, _ := open(t, r, Options{})
+	old := statusWithEpoch(t, r, 41)
+	started := time.Now().Add(-time.Minute)
+	statusWithEpoch(t, r, 50)
+	if err := c.readStatus(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.WithValue(context.Background(), planKey{}, planWith(c, r, "mon1", old, started, c.gen.Load())), labelKey{}, "mon1")
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusEpoch(c); got != 50 {
+		t.Errorf("the epoch is %d: the older status replaced the newer", got)
+	}
+	// a newer one does replace it
+	ctx = context.WithValue(context.WithValue(context.Background(), planKey{}, planWith(c, r, "mon1", old, time.Now().Add(time.Minute), c.gen.Load())), labelKey{}, "mon1")
+	if err := c.readStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusEpoch(c); got != 41 {
+		t.Errorf("the epoch is %d: a newer read was not taken", got)
+	}
+}
+
+// An answer that a batch read before a change is not given to the pass after it: the command is read by itself.
+func TestAnswerOfABatchBeforeAChangeIsNotTaken(t *testing.T) {
+	r := newSessionRunner(t, "squid", true)
+	sr := sessionsOf(r)
+	c, _ := open(t, r, Options{})
+	p := planWith(c, r, "", []byte(`{"fsid":"x"}`), time.Now(), c.gen.Load())
+	p.slots[0].key = keyOf(cephcmd.MonDump().ArgvFor(0), "")
+	p.slots[0].cmd = cephcmd.MonDump()
+	ctx := context.WithValue(context.Background(), planKey{}, p)
+	c.Invalidate()
+	if _, _, sl, err := run(c, ctx, 0, cephcmd.MonDump()); err != nil || sl != nil {
+		t.Fatalf("the slot of before the change was used: %v %v", sl, err)
+	}
+	if count(sr.order, "mon dump") != 1 {
+		t.Errorf("the command was not read by itself: %v", sr.order)
+	}
+}
+
+// One part whose command always runs into its time limit: what the other parts need, with the runner as it was and with
+// batches. The numbers are in the log; the rest must not be worse.
+func TestOnePartThatAlwaysTimesOutCostsTheOthersNothingMore(t *testing.T) {
+	type result struct {
+		sessions, commands int
+		wall               time.Duration
+		ok                 int
+	}
+	oldSettle := changeSettle
+	t.Cleanup(func() { changeSettle = oldSettle })
+	var res [2]result
+	for i, batch := range []bool{false, true} {
+		r := newSessionRunner(t, "squid", batch)
+		sr := sessionsOf(r)
+		sr.cost = 20 * time.Millisecond
+		sr.Runner.SetHook(func(ctx context.Context, spec cephcmd.Spec, params []string, call int) (cephcmd.Output, error, bool) {
+			if spec.Name == cephcmd.CmdFSDump {
+				time.Sleep(20 * time.Millisecond)
+				return cephcmd.Output{}, fmt.Errorf("limit: %w", context.DeadlineExceeded), true
+			}
+			return cephcmd.Output{}, nil, false
+		})
+		c, clk := open(t, r, Options{})
+		start := time.Now()
+		var s *Snapshot
+		for range 6 {
+			s = mustSnapshot(t, c, context.Background())
+			clk.add(6 * time.Minute)
+		}
+		sr.mu.Lock()
+		res[i] = result{sr.sessions, sr.commands2(), time.Since(start), 0}
+		sr.mu.Unlock()
+		for _, p := range Parts() {
+			if s.Parts[p].State == StateOK {
+				res[i].ok++
+			}
+		}
+	}
+	t.Logf("one command that always times out, a first read and 5 more passes: plain runner %+v, batches %+v", res[0], res[1])
+	if res[1].ok != res[0].ok || res[0].ok < len(Parts())-1 {
+		t.Errorf("parts ok: %d with batches, %d without", res[1].ok, res[0].ok)
+	}
+	if res[1].sessions > res[0].sessions/2 || res[1].commands > res[0].commands+4 || res[1].wall > res[0].wall {
+		t.Errorf("worse with batches: %+v against %+v", res[1], res[0])
+	}
 }
