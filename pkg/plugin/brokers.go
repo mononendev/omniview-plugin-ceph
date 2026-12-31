@@ -110,18 +110,22 @@ const (
 	minLeftFraction = 20 // one in 20: 5 %
 )
 
+// maxLeft is the longest time left that is told.
+const maxLeft = 15 * time.Minute
+
 // roundLeft rounds the seconds left: up to whole seconds below 30, to the nearest 10 s above.
-func roundLeft(d time.Duration) int {
-	s := int(math.Ceil(d.Seconds()))
+func roundLeft(seconds float64) int {
+	s := int(math.Ceil(seconds))
 	if s < 30 {
 		return s
 	}
 	return (s + 5) / 10 * 10
 }
 
-// uploadOf is a start of the broker of host, from its status, or nil when no start runs. uploading is how long the
-// status has said "uploading" without a break.
-func uploadOf(st *nodebroker.Status, uploading time.Duration) *shelves.Upload {
+// uploadOf is a start of the broker of host, from its status, or nil when no start runs. age, rate and quiet are what
+// views saw of the upload (see drives.track). The time left is the bytes still to come over the rate of the whole upload,
+// and not told while no byte arrives, nor before the upload has gone on for minLeftAge with a twentieth of it sent.
+func uploadOf(st *nodebroker.Status, age time.Duration, rate float64, quiet time.Duration) *shelves.Upload {
 	if st.State != nodebroker.Starting {
 		return nil
 	}
@@ -130,8 +134,10 @@ func uploadOf(st *nodebroker.Status, uploading time.Duration) *shelves.Upload {
 		phase = nodebroker.PhaseConnecting
 	}
 	up := &shelves.Upload{Phase: string(phase), Sent: st.BytesSent, Total: st.BytesTotal}
-	if phase == nodebroker.PhaseUploading && uploading >= minLeftAge && st.BytesSent*minLeftFraction >= st.BytesTotal {
-		if left := st.Estimate(); left > 0 {
+	if phase == nodebroker.PhaseUploading && age >= minLeftAge && quiet < quietAfter && rate > 0 &&
+		st.BytesSent*minLeftFraction >= st.BytesTotal && st.BytesTotal > st.BytesSent {
+		// A rate near zero gives absurd values: above 15 minutes no estimate is told.
+		if left := float64(st.BytesTotal-st.BytesSent) / rate; left <= maxLeft.Seconds() {
 			up.SecondsLeft = roundLeft(left)
 		}
 	}

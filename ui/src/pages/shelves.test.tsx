@@ -275,3 +275,10 @@ test('while a host uploads the page says so at the top, per host, with progress 
   expect(stopped).toEqual(['ceph2']);
   body.unmount();
 });
+
+test('the cancel button is in the notice of its host and nowhere else, and the sentence ends before what follows', () => {
+  const uploading = host('ceph2', { state: 'reading', reason: 'Uploading the broker: 5.1 of 6.4 MB, about 14 s left', upload: { phase: 'uploading', sent: 5100000, total: 6400000, seconds_left: 14 } });
+  inPage(<ShelvesBody data={answer({ hosts: [host('ceph1'), uploading] })} aged={false} flags={[]} openPage={() => {}} onRetry={() => {}} onStop={() => {}} busy={undefined} error={undefined} at={undefined} onShow={() => {}} slotsOf={() => null} />);
+  expect(screen.getAllByRole('button', { name: 'Cancel the broker upload' })).toHaveLength(1);
+  expect(screen.getByText('Uploading the broker: 5.1 of 6.4 MB, about 14 s left. What is shown is not complete; this page updates by itself.')).toBeInTheDocument();
+});

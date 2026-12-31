@@ -166,7 +166,9 @@ func TestAHostThatUploadsDoesNotHoldBackTheOnesThatAreRead(t *testing.T) {
 		t.Fatalf("reason %q, want %q", up.Reason, want)
 	}
 	s.drives.mu.Lock()
-	s.drives.uploadingSince[hosts[0]] = time.Now().Add(-11 * time.Second)
+	// 95 kB/s over the whole upload of 11 s, so far.
+	s.drives.uploads[hosts[0]].since = time.Now().Add(-11 * time.Second)
+	s.drives.uploads[hosts[0]].first = 2_400_000 - 95_000*11
 	s.drives.mu.Unlock()
 	late := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
 	if want := "Uploading the broker: 2.4 of 6.2 MB, about 40 s left"; late.Reason != want || late.Upload.SecondsLeft != 40 {
@@ -515,16 +517,16 @@ func TestTheTimeLeftIsShownLateAndRounded(t *testing.T) {
 	t.Parallel()
 	at := func(sent int64, rate float64, age time.Duration) *shelves.Upload {
 		st := startingUpload(sent, 6_000_000, rate)
-		return uploadOf(&st, age)
+		return uploadOf(&st, age, rate, 0)
 	}
 	for _, c := range []struct {
 		up   *shelves.Upload
 		left int
 	}{
-		{at(1_000_000, 100_000, 5*time.Second), 0},   // too young
-		{at(200_000, 10_000, 20*time.Second), 0},     // under 5 %
-		{at(1_000_000, 100_000, 20*time.Second), 50}, // 50 s
-		{at(5_000_000-30_000, 1_000, 20*time.Second), 1030},
+		{at(1_000_000, 100_000, 5*time.Second), 0},       // too young
+		{at(200_000, 10_000, 20*time.Second), 0},         // under 5 %
+		{at(1_000_000, 100_000, 20*time.Second), 50},     // 50 s
+		{at(5_000_000-30_000, 1_000, 20*time.Second), 0}, // 1030 s: above 15 minutes
 		{at(5_500_000, 20_000, 20*time.Second), 25},
 		{at(5_000_000, 22_000, 20*time.Second), 46 + 4},
 		{at(5_900_000, 5_000, 20*time.Second), 20},
@@ -698,7 +700,8 @@ func TestAnUploadOnALinkThatStandsStillSaysForHowLong(t *testing.T) {
 		t.Fatalf("at once: %q", first.Reason)
 	}
 	s.drives.mu.Lock()
-	s.drives.progressAt[hosts[0]] = progressMark{2_400_000, time.Now().Add(-45 * time.Second)}
+	s.drives.uploads[hosts[0]].since = time.Now().Add(-60 * time.Second)
+	s.drives.uploads[hosts[0]].lastAt = time.Now().Add(-45 * time.Second)
 	s.drives.mu.Unlock()
 	still := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
 	if still.State != shelves.HostReading || !strings.Contains(still.Reason, "Uploading the broker: 2.4 of 6.2 MB") || !strings.Contains(still.Reason, "; no answer from the node for 45 s") {
@@ -733,5 +736,31 @@ func TestARemovalThatWorkedStaysRemovedWhenTheCheckAfterItFails(t *testing.T) {
 	fake.acquire = func(context.Context, string) (hostLease, error) { return fakeLease{}, nil }
 	if got := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]; got.State != shelves.HostStopped || fake.count(hosts[0]) != 0 {
 		t.Fatalf("a view started the broker: %+v", got)
+	}
+}
+
+// The time left comes from the bytes confirmed since the first view over the time since it, not from a short window of
+// the library, and is hidden while no byte arrives.
+func TestTheTimeLeftIsTheRateOfTheWholeUploadAndHiddenInSilence(t *testing.T) {
+	t.Parallel()
+	d := &drives{uploads: map[string]*uploadTrack{"n1": {since: time.Now().Add(-40 * time.Second), lastAt: time.Now().Add(-2 * time.Second), first: 0, lastSent: 1_000_000}}}
+	// A burst in the last window says 400 kB/s; the whole upload says 50 kB/s: 4 MB to come take 80 s.
+	st := startingUpload(2_000_000, 6_000_000, 400_000)
+	age, rate, quiet := d.track("n1", &st)
+	if up := uploadOf(&st, age, rate, quiet); up.SecondsLeft != 80 {
+		t.Fatalf("left %d, want 80 (rate %.0f, age %s)", up.SecondsLeft, rate, age)
+	}
+	// Exactly 15 minutes is told, one second more is not.
+	st = startingUpload(1_000_000, 1_000_000+900_000, 0)
+	if up := uploadOf(&st, 40*time.Second, 1000, 0); up.SecondsLeft != 900 {
+		t.Fatalf("at 900 s: %d", up.SecondsLeft)
+	}
+	st = startingUpload(1_000_000, 1_000_000+901_000, 0)
+	if up := uploadOf(&st, 40*time.Second, 1000, 0); up.SecondsLeft != 0 {
+		t.Fatalf("at 901 s: %d", up.SecondsLeft)
+	}
+	st = startingUpload(2_000_000, 6_000_000, 400_000)
+	if up := uploadOf(&st, 40*time.Second, 50_000, 15*time.Second); up.SecondsLeft != 0 {
+		t.Fatalf("no byte for 15 s, yet left %d", up.SecondsLeft)
 	}
 }

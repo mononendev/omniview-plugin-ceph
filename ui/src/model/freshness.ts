@@ -3,7 +3,7 @@ import { isUpdating, LATE_WORDS, partName, timeWords, type AnswerData, type Clus
 /** Why everything, or a part of everything, that the pages show is old. */
 export type Trouble = {
   readonly kind: 'lost' | 'mismatch' | 'no_quorum' | 'no_answer' | 'no_manager' | 'late' | 'old';
-  readonly tone: 'warning' | 'error';
+  readonly tone: 'info' | 'warning' | 'error';
   readonly title: string;
   readonly text: string;
   /** The title in a few words, for a header and a list. */
@@ -76,6 +76,9 @@ export function troubleOf(cluster: ClusterBody): Trouble | undefined {
     case 'no_quorum':
       return { kind: 'no_quorum', tone: 'error', title: 'The monitors do not answer', short: 'Monitors do not answer', since, partly: false, text: `Ceph says so itself${sinceWords(since)}: they have no quorum, or ${where} cannot reach them. Without a quorum clients stop too: more than half of the monitors must run. ${from}` };
     case 'no_answer':
+      if (cluster.connection.busy === true) {
+        return { kind: 'no_answer', tone: 'info', title: 'The link is busy', short: 'Link busy', since, partly: false, text: `The broker is being uploaded to a host of this cluster and fills the link, so ${where} answer late${sinceWords(since)}. The connection is not lost: bytes arrive. ${from} This page updates by itself.` };
+      }
       return { kind: 'no_answer', tone: 'warning', title: 'The cluster does not answer in time', short: 'No answer in time', since, partly: false, text: `${where === 'the hosts' ? 'The hosts are' : 'The toolbox pod is'} reached, but the status of the cluster has not come within its time limit${sinceWords(since)}. Nothing shows why: the monitors may have no quorum, which stops clients too, or the link to ${where} is too slow. ${from}` };
     default:
   }

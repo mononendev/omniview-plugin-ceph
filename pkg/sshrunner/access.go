@@ -8,6 +8,8 @@ package sshrunner
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	logging "github.com/omniviewdev/plugin-sdk/log"
 
@@ -22,6 +24,50 @@ type Access struct {
 	*sshaccess.Manager
 	Spec  connections.Spec
 	Nodes []connections.Node
+	// Uploads says whether the broker is being uploaded to a host of the cluster, and so whether the link is busy with it.
+	Uploads UploadWatch
+}
+
+// UploadWatch tells whether bytes of an upload arrive at a host of the cluster. Such bytes prove the connection of the
+// cluster, whatever session they come by: a question that is late while they arrive is slow because the upload fills
+// the link, and no loss. The program sets the source; without it nothing is moving.
+type UploadWatch struct {
+	mu     sync.Mutex
+	source func() (sent int64, uploading bool)
+	last   int64
+	at     time.Time
+}
+
+// stallLimit is how long no byte of an upload may arrive before it proves nothing: the library ends an upload that stalls
+// for 30 s.
+const stallLimit = 30 * time.Second
+
+// SetSource sets how the watch reads the bytes that arrived at the hosts, summed over the uploads that run, and whether
+// one runs.
+func (w *UploadWatch) SetSource(source func() (sent int64, uploading bool)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.source = source
+}
+
+// Moving says whether an upload runs whose bytes arrived within the last stallLimit.
+func (w *UploadWatch) Moving() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.source == nil {
+		return false
+	}
+	sent, uploading := w.source()
+	now := time.Now()
+	if !uploading {
+		w.last, w.at = 0, time.Time{}
+		return false
+	}
+	if w.at.IsZero() || sent != w.last {
+		w.last, w.at = sent, now
+		return true
+	}
+	return now.Sub(w.at) < stallLimit
 }
 
 // Texts are the plugin's words in the manager's messages.

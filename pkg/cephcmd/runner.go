@@ -67,6 +67,10 @@ type Output struct {
 // monitors that do not answer.
 var ErrTransport = errors.New("cephcmd: transport failure")
 
+// ErrUploading marks a command whose time ran out while the broker is being uploaded to a host of the cluster: the
+// upload fills the link, so the answer is late. The connection is not lost: bytes arrive.
+var ErrUploading = errors.New("cephcmd: the link is busy with the upload of the broker")
+
 // ErrNotAllowed marks a command that the runner's own allowlist refuses: a fault of the plugin, which built a command
 // that its runners do not run. The command did not leave this computer and the connection is not in doubt: Exec reports
 // a failed command, never a lost connection.

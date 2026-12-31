@@ -659,7 +659,7 @@ func (r *Runner) execBatch(ctx context.Context, lease *sshaccess.Lease, remotes 
 			go func() { _, _ = input.Write([]byte{3}) }()
 			closeSession()
 			_ = session.Close()
-			if alive(lease) {
+			if alive(lease) || r.acc.Uploads.Moving() {
 				deliver(delivered, cephcmd.Output{}, fmt.Errorf("the command did not end at its time limit: %w", context.DeadlineExceeded))
 				delivered++
 				rest(nil)

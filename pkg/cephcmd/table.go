@@ -365,6 +365,9 @@ func settle(ctx, rctx context.Context, s Spec, out Output, err error) (Output, e
 			// The command did not leave this computer: a fault of the plugin, not of the connection.
 			e.Kind = KindFailed
 			e.Detail = "the runner does not allow this command"
+		case errors.Is(err, ErrUploading):
+			e.Kind, e.TimeLimit = KindUnavailable, true
+			e.Detail = "timed out after " + s.Timeout.String() + ": the link is busy with the upload of the broker"
 		case errors.Is(err, ErrTransport):
 			// The runner knows that the command did not reach the node (or its answer did not come back), also when
 			// the time limit ran out meanwhile: the connection is lost, not the monitors.

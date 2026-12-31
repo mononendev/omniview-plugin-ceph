@@ -217,3 +217,11 @@ test('an answer that lacks a part for good is not told as updating or old: the p
   const unsupported = cluster({ parts: [...cluster().parts, part('balancer', 'unsupported')] });
   expect(noActions(unsupported, undefined, { ...lacking, parts: ['status', 'osdmap', 'balancer'] })).toEqual({ label: 'Nothing needs an action', role: 'healthy' });
 });
+
+test('a status that is late while the broker is uploaded says that the link is busy, never that the connection is lost', () => {
+  const busy = troubleOf(cluster({ connection: { state: 'no_answer', since: SINCE, busy: true }, parts: old }));
+  expect(busy).toMatchObject({ title: 'The link is busy', tone: 'info' });
+  expect(busy?.text).toMatch(/not lost/);
+  expect(busy?.text).not.toMatch(/No answer from/);
+  expect(troubleOf(cluster({ connection: { state: 'no_answer', since: SINCE }, parts: old }))).toMatchObject({ title: 'The cluster does not answer in time' });
+});

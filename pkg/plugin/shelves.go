@@ -85,11 +85,24 @@ func newBrokers(spec connections.Spec, acc *sshrunner.Access) hostBrokers {
 		return nil
 	}
 	log := logging.Default().Named("ceph.broker").With(logging.String("cluster_id", spec.ID))
-	return liveBrokers{nodebroker.New(&nodebroker.Config{
+	brokers := nodebroker.New(&nodebroker.Config{
 		SSH: acc.Manager, Section: spec.SSH, Source: broker.Source, Log: sshrunner.Slog(log),
 		Owner: "omniview-ceph", Cluster: spec.ID, Texts: brokerTexts(spec),
 		Grants: nodebroker.Grants{DriveTopology: true},
-	})}
+	})
+	// Bytes of an upload that arrive at a host prove the connection of the cluster: the runner does not call a late
+	// answer lost while they do.
+	acc.Uploads.SetSource(func() (int64, bool) {
+		var sent int64
+		uploading := false
+		for _, name := range acc.NodeNames() {
+			if st := brokers.Status(name); st.State == nodebroker.Starting && st.Phase == nodebroker.PhaseUploading {
+				sent, uploading = sent+st.BytesSent, true
+			}
+		}
+		return sent, uploading
+	})
+	return liveBrokers{brokers}
 }
 
 // drives keeps the drive topology of each host for drivesTTL. One read of a host runs at a time; a caller that comes
@@ -114,57 +127,48 @@ type drives struct {
 	// removing marks the hosts whose kept broker is being removed; slots holds how to give back the read place of a host.
 	removing map[string]bool
 	slots    map[string]func()
-	// uploadingSince is when a view first saw each host's upload phase, until it sees another.
-	uploadingSince map[string]time.Time
-	// progressAt is when the bytes sent of each starting host last changed, with their count.
-	progressAt map[string]progressMark
+	// uploads is what views saw of each host's upload, for its rate and for the silence of its link.
+	uploads map[string]*uploadTrack
 }
 
-type progressMark struct {
-	sent int64
-	at   time.Time
+// uploadTrack is what views saw of one upload: when and at how many bytes the first view saw it, and when the bytes last
+// moved.
+type uploadTrack struct {
+	since, lastAt   time.Time
+	first, lastSent int64
 }
 
-// quietFor is how long no byte of host's upload arrived, as views saw it; zero while bytes arrive or no start runs.
-func (d *drives) quietFor(host string, st *nodebroker.Status) time.Duration {
+// track says how long views have seen host's upload, its rate over all of that time (the bytes confirmed since the
+// first view over the time since it, not a short window), and for how long no byte arrived. All are zero outside the
+// uploading phase.
+func (d *drives) track(host string, st *nodebroker.Status) (age time.Duration, rate float64, quiet time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if st.State != nodebroker.Starting {
-		delete(d.progressAt, host)
-		return 0
+	if st.State != nodebroker.Starting || st.Phase != nodebroker.PhaseUploading {
+		delete(d.uploads, host)
+		return 0, 0, 0
 	}
-	if d.progressAt == nil {
-		d.progressAt = map[string]progressMark{}
+	if d.uploads == nil {
+		d.uploads = map[string]*uploadTrack{}
 	}
-	mark, ok := d.progressAt[host]
-	if !ok || mark.sent != st.BytesSent {
-		d.progressAt[host] = progressMark{st.BytesSent, time.Now()}
-		return 0
+	now := time.Now()
+	u := d.uploads[host]
+	if u == nil {
+		u = &uploadTrack{since: now, lastAt: now, first: st.BytesSent, lastSent: st.BytesSent}
+		d.uploads[host] = u
 	}
-	return time.Since(mark.at)
+	if st.BytesSent != u.lastSent {
+		u.lastSent, u.lastAt = st.BytesSent, now
+	}
+	age, quiet = now.Sub(u.since), now.Sub(u.lastAt)
+	if age > 0 && st.BytesSent > u.first {
+		rate = float64(st.BytesSent-u.first) / age.Seconds()
+	}
+	return age, rate, quiet
 }
 
 // quietAfter is how long an upload may show no new byte before the page says so.
 const quietAfter = 10 * time.Second
-
-// uploadingFor is how long views have seen host's broker in the uploading phase without a break.
-func (d *drives) uploadingFor(host string, st *nodebroker.Status) time.Duration {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if st.State != nodebroker.Starting || st.Phase != nodebroker.PhaseUploading {
-		delete(d.uploadingSince, host)
-		return 0
-	}
-	if d.uploadingSince == nil {
-		d.uploadingSince = map[string]time.Time{}
-	}
-	since, ok := d.uploadingSince[host]
-	if !ok {
-		since = time.Now()
-		d.uploadingSince[host] = since
-	}
-	return time.Since(since)
-}
 
 type drivesRead struct {
 	done    chan struct{}
@@ -464,10 +468,11 @@ func (s *session) topology(ctx context.Context, host, state string, since time.T
 // reading says how far the start of the broker of a host that is still read has come.
 func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
 	st := s.brokers.Status(host)
-	if up := uploadOf(&st, s.drives.uploadingFor(host, &st)); up != nil {
+	age, rate, quiet := s.drives.track(host, &st)
+	if up := uploadOf(&st, age, rate, quiet); up != nil {
 		t.Upload, t.Reason = up, uploadWords(up)
 		// A link that stands still keeps the last known state, and says for how long nothing came.
-		if quiet := s.drives.quietFor(host, &st); quiet >= quietAfter && st.Phase == nodebroker.PhaseUploading {
+		if quiet >= quietAfter {
 			t.Reason += fmt.Sprintf("; no answer from the node for %d s", int(quiet.Seconds()))
 		}
 	}

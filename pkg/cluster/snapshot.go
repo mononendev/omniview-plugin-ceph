@@ -152,6 +152,9 @@ type Connection struct {
 	// Since is when the connection left the ok state; zero when ok.
 	Since  time.Time `json:"since,omitzero"`
 	Detail string    `json:"detail,omitempty"`
+	// Busy: the status came late because the broker is being uploaded to a host of the cluster and fills the link; bytes
+	// arrive, so the connection is not lost. Only with ConnNoAnswer.
+	Busy bool `json:"busy,omitempty"`
 	// ActualFSID is the fsid of the cluster that answered (mismatch only).
 	ActualFSID string `json:"actual_fsid,omitempty"`
 }

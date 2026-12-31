@@ -833,6 +833,9 @@ func (r *Runner) ended(ctx context.Context, lease *sshaccess.Lease, err error) e
 		return cephcmd.ErrOutputTooLarge
 	case context.Cause(ctx) != nil && errors.Is(context.Cause(ctx), ErrClosed):
 		return transport(ErrClosed)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) && r.acc.Uploads.Moving():
+		// An upload fills the link and the node's answer is late: it is slow, not lost. Bytes that arrive prove the connection.
+		return fmt.Errorf("%w: %w", cephcmd.ErrUploading, ctx.Err())
 	case errors.Is(ctx.Err(), context.DeadlineExceeded) && !alive(lease):
 		// The time ran out and the node's sshd gave no sign of life: the answer did not come back.
 		return transport(fmt.Errorf("the node did not answer within the time limit: %w", ctx.Err()))

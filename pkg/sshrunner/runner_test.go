@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -603,6 +604,41 @@ func TestTimeoutIsATransportFailureOnlyWhenTheNodeIsSilent(t *testing.T) {
 	_, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
 	if !errors.Is(err, cephcmd.ErrTransport) {
 		t.Fatalf("a command on a silent node is a transport failure: %v", err)
+	}
+}
+
+// While the broker is uploaded to a host of the cluster the link is full and the answer of a node is late. Bytes that
+// arrive prove the connection: the late command is slow because of the upload, not lost. When no byte has arrived for the
+// stall time, or no upload runs, a silent node is a lost connection as before.
+func TestALateAnswerWhileAnUploadMovesIsSlowAndNotLost(t *testing.T) {
+	c := sshdtest.NewCluster(t)
+	n := c.Add("n1", fsidA)
+	r, acc := newRunner(t, c, connections.RunPlain, fsidA)
+	if _, err := r.Run(context.Background(), statusArgv, limits); err != nil {
+		t.Fatal(err)
+	}
+	n.Set("sleep", "60")
+	n.Mute()
+	short := cephcmd.Limits{MaxBytes: 1 << 20, MaxStderrBytes: 4096, Timeout: 500 * time.Millisecond}
+	var sent atomic.Int64
+	acc.Uploads.SetSource(func() (int64, bool) { return sent.Add(1000), true })
+	_, err := r.Run(context.Background(), cephcmd.OSDDump().Argv(), short)
+	if !errors.Is(err, cephcmd.ErrUploading) || errors.Is(err, cephcmd.ErrTransport) {
+		t.Fatalf("a late answer while bytes arrive: %v", err)
+	}
+	// The same bytes, for longer than the stall time: nothing proves the connection.
+	acc.Uploads.SetSource(func() (int64, bool) { return 5000, true })
+	acc.Uploads.Moving()
+	acc.Uploads.mu.Lock()
+	acc.Uploads.at = time.Now().Add(-2 * stallLimit)
+	acc.Uploads.mu.Unlock()
+	if _, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short); !errors.Is(err, cephcmd.ErrTransport) {
+		t.Fatalf("an upload that stands still proves nothing: %v", err)
+	}
+	// No upload at all.
+	acc.Uploads.SetSource(func() (int64, bool) { return 0, false })
+	if _, err = r.Run(context.Background(), cephcmd.OSDDump().Argv(), short); !errors.Is(err, cephcmd.ErrTransport) {
+		t.Fatalf("no upload: %v", err)
 	}
 }
 

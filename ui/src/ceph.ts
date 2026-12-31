@@ -26,7 +26,7 @@ export type PartBody = {
 };
 
 /** Whether the cluster answers. `since` is there for every state but `ok`. */
-export type ClusterConnection = { readonly state: 'ok' | 'lost' | 'mismatch' | 'no_quorum' | 'no_answer'; readonly since?: string };
+export type ClusterConnection = { readonly state: 'ok' | 'lost' | 'mismatch' | 'no_quorum' | 'no_answer'; readonly since?: string; readonly busy?: boolean };
 
 /** From which data an answer was computed. */
 export type AnswerData = {
