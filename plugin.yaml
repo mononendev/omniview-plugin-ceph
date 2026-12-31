@@ -1,5 +1,5 @@
 id: ceph
-version: 0.3.1
+version: 0.3.2
 name: Ceph
 icon: SiCeph
 description: View of any Ceph cluster - Proxmox VE, cephadm, Rook or manual - with health, next actions, CRUSH, pools and what survives a failure, OSDs, capacity, recovery and stored configuration. Opt-in guarded changes of flags, OSD out and in, and upmap leftovers.
