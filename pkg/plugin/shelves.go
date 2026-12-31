@@ -467,7 +467,7 @@ func (s *session) reading(host string, t shelves.Topology) shelves.Topology {
 	if up := uploadOf(&st, s.drives.uploadingFor(host, &st)); up != nil {
 		t.Upload, t.Reason = up, uploadWords(up)
 		// A link that stands still keeps the last known state, and says for how long nothing came.
-		if quiet := s.drives.quietFor(host, &st); quiet >= quietAfter && st.Phase != nodebroker.PhaseWaiting {
+		if quiet := s.drives.quietFor(host, &st); quiet >= quietAfter && st.Phase == nodebroker.PhaseUploading {
 			t.Reason += fmt.Sprintf("; no answer from the node for %d s", int(quiet.Seconds()))
 		}
 	}
@@ -723,6 +723,15 @@ func (d *drives) heldFor(host string) (shelves.Topology, bool) {
 }
 
 // The words of a host that a person keeps stopped.
+// settled: a check that got an answer says what the node keeps, which a removal of unknown outcome could not.
+func (d *drives) settled(host string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if t, ok := d.held[host]; ok && t.State == shelves.HostStopped && t.Reason == wordsRemovalUnknown {
+		d.held[host] = stoppedTopology(host, wordsStoppedAfter)
+	}
+}
+
 const (
 	wordsCanceled = "You canceled its start. Nothing starts it again until you ask. The host cleans up its temporary files within about a minute."
 	wordsRemoved  = "You removed it from the node. Nothing starts it again until you ask."

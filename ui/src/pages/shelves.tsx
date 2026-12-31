@@ -108,7 +108,7 @@ function hostColumns(retry: (host: ShelfHost) => void, stop: ((host: ShelfHost) 
           </Button>
         ) : canStop(host) && stop !== undefined ? (
           <Button size="row" onClick={() => stop(host)}>
-            Stop the upload
+            Cancel the broker upload
           </Button>
         ) : host.state === 'read' && host.behind.length > 0 && openPage !== undefined ? (
           <Button size="row" variant="ghost" onClick={() => openPage(simulateLink({ behind: [host.name], mode: 'permanent' }))}>
@@ -158,7 +158,7 @@ function Unread({ hosts, onStop }: { readonly hosts: readonly ShelfHost[]; reado
           <Notice tone="info" title={host.name}>{`${readingWords(host)} What is shown is not complete; this page updates by itself.`}</Notice>
           {canStop(host) && onStop !== undefined ? (
             <Button size="row" onClick={() => onStop(host)}>
-              Stop the upload
+              Cancel the broker upload
             </Button>
           ) : null}
         </div>
@@ -187,7 +187,7 @@ export function ShelvesBody({ data, careful, aged, flags, openPage, onRetry, onS
   readonly flags: readonly string[];
   readonly openPage: CustomPageContextV1['openPage'];
   readonly onRetry: (host: ShelfHost) => void;
-  /** Ends the start of a host's broker, for the person who presses Stop the upload. */
+  /** Ends the start of a host's broker, for the person who presses Cancel the broker upload. */
   readonly onStop?: ((host: ShelfHost) => void) | undefined;
   /** The section of what the hosts keep of the broker. */
   readonly brokerOf?: ((hosts: readonly ShelfHost[]) => ReactNode) | undefined;
@@ -305,7 +305,7 @@ function ShelvesPage({ context }: { readonly context: CustomPageContextV1 }) {
   const busy = press !== undefined && retried.state === 'loading' ? press.host : undefined;
   const error = press !== undefined && retried.state === 'failed' ? answerWords(retried, 'This cluster does not have this host.') : undefined;
   const reference = useRecords(connection, CLUSTER_TYPE).records[0]?.record.reference;
-  // Stop the upload ends the start of a host's broker at once; the backend then holds the host until Try again.
+  // Cancel the broker upload ends the start of a host's broker at once; the backend then holds the host until Try again.
   const stop = (host: ShelfHost) => {
     if (reference === undefined || connection.connection === undefined) return;
     void runAction({ pluginID: connection.plugin, request: { route: { connection: connection.connection }, reference, action: BROKER_ACTIONS.stop, input: jsonToValue({ host: host.name }) } }).then(() => answer.retry());

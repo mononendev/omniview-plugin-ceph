@@ -248,7 +248,7 @@ test('a host that uploads its broker shows how far it is, beside a host that is 
   expect(screen.getAllByText(/Uploading the broker: 2\.4 of 6\.2 MB, about 40 s left/).length).toBeGreaterThan(0);
   expect(screen.getByText('Uploading the broker')).toBeInTheDocument();
   expect(screen.getByText('Read')).toBeInTheDocument();
-  fireEvent.click(screen.getAllByRole('button', { name: 'Stop the upload' })[0]!);
+  fireEvent.click(screen.getAllByRole('button', { name: 'Cancel the broker upload' })[0]!);
   expect(stopped).toEqual(['ceph2']);
 });
 
@@ -256,7 +256,7 @@ test('a host that a person stopped waits for Try again and offers no stop', () =
   show(answer({ hosts: [host('ceph2', { state: 'stopped', reason: 'You stopped the start of the broker on ceph2. The upload was cut off; the host cleans up its temporary files within about a minute.', needs_retry: true })] }));
   expect(screen.getByText('Stopped by you')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: 'Stop the upload' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Cancel the broker upload' })).toBeNull();
 });
 
 test('while a host uploads the page says so at the top, per host, with progress and Stop, and never sounds like a failure', () => {
@@ -271,7 +271,7 @@ test('while a host uploads the page says so at the top, per host, with progress 
   expect(screen.queryByText(/No host was read/)).toBeNull();
   expect(screen.queryByText(/Not everything was read/)).toBeNull();
   expect(screen.queryByText(/is not read/)).toBeNull();
-  fireEvent.click(screen.getAllByRole('button', { name: 'Stop the upload' })[0]!);
+  fireEvent.click(screen.getAllByRole('button', { name: 'Cancel the broker upload' })[0]!);
   expect(stopped).toEqual(['ceph2']);
   body.unmount();
 });

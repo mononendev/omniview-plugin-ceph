@@ -53,7 +53,8 @@ func (l liveLease) DriveTopology(ctx context.Context) (*client.DriveTopology, er
 	return l.Client().DriveTopology(ctx)
 }
 
-// The words of the broker kept on a node and of its upload. They are the same in the Proxmox VE plugin, to the letter.
+// The words of the broker kept on a node and of its upload. They are the same in the Proxmox VE plugin; the tests that
+// name them hold both to the same sentences.
 const (
 	wordsKept         = "Broker kept on the node"
 	wordsNotKept      = "Not kept on the node"
@@ -76,32 +77,30 @@ func keptWords(k nodebroker.Kept) (text string, removable bool) {
 		return wordsOtherKept, true
 	case nodebroker.KeptNone:
 		if k.Start.Outcome == bootstrap.KeptNotStored {
-			if why := notStoredWhy(k.Start.Reason); why != "" {
-				return wordsNotKept + ": " + why, false
-			}
+			return wordsNotKept + ": " + notStoredWhy(k.Start.Reason), false
 		}
 		return wordsNotKept, false
 	}
 	return wordsKeptUnknown, false
 }
 
-// notStoredWhy is why the node did not keep the copy, as the node said it.
+// notStoredWhy is the node's own reason that the broker was not kept, in the words of the Proxmox VE plugin.
 func notStoredWhy(r bootstrap.KeptReason) string {
 	switch r {
 	case bootstrap.KeptNoSpace:
-		return "the home directory of the SSH account has no space left"
+		return "the file system of the SSH account's home directory has no space left for it"
 	case bootstrap.KeptNoHome:
-		return "the SSH account has no usable home directory"
+		return "the SSH account has no usable home directory on the node"
 	case bootstrap.KeptUnsafe:
-		return "the directory for it is not private to the SSH account"
+		return "the home directory of the SSH account, or the directory the broker is kept in, is not private to that account"
 	case bootstrap.KeptPlatform:
 		return "only Linux nodes keep the broker"
 	case bootstrap.KeptWrite:
-		return "the SSH account cannot write to its home directory"
+		return "the SSH account cannot write to its home directory on the node"
 	case bootstrap.KeptNoRef:
-		return "this computer has no installation reference"
+		return "this computer could not make the reference file that the broker is kept under"
 	}
-	return ""
+	return "the node gave no reason"
 }
 
 // The time left of an upload is told only when it is a fair guess: the upload has gone on for minLeftAge, 5 % of it has

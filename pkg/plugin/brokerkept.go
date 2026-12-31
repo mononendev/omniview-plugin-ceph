@@ -25,9 +25,15 @@ const (
 	actionBrokerKept   = "broker-kept"
 	actionBrokerRemove = "broker-remove"
 	actionBrokerStop   = "broker-stop"
+)
 
-	// keptTimeout bounds one check or removal on a host: it may have to dial it first.
-	keptTimeout = 2 * time.Minute
+// keptTimeout bounds one check or removal on a host: it may have to dial it first. A test shortens it.
+var keptTimeout = 2 * time.Minute
+
+const (
+	wordsRemovedUnchecked = "You removed it from the node, but the check afterwards got no answer, so what the node keeps is not known. Nothing starts it again until you ask."
+	wordsRemovalUnknown   = "It is not known if the copy was removed from the node: the node did not answer in time. Nothing starts the broker again until you ask. Ask the node again to see what it keeps."
+	wordsStoppedAfter     = "The broker is stopped at your request. Nothing starts it again until you ask."
 )
 
 // brokerDescriptors are the actions of the broker section of the Shelves page, on the cluster of the connection. The
@@ -63,7 +69,7 @@ func brokerDescriptors() []sdkaction.Descriptor {
 			ParamsSchema: params(nil), OutputSchema: actionSchemaOf(reflect.TypeFor[keptOutput]()),
 		},
 		{
-			ID: actionBrokerStop, Label: "Stop the upload of the broker", Icon: "square", Hidden: true,
+			ID: actionBrokerStop, Label: "Cancel the broker upload", Icon: "square", Hidden: true,
 			Description: "Ends the start of the broker on a host, also while it uploads, at once; the host cleans up its temporary files within about a minute. Nothing starts it again until the person says Try again. For the person who reads the shelf views.",
 			Scope:       sdkaction.ScopeInstance, Effect: sdkaction.EffectWrite, Presentation: notForAgents(),
 			ParamsSchema: params(nil), OutputSchema: actionSchemaOf(reflect.TypeFor[stopOutput]()),
@@ -127,19 +133,30 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 	case actionBrokerRemove:
 		var kept nodebroker.Kept
 		err := s.drives.remove(host, func() (string, error) {
+			// Once confirmed, a removal does not end because the page is left: it has its own bounded context.
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keptTimeout)
+			defer cancel()
 			var err error
-			kept, err = s.removeKept(ctx, host)
-			if checkAfterRemovalFailed(err) {
+			kept, err = s.removeKept(rctx, host)
+			switch {
+			case err == nil:
+			case checkAfterRemovalFailed(err):
 				// The removal worked; only the look at the node afterwards failed. The host stays removed, what it holds is
 				// not known, and no upload starts.
 				kept = nodebroker.Kept{State: nodebroker.KeptUnknown}
-				return "You removed it from the node, but the check afterwards got no answer, so what the node keeps is not known. Nothing starts it again until you ask.", nil
+				return wordsRemovedUnchecked, nil
+			case rctx.Err() != nil:
+				// The time ended: the library gives only the context's error, for the removal and for the check alike.
+				kept = nodebroker.Kept{State: nodebroker.KeptUnknown}
+				return wordsRemovalUnknown, nil
+			default:
+				return "", err
 			}
 			if kept.State == nodebroker.KeptKept || kept.State == nodebroker.KeptForeignVersion {
 				// The removal took this installation's reference; a copy that is still there is another's.
-				return wordsUsedByOthers + " Nothing starts the broker again until you ask.", err
+				return wordsUsedByOthers + " Nothing starts the broker again until you ask.", nil
 			}
-			return wordsRemoved, err
+			return wordsRemoved, nil
 		})
 		if errors.Is(err, errRemovalRunning) {
 			return resource.Value{}, &resource.ResourceOperationError{Code: "CONFLICT", Title: "Removal running", Message: "A removal is already running on this node."}
@@ -162,6 +179,7 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 	if err != nil {
 		return resource.Value{}, classifier{}.ClassifyError(err)
 	}
+	s.drives.settled(host)
 	return answer(keptOutputOf(host, &kept))
 }
 
@@ -169,14 +187,12 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 func (s *session) checkKept(ctx context.Context, host string) (nodebroker.Kept, error) {
 	ctx, cancel := context.WithTimeout(ctx, keptTimeout)
 	defer cancel()
-	return s.brokers.CheckKept(ctx, host)
+	return untilDone(ctx, func() (nodebroker.Kept, error) { return s.brokers.CheckKept(ctx, host) })
 }
 
-// removeKept removes what host keeps of the broker. Only a person's confirmed press gets here.
+// removeKept removes what host keeps of the broker, until ctx ends. Only a person's confirmed press gets here.
 func (s *session) removeKept(ctx context.Context, host string) (nodebroker.Kept, error) {
-	ctx, cancel := context.WithTimeout(ctx, keptTimeout)
-	defer cancel()
-	return s.brokers.RemoveKept(ctx, host, nodebroker.RemoveOwn)
+	return untilDone(ctx, func() (nodebroker.Kept, error) { return s.brokers.RemoveKept(ctx, host, nodebroker.RemoveOwn) })
 }
 
 // runBrokerActionOnCluster runs an action of the broker section for the record of the cluster that the connection
@@ -197,4 +213,25 @@ func (s *session) runBrokerActionOnCluster(ctx context.Context, req resource.Act
 func checkAfterRemovalFailed(err error) bool {
 	failure, ok := errors.AsType[*sshaccess.Error](err)
 	return ok && failure.Class == nodebroker.ClassKept && strings.Contains(failure.Message, "checking the broker kept on")
+}
+
+// untilDone returns fn's answer, or ctx's error when ctx ends first. The library's calls to a node that stops answering
+// can outlast their context, and a page action must not wait for them; the call ends by itself when its connection does.
+func untilDone[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := fn()
+		done <- result{value, err}
+	}()
+	select {
+	case r := <-done:
+		return r.value, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
 }

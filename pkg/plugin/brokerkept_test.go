@@ -386,7 +386,12 @@ func TestAnOldCopyIsFoundByThePersonsCheckAndNoViewAsks(t *testing.T) {
 
 func (s *session) runBrokerActionAnswer(t *testing.T, action string, input map[string]any) map[string]any {
 	t.Helper()
-	value, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: action, Input: mustValue(t, input)})
+	return s.runBrokerActionAnswerWith(t, context.Background(), action, input)
+}
+
+func (s *session) runBrokerActionAnswerWith(t *testing.T, ctx context.Context, action string, input map[string]any) map[string]any {
+	t.Helper()
+	value, err := s.runBrokerAction(ctx, resource.ActionRequest{Action: action, Input: mustValue(t, input)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +412,9 @@ func TestTheWordsOfTheKeptBroker(t *testing.T) {
 	}{
 		{nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 6_200_000}, "Broker kept on the node: v0.4.0, 6.2 MB", true},
 		{nodebroker.Kept{State: nodebroker.KeptNone}, "Not kept on the node", false},
-		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored, Reason: bootstrap.KeptNoSpace}}, "Not kept on the node: the home directory of the SSH account has no space left", false},
+		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored, Reason: bootstrap.KeptNoSpace}}, "Not kept on the node: the file system of the SSH account's home directory has no space left for it", false},
+		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored}}, "Not kept on the node: the node gave no reason", false},
+		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored, Reason: bootstrap.KeptUnsafe}}, "Not kept on the node: the home directory of the SSH account, or the directory the broker is kept in, is not private to that account", false},
 		{nodebroker.Kept{State: nodebroker.KeptForeignVersion}, "Another version of the broker is on the node", true},
 		{nodebroker.Kept{State: nodebroker.KeptUnknown}, "The node did not say whether the broker is kept on it", false},
 	} {
@@ -696,6 +703,11 @@ func TestAnUploadOnALinkThatStandsStillSaysForHowLong(t *testing.T) {
 	still := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
 	if still.State != shelves.HostReading || !strings.Contains(still.Reason, "Uploading the broker: 2.4 of 6.2 MB") || !strings.Contains(still.Reason, "; no answer from the node for 45 s") {
 		t.Fatalf("a standing link: %+v", still)
+	}
+	// Only bytes are expected in the uploading phase: a host that connects says only what it does.
+	fake.set(hosts[0], nodebroker.Status{State: nodebroker.Starting, Phase: nodebroker.PhaseVerifying, BytesSent: 2_400_000, BytesTotal: 6_200_000})
+	if got := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]; strings.Contains(got.Reason, "no answer") {
+		t.Fatalf("outside the uploading phase: %q", got.Reason)
 	}
 	fake.set(hosts[0], startingUpload(2_500_000, 6_200_000, 1000))
 	back := s.topologies(context.Background(), hosts, brokerOn, time.Time{})[hosts[0]]
