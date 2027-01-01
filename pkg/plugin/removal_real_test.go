@@ -39,7 +39,8 @@ func standInSource(t *testing.T) *nodebroker.Source {
 		}
 	}
 	if version == "" {
-		t.Skip("the library's version is not in this build")
+		// Never a skip: a test of the real library that is skipped proves nothing, and a tagged version is always in the build.
+		t.Fatal("the library's version is not in this build")
 	}
 	// The node runs it only as a program that ends at once: the start fails after it was stored.
 	binary := []byte("#!/bin/sh\necho last-words-of-the-broker >&2\nexit 1\n")
