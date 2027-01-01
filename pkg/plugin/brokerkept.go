@@ -145,8 +145,10 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 				// removed, what it holds is not known, and no upload starts.
 				kept = nodebroker.Kept{State: nodebroker.KeptUnknown}
 				return wordsRemovedUnchecked, nil
-			case rctx.Err() != nil:
-				// The time ended: the library gives only the context's error, for the removal and for the check alike.
+			case rctx.Err() != nil || removalNotHandled(err):
+				// The time ended, or the session of the removal broke (a cut connection, a lost or unreadable answer): it is
+				// not known if the copy was removed, and the host stays stopped until Try again. A failure is told only when
+				// the node answered with one or nothing was sent yet.
 				kept = nodebroker.Kept{State: nodebroker.KeptUnknown}
 				return wordsRemovalUnknown, nil
 			default:
@@ -206,4 +208,12 @@ func (s *session) runBrokerActionOnCluster(ctx context.Context, req resource.Act
 		return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This connection reaches another cluster than the record names."}
 	}
 	return s.runBrokerAction(ctx, req)
+}
+
+// removalNotHandled says whether err is the library's failure of the exec session of a removal ("Broker copy not handled"):
+// the command may have run. "Broker copy not removed" is the node's own answer that it did not remove, and every other
+// error comes before anything was sent.
+func removalNotHandled(err error) bool {
+	failure, ok := errors.AsType[*sshaccess.Error](err)
+	return ok && failure.Class == nodebroker.ClassKept && failure.Title == "Broker copy not handled"
 }

@@ -266,7 +266,7 @@ func TestARemovalWhoseConnectionIsCutEndsWithItsTimeAndTheHostIsFreeForTryAgain(
 	case <-time.After(keptTimeout + 10*time.Second):
 		t.Fatal("the removal did not end with its time after the connection was cut")
 	}
-	if held, _ := s.drives.heldFor("n1"); held.Reason != wordsRemovalUnknown && held.Reason != wordsRemovedUnchecked {
+	if held, _ := s.drives.heldFor("n1"); held.Reason != wordsRemovalUnknown {
 		t.Fatalf("held %+v", held)
 	}
 	// Try again: the hold goes, the node answers again, and the host is free for a new start and a new removal.

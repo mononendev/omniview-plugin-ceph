@@ -835,3 +835,32 @@ func TestTheWatcherRunsOnlyWithAStartAndSeesTheBeginOfAnUpload(t *testing.T) {
 		t.Fatalf("the age was not reset: %s", age)
 	}
 }
+
+// A removal is told as failed only when the node answered with a failure or nothing was sent yet; a broken session of the
+// removal is not known and the host stays stopped.
+func TestARemovalIsFailedOnlyWhenTheNodeAnsweredOrNothingWasSent(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		err    *sshaccess.Error
+		failed bool
+	}{
+		{"the node refused", &sshaccess.Error{Class: nodebroker.ClassKept, Title: "Broker copy not removed", Message: "Some of the kept files could not be removed."}, true},
+		{"before the exec", &sshaccess.Error{Class: sshaccess.ClassNetwork, Title: "Node unreachable", Message: "no route"}, true},
+		{"the session broke", &sshaccess.Error{Class: nodebroker.ClassKept, Title: "Broker copy not handled", Message: "Failed while removing the broker kept on n1."}, false},
+	} {
+		fake := &fakeBrokers{keptErr: c.err}
+		s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
+		value, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": hosts[0]})})
+		held, isHeld := s.drives.heldFor(hosts[0])
+		if c.failed {
+			if err == nil || isHeld {
+				t.Errorf("%s: err %v held %v", c.name, err, isHeld)
+			}
+			continue
+		}
+		if err != nil || !isHeld || held.Reason != wordsRemovalUnknown {
+			t.Errorf("%s: %v %v %+v", c.name, value, err, held)
+		}
+	}
+}
