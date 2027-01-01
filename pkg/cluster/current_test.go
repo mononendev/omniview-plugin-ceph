@@ -601,3 +601,45 @@ func TestKeyBackReadsDeniedPartsAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// A status that got through ends the silence: the next late one starts its time again, so the bound of a busy link counts
+// from the last answer and not from the first late one of the day.
+func TestASuccessfulStatusStartsTheSilenceAgain(t *testing.T) {
+	r := fixtureRunner(t, "squid")
+	c, clk := open(t, r, Options{})
+	readAll(t, c, clk)
+	var mu sync.Mutex
+	late := true
+	r.SetHook(func(_ context.Context, _ cephcmd.Spec, _ []string, _ int) (cephcmd.Output, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if late {
+			return cephcmd.Output{}, fmt.Errorf("%w: %w", cephcmd.ErrUploading, context.DeadlineExceeded), true
+		}
+		return cephcmd.Output{}, nil, false
+	})
+	set := func(v bool) {
+		mu.Lock()
+		late = v
+		mu.Unlock()
+	}
+	first := mustSnapshot(t, c, context.Background())
+	if first.Conn.State != ConnNoAnswer || !first.Conn.Busy {
+		t.Fatalf("connection %+v", first.Conn)
+	}
+	clk.add(2 * time.Minute)
+	if again := mustSnapshot(t, c, context.Background()); again.Conn.Since != first.Conn.Since {
+		t.Fatalf("the silence started again without an answer: %v then %v", first.Conn.Since, again.Conn.Since)
+	}
+	set(false)
+	clk.add(10 * time.Second)
+	if ok := mustSnapshot(t, c, context.Background()); ok.Conn.State != ConnOK {
+		t.Fatalf("connection %+v", ok.Conn)
+	}
+	set(true)
+	clk.add(10 * time.Second)
+	back := mustSnapshot(t, c, context.Background())
+	if back.Conn.Busy != true || !back.Conn.Since.After(first.Conn.Since.Add(2*time.Minute)) {
+		t.Fatalf("the silence did not start again: %+v after %v", back.Conn, first.Conn.Since)
+	}
+}

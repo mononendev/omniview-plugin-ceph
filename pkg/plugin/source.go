@@ -227,6 +227,24 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 	}
 	seen := map[string]seenRecord{}
 	first := true
+	// The host ends a first load that the plugin has not begun within 30 s, and the SDK sends Begin only with the first
+	// Snapshot. The first complete read of a cluster can take longer on a slow link, so where the wait can be long (no
+	// snapshot yet, or the part of the kind is not read yet) an empty first batch begins the session: the host then allows
+	// the progress limit of 5 minutes. It gives no row and no commit; the page keeps "loading" until the real snapshot, and a
+	// failure after it still arrives as a failure. A point read has no long wait and is never begun early.
+	begun := false
+	begin := func() error {
+		if begun || !first || req.Point != nil {
+			return nil
+		}
+		begun = true
+		return emit.Snapshot(ctx, nil)
+	}
+	if snap, _ := s.current(); snap == nil {
+		if err := begin(); err != nil {
+			return err
+		}
+	}
 	var version uint64
 	for {
 		snap, v, err := s.next(ctx, version)
@@ -244,6 +262,9 @@ func (k *kind) source(ctx context.Context, s *session, req resource.SourceReques
 			}
 			// A part whose first read is on its way is waited for: a watch that ended now would be followed no more.
 			// A kind that had a list keeps it: its parts keep their last data, with their age in the records.
+			if err := begin(); err != nil {
+				return err
+			}
 			continue
 		}
 		var observations []resource.SourceObservation

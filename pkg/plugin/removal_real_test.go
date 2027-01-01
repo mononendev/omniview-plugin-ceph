@@ -239,3 +239,59 @@ func TestARemovalWithoutAnOwnReferenceRemovesNothingAndSaysSo(t *testing.T) {
 		t.Fatal("the copy of others was removed")
 	}
 }
+
+// The connection is cut while the removal runs (not only a command that hangs): the removal ends with its time, its
+// session is closed and gives its place back, the host stays stopped as "not known", and Try again frees it for a new
+// start and a new removal within the limit.
+func TestARemovalWhoseConnectionIsCutEndsWithItsTimeAndTheHostIsFreeForTryAgain(t *testing.T) {
+	s, home, node, _, hang := keptLab(t)
+	short := keptTimeout
+	keptTimeout = 3 * time.Second
+	t.Cleanup(func() { keptTimeout = short })
+	hang.Store(true)
+	done := make(chan map[string]any, 1)
+	go func() { done <- s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": "n1"}) }()
+	// The removal is on the node and does not answer: the connection goes away.
+	for deadline := time.Now().Add(10 * time.Second); node.OpenSessions() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the removal did not reach the node")
+		}
+	}
+	node.DropConns()
+	select {
+	case out := <-done:
+		if out["state"] != "unknown" {
+			t.Fatalf("%v", out)
+		}
+	case <-time.After(keptTimeout + 10*time.Second):
+		t.Fatal("the removal did not end with its time after the connection was cut")
+	}
+	if held, _ := s.drives.heldFor("n1"); held.Reason != wordsRemovalUnknown {
+		t.Fatalf("held %+v", held)
+	}
+	// Try again: the hold goes, the node answers again, and the host is free for a new start and a new removal.
+	hang.Store(false)
+	s.drives.forget("n1")
+	s.brokers.Retry("n1")
+	freed := make(chan struct{})
+	go func() {
+		defer close(freed)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if lease, err := s.brokers.Acquire(ctx, "n1"); err == nil {
+			lease.Release()
+		}
+	}()
+	select {
+	case <-freed:
+	case <-time.After(40 * time.Second):
+		t.Fatal("the host is not free for a new start after Try again")
+	}
+	s.drives.forget("n1")
+	if err := s.drives.remove("n1", func() (string, error) { return wordsRemoved, nil }); err != nil {
+		t.Fatalf("a new removal is refused: %v", err)
+	}
+	if keptCopies(home) > 1 {
+		t.Fatal("more than one copy")
+	}
+}
