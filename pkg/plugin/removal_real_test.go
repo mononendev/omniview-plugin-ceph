@@ -17,6 +17,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
 
 	"github.com/mononendev/omniview-plugin-ceph/pkg/broker"
@@ -38,10 +39,11 @@ func standInSource(t *testing.T) *nodebroker.Source {
 		}
 	}
 	if version == "" {
-		t.Skip("the library's version is not in this build")
+		// Never a skip: a test of the real library that is skipped proves nothing, and a tagged version is always in the build.
+		t.Fatal("the library's version is not in this build")
 	}
 	// The node runs it only as a program that ends at once: the start fails after it was stored.
-	binary := []byte("#!/bin/sh\nexit 1\n")
+	binary := []byte("#!/bin/sh\necho last-words-of-the-broker >&2\nexit 1\n")
 	digest := sha256.Sum256(binary)
 	name := "systems-broker_" + version + "_linux_amd64"
 	manifest := fmt.Sprintf(`{"schema_version":1,"artifacts":[{"name":%q,"platform":"linux","arch":"amd64","version":%q,"sha256":%q,"size":%d,`+
@@ -52,6 +54,9 @@ func standInSource(t *testing.T) *nodebroker.Source {
 
 // emptyScope is scope=” of the library's check script, as it reads inside the sh -c command.
 const emptyScope = "scope='\"'\"''\"'\"'"
+
+// ownScope is scope='own' of the removal, as it reads inside the sh -c command.
+const ownScope = "scope='\"'\"'own'\"'\"'"
 
 func keptCopies(home string) int {
 	entries, _ := os.ReadDir(filepath.Join(home, ".systems-broker-kept-v1"))
@@ -82,13 +87,12 @@ func keptLab(t *testing.T) (*session, string, *sshdtest.Node, *atomic.Bool, *ato
 	var fail, hang atomic.Bool
 	node.OnCommand(func(command string) sshdtest.Fate {
 		// The check of the kept directory is the library's script with an empty scope; the removal has scope 'own'.
-		if strings.Contains(command, "SB1K") && strings.Contains(command, emptyScope) {
-			switch {
-			case hang.Load():
-				return sshdtest.FateHang
-			case fail.Load():
-				return sshdtest.FateFail
-			}
+		if strings.Contains(command, "SB1K") && strings.Contains(command, emptyScope) && fail.Load() {
+			return sshdtest.FateFail
+		}
+		// hang: the removal itself does not answer, so it is not known if it went through.
+		if strings.Contains(command, "SB1K") && strings.Contains(command, ownScope) && hang.Load() {
+			return sshdtest.FateHang
 		}
 		return sshdtest.FateRun
 	})
@@ -179,5 +183,59 @@ func TestAConfirmedRemovalSurvivesThePageThatAskedIt(t *testing.T) {
 	}
 	if held, _ := s.drives.heldFor("n1"); held.Reason != wordsRemoved || keptCopies(home) != 0 {
 		t.Fatalf("held %+v, %d copies", held, keptCopies(home))
+	}
+}
+
+// A broker that ends at once ends the start at once, and the page says its exit status; the broker's own last words are
+// for the log and never on the page.
+func TestABrokerThatEndsAtOnceIsToldByItsExitStatusAndNotByItsLastWords(t *testing.T) {
+	s, _, _, _, _ := keptLab(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	begun := time.Now()
+	_, err := s.brokers.Acquire(ctx, "n1")
+	if err == nil {
+		t.Fatal("a broker that cannot run started")
+	}
+	if took := time.Since(begun); took > 15*time.Second {
+		t.Fatalf("the start waited %s for a broker that had ended", took)
+	}
+	got := s.brokerFailure(ctx, "n1", err)
+	if !strings.Contains(got.Reason, "exit status 1") || strings.Contains(got.Reason+got.Fix, "last-words-of-the-broker") || strings.Contains(got.Reason+got.Fix, "last words above") {
+		t.Fatalf("the page says %q %q", got.Reason, got.Fix)
+	}
+}
+
+// Where this installation has no reference on the node, the copy is only used by others: the removal is refused by the
+// library with its own words, and the page says the same as the Proxmox VE plugin.
+func TestARemovalWithoutAnOwnReferenceRemovesNothingAndSaysSo(t *testing.T) {
+	s, home, _, _, _ := keptLab(t)
+	dir := filepath.Join(home, ".systems-broker-kept-v1")
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "ref-") {
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The reference of another installation, and ours gone.
+			if err = os.WriteFile(filepath.Join(dir, "ref-"+strings.Repeat("ab", 16)), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	kept := s.runBrokerActionAnswer(t, actionBrokerKept, map[string]any{"host": "n1"})
+	if kept["text"] != wordsOthersUse || kept["removable"] != false {
+		t.Fatalf("the check says %v", kept)
+	}
+	_, err := s.runBrokerAction(context.Background(), resource.ActionRequest{Action: actionBrokerRemove, Input: mustValue(t, map[string]any{"host": "n1"})})
+	if err == nil || !strings.Contains(err.Error(), "Nothing was removed: this installation has no reference on the node") {
+		t.Fatalf("the removal says %v", err)
+	}
+	if keptCopies(home) != 1 {
+		t.Fatal("the copy of others was removed")
 	}
 }

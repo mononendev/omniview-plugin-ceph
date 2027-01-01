@@ -60,6 +60,7 @@ const (
 	wordsNotKept      = "Not kept on the node"
 	wordsOtherKept    = "Another version of the broker is on the node"
 	wordsKeptUnknown  = "The node did not say whether the broker is kept on it"
+	wordsOthersUse    = "Other programs or computers use this copy. Remove it there. If none of them exists any more, delete the directory .systems-broker-kept-v1 in the home directory of the SSH account."
 	wordsRemove       = "Remove from the node"
 	wordsUsedByOthers = "This plugin no longer uses the copy on the node. It stays, because another program or computer uses it."
 )
@@ -68,13 +69,18 @@ const (
 func megabytes(n int64) string { return fmt.Sprintf("%.1f", float64(n)/1e6) }
 
 // keptWords is what a node holds of the broker, in words, and whether a person may remove it: from the check of the
-// node, or from what the last start there did, whichever Kept holds.
+// node, or from what the last start there did, whichever Kept holds. The removal is this installation's own, so it is
+// offered only where this installation has a reference on the node; a copy that only others use is shown, not offered.
 func keptWords(k nodebroker.Kept) (text string, removable bool) {
 	switch k.State {
-	case nodebroker.KeptKept:
+	case nodebroker.KeptKept, nodebroker.KeptForeignVersion:
+		if !k.OwnReference {
+			return wordsOthersUse, false
+		}
+		if k.State == nodebroker.KeptForeignVersion {
+			return wordsOtherKept, true
+		}
 		return fmt.Sprintf("%s: %s, %s MB", wordsKept, k.Version, megabytes(k.Size)), true
-	case nodebroker.KeptForeignVersion:
-		return wordsOtherKept, true
 	case nodebroker.KeptNone:
 		if k.Start.Outcome == bootstrap.KeptNotStored {
 			return wordsNotKept + ": " + notStoredWhy(k.Start.Reason), false
