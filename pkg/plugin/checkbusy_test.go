@@ -58,11 +58,11 @@ func TestAStatusThatIsLateBecauseOfAnUploadIsPendingAndNothingElseChanges(t *tes
 	if got := checkOf(t, cluster.Connection{State: cluster.ConnNoAnswer, Since: since, Busy: true}, func() bool { return false }); got.Status != types.ConnectionStatusUnavailable {
 		t.Fatalf("the upload ended: %+v", got)
 	}
-	// A cluster that hangs for real while an upload goes on is said so after busyLimit at the latest.
+	// A cluster that hangs for real while an upload goes on is said so after 3 minutes at the latest.
 	for _, c := range []struct {
 		age  time.Duration
 		want types.ConnectionStatusCode
-	}{{busyLimit - time.Second, types.ConnectionStatusPending}, {busyLimit + time.Second, types.ConnectionStatusUnavailable}} {
+	}{{2*time.Minute + 59*time.Second, types.ConnectionStatusPending}, {3*time.Minute + time.Second, types.ConnectionStatusUnavailable}} {
 		if got := checkOf(t, cluster.Connection{State: cluster.ConnNoAnswer, Since: now.Add(-c.age), Busy: true}, uploading); got.Status != c.want {
 			t.Fatalf("silent for %s during an upload: %+v", c.age, got)
 		}

@@ -312,10 +312,11 @@ func reach(spec connections.Spec) string {
 }
 
 // busyLimit is the longest that a cluster whose status is late only because the broker is uploaded is taken for busy and
-// not for silent. The library ends one upload at 15 minutes and several hosts upload one after another; a cluster that
-// hangs for real during an upload is said so at the latest then, and at once when the upload has ended or its bytes have
-// stopped.
-const busyLimit = 10 * time.Minute
+// not for silent. The bound is a choice: one upload takes 75 to 100 s on the slowest link that is promised, and a status
+// read that gets through in between ends the silence, so the time starts again at the next late one. A storage cluster
+// that really hangs during an upload is said so after 3 minutes at the latest, and at once when the upload has ended or
+// its bytes have stopped.
+const busyLimit = 3 * time.Minute
 
 // nowFunc is the clock of the check; a test replaces it.
 var nowFunc = time.Now
