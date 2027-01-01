@@ -311,6 +311,26 @@ func reach(spec connections.Spec) string {
 	return "the hosts of the cluster"
 }
 
+// busyLimit is the longest that a cluster whose status is late only because the broker is uploaded is taken for busy and
+// not for silent. The library ends one upload at 15 minutes and several hosts upload one after another; a cluster that
+// hangs for real during an upload is said so at the latest then, and at once when the upload has ended or its bytes have
+// stopped.
+const busyLimit = 10 * time.Minute
+
+// nowFunc is the clock of the check; a test replaces it.
+var nowFunc = time.Now
+
+// busy says whether the status of the cluster is late because the broker is uploaded to a host and fills the link: the
+// cluster said so (Conn.Busy, set by a status read that ran out of time during an upload), an upload still moves, and
+// the cluster has been silent for less than busyLimit.
+func (s *session) busy(conn *cluster.Connection) bool {
+	if !conn.Busy || s.acc == nil || nowFunc().Sub(conn.Since) > busyLimit {
+		return false
+	}
+	_, uploading := s.acc.Uploads.Moving("")
+	return uploading
+}
+
 func checkConnection(_ context.Context, conn types.Connection, s *session) (types.ConnectionStatus, error) {
 	status := types.ConnectionStatus{Connection: &conn}
 	snap, _ := s.current()
@@ -322,6 +342,11 @@ func checkConnection(_ context.Context, conn types.Connection, s *session) (type
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "Connection lost", "No answer from "+where+" since "+snap.Conn.Since.UTC().Format(time.RFC3339)+"."+transportWords(s)
 	case snap.Conn.State == cluster.ConnNoQuorum:
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No quorum", "ceph has waited for the monitors in vain since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": they have no quorum or are not reachable from "+where+", or ceph hangs there."
+	case snap.Conn.State == cluster.ConnNoAnswer && s.busy(&snap.Conn):
+		// Pending says nothing against the server: the host counts no failure, keeps the views that are open and asks again
+		// in 5 s (connection_health.go healthFindingOf and healthObserve, connectionReadiness.ts isPending). Connected
+		// would claim an answer that did not come.
+		status.Status, status.Error, status.Details = types.ConnectionStatusPending, "Link busy", "The link to "+where+" is busy with the upload of the broker to a host; the last answer of the cluster came "+nowFunc().Sub(snap.Conn.Since).Round(time.Second).String()+" ago. This page asks again by itself."
 	case snap.Conn.State == cluster.ConnNoAnswer:
 		status.Status, status.Error, status.Details = types.ConnectionStatusUnavailable, "No answer", "`ceph status` has not finished within its time limit since "+snap.Conn.Since.UTC().Format(time.RFC3339)+": the monitors may have no quorum, or the link to "+where+" is too slow to tell."
 	case snap.Conn.State == cluster.ConnMismatch:
