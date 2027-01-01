@@ -180,10 +180,26 @@ func TestTheRealClientIsBegunWhileTheFirstReadIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	frame, err := stream.Recv()
-	if err != nil || frame.Begin == nil {
+	// The read is held until the first frame has come: a begin that came only with the data would not prove the early begin.
+	first := make(chan error, 1)
+	var frame resource.SourceFrame
+	go func() {
+		var err error
+		frame, err = stream.Recv()
+		first <- err
+	}()
+	select {
+	case err := <-first:
+		if err != nil || frame.Begin == nil {
+			s.publish(snap)
+			t.Fatalf("first frame %+v %v", frame, err)
+		}
+	case <-time.After(10 * time.Second):
 		s.publish(snap)
-		t.Fatalf("first frame %+v %v", frame, err)
+		t.Fatal("no begin while the read was held")
+	}
+	if held, _ := s.current(); held != nil {
+		t.Fatal("the read was not held when the begin came")
 	}
 	s.publish(snap)
 	rows := 0
