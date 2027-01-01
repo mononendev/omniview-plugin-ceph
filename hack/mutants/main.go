@@ -347,7 +347,7 @@ var mutants = []mutant{
 		old: "context.WithTimeout(context.WithoutCancel(ctx), keptTimeout)", new: "context.WithTimeout(ctx, keptTimeout)",
 		pkgs: []string{"./pkg/plugin/"}, run: "SurvivesThePage"},
 	{name: "a removal that runs out of time is taken for a failed one", file: "pkg/plugin/brokerkept.go",
-		old: "			case rctx.Err() != nil:", new: "			case false:",
+		old: "			case rctx.Err() != nil || removalNotHandled(err):", new: "			case removalNotHandled(err):",
 		pkgs: []string{"./pkg/plugin/"}, run: "RunsOutOfTime"},
 	{name: "no answer is said outside the uploading phase", file: "pkg/plugin/shelves.go",
 		old: "	if st.State != nodebroker.Starting || st.Phase != nodebroker.PhaseUploading {\n		delete(d.uploads, host)", new: "	if st.State != nodebroker.Starting {\n		delete(d.uploads, host)",
