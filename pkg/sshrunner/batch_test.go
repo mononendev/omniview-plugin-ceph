@@ -208,6 +208,10 @@ func TestBatchLostConnectionInTheMiddleFailsTheRestAsTransport(t *testing.T) {
 	waitFor(t, "no temporary file left on the node", func() bool { return n.TempFiles() == 0 })
 }
 
+// A cancel ends what runs and keeps what was delivered. The answer of the first command is in transit on the link while
+// the second already runs on the node, so the test cancels after the first answer was delivered, not after the second
+// command started: the cancel is then a cancel of the hanging command and of what follows it, and the flake of 4 in 40
+// (the cancel overtook the answer that was still on its way) is gone.
 func TestBatchCancelLeavesNoProcessOnTheNode(t *testing.T) {
 	c := sshdtest.NewCluster(t)
 	n := c.Add("n1", fsidA)
@@ -215,13 +219,40 @@ func TestBatchCancelLeavesNoProcessOnTheNode(t *testing.T) {
 	warm(t, r)
 	rules(n, "osd dump\thang")
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan []got, 1)
+	defer cancel()
+	vs := []cephcmd.Vector{cephcmd.MonDump().Argv(), cephcmd.OSDDump().Argv(), cephcmd.FSDump().Argv()}
+	items := make([]cephcmd.BatchItem, len(vs))
+	for i, v := range vs {
+		items[i] = cephcmd.BatchItem{Vector: v, Limits: limits}
+	}
+	res := make([]got, len(vs))
+	var mu sync.Mutex
+	first := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		done <- batch(t, r, ctx, limits, cephcmd.MonDump().Argv(), cephcmd.OSDDump().Argv(), cephcmd.FSDump().Argv())
+		defer close(done)
+		err := r.RunBatch(ctx, items, func(i int, out cephcmd.Output, err error) {
+			mu.Lock()
+			res[i] = got{out, err, time.Now()}
+			mu.Unlock()
+			if i == 0 {
+				close(first)
+			}
+		})
+		if err != nil {
+			t.Error(err)
+		}
 	}()
+	select {
+	case <-first:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first answer was not delivered")
+	}
 	waitFor(t, "the hanging command to start", func() bool { return n.Running() == 1 })
 	cancel()
-	res := <-done
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
 	if res[0].err != nil {
 		t.Errorf("the finished answer is kept: %v", res[0].err)
 	}

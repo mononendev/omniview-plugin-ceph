@@ -16,6 +16,7 @@ import (
 	sdkaction "github.com/omniviewdev/plugin-sdk/pkg/action"
 	resource "github.com/omniviewdev/plugin-sdk/pkg/resource/v2"
 
+	"github.com/omniviewdev/systems-broker/pkg/bootstrap"
 	"github.com/omniviewdev/systems-broker/pkg/client"
 	"github.com/omniviewdev/systems-broker/pkg/nodebroker"
 	"github.com/omniviewdev/systems-broker/pkg/sshaccess"
@@ -622,6 +623,10 @@ func (s *session) brokerFailure(ctx context.Context, host string, err error) she
 	}
 	if failure, ok := errors.AsType[*sshaccess.Error](err); ok {
 		t.Reason, t.Fix = failure.Title+": "+failure.Message, failure.Suggestion
+		if exited, ended := errors.AsType[*bootstrap.Failure](err); ended && exited.Kind == bootstrap.FailBrokerExited {
+			// The page says the exit status; the broker's last words are in the log and nowhere else.
+			t.Fix = "Check that the node can run the broker (its architecture and system). Its last words are in the log."
+		}
 	} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		t.Reason = "The broker on " + host + " did not start in time."
 	}

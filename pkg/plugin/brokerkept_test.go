@@ -355,7 +355,7 @@ func TestAnOldCopyIsFoundByThePersonsCheckAndNoViewAsks(t *testing.T) {
 	t.Parallel()
 	fake := &fakeBrokers{}
 	fake.acquire = func(context.Context, string) (hostLease, error) { return fakeLease{}, nil }
-	fake.kept = nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 16_123_456}
+	fake.kept = nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 16_123_456, OwnReference: true}
 	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
 	if s.spec.SSH.Broker.KeepBroker {
 		t.Fatal("the option is on")
@@ -374,7 +374,7 @@ func TestAnOldCopyIsFoundByThePersonsCheckAndNoViewAsks(t *testing.T) {
 		t.Fatalf("%d checks", fake.checks.Load())
 	}
 	// Only another version there: the person may remove the directory.
-	fake.kept = nodebroker.Kept{State: nodebroker.KeptForeignVersion}
+	fake.kept = nodebroker.Kept{State: nodebroker.KeptForeignVersion, OwnReference: true}
 	out = s.runBrokerActionAnswer(t, actionBrokerKept, map[string]any{"host": hosts[0]})
 	if out["text"] != "Another version of the broker is on the node" || out["removable"] != true || false {
 		t.Fatalf("foreign: %v", out)
@@ -411,12 +411,14 @@ func TestTheWordsOfTheKeptBroker(t *testing.T) {
 		text      string
 		removable bool
 	}{
-		{nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 6_200_000}, "Broker kept on the node: v0.4.0, 6.2 MB", true},
+		{nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 6_200_000, OwnReference: true}, "Broker kept on the node: v0.4.0, 6.2 MB", true},
+		{nodebroker.Kept{State: nodebroker.KeptKept, Version: "v0.4.0", Size: 6_200_000}, wordsOthersUse, false},
 		{nodebroker.Kept{State: nodebroker.KeptNone}, "Not kept on the node", false},
 		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored, Reason: bootstrap.KeptNoSpace}}, "Not kept on the node: the file system of the SSH account's home directory has no space left for it", false},
 		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored}}, "Not kept on the node: the node gave no reason", false},
 		{nodebroker.Kept{State: nodebroker.KeptNone, Start: bootstrap.KeptResult{Outcome: bootstrap.KeptNotStored, Reason: bootstrap.KeptUnsafe}}, "Not kept on the node: the home directory of the SSH account, or the directory the broker is kept in, is not private to that account", false},
-		{nodebroker.Kept{State: nodebroker.KeptForeignVersion}, "Another version of the broker is on the node", true},
+		{nodebroker.Kept{State: nodebroker.KeptForeignVersion, OwnReference: true}, "Another version of the broker is on the node", true},
+		{nodebroker.Kept{State: nodebroker.KeptForeignVersion}, "Other programs or computers use this copy. Remove it there. If none of them exists any more, delete the directory .systems-broker-kept-v1 in the home directory of the SSH account.", false},
 		{nodebroker.Kept{State: nodebroker.KeptUnknown}, "The node did not say whether the broker is kept on it", false},
 	} {
 		if text, removable := keptWords(c.kept); text != c.text || removable != c.removable {
@@ -722,7 +724,8 @@ func TestAnUploadOnALinkThatStandsStillSaysForHowLong(t *testing.T) {
 // new upload.
 func TestARemovalThatWorkedStaysRemovedWhenTheCheckAfterItFails(t *testing.T) {
 	t.Parallel()
-	fake := &fakeBrokers{keptErr: &sshaccess.Error{Class: nodebroker.ClassKept, Title: "Broker copy not handled", Message: "Failed while checking the broker kept on n1."}}
+	fake := &fakeBrokers{keptErr: &sshaccess.Error{Class: nodebroker.ClassKeptUnchecked, Title: "Broker copy removed, not checked", Message: "The broker kept on n1 was removed, but the check afterwards failed."},
+		afterRemoval: nodebroker.Kept{State: nodebroker.KeptUnknown, Removed: true}}
 	s, hosts := labSession(t, 1, "broker: {enabled: true}\n", fake)
 	out := s.runBrokerActionAnswer(t, actionBrokerRemove, map[string]any{"host": hosts[0]})
 	if out["state"] != "unknown" || out["removable"] != false {

@@ -140,9 +140,9 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 			kept, err = s.removeKept(rctx, host)
 			switch {
 			case err == nil:
-			case checkAfterRemovalFailed(err):
-				// The removal worked; only the look at the node afterwards failed. The host stays removed, what it holds is
-				// not known, and no upload starts.
+			case kept.Removed && err != nil:
+				// The removal worked; only the look at the node afterwards failed (ClassKeptUnchecked). The host stays
+				// removed, what it holds is not known, and no upload starts.
 				kept = nodebroker.Kept{State: nodebroker.KeptUnknown}
 				return wordsRemovedUnchecked, nil
 			case rctx.Err() != nil:
@@ -187,12 +187,12 @@ func (s *session) runBrokerAction(ctx context.Context, req resource.ActionReques
 func (s *session) checkKept(ctx context.Context, host string) (nodebroker.Kept, error) {
 	ctx, cancel := context.WithTimeout(ctx, keptTimeout)
 	defer cancel()
-	return untilDone(ctx, func() (nodebroker.Kept, error) { return s.brokers.CheckKept(ctx, host) })
+	return s.brokers.CheckKept(ctx, host)
 }
 
 // removeKept removes what host keeps of the broker, until ctx ends. Only a person's confirmed press gets here.
 func (s *session) removeKept(ctx context.Context, host string) (nodebroker.Kept, error) {
-	return untilDone(ctx, func() (nodebroker.Kept, error) { return s.brokers.RemoveKept(ctx, host, nodebroker.RemoveOwn) })
+	return s.brokers.RemoveKept(ctx, host, nodebroker.RemoveOwn)
 }
 
 // runBrokerActionOnCluster runs an action of the broker section for the record of the cluster that the connection
@@ -206,32 +206,4 @@ func (s *session) runBrokerActionOnCluster(ctx context.Context, req resource.Act
 		return resource.Value{}, &resource.ResourceOperationError{Code: "NOT_FOUND", Title: "Not found", Message: "This connection reaches another cluster than the record names."}
 	}
 	return s.runBrokerAction(ctx, req)
-}
-
-// checkAfterRemovalFailed says whether err is the library's failure of the look at the node after a removal that had
-// worked: it words the failed step, and the removal itself is the step before.
-func checkAfterRemovalFailed(err error) bool {
-	failure, ok := errors.AsType[*sshaccess.Error](err)
-	return ok && failure.Class == nodebroker.ClassKept && strings.Contains(failure.Message, "checking the broker kept on")
-}
-
-// untilDone returns fn's answer, or ctx's error when ctx ends first. The library's calls to a node that stops answering
-// can outlast their context, and a page action must not wait for them; the call ends by itself when its connection does.
-func untilDone[T any](ctx context.Context, fn func() (T, error)) (T, error) {
-	type result struct {
-		value T
-		err   error
-	}
-	done := make(chan result, 1)
-	go func() {
-		value, err := fn()
-		done <- result{value, err}
-	}()
-	select {
-	case r := <-done:
-		return r.value, r.err
-	case <-ctx.Done():
-		var zero T
-		return zero, ctx.Err()
-	}
 }
