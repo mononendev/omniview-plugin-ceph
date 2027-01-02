@@ -115,6 +115,9 @@ type Runner struct {
 	// procs and bulk bound the processes of ceph, rbd and radosgw-admin that the reads of this runner have on the node
 	// at once (MaxProcesses), of which batches and tool commands at most MaxBulk.
 	procs, bulk chan struct{}
+	// change is the lane of the reads of the change gate (see cephcmd.ForChange): MaxChangeReads processes of its own, so that
+	// a change does not wait for the refresh of a page and its 20 s from the first read to the send are not spent waiting.
+	change chan struct{}
 	// seed: see takeSeed.
 	seed *seed
 	// noFileUntil: until then the reads of this connection run without a file for their error output, because the node
@@ -126,6 +129,9 @@ type Runner struct {
 	// noBatch: the node cannot run the batch script; the commands run one by one.
 	noBatch atomic.Bool
 }
+
+// MaxChangeReads is how many reads of the change gate run at once: a batch and the stored configuration beside it.
+const MaxChangeReads = 2
 
 // MaxSessions is how many commands a runner runs at once on its connection.
 const MaxSessions = 4
@@ -145,7 +151,7 @@ func New(o Options) (*Runner, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Runner{acc: o.Access, run: o.Run, backoff: o.Backoff, changes: o.Changes, fsid: o.FSID, life: ctx, cancel: cancel, nowFn: time.Now, sessions: make(chan struct{}, MaxSessions), tools: make(chan struct{}, MaxToolSessions),
-		procs: make(chan struct{}, MaxProcesses), bulk: make(chan struct{}, MaxBulk), notice: o.Notice}, nil
+		procs: make(chan struct{}, MaxProcesses), bulk: make(chan struct{}, MaxBulk), change: make(chan struct{}, MaxChangeReads), notice: o.Notice}, nil
 }
 
 // SetFSID states the fsid the cluster must have. Every node that is used afterwards is checked against it.
@@ -353,6 +359,11 @@ func (r *Runner) Run(ctx context.Context, v cephcmd.Vector, limits cephcmd.Limit
 			return cephcmd.Output{}, err
 		}
 		defer r.bulkRelease()
+	} else if cephcmd.IsForChange(ctx) {
+		if err := r.changeLane(ctx); err != nil {
+			return cephcmd.Output{}, err
+		}
+		defer func() { <-r.change }()
 	} else {
 		if err := r.procLane(ctx); err != nil {
 			return cephcmd.Output{}, err

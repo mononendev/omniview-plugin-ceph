@@ -90,23 +90,25 @@ func failedRead(what string, err error) *unread {
 	var ce *cephcmd.Error
 	if errors.As(err, &ce) {
 		why = "the command failed: " + ce.Kind.String()
+	} else if errors.Is(err, cephcmd.ErrNotRun) {
+		why = "the command was not run: the session ended before it"
 	}
 	return &unread{what: what, why: why}
 }
 
 // read reads what the gate needs to judge w, in an order that lets it see an old answer: the status first, then the OSD
 // map, which must not be older than the status says.
-func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Write) (*view, error) {
+func read(ctx context.Context, r *source, release cephcmd.Release, w Write) (*view, error) {
 	out := w.verb == VerbOut
 	var status *cephcmd.StatusReport
 	if out {
-		st, _, err := cephcmd.Run(ctx, r, release, cephcmd.Status())
+		st, _, err := fetch(ctx, r, cephcmd.Status())
 		if err != nil {
 			return nil, failedRead("the status", err)
 		}
 		status = st
 	}
-	dump, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
+	dump, raw, err := fetch(ctx, r, cephcmd.OSDDump())
 	if err != nil {
 		return nil, failedRead("the OSD map", err)
 	}
@@ -163,12 +165,12 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	default:
 		return nil, &unread{what: "the OSD map", why: "it does not say when it changed"}
 	}
-	crush, _, err := cephcmd.Run(ctx, r, release, cephcmd.OSDCrushDump())
+	crush, _, err := fetch(ctx, r, cephcmd.OSDCrushDump())
 	if err != nil {
 		return nil, failedRead("the CRUSH map", err)
 	}
 	v.crush = crush
-	config, _, err := cephcmd.Run(ctx, r, release, cephcmd.ConfigDump())
+	config, _, err := fetch(ctx, r, cephcmd.ConfigDump())
 	if err != nil {
 		return nil, failedRead("the stored configuration", err)
 	}
@@ -179,12 +181,28 @@ func read(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, w Writ
 	}
 	v.minIn = ratio
 	// The time of the cluster, read last: its stamp is at least as new as the counts of the status.
-	summary, _, err := cephcmd.Run(ctx, r, release, cephcmd.PGDumpSummary())
+	summary, _, err := fetch(ctx, r, cephcmd.PGDumpSummary())
 	if err != nil {
 		return nil, failedRead("the time of the placement-group statistics", err)
 	}
 	v.now = summary.Stamp
 	return v, nil
+}
+
+// firstReads are the commands that read asks for to judge w, in its order.
+func firstReads(w Write) []cephcmd.AnyCommand {
+	if w.verb != VerbOut {
+		return []cephcmd.AnyCommand{cephcmd.OSDDump()}
+	}
+	return []cephcmd.AnyCommand{cephcmd.Status(), cephcmd.OSDDump(), cephcmd.OSDCrushDump(), cephcmd.ConfigDump(), cephcmd.PGDumpSummary()}
+}
+
+// lastReads are the commands that unchanged asks for, after the reads of firstReads.
+func lastReads(w Write) []cephcmd.AnyCommand {
+	if w.verb != VerbOut {
+		return []cephcmd.AnyCommand{cephcmd.OSDDump()}
+	}
+	return []cephcmd.AnyCommand{cephcmd.Status(), cephcmd.OSDDump()}
 }
 
 // mapFacts is what the judgement of a write uses of an OSD map: the CRUSH version, every OSD's state but those of skip,
@@ -231,21 +249,21 @@ func mapFacts(d *cephcmd.OSDDumpReport, upmaps dumpUpmaps, skip []int32) string 
 
 // unchanged reads the status (for an out) and the OSD map once more, right before the write, and refuses when what the judgement used of it
 // changed meanwhile: somebody else made a change while this one was judged.
-func (v *view) unchanged(ctx context.Context, r cephcmd.Runner, release cephcmd.Release) error {
+func (v *view) unchanged(ctx context.Context, r *source, release cephcmd.Release) error {
 	var status *cephcmd.StatusReport
 	if v.moment != "" {
 		// The status once more, then the OSD map: an out and an in by somebody else between the first status and the
 		// map keep the counts, not the time of the last in or out. A status between two reads of the map that show the
 		// same OSDs is of the moment of that map; one that says the same as the status judged makes that one of it too.
 		var err error
-		if status, _, err = cephcmd.Run(ctx, r, release, cephcmd.Status()); err != nil {
+		if status, _, err = fetch(ctx, r, cephcmd.Status()); err != nil {
 			return refuse(sentence(failedRead("the status", err).Error()) + ", so it was not made.")
 		}
 		if momentOf(status) != v.moment {
 			return refuse("An OSD went in or out while the change was judged (the status read before and after the OSD map differs): somebody else changed the cluster at the same moment. Look at the dry run again.")
 		}
 	}
-	dump, raw, err := cephcmd.Run(ctx, r, release, cephcmd.OSDDump())
+	dump, raw, err := fetch(ctx, r, cephcmd.OSDDump())
 	if err != nil {
 		return refuse(sentence(failedRead("the OSD map", err).Error()) + ", so it was not made.")
 	}

@@ -186,10 +186,16 @@ func plan2[T any](plan []T, keep []int) []T {
 // runPlanned runs the commands in one batch, holding the places of a batch until it has ended, and returns the indexes
 // (of its argument) of those that were not run.
 func (r *Runner) runPlanned(ctx context.Context, plan []plannedItem, deliver func(k int, out cephcmd.Output, err error)) ([]int, error) {
-	if err := r.bulkLane(ctx); err != nil {
+	// The reads of the gate of a change have a lane of their own: the places of the batches and the processes may all be
+	// taken by the refresh of a page, and a change has 20 s from its first read to its send.
+	lane, free := r.bulkLane, r.bulkRelease
+	if cephcmd.IsForChange(ctx) {
+		lane, free = r.changeLane, func() { <-r.change }
+	}
+	if err := lane(ctx); err != nil {
 		return nil, err
 	}
-	release := r.bulkRelease
+	release := free
 	defer func() { release() }()
 	lease, err := r.connected(ctx)
 	if err != nil {
@@ -207,7 +213,7 @@ func (r *Runner) runPlanned(ctx context.Context, plan []plannedItem, deliver fun
 	if forced {
 		// The session was closed with a command that may still run: its place stays taken until the script of the node
 		// has had the time to end it.
-		release = func() { time.AfterFunc(killGrace, r.bulkRelease) }
+		release = func() { time.AfterFunc(killGrace, free) }
 	}
 	return notRun, nil
 }
@@ -247,6 +253,15 @@ func (r *Runner) bulkLane(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func (r *Runner) changeLane(ctx context.Context) error {
+	select {
+	case r.change <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (r *Runner) procLane(ctx context.Context) error {

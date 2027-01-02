@@ -1124,3 +1124,34 @@ func TestAFlagBreachIsToldWhateverTheOutcome(t *testing.T) {
 		t.Errorf("no read: %v", err)
 	}
 }
+
+// A dry run that waited for the snapshot of the last change of this connection and did not get it (the node went away)
+// says why it has no revision, in the text of its blockers.
+func TestADryRunThatDoesNotSeeTheLastChangeSaysSo(t *testing.T) {
+	h, _, s := startWrites(t, changesFile)
+	was := freshWait
+	freshWait = 300 * time.Millisecond
+	t.Cleanup(func() { freshWait = was })
+	s.wrote.Store(1 << 30)
+	p, err := h.provider.previewChange(context.Background(), s, changeReq(t, s, actionSetFlag, map[string]any{"flag": "noscrub"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Revision != "" || !strings.Contains(strings.Join(p.Blockers, " "), "does not show your last change yet") {
+		t.Fatalf("revision %q, blockers %q", p.Revision, p.Blockers)
+	}
+}
+
+// The note that a dry run does not see the last change is for the dry run only: a run goes on as it did, with its revision
+// compared to the cluster.
+func TestARunIsNotRefusedForAnUnseenLastChange(t *testing.T) {
+	h, _, s := startWrites(t, changesFile)
+	p := previewOf(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"})
+	was := freshWait
+	freshWait = 300 * time.Millisecond
+	t.Cleanup(func() { freshWait = was })
+	s.wrote.Store(1 << 30)
+	if out, err := run(t, h, s, actionSetFlag, map[string]any{"flag": "noscrub"}, p.Revision); err != nil || out["outcome"] != "done" {
+		t.Fatalf("%v %v", out, err)
+	}
+}

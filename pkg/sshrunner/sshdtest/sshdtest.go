@@ -67,6 +67,8 @@ type Node struct {
 	noGzip    atomic.Bool
 	fileLimit atomic.Int64
 	Hangups   atomic.Int64
+	// SessionLimit, when positive, is MaxSessions of this sshd: the channel of a session beyond it on one connection is refused.
+	SessionLimit atomic.Int64
 	// DropAfter closes the TCP connection once a command printed this many bytes; zero is never.
 	DropAfter atomic.Int64
 
@@ -84,6 +86,7 @@ func Status(fsid string) string {
 const fakeCeph = `#!/bin/sh
 echo "$$" > "$FAKE/pid"
 echo "$@" >> "$FAKE/calls"
+echo "$(date +%s%N) $*" >> "$FAKE/stamps"
 echo "+ $$" >> "$FAKE/procs"
 trap 'echo "- $$" >> "$FAKE/procs"' EXIT
 if [ -f "$FAKE/sleep" ]; then sleep "$(cat "$FAKE/sleep")" & echo "$!" > "$FAKE/child"; wait "$!"; fi
@@ -187,6 +190,15 @@ func (n *fake) Unset(name string) { _ = os.Remove(filepath.Join(n.dir, name)) }
 
 func (n *fake) Calls() []string {
 	raw, _ := os.ReadFile(filepath.Join(n.dir, "calls"))
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+// Dir is the directory of the fake ceph: its bin, and the files that steer it.
+func (n *fake) Dir() string { return n.dir }
+
+// Stamps are the commands of the fake ceph with the time each started, in nanoseconds of the clock of this computer.
+func (n *fake) Stamps() []string {
+	raw, _ := os.ReadFile(filepath.Join(n.dir, "stamps"))
 	return strings.Split(strings.TrimSpace(string(raw)), "\n")
 }
 
@@ -467,7 +479,12 @@ func (n *Node) serve(c net.Conn) {
 			}
 		}
 	}()
+	var held atomic.Int64
 	for newChannel := range chans {
+		if limit := n.SessionLimit.Load(); limit > 0 && newChannel.ChannelType() == "session" && held.Load() >= limit {
+			go func() { n.wait(); _ = newChannel.Reject(ssh.ResourceShortage, "open failed") }()
+			continue
+		}
 		if newChannel.ChannelType() != "session" {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "no")
 			continue
@@ -478,7 +495,8 @@ func (n *Node) serve(c net.Conn) {
 		if err != nil {
 			return
 		}
-		go n.session(c, ch, requests)
+		held.Add(1)
+		go func() { defer held.Add(-1); n.session(c, ch, requests) }()
 	}
 }
 

@@ -1007,7 +1007,7 @@ func (r *reviewedFacts) get(revision string) (facts, bool) {
 }
 
 // freshWait bounds the wait of a dry run for the snapshot that shows this connection's own last write.
-const freshWait = 30 * time.Second
+var freshWait = 30 * time.Second
 
 // fresh is the newest snapshot, once it shows this connection's last write: right after a change the refresh lags,
 // and a dry run of the snapshot before would be refused as a conflict. After freshWait it is the newest there is.
@@ -1109,6 +1109,11 @@ func (s *session) previewPlan(ctx context.Context, req changeRequest) (*plan, er
 	pl, snap, err := s.planChange(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+	if want := s.wrote.Load(); snap.Epoch < want {
+		// The wait of fresh ran out: say so, or the dry run ends with no revision and the person is told only that the run
+		// has no dry run. A run goes on as it did: its revision is compared with a read of the cluster.
+		pl.blockers = append(pl.blockers, fmt.Sprintf("After %s the newest read of the cluster does not show your last change yet (its OSD map is of epoch %d, the change made %d), so a dry run would be of the cluster before it.", freshWait, snap.Epoch, want))
 	}
 	if len(pl.writes) > 0 {
 		release := s.release(snap)

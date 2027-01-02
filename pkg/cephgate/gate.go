@@ -105,14 +105,21 @@ func refuse(reason string) *Refusal { return &Refusal{Reason: reason} }
 // offered that the gate then refuses. The cluster is read once for all of them, which must be of one kind (the writes
 // of one dry run are), and nothing is sent.
 func Check(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws ...Write) error {
-	_, err := approve(ctx, r, release, ws, nil, nil)
+	var src *source
+	if len(ws) > 0 {
+		src = newSource(r, release, firstReads(ws[0])...)
+	} else {
+		src = newSource(r, release)
+	}
+	defer src.close()
+	_, err := approve(ctx, src, release, ws, nil, nil)
 	return err
 }
 
 // approve reads the cluster and judges each of ws on it: the view it judged, or a *Refusal. seq is the earlier part of
 // an out or an in sent one OSD at a time, nil for the first OSD and for every other write. still are the checks of the
 // caller that must pass before each command, as the kill switch does.
-func approve(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws []Write, seq *sequence, still []func(context.Context) error) (*view, error) {
+func approve(ctx context.Context, src *source, release cephcmd.Release, ws []Write, seq *sequence, still []func(context.Context) error) (*view, error) {
 	if Off() {
 		return nil, refuse("Changes are turned off on this computer (" + OffVariable + " is set).")
 	}
@@ -129,7 +136,7 @@ func approve(ctx context.Context, r cephcmd.Runner, release cephcmd.Release, ws 
 			return nil, refuse("This is not a change the plugin makes.")
 		}
 	}
-	v, err := read(ctx, r, release, ws[0])
+	v, err := read(ctx, src, release, ws[0])
 	if err != nil {
 		return nil, refuse(sentence(err.Error()) + ", so it was not made.")
 	}
@@ -270,14 +277,29 @@ func (s *Stopped) Unwrap() error { return s.Err }
 // sendOne makes the single write w when judged is allowed on a read of its own, as part of seq when seq is not nil.
 func sendOne(ctx context.Context, t Target, release cephcmd.Release, judged, w Write, seq *sequence, still []func(context.Context) error) (cephcmd.Output, error) {
 	start := time.Now()
+	until := start.Add(ticketLife)
+	// The reads end with the 20 s of the judgement: after them the change is refused as too old anyway, and a read that is
+	// asked again must not wait for its whole time limit again.
+	rctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	tooOld := func(err error) error {
+		if ctx.Err() == nil && rctx.Err() != nil {
+			return refuse("Reading the cluster took longer than " + ticketLife.String() + ", so what was read is too old to write on.")
+		}
+		return err
+	}
 	var earlier *sequence
 	if seq != nil && seq.first != nil {
 		earlier = seq
 	}
-	v, err := approve(ctx, t, release, []Write{judged}, earlier, still)
+	// The reads of the judgement go in one batch where the runner has them.
+	src := newSource(t, release, firstReads(judged)...)
+	defer src.close()
+	v, err := approve(rctx, src, release, []Write{judged}, earlier, still)
 	if err != nil {
-		return cephcmd.Output{}, err
+		return cephcmd.Output{}, tooOld(err)
 	}
+	src.close()
 	if seq != nil && seq.first == nil {
 		seq.first = v
 	}
@@ -286,10 +308,14 @@ func sendOne(ctx context.Context, t Target, release cephcmd.Release, judged, w W
 	if err != nil {
 		return cephcmd.Output{}, refuse("The command did not read back as it was written.")
 	}
-	if err := v.unchanged(ctx, t, release); err != nil {
-		return cephcmd.Output{}, err
+	// The reads right before the write, in a batch of their own that starts now: the window between the second read and the
+	// write is not longer than with one read after the other.
+	last := newSource(t, release, lastReads(judged)...)
+	err = v.unchanged(rctx, last, release)
+	last.close()
+	if err != nil {
+		return cephcmd.Output{}, tooOld(err)
 	}
-	until := start.Add(ticketLife)
 	if time.Now().After(until) {
 		// The state that was judged is too old to write on: nothing is sent.
 		return cephcmd.Output{}, refuse("Reading the cluster took longer than " + ticketLife.String() + ", so what was read is too old to write on.")
