@@ -424,7 +424,7 @@ var mutants = []mutant{
 		old: `	if err := changeUsable(r.changes, t); err != nil {`, new: `	if _, err := r.changeCommand(t); err != nil {`,
 		pkgs: []string{"./pkg/sshrunner/"}, run: "OnceTheConnectionIsThere"},
 	{name: "the gate drops the read right before the write", file: "pkg/cephgate/gate.go",
-		old: `	if err := v.unchanged(ctx, t, release); err != nil {`, new: `	if err := v.unchanged(ctx, t, release); false && err != nil {`,
+		old: `	err = v.unchanged(rctx, last, release)`, new: `	err = nil`,
 		pkgs: []string{"./pkg/cephgate/"}, run: "WhileTheGateJudges"},
 	{name: "the wait after an out uses this computer's clock", file: "pkg/cephgate/limits.go",
 		old: `switch age := v.now.Sub(v.changed); {`, new: `switch age := time.Now().Sub(v.changed); {`,

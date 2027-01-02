@@ -566,19 +566,9 @@ func TestBatchSinkBoundsMemoryAndTellsTooLarge(t *testing.T) {
 
 // A change of a person does not wait for batches that run: its session is not one of the places of the batches.
 func TestChangeDoesNotWaitForRunningBatches(t *testing.T) {
-	c := sshdtest.NewCluster(t)
-	n := c.Add("n1", fsidA)
-	acc, err := NewAccess(c.Spec(connections.RunPlain))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := New(Options{Access: acc, Run: connections.Run{Mode: connections.RunPlain, ChangeUser: "rw"}, FSID: fsidA, Changes: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = r.Close(); acc.Close() })
-	warm(t, r)
-	rules(n, "mon dump\tsleep\t0.8", "fs dump\tsleep\t0.8", "versions\tsleep\t0.8", "set noout\tout\t{}")
+	// the runner of this test batches, as that of a connection does, so that the reads of the gate go the way they go there
+	n, r, lines := gateNode(t)
+	rules(n, append([]string{"mon dump\tsleep\t0.8", "fs dump\tsleep\t0.8", "versions\tsleep\t0.8", "set noout\tout\t{}"}, lines...)...)
 	var wg sync.WaitGroup
 	for range 3 {
 		wg.Add(1)
@@ -593,11 +583,8 @@ func TestChangeDoesNotWaitForRunningBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err := cephgate.Send(context.Background(), gated{Model: model(), write: r.Write}, cephcmd.Tentacle, w); err != nil {
-		var no *cephgate.Refusal
-		if !errors.As(err, &no) {
-			t.Fatal(err)
-		}
+	if _, err := cephgate.Send(context.Background(), r, cephcmd.Tentacle, w); err != nil {
+		t.Fatal(err)
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("the change waited %v behind the batches", d)

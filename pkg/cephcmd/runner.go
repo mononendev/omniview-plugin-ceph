@@ -91,6 +91,17 @@ type BatchItem struct {
 // command, and it is safe to run it again by itself. It is never a failure of the connection.
 var ErrNotRun = errors.New("cephcmd: the command was not run in this batch")
 
+type forChangeKey struct{}
+
+// ForChange marks the reads of the gate of a change: a runner gives a batch of them the lane of one command, and not the
+// places that refresh batches wait for, so that a change does not wait behind the refresh of a page.
+func ForChange(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forChangeKey{}, true)
+}
+
+// IsForChange says whether ctx was marked by ForChange.
+func IsForChange(ctx context.Context) bool { v, _ := ctx.Value(forChangeKey{}).(bool); return v }
+
 // BatchRunner is a Runner that runs several commands of the read table in one go, so that they share one remote
 // session. RunBatch calls deliver once for each item, in the order of the items, as soon as that item has ended: the
 // result is as Run returns it. deliver is not called concurrently and must not block for long. An item that was not
